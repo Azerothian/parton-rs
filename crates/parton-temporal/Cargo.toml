@@ -1,0 +1,28 @@
+[package]
+name = "parton-temporal"
+description = "A sandwich slice that owns a Temporal client and runs Temporal workers. Other slices register workflows and activities through the `temporal:worker` waterfall."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# the Temporal Rust SDK needs 1.92
+rust-version = "1.92"
+publish.workspace = true
+
+[dependencies]
+sandwich = { workspace = true }
+temporalio-sdk = { workspace = true }
+temporalio-client = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# `#[workflow]` / `#[activities]` expand to paths in these crates
+temporalio-macros = { workspace = true }
+temporalio-workflow = { workspace = true }
+temporalio-common = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

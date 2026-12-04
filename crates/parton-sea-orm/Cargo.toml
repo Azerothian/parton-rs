@@ -1,0 +1,26 @@
+[package]
+name = "parton-sea-orm"
+description = "A sandwich slice that owns a SeaORM connection. Other slices add entities through the `sea-orm:schema` waterfall and take the connection as a `Db` handler parameter."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["sqlite"]
+sqlite = ["sea-orm/sqlx-sqlite"]
+postgres = ["sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls"]
+mysql = ["sea-orm/sqlx-mysql", "sea-orm/runtime-tokio-rustls"]
+# `SchemaMode::Sync` (diff the entities against an existing database).
+schema-sync = ["sea-orm/schema-sync"]
+
+[dependencies]
+sandwich = { workspace = true }
+sea-orm = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

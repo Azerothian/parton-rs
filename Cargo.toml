@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/parton-sea-orm",
+    "crates/parton-axum",
+    "crates/parton-temporal",
+    "examples/todo-api",
+    "examples/greetings",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+# The engine. Pinned to a commit: sandwich-rs is not on crates.io.
+sandwich = { git = "https://github.com/Azerothian/sandwich-rs", rev = "b1aede68d4a7fbc97eacec38817df007ee3ce1dc", features = ["macros"] }
+parton-sea-orm = { path = "crates/parton-sea-orm" }
+parton-axum = { path = "crates/parton-axum" }
+parton-temporal = { path = "crates/parton-temporal" }
+
+axum = "0.8"
+sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", default-features = false }
+tracing = "0.1"
+temporalio-sdk = "1.3"
+temporalio-client = "1.3"
+temporalio-common = "1.3"
+temporalio-macros = "1.3"
+temporalio-workflow = "1.3"
+futures = "0.3"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

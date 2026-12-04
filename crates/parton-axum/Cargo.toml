@@ -1,0 +1,21 @@
+[package]
+name = "parton-axum"
+description = "A sandwich slice that runs an axum HTTP server. Other slices add routes through the `axum:routes` waterfall, and HTTP handlers reach slices with `Inject<T>`."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sandwich = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true
