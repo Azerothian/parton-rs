@@ -17,6 +17,10 @@
 //!   in-flight requests (up to [`AxumSlice::shutdown_timeout`]) **before any
 //!   slice's `SHUTDOWN` handler runs**, so no request sees a half-stopped app.
 //!
+//! **Sessions:** [`AxumSlice::sessions`] (any tower-sessions store, such as
+//! [`MemoryStore`]) or, with the `redis` feature,
+//! [`AxumSlice::redis_sessions`]. Handlers then take a [`Session`].
+//!
 //! HTTP handlers get the `Loaf` as router state. The [`Inject<T>`] extractor
 //! fills in anything a sandwich handler parameter can be (`Dep<S>`,
 //! `Context<T>`, or a [`FromCall`] type such as `parton_sea_orm::Db`), and
@@ -59,6 +63,7 @@
 
 mod error;
 mod extract;
+mod sessions;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +79,14 @@ use tokio::task::JoinHandle;
 pub use error::HttpError;
 pub use extract::{Inject, InjectRejection};
 pub use sandwich::FromCall;
+#[cfg(feature = "redis")]
+pub use sessions::redis::RedisSessionLayer;
+pub use sessions::{default_layer as default_session_layer, DEFAULT_SESSION_COOKIE};
+/// tower-sessions, re-exported so apps and slices use the same version.
+pub use tower_sessions::{self, Expiry, MemoryStore, Session, SessionManagerLayer, SessionStore};
+/// The Redis session store and its client (`fred`), with the `redis` feature.
+#[cfg(feature = "redis")]
+pub use tower_sessions_redis_store as redis_store;
 
 /// The slice name.
 pub const NAME: &str = "axum";
@@ -114,6 +127,7 @@ pub struct AxumSlice {
     local_addr: Mutex<Option<SocketAddr>>,
     running: Mutex<Option<Running>>,
     drain_registered: AtomicBool,
+    sessions: sessions::Sessions,
 }
 
 #[slice(name = NAME, allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_SERVING))]
@@ -139,7 +153,60 @@ impl AxumSlice {
             local_addr: Mutex::new(None),
             running: Mutex::new(None),
             drain_registered: AtomicBool::new(false),
+            sessions: sessions::Sessions::Off,
         }
+    }
+
+    /// Server-side sessions in `store`: handlers take a [`Session`]
+    /// extractor. The layer wraps every route and every [`HTTP_LAYERS`]
+    /// middleware. The cookie defaults are [`default_session_layer`]'s.
+    ///
+    /// ```no_run
+    /// # use parton_axum::{AxumSlice, MemoryStore};
+    /// let axum = AxumSlice::bind("0.0.0.0:3000").sessions(MemoryStore::default());
+    /// ```
+    pub fn sessions<St: SessionStore + Clone>(self, store: St) -> Self {
+        self.sessions_with(store, |layer| layer)
+    }
+
+    /// [`AxumSlice::sessions`], then `configure` adjusts the layer (cookie
+    /// name, `Secure`, expiry, domain, signed or private cookies). For local
+    /// development over plain `http`, `|l| l.with_secure(false)`.
+    pub fn sessions_with<St, F>(mut self, store: St, configure: F) -> Self
+    where
+        St: SessionStore + Clone,
+        F: FnOnce(SessionManagerLayer<St>) -> SessionManagerLayer<St>,
+    {
+        let layer = configure(sessions::default_layer(store));
+        self.sessions = sessions::Sessions::Ready(sessions::apply(layer));
+        self
+    }
+
+    /// Sessions in Redis at `url` (`redis://host:6379/0`,
+    /// `rediss://user:pass@host`). The pool connects during `INITIALIZE`, so
+    /// an unreachable Redis fails `start()`, and it is closed on `SHUTDOWN`.
+    /// Sessions outlive app restarts and are shared by every replica.
+    #[cfg(feature = "redis")]
+    pub fn redis_sessions(self, url: impl Into<String>) -> Self {
+        self.redis_sessions_with(url, |layer| layer)
+    }
+
+    /// [`AxumSlice::redis_sessions`], then `configure` adjusts the layer.
+    #[cfg(feature = "redis")]
+    pub fn redis_sessions_with<F>(mut self, url: impl Into<String>, configure: F) -> Self
+    where
+        F: Fn(RedisSessionLayer) -> RedisSessionLayer + Send + Sync + 'static,
+    {
+        self.sessions = sessions::Sessions::Redis(sessions::redis::RedisSessions::new(
+            url.into(),
+            Box::new(configure),
+        ));
+        self
+    }
+
+    /// Whether sessions are configured, so handlers can take a [`Session`].
+    pub fn sessions_enabled(&self) -> bool {
+        self.sessions.enabled()
     }
 
     /// How long `SHUTDOWN` waits for in-flight requests before it aborts
@@ -201,6 +268,7 @@ impl AxumSlice {
         };
         *lock(&self.local_addr) = Some(listener.local_addr().handler_err()?);
         *lock(&self.listener) = Some(listener);
+        self.sessions.connect().await?;
 
         // Drain the server before every other SHUTDOWN handler. Slice
         // handlers run in reverse dependency order, which would stop the
@@ -242,22 +310,33 @@ impl AxumSlice {
         loaf.emit(HTTP_SERVING, addr).await
     }
 
-    /// A fallback in case the drain handler was removed (`loaf.clear`).
+    /// Stops the server if the drain handler was removed (`loaf.clear`),
+    /// then closes the session store. This runs after the slices that
+    /// depend on this one have shut down.
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
-        self.stop().await
+        let stopped = self.stop().await;
+        self.sessions.close().await;
+        stopped
     }
 }
 
 /// Build the app the way `READY` does, without serving it: run
-/// [`HTTP_ROUTES`], attach the `Loaf` as state, run [`HTTP_LAYERS`].
+/// [`HTTP_ROUTES`], attach the `Loaf` as state, run [`HTTP_LAYERS`], then
+/// wrap everything in the session layer if sessions are configured (a Redis
+/// store only after `INITIALIZE` has connected it).
 ///
 /// Useful in tests (`tower::ServiceExt::oneshot`) or to serve the app
 /// yourself.
 pub async fn build_router(loaf: &Loaf) -> Result<Router, Error> {
     let routes = loaf.execute(HTTP_ROUTES, Router::new(), ()).await?;
     let app = routes.with_state(loaf.clone());
-    loaf.execute(HTTP_LAYERS, app, ()).await
+    let app = loaf.execute(HTTP_LAYERS, app, ()).await?;
+    let sessions = loaf.get::<AxumSlice>().and_then(|a| a.sessions.current());
+    Ok(match sessions {
+        Some(apply) => apply(app),
+        None => app,
+    })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

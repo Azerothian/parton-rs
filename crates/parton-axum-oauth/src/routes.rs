@@ -3,23 +3,23 @@
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, SET_COOKIE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::header::{ACCEPT, AUTHORIZATION};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use parton_axum::HttpError;
+use parton_axum::tower_sessions::cookie::time::OffsetDateTime;
+use parton_axum::{Expiry, HttpError, Session};
 use sandwich::Loaf;
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::session::{self, Flow, Session};
+use crate::session::{self, Flow, SessionUser, FLOW_KEY, USER_KEY};
 use crate::{AuthSource, AuthUser, OAuthSlice, OAUTH_LOGIN};
 
-const FLOW_COOKIE_SUFFIX: &str = "_flow";
 /// A login must come back from the provider within 10 minutes.
 const FLOW_TTL: u64 = 600;
 
@@ -35,19 +35,20 @@ pub(crate) fn add(me: Arc<OAuthSlice>, r: Router<Loaf>) -> Router<Loaf> {
     let logout_me2 = me;
     r.route(
         &format!("{p}/login"),
-        get(move |q: Query<LoginParams>| login(login_me.clone(), q)),
+        get(move |s: Session, q: Query<LoginParams>| login(login_me.clone(), s, q)),
     )
     .route(
         redirect.path(),
         get(
-            move |loaf: State<Loaf>, q: Query<CallbackParams>, headers: HeaderMap| {
-                callback(callback_me.clone(), loaf, q, headers)
+            move |loaf: State<Loaf>, s: Session, q: Query<CallbackParams>| {
+                callback(callback_me.clone(), loaf, s, q)
             },
         ),
     )
     .route(
         &format!("{p}/logout"),
-        get(move || logout(logout_me.clone())).post(move || logout(logout_me2.clone())),
+        get(move |s: Session| logout(logout_me.clone(), s))
+            .post(move |s: Session| logout(logout_me2.clone(), s)),
     )
 }
 
@@ -60,7 +61,11 @@ struct LoginParams {
     return_to: Option<String>,
 }
 
-async fn login(me: Arc<OAuthSlice>, Query(q): Query<LoginParams>) -> Result<Response, HttpError> {
+async fn login(
+    me: Arc<OAuthSlice>,
+    session: Session,
+    Query(q): Query<LoginParams>,
+) -> Result<Response, HttpError> {
     let provider = me
         .provider()
         .ok_or_else(|| HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "login is not available"))?;
@@ -93,17 +98,8 @@ async fn login(me: Arc<OAuthSlice>, Query(q): Query<LoginParams>) -> Result<Resp
         .append_pair("code_challenge", &session::pkce_challenge(&flow.verifier))
         .append_pair("code_challenge_method", "S256");
 
-    let cookie = session::write(
-        &me.cookie_key,
-        &flow_cookie(&me),
-        &flow,
-        FLOW_TTL as i64,
-        me.secure(),
-    )
-    .ok_or_else(|| HttpError::internal("could not write the login cookie"))?;
-    let mut res = Redirect::to(url.as_str()).into_response();
-    res.headers_mut().append(SET_COOKIE, cookie);
-    Ok(res)
+    session.insert(FLOW_KEY, &flow).await.map_err(store_error)?;
+    Ok(Redirect::to(url.as_str()).into_response())
 }
 
 #[derive(Deserialize)]
@@ -122,35 +118,20 @@ struct TokenResponse {
 async fn callback(
     me: Arc<OAuthSlice>,
     State(loaf): State<Loaf>,
+    session: Session,
     Query(q): Query<CallbackParams>,
-    headers: HeaderMap,
-) -> Response {
-    // the login cookie is single-use: clear it whatever happens
-    let clear_flow = session::remove(&flow_cookie(&me), me.secure());
-    let mut res = match finish_login(&me, &loaf, q, &headers).await {
-        Ok((return_to, session_cookie)) => {
-            let mut res = Redirect::to(&return_to).into_response();
-            res.headers_mut().append(SET_COOKIE, session_cookie);
-            res
-        }
-        Err(e) => e.into_response(),
-    };
-    res.headers_mut().append(SET_COOKIE, clear_flow);
-    res
-}
-
-async fn finish_login(
-    me: &OAuthSlice,
-    loaf: &Loaf,
-    q: CallbackParams,
-    headers: &HeaderMap,
-) -> Result<(String, HeaderValue), HttpError> {
+) -> Result<Response, HttpError> {
     let provider = me
         .provider()
         .ok_or_else(|| HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "login is not available"))?;
-    let flow: Flow = session::read(headers, &me.cookie_key, &flow_cookie(me)).ok_or_else(|| {
-        HttpError::bad_request("the login expired or was started in another browser; try again")
-    })?;
+    // the login in progress is single-use: taken out whatever happens next
+    let flow: Flow = session
+        .remove(FLOW_KEY)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            HttpError::bad_request("the login expired or was started in another browser; try again")
+        })?;
     if let Some(error) = q.error {
         return Err(HttpError::new(
             StatusCode::UNAUTHORIZED,
@@ -169,7 +150,7 @@ async fn finish_login(
         .code
         .ok_or_else(|| HttpError::bad_request("the provider sent no code"))?;
 
-    let tokens = exchange_code(me, &provider, &code, &flow.verifier).await?;
+    let tokens = exchange_code(&me, &provider, &code, &flow.verifier).await?;
     let id_token = tokens
         .id_token
         .ok_or_else(|| HttpError::new(StatusCode::BAD_GATEWAY, "the provider sent no ID token"))?;
@@ -204,38 +185,21 @@ async fn finish_login(
     let expires = session::now() + me.session_ttl.as_secs();
     user.expires_at = Some(expires);
 
-    let mut user = loaf.execute(OAUTH_LOGIN, user, ()).await.map_err(|e| {
+    let user = loaf.execute(OAUTH_LOGIN, user, ()).await.map_err(|e| {
         tracing::info!(error = %e, "oauth: a slice refused the login");
         HttpError::new(StatusCode::FORBIDDEN, "login refused")
     })?;
 
-    let max_age = me.session_ttl.as_secs() as i64;
-    let mut cookie = session::write(
-        &me.cookie_key,
-        &me.cookie_name,
-        &Session {
-            user: user.clone(),
-            expires,
-        },
-        max_age,
-        me.secure(),
-    );
-    if cookie.is_none() {
-        tracing::warn!(
-            "oauth: the ID token's claims don't fit in the session cookie; dropping them"
-        );
-        user.claims = Value::Null;
-        cookie = session::write(
-            &me.cookie_key,
-            &me.cookie_name,
-            &Session { user, expires },
-            max_age,
-            me.secure(),
-        );
-    }
-    let cookie =
-        cookie.ok_or_else(|| HttpError::internal("the session doesn't fit in a cookie"))?;
-    Ok((flow.return_to, cookie))
+    // a new session id at login, so an id planted before it is useless
+    session.cycle_id().await.map_err(store_error)?;
+    session
+        .insert(USER_KEY, SessionUser { user, expires })
+        .await
+        .map_err(store_error)?;
+    let at = OffsetDateTime::from_unix_timestamp(expires as i64)
+        .map_err(|e| HttpError::internal(format!("bad session expiry: {e}")))?;
+    session.set_expiry(Some(Expiry::AtDateTime(at)));
+    Ok(Redirect::to(&flow.return_to).into_response())
 }
 
 async fn exchange_code(
@@ -292,7 +256,10 @@ async fn exchange_code(
     })
 }
 
-async fn logout(me: Arc<OAuthSlice>) -> Response {
+async fn logout(me: Arc<OAuthSlice>, session: Session) -> Result<Response, HttpError> {
+    // delete it from the store, not just the cookie: a copy of the cookie
+    // stops working too
+    session.flush().await.map_err(store_error)?;
     let location = match (
         &me.after_logout,
         me.provider()
@@ -310,14 +277,12 @@ async fn logout(me: Arc<OAuthSlice>) -> Response {
         (Some(after), None) => after.clone(),
         (None, _) => "/".to_owned(),
     };
-    let mut res = Redirect::to(&location).into_response();
-    res.headers_mut()
-        .append(SET_COOKIE, session::remove(&me.cookie_name, me.secure()));
-    res
+    Ok(Redirect::to(&location).into_response())
 }
 
-fn flow_cookie(me: &OAuthSlice) -> String {
-    format!("{}{FLOW_COOKIE_SUFFIX}", me.cookie_name)
+fn store_error(e: parton_axum::tower_sessions::session::Error) -> HttpError {
+    tracing::error!(error = %e, "oauth: the session store failed");
+    HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "sessions are unavailable")
 }
 
 fn login_failed(why: &str) -> HttpError {

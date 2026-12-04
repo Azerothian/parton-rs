@@ -8,8 +8,8 @@ through events.
 | Crate | What it does |
 | --- | --- |
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
-| [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. |
-| [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) with an encrypted session cookie. Handlers take `AuthUser` / `MaybeAuthUser`. |
+| [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature). |
+| [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. |
 | [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` parameter. |
 | [`todo-api`](examples/todo-api) | Example: a CRUD REST API built on SeaORM and axum. |
 | [`greetings`](examples/greetings) | Example: `POST /greetings` runs a Temporal workflow whose activity writes to the database. Uses all three slices. |
@@ -65,15 +65,34 @@ loaf.shutdown().await?;
 | `TEMPORAL_WORKER` | `Event<WorkerOptions>` | temporal | once per task queue: `register_workflow::<W>()`, `register_activities(..)`; check `opts.task_queue` |
 | `TEMPORAL_WORKERS_STARTED` | `Signal<Vec<String>>` | temporal | the workers are polling |
 
+### Sessions
+
+```rust
+AxumSlice::bind("0.0.0.0:3000").sessions(MemoryStore::default())   // one process
+AxumSlice::bind("0.0.0.0:3000").redis_sessions("redis://redis:6379/0")  // `redis` feature
+
+async fn count(session: Session) -> String { /* session.get / insert / flush */ }
+```
+
+Any tower-sessions store works with `.sessions(store)`; `.sessions_with(store,
+|layer| ..)` adjusts the cookie. The defaults are cookie `parton.sid`,
+`HttpOnly`, `Secure`, `SameSite=Lax`, and expiry after 24 h without changes.
+For plain `http` in development, use `|l| l.with_secure(false)`. The session
+layer wraps every route and `HTTP_LAYERS` middleware. A Redis pool connects
+during `INITIALIZE` (so an unreachable Redis fails `start()`) and closes on
+`SHUTDOWN`. Redis sessions survive restarts and are shared by replicas.
+
 ### Authentication
 
 ```rust
 let oauth = OAuthSlice::new("https://auth.example.com/realms/main", "my-app")
     .client_secret(secret)                                  // confidential client
-    .login("https://app.example.com/auth/callback")?        // omit for bearer-only APIs
-    .cookie_key(&key_64_bytes)?;                            // same key on every replica
+    .login("https://app.example.com/auth/callback")?;       // omit for bearer-only APIs
 
-Jam::new("app").slice(AxumSlice::bind("0.0.0.0:3000")).slice(oauth).slice(Api)
+Jam::new("app")
+    .slice(AxumSlice::bind("0.0.0.0:3000").redis_sessions(redis_url))  // login needs sessions
+    .slice(oauth)
+    .slice(Api)
 
 async fn admin(user: AuthUser) -> Result<String, HttpError> {
     user.require_role("admin")?;                            // 403 without it
@@ -86,8 +105,11 @@ path), `GET|POST /auth/logout`, and `GET /auth/me` (the caller as JSON).
 Bearer tokens must name the client id in `aud`; Keycloak access tokens need
 an audience mapper for that, or use `.audiences([..])` / `.any_audience()`.
 Roles come from `roles`, `realm_access.roles` and
-`resource_access.<client>.roles`. Sessions last 8 h (`.session_ttl`) and
-aren't refreshed. The crate enables jsonwebtoken's `rust_crypto` backend; an
+`resource_access.<client>.roles`. A login keeps the user in the axum
+slice's session, so browser login needs `.sessions(..)` or
+`.redis_sessions(..)` there (`start()` fails without). The session id is
+replaced at login, and logout deletes the session from the store. Logins
+last 8 h (`.session_ttl`) and aren't refreshed. The crate enables jsonwebtoken's `rust_crypto` backend; an
 app that also turns on `aws_lc_rs` must install a jsonwebtoken
 `CryptoProvider` itself.
 
@@ -146,6 +168,8 @@ Building `parton-temporal` needs `protoc` and the protobuf includes
 cargo test --workspace                       # Temporal server tests are skipped
 TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
   cargo test -p parton-temporal              # with `temporal server start-dev`
+REDIS_URL=redis://127.0.0.1:6379/0 \
+  cargo test -p parton-axum -p parton-axum-oauth --features parton-axum/redis,parton-axum-oauth/redis
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p todo-api      # ADDR=127.0.0.1:3000, DATABASE_URL=sqlite::memory:
 cargo run -p greetings     # also needs Temporal (TEMPORAL_ADDRESS, default localhost:7233)

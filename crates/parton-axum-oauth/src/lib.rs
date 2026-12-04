@@ -7,9 +7,10 @@
 //!   against the provider's signing keys (fetched from its JWKS, refreshed
 //!   when a new `kid` appears), issuer, audience and expiry.
 //! - **Browsers:** `GET {prefix}/login` starts an authorization-code login
-//!   with PKCE, the callback verifies the ID token, and the user is kept in an
-//!   encrypted, `HttpOnly`, `SameSite=Lax` session cookie.
-//!   `{prefix}/logout` ends it (and the provider's session, if
+//!   with PKCE, the callback verifies the ID token, and the user is kept in
+//!   the axum slice's server-side session ([`AxumSlice::sessions`] or
+//!   `redis_sessions`, which login needs). `{prefix}/logout` deletes the
+//!   session (and ends the provider's session, if
 //!   [`OAuthSlice::after_logout`] is set).
 //!
 //! Handlers take an [`AuthUser`] (or [`MaybeAuthUser`]) and get the caller
@@ -17,7 +18,7 @@
 //!
 //! ```no_run
 //! use axum::{routing::get, Router};
-//! use parton_axum::{AxumSlice, HttpError, HTTP_ROUTES};
+//! use parton_axum::{AxumSlice, HttpError, MemoryStore, HTTP_ROUTES};
 //! use parton_axum_oauth::{AuthUser, OAuthSlice};
 //! use sandwich::{slice, Error, Jam, Loaf};
 //! use std::sync::Arc;
@@ -40,10 +41,10 @@
 //! # async fn run() -> Result<(), Error> {
 //! let oauth = OAuthSlice::new("https://auth.example.com/realms/main", "my-app")
 //!     .client_secret("from-the-vault")
-//!     .login("http://localhost:3000/auth/callback")?
-//!     .cookie_key(&[7u8; 64])?;
+//!     .login("http://localhost:3000/auth/callback")?;
 //! let (loaf, _) = Jam::new("app")
-//!     .slice(AxumSlice::bind("127.0.0.1:3000"))
+//!     // browser login keeps the user in the axum slice's sessions
+//!     .slice(AxumSlice::bind("127.0.0.1:3000").sessions(MemoryStore::default()))
 //!     .slice(oauth)
 //!     .slice(Api)
 //!     .load()
@@ -63,12 +64,17 @@
 //!   ID token and the access token, as Keycloak only puts them in the latter.
 //! - **Sessions** last [`OAuthSlice::session_ttl`] (8 h by default), not as
 //!   long as the provider's tokens, and are not refreshed. Logging out of
-//!   the provider elsewhere doesn't end them.
-//! - **Cookie key.** Without [`OAuthSlice::cookie_key`] a random key is used
-//!   and sessions end when the app restarts; several replicas need the same
-//!   key.
-//! - **CSRF.** The session cookie is `SameSite=Lax`, so cross-site `POST`s
-//!   don't carry it. Keep state-changing routes off `GET`.
+//!   the provider elsewhere doesn't end them. The session id is replaced at
+//!   login (no session fixation), and logout deletes the session from the
+//!   store, so a copied cookie stops working too. With `MemoryStore`,
+//!   sessions end when the app restarts and aren't shared by replicas; use
+//!   Redis for both.
+//! - **Cookie.** The axum slice sets it: `SameSite=Lax` (needed for the
+//!   provider's redirect back to the callback; `Strict` would break login),
+//!   `HttpOnly` and `Secure`. Over plain `http` in development, use
+//!   `sessions_with(store, |l| l.with_secure(false))`.
+//! - **CSRF.** `SameSite=Lax` keeps cross-site `POST`s from carrying the
+//!   session. Keep state-changing routes off `GET`.
 
 mod provider;
 mod routes;
@@ -81,9 +87,8 @@ use std::time::Duration;
 use axum::http::header::AUTHORIZATION;
 use axum::http::HeaderMap;
 use axum::Router;
-use cookie::Key;
-use parton_axum::{AxumSlice, HTTP_ROUTES};
-use sandwich::{events, slice, Error, Event, Loaf, ResultExt};
+use parton_axum::{AxumSlice, Session, HTTP_ROUTES};
+use sandwich::{events, slice, Dep, Error, Event, Loaf, ResultExt};
 use url::Url;
 
 use provider::Provider;
@@ -113,10 +118,6 @@ pub struct OAuthSlice {
 
     redirect_url: Option<Url>,
     scopes: Vec<String>,
-    cookie_key: Key,
-    random_key: bool,
-    cookie_name: String,
-    secure: Option<bool>,
     prefix: String,
     after_login: String,
     after_logout: Option<String>,
@@ -142,10 +143,6 @@ impl OAuthSlice {
             http: None,
             redirect_url: None,
             scopes: vec!["openid".into(), "profile".into(), "email".into()],
-            cookie_key: session::random_key(),
-            random_key: true,
-            cookie_name: "parton_session".into(),
-            secure: None,
             prefix: "/auth".into(),
             after_login: "/".into(),
             after_logout: None,
@@ -195,8 +192,8 @@ impl OAuthSlice {
 
     /// Enable the browser login. `redirect_url` is the absolute callback URL
     /// registered with the provider; its path is served by this slice (for
-    /// example `https://app.example.com/auth/callback`). Cookies are `Secure`
-    /// when it is `https`.
+    /// example `https://app.example.com/auth/callback`). The axum slice must
+    /// have sessions, or `INITIALIZE` fails.
     pub fn login(mut self, redirect_url: &str) -> Result<Self, Error> {
         let url = Url::parse(redirect_url).handler_err()?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -205,15 +202,6 @@ impl OAuthSlice {
             )));
         }
         self.redirect_url = Some(url);
-        Ok(self)
-    }
-
-    /// The key that encrypts and signs the cookies: at least 64 bytes, kept
-    /// secret, the same for every replica.
-    pub fn cookie_key(mut self, key: &[u8]) -> Result<Self, Error> {
-        self.cookie_key = Key::try_from(key)
-            .map_err(|_| Error::msg("the cookie key must be at least 64 bytes"))?;
-        self.random_key = false;
         Ok(self)
     }
 
@@ -249,22 +237,10 @@ impl OAuthSlice {
         self
     }
 
-    /// How long a session lasts (default 8 hours).
+    /// How long a login lasts (default 8 hours). The session expires then,
+    /// whatever the axum slice's session expiry is.
     pub fn session_ttl(mut self, ttl: Duration) -> Self {
         self.session_ttl = ttl;
-        self
-    }
-
-    /// The session cookie's name (default `parton_session`).
-    pub fn cookie_name(mut self, name: impl Into<String>) -> Self {
-        self.cookie_name = name.into();
-        self
-    }
-
-    /// Force the cookies' `Secure` flag (default: on when the redirect URL is
-    /// `https`).
-    pub fn secure_cookies(mut self, secure: bool) -> Self {
-        self.secure = Some(secure);
         self
     }
 
@@ -293,13 +269,14 @@ impl OAuthSlice {
         AuthUser::from_claims(claims, None, &self.client_id, AuthSource::Bearer)
     }
 
-    /// Authenticate a request from its headers: a bearer token if there is
-    /// an `Authorization` header, else the session cookie. `Ok(None)` when
-    /// there are no credentials. This is what the extractors call; use it
-    /// in middleware.
+    /// Authenticate a request: a bearer token if there is an
+    /// `Authorization` header, else the user in its session (the
+    /// [`Session`] request extension). `Ok(None)` when there are no
+    /// credentials. This is what the extractors call; use it in middleware.
     pub async fn authenticate(
         &self,
         headers: &HeaderMap,
+        session: Option<&Session>,
     ) -> Result<Option<AuthUser>, AuthRejection> {
         if self.provider().is_none() {
             return Err(AuthRejection::Unavailable);
@@ -320,10 +297,15 @@ impl OAuthSlice {
                 .map(Some)
                 .map_err(AuthRejection::Invalid);
         }
-        if self.login_enabled() {
-            if let Some(s) =
-                session::read::<session::Session>(headers, &self.cookie_key, &self.cookie_name)
-            {
+        if let (true, Some(session)) = (self.login_enabled(), session) {
+            let stored = session
+                .get::<session::SessionUser>(session::USER_KEY)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "oauth: could not read the session");
+                    AuthRejection::Unavailable
+                })?;
+            if let Some(s) = stored {
                 if s.expires > session::now() {
                     return Ok(Some(s.user));
                 }
@@ -333,7 +315,13 @@ impl OAuthSlice {
     }
 
     #[on(events::INITIALIZE)]
-    async fn initialize(self: Arc<Self>) -> Result<(), Error> {
+    async fn initialize(self: Arc<Self>, axum: Dep<AxumSlice>) -> Result<(), Error> {
+        if self.login_enabled() && !axum.sessions_enabled() {
+            return Err(Error::msg(
+                "browser login needs sessions: configure the axum slice with \
+                 `.sessions(store)` or `.redis_sessions(url)`",
+            ));
+        }
         let http = match &self.http {
             Some(c) => c.clone(),
             None => reqwest::Client::builder()
@@ -344,19 +332,13 @@ impl OAuthSlice {
         let provider = Provider::discover(http, &self.issuer, self.jwks_refresh)
             .await
             .map_err(|e| Error::msg(format!("OpenID discovery failed: {e}")))?;
-        if self.login_enabled() {
-            if provider.metadata.authorization_endpoint.is_none()
-                || provider.metadata.token_endpoint.is_none()
-            {
-                return Err(Error::msg(
-                    "the provider has no authorization or token endpoint, so login can't work",
-                ));
-            }
-            if self.random_key {
-                tracing::warn!(
-                    "oauth: no cookie_key set; using a random one, so sessions end when the app restarts"
-                );
-            }
+        if self.login_enabled()
+            && (provider.metadata.authorization_endpoint.is_none()
+                || provider.metadata.token_endpoint.is_none())
+        {
+            return Err(Error::msg(
+                "the provider has no authorization or token endpoint, so login can't work",
+            ));
         }
         *self.provider.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(provider));
         Ok(())
@@ -381,13 +363,5 @@ impl OAuthSlice {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    fn secure(&self) -> bool {
-        self.secure.unwrap_or_else(|| {
-            self.redirect_url
-                .as_ref()
-                .is_some_and(|u| u.scheme() == "https")
-        })
     }
 }

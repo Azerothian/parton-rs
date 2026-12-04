@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use parton_axum::{AxumSlice, HttpError, HTTP_ROUTES};
+use parton_axum::{AxumSlice, HttpError, MemoryStore, HTTP_ROUTES};
 use parton_axum_oauth::{AuthUser, MaybeAuthUser, OAuthSlice, OAUTH_LOGIN};
 use sandwich::{slice, Error, Jam, Loaf};
 use serde_json::{json, Value};
@@ -283,13 +283,25 @@ struct App {
     http: reqwest::Client,
 }
 
+/// A new provider, and an app with in-memory sessions.
 async fn app(configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice) -> App {
-    let idp = Idp::start().await;
+    app_with(Idp::start().await, memory_sessions, configure).await
+}
+
+fn memory_sessions(a: AxumSlice) -> AxumSlice {
+    a.sessions(MemoryStore::default())
+}
+
+async fn app_with(
+    idp: Arc<Idp>,
+    sessions: impl FnOnce(AxumSlice) -> AxumSlice,
+    configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice,
+) -> App {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let oauth = OAuthSlice::new(&idp.issuer, "my-app").jwks_refresh_interval(Duration::ZERO);
     let (loaf, report) = Jam::new("t")
-        .slice(AxumSlice::from_listener(listener))
+        .slice(sessions(AxumSlice::from_listener(listener)))
         .slice(configure(oauth, addr))
         .slice(Api)
         .load()
@@ -313,8 +325,6 @@ fn with_login(o: OAuthSlice, addr: SocketAddr) -> OAuthSlice {
     o.client_secret("s3cret:+&")
         .login(&format!("http://{addr}/auth/callback"))
         .unwrap()
-        .cookie_key(&[42u8; 64])
-        .unwrap()
 }
 
 impl App {
@@ -337,31 +347,43 @@ impl App {
         (res.status().as_u16(), res.text().await.unwrap())
     }
 
-    /// Run the whole browser login; returns the callback response.
-    async fn login(&self, return_to: &str) -> reqwest::Response {
+    /// Start a login: (the session cookie holding the login in progress,
+    /// the callback URL the provider sends the browser to).
+    async fn start_login(&self, return_to: &str) -> (String, String) {
         let start = self
             .get(&format!("/auth/login?return_to={return_to}"), &[])
             .await;
         assert_eq!(start.status(), StatusCode::SEE_OTHER);
-        let flow_cookie = cookie_pairs(&start);
+        let cookie = cookie_pairs(&start);
+        assert!(cookie.starts_with("parton.sid="), "{cookie}");
         let to_idp = location(&start);
         assert!(
             to_idp.starts_with(&format!("{}/authorize?", self.idp.issuer)),
             "{to_idp}"
         );
-
         let back = self.http.get(&to_idp).send().await.unwrap();
         let callback = location(&back);
         assert!(
             callback.starts_with(&self.url("/auth/callback?")),
             "{callback}"
         );
-        self.http
-            .get(&callback)
-            .header(COOKIE, flow_cookie)
-            .send()
-            .await
-            .unwrap()
+        (cookie, callback)
+    }
+
+    async fn callback(&self, url: &str, cookie: Option<&str>) -> reqwest::Response {
+        let mut req = self.http.get(url);
+        if let Some(c) = cookie {
+            req = req.header(COOKIE, c);
+        }
+        req.send().await.unwrap()
+    }
+
+    /// Run the whole browser login: (the pre-login cookie, the callback's
+    /// response).
+    async fn login(&self, return_to: &str) -> (String, reqwest::Response) {
+        let (cookie, callback) = self.start_login(return_to).await;
+        let res = self.callback(&callback, Some(&cookie)).await;
+        (cookie, res)
     }
 }
 
@@ -531,28 +553,22 @@ async fn bearer_only_has_no_login_routes() {
 async fn browser_login_sets_a_session_and_logout_ends_it() {
     let app = app(with_login).await;
 
-    let done = app.login("/private").await;
+    let (before, done) = app.login("/private").await;
     assert_eq!(done.status(), StatusCode::SEE_OTHER);
     assert_eq!(location(&done), "/private");
-    let set: Vec<String> = done
-        .headers()
-        .get_all(SET_COOKIE)
-        .iter()
-        .map(|v| v.to_str().unwrap().to_owned())
-        .collect();
-    let session = set
-        .iter()
-        .find(|c| c.starts_with("parton_session="))
-        .unwrap();
-    for attr in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=28800"] {
-        assert!(session.contains(attr), "{attr} in {session}");
+    let set = done.headers()[SET_COOKIE].to_str().unwrap().to_owned();
+    assert!(set.starts_with("parton.sid="), "{set}");
+    for attr in ["HttpOnly", "SameSite=Lax", "Secure", "Path=/"] {
+        assert!(set.contains(attr), "{attr} in {set}");
     }
-    assert!(!session.contains("Secure"), "http redirect URL: not Secure");
-    assert!(
-        set.iter()
-            .any(|c| c.starts_with("parton_session_flow=") && c.contains("Max-Age=0")),
-        "the flow cookie is cleared: {set:?}"
-    );
+    let max_age: u64 = set
+        .split("Max-Age=")
+        .nth(1)
+        .and_then(|r| r.split(';').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((8 * 3600 - 60..=8 * 3600).contains(&max_age), "{set}");
     // the client secret went by Basic auth, form-encoded first (RFC 6749 2.3.1)
     assert_eq!(
         *app.idp.token_auth.lock().unwrap(),
@@ -560,6 +576,12 @@ async fn browser_login_sets_a_session_and_logout_ends_it() {
     );
 
     let cookie = cookie_pairs(&done);
+    assert_ne!(cookie, before, "the session id changes at login");
+    assert_eq!(
+        app.get("/private", &[("cookie", &before)]).await.status(),
+        401,
+        "the pre-login session id is not logged in (no fixation)"
+    );
     let page = app.get("/private", &[("cookie", &cookie)]).await;
     assert_eq!(page.status(), 200);
     // roles from the access token, plus the OAUTH_LOGIN hook's
@@ -587,10 +609,14 @@ async fn browser_login_sets_a_session_and_logout_ends_it() {
     assert_eq!(location(&out), "/");
     let cleared = out.headers()[SET_COOKIE].to_str().unwrap();
     assert!(
-        cleared.starts_with("parton_session=;") && cleared.contains("Max-Age=0"),
+        cleared.starts_with("parton.sid=") && cleared.contains("Max-Age=0"),
         "{cleared}"
     );
-    assert_eq!(app.get("/private", &[]).await.status(), 401);
+    // the session is gone from the store: a copy of the cookie is useless
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        401
+    );
 
     app.loaf.shutdown().await.unwrap();
 }
@@ -615,60 +641,38 @@ async fn login_rejects_bad_callbacks_and_unsafe_redirects() {
     let app = app(with_login).await;
 
     // open redirect: falls back to after_login
-    let done = app.login("//evil.example/x").await;
+    let (_, done) = app.login("//evil.example/x").await;
     assert_eq!(location(&done), "/");
+    let session = cookie_pairs(&done);
 
-    // a callback without the browser's flow cookie
-    let start = app.get("/auth/login", &[]).await;
-    let flow = cookie_pairs(&start);
-    let back = app.http.get(location(&start)).send().await.unwrap();
-    let callback = location(&back);
-    let res = app.http.get(&callback).send().await.unwrap();
-    assert_eq!(res.status(), 400);
+    // a callback without the browser's session
+    let (_, callback) = app.start_login("/").await;
+    assert_eq!(app.callback(&callback, None).await.status(), 400);
 
     // a forged state
+    let (cookie, callback) = app.start_login("/").await;
     let forged = callback.replace("state=", "state=x");
-    let res = app
-        .http
-        .get(&forged)
-        .header(COOKIE, &flow)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 400);
+    assert_eq!(app.callback(&forged, Some(&cookie)).await.status(), 400);
+    // ...which used up that login: the real callback is refused too
+    assert_eq!(app.callback(&callback, Some(&cookie)).await.status(), 400);
 
-    // a code used twice: the provider refuses the second exchange
-    let first = app
-        .http
-        .get(&callback)
-        .header(COOKIE, &flow)
-        .send()
-        .await
-        .unwrap();
+    // a callback can be used once
+    let (cookie, callback) = app.start_login("/").await;
+    let first = app.callback(&callback, Some(&cookie)).await;
     assert_eq!(first.status(), StatusCode::SEE_OTHER);
-    let second = app
-        .http
-        .get(&callback)
-        .header(COOKIE, &flow)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(second.status(), 401);
+    assert_eq!(app.callback(&callback, Some(&cookie)).await.status(), 400);
 
     // the provider reports an error
-    let start = app.get("/auth/login", &[]).await;
-    let flow = cookie_pairs(&start);
+    let (cookie, _) = app.start_login("/").await;
     let res = app
-        .http
-        .get(app.url("/auth/callback?error=access_denied&state=s"))
-        .header(COOKIE, &flow)
-        .send()
-        .await
-        .unwrap();
+        .callback(
+            &app.url("/auth/callback?error=access_denied&state=s"),
+            Some(&cookie),
+        )
+        .await;
     assert_eq!(res.status(), 401);
 
-    // a tampered session cookie is ignored
-    let session = cookie_pairs(&first);
+    // a tampered session id is just an unknown session
     let (name, value) = session.split_once('=').unwrap();
     let mut bytes = value.as_bytes().to_vec();
     let mid = bytes.len() / 2;
@@ -690,36 +694,98 @@ async fn login_rejects_bad_callbacks_and_unsafe_redirects() {
 async fn the_login_hook_can_refuse_a_user() {
     let app = app(with_login).await;
     app.idp.next.lock().unwrap().sub = "banned".into();
-    let res = app.login("/").await;
+    let (before, res) = app.login("/").await;
     assert_eq!(res.status(), 403);
-    assert!(
-        !cookie_pairs(&res).contains("parton_session="),
-        "no session for a refused login"
+    assert_eq!(
+        app.get("/private", &[("cookie", &before)]).await.status(),
+        401,
+        "no user in the session for a refused login"
     );
     app.loaf.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn sessions_from_another_key_or_after_restart_with_a_random_key_are_ignored() {
-    // a random cookie key: a session from another app instance doesn't work
-    let a = app(|o, addr| {
-        o.client_secret("x")
-            .login(&format!("http://{addr}/auth/callback"))
-            .unwrap()
-    })
-    .await;
-    let cookie = cookie_pairs(&a.login("/").await);
+async fn sessions_live_in_the_store() {
+    // another app instance with its own memory store doesn't know the session
+    let a = app(with_login).await;
+    let (_, done) = a.login("/").await;
+    let cookie = cookie_pairs(&done);
     assert_eq!(
         a.get("/private", &[("cookie", &cookie)]).await.status(),
         200
     );
-    let b = app(with_login).await;
+    let b = app_with(a.idp.clone(), memory_sessions, with_login).await;
     assert_eq!(
         b.get("/private", &[("cookie", &cookie)]).await.status(),
         401
     );
     a.loaf.shutdown().await.unwrap();
     b.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn login_needs_sessions_on_the_axum_slice() {
+    let idp = Idp::start().await;
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(
+            OAuthSlice::new(&idp.issuer, "my-app")
+                .login("http://localhost/auth/callback")
+                .unwrap(),
+        )
+        .load()
+        .await
+        .unwrap();
+    let e = loaf.start().await.unwrap_err();
+    assert!(
+        e.to_string().contains("browser login needs sessions"),
+        "{e}"
+    );
+    loaf.shutdown().await.unwrap();
+
+    // bearer-only needs no sessions
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(OAuthSlice::new(&idp.issuer, "my-app"))
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    loaf.shutdown().await.unwrap();
+}
+
+/// Needs `--features redis` and `REDIS_URL`; skipped without them.
+#[cfg(feature = "redis")]
+#[tokio::test]
+async fn a_redis_session_survives_an_app_restart() {
+    let Ok(url) = std::env::var("REDIS_URL") else {
+        eprintln!("skipped: set REDIS_URL to run");
+        return;
+    };
+    let redis = |a: AxumSlice| a.redis_sessions(url.clone());
+    let first = app_with(Idp::start().await, redis, with_login).await;
+    let (_, done) = first.login("/").await;
+    let cookie = cookie_pairs(&done);
+    first.loaf.shutdown().await.unwrap();
+
+    // a restarted (or another) instance on the same Redis
+    let second = app_with(first.idp.clone(), redis, with_login).await;
+    let page = second.get("/private", &[("cookie", &cookie)]).await;
+    assert_eq!(page.status(), 200);
+    assert_eq!(
+        page.text().await.unwrap(),
+        r#"Ada Session ["admin", "seen-by-hook"]"#
+    );
+    // logout deletes it from Redis
+    second.get("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(
+        second
+            .get("/private", &[("cookie", &cookie)])
+            .await
+            .status(),
+        401
+    );
+    second.loaf.shutdown().await.unwrap();
 }
 
 // ----- lifecycle -------------------------------------------------------------------
@@ -781,7 +847,6 @@ async fn needs_the_axum_slice_and_rejects_without_the_oauth_slice() {
 
 #[test]
 fn config_is_validated() {
-    assert!(OAuthSlice::new("i", "c").cookie_key(&[0u8; 32]).is_err());
     assert!(OAuthSlice::new("i", "c").login("not a url").is_err());
     assert!(OAuthSlice::new("i", "c").login("ftp://x/cb").is_err());
     let s = OAuthSlice::new("i", "c").login("https://app/cb").unwrap();

@@ -1,0 +1,144 @@
+//! Server-side sessions with [tower-sessions](https://docs.rs/tower-sessions).
+
+use std::sync::Arc;
+
+use axum::Router;
+use sandwich::Error;
+use tower_sessions::cookie::time::Duration as CookieDuration;
+use tower_sessions::cookie::SameSite;
+use tower_sessions::{Expiry, SessionManagerLayer, SessionStore};
+
+/// Wraps a router in the session layer.
+pub(crate) type ApplySessions = Arc<dyn Fn(Router) -> Router + Send + Sync>;
+
+/// The session cookie's default name.
+pub const DEFAULT_SESSION_COOKIE: &str = "parton.sid";
+
+/// The layer [`crate::AxumSlice::sessions`] starts from, before your
+/// `configure` function: cookie `parton.sid`, `HttpOnly`, `Secure`,
+/// `SameSite=Lax` (`Strict`, tower-sessions' default, drops the cookie when an
+/// identity provider redirects back to a login callback), and sessions that
+/// expire after 24 hours without changes.
+pub fn default_layer<St: SessionStore + Clone>(store: St) -> SessionManagerLayer<St> {
+    SessionManagerLayer::new(store)
+        .with_name(DEFAULT_SESSION_COOKIE)
+        .with_same_site(SameSite::Lax)
+        .with_expiry(Expiry::OnInactivity(CookieDuration::hours(24)))
+}
+
+pub(crate) fn apply<St: SessionStore + Clone>(layer: SessionManagerLayer<St>) -> ApplySessions {
+    Arc::new(move |r: Router| r.layer(layer.clone()))
+}
+
+pub(crate) enum Sessions {
+    Off,
+    /// A store that needs no connection (memory, or one the app built).
+    Ready(ApplySessions),
+    /// Redis, connected during `INITIALIZE`.
+    #[cfg(feature = "redis")]
+    Redis(redis::RedisSessions),
+}
+
+impl Sessions {
+    /// The layer to use now, if sessions are on and (for Redis) connected.
+    pub(crate) fn current(&self) -> Option<ApplySessions> {
+        match self {
+            Sessions::Off => None,
+            Sessions::Ready(apply) => Some(apply.clone()),
+            #[cfg(feature = "redis")]
+            Sessions::Redis(r) => r.current(),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !matches!(self, Sessions::Off)
+    }
+
+    pub(crate) async fn connect(&self) -> Result<(), Error> {
+        match self {
+            #[cfg(feature = "redis")]
+            Sessions::Redis(r) => r.connect().await,
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) async fn close(&self) {
+        #[cfg(feature = "redis")]
+        if let Sessions::Redis(r) = self {
+            r.close().await;
+        }
+    }
+}
+
+#[cfg(feature = "redis")]
+pub(crate) mod redis {
+    use super::*;
+    use sandwich::ResultExt;
+    use std::sync::Mutex;
+    use tower_sessions_redis_store::fred::prelude::{ClientLike, Config, Pool, ReconnectPolicy};
+    use tower_sessions_redis_store::RedisStore;
+
+    /// The Redis session layer type, for [`crate::AxumSlice::redis_sessions_with`].
+    pub type RedisSessionLayer = SessionManagerLayer<RedisStore<Pool>>;
+
+    type Configure = Box<dyn Fn(RedisSessionLayer) -> RedisSessionLayer + Send + Sync>;
+
+    pub(crate) struct RedisSessions {
+        url: String,
+        pool_size: usize,
+        configure: Configure,
+        pool: Mutex<Option<Pool>>,
+        apply: Mutex<Option<ApplySessions>>,
+    }
+
+    impl RedisSessions {
+        pub(crate) fn new(url: String, configure: Configure) -> Self {
+            RedisSessions {
+                url,
+                pool_size: 4,
+                configure,
+                pool: Mutex::new(None),
+                apply: Mutex::new(None),
+            }
+        }
+
+        pub(crate) fn current(&self) -> Option<ApplySessions> {
+            lock(&self.apply).clone()
+        }
+
+        pub(crate) async fn connect(&self) -> Result<(), Error> {
+            let config = Config::from_url(&self.url).handler_err()?;
+            let pool = Pool::new(
+                config,
+                None,
+                None,
+                Some(ReconnectPolicy::new_exponential(0, 100, 30_000, 2)),
+                self.pool_size,
+            )
+            .handler_err()?;
+            // fail start if Redis is unreachable, rather than every request
+            tokio::time::timeout(std::time::Duration::from_secs(10), pool.init())
+                .await
+                .map_err(|_| Error::msg(format!("timed out connecting to Redis at {}", self.url)))?
+                .handler_err()?;
+            let layer = (self.configure)(default_layer(RedisStore::new(pool.clone())));
+            *lock(&self.apply) = Some(apply(layer));
+            *lock(&self.pool) = Some(pool);
+            Ok(())
+        }
+
+        pub(crate) async fn close(&self) {
+            lock(&self.apply).take();
+            let pool = lock(&self.pool).take();
+            if let Some(pool) = pool {
+                if let Err(e) = pool.quit().await {
+                    tracing::warn!(error = %e, "axum: closing the Redis session pool failed");
+                }
+            }
+        }
+    }
+
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}

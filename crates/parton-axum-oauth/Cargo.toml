@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Redis sessions on the axum slice (`AxumSlice::redis_sessions`).
+redis = ["parton-axum/redis"]
+
 [dependencies]
 sandwich = { workspace = true }
 # extends the axum slice: contributes to its HTTP_ROUTES and uses HttpError
@@ -20,7 +24,6 @@ tracing = { workspace = true }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 # rustls on ring, like the rest of the workspace
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-cookie = { version = "0.18", features = ["private"] }
 url = "2"
 rand = "0.10"
 sha2 = "0.11"

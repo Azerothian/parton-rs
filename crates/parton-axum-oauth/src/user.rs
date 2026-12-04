@@ -5,7 +5,7 @@ use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use parton_axum::HttpError;
+use parton_axum::{HttpError, Session};
 use sandwich::Loaf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +18,7 @@ use crate::{OAuthSlice, TokenError};
 pub enum AuthSource {
     /// An `Authorization: Bearer` access token.
     Bearer,
-    /// The login session cookie.
+    /// The login session.
     #[default]
     Session,
 }
@@ -27,7 +27,7 @@ pub enum AuthSource {
 ///
 /// As an extractor it reads, in order, an `Authorization: Bearer` token
 /// (validated against the provider's keys, issuer and audiences) and the
-/// login session cookie. Without either it rejects with `401`; for
+/// login session. Without either it rejects with `401`; for
 /// optional authentication use [`MaybeAuthUser`].
 ///
 /// ```ignore
@@ -51,8 +51,7 @@ pub struct AuthUser {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub source: AuthSource,
-    /// Every claim of the token (the ID token, for a session). May be `null`
-    /// for a session whose claims didn't fit in the cookie.
+    /// Every claim of the token (the ID token, for a session).
     #[serde(default)]
     pub claims: Value,
 }
@@ -208,7 +207,9 @@ async fn authenticate(parts: &mut Parts, loaf: &Loaf) -> Result<Option<AuthUser>
         return Ok(done.clone());
     }
     let slice = loaf.get::<OAuthSlice>().ok_or(AuthRejection::Unavailable)?;
-    let user = slice.authenticate(&parts.headers).await?;
+    // the axum slice's session layer puts the session here
+    let session = parts.extensions.get::<Session>().cloned();
+    let user = slice.authenticate(&parts.headers, session.as_ref()).await?;
     parts.extensions.insert(Authenticated(user.clone()));
     Ok(user)
 }

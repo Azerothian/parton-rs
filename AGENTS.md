@@ -17,6 +17,12 @@ Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
 - Temporal server tests need `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` and
   skip without them. Use a namespace of your own on a shared server, and
   delete it afterwards.
+- Redis session tests need the `redis` feature and `REDIS_URL`, and skip
+  without them. Use a throwaway Redis of your own, and remove it afterwards.
+- Browser login keeps its state in the axum slice's tower-sessions
+  `Session` (`parton.oauth.*` keys). Keep the session cookie `SameSite=Lax`
+  by default (`Strict` breaks the provider's redirect back), the id change at
+  login, and logout's `flush`.
 - The slice crates don't depend on each other, except `parton-axum-oauth`,
   which extends the axum slice (`depends(AxumSlice)`, `HTTP_ROUTES`,
   `HttpError`). Other cross-slice access over HTTP goes through
@@ -26,5 +32,6 @@ Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
   login. Its tests run against the in-process fake provider in
   `tests/oauth.rs`; keep the forgery and bad-callback cases.
 - Checks before handing back: `cargo fmt --all --check`,
-  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo clippy --workspace --all-targets -- -D warnings` (and again with
+  `--features parton-axum/redis,parton-axum-oauth/redis`),
   `cargo test --workspace`.
