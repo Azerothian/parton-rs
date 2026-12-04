@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
-`crates/parton-axum-oauth`, `crates/parton-temporal`, and the `examples/todo-api` and `examples/greetings` apps. See README.md for the design.
+`crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, and the `examples/todo-api` and `examples/greetings` apps. See README.md for the design.
 
 - sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`.
   Bump it on purpose and re-run every test.
@@ -31,6 +31,10 @@ Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
   a token failed to the client, and only redirects to on-site paths after
   login. Its tests run against the in-process fake provider in
   `tests/oauth.rs`; keep the forgery and bad-callback cases.
+- `parton-gqlize` must match gqlize on the wire, byte for byte. Its truth is
+  the golden files in `crates/parton-gqlize/tests/conformance/golden`, made by
+  the real gqlize (`conformance/regen.sh`, pinned commit). Never edit a golden
+  by hand; add a fixture and regenerate. `ROADMAP.md` there tracks the phases.
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),

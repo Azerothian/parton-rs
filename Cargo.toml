@@ -4,6 +4,7 @@ members = [
     "crates/parton-sea-orm",
     "crates/parton-axum",
     "crates/parton-axum-oauth",
+    "crates/parton-gqlize",
     "crates/parton-temporal",
     "examples/todo-api",
     "examples/greetings",

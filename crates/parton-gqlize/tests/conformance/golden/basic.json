@@ -1,0 +1,445 @@
+{
+  "gqlize": "1da633259e3f403a2247b7223a98fb773c061ac0",
+  "sdl": "schema {\n  query: RootQuery\n  mutation: Mutation\n}\n\ntype RootQuery {\n  \"\"\"Fetches an object given its ID\"\"\"\n  node(\n    \"\"\"The ID of an object\"\"\"\n    id: ID!\n  ): Node\n  models: QueryModels\n}\n\n\"\"\"An object with an ID\"\"\"\ninterface Node {\n  \"\"\"The id of the object.\"\"\"\n  id: ID!\n}\n\ntype QueryModels {\n  Item(\n    \"\"\"If provided it will return results after the provided cursor\"\"\"\n    after: String\n\n    \"\"\"\n    If provided the results will be the first ${amount} of records from provided cursor, if a cursor is not provided the results will be the first ${amount} of records.\n    \"\"\"\n    first: Int\n\n    \"\"\"If provided it will return results before the provided cursor\"\"\"\n    before: String\n\n    \"\"\"\n    If provided the results will be the first ${amount} of records from provided cursor, if a cursor is not provided  the results will be the last ${amount} of records.\n    \"\"\"\n    last: Int\n\n    \"\"\"\n    When true and this is a nested relationship, the relation is eager-loaded as an INNER JOIN so parents without a matching related row are excluded.\n    \"\"\"\n    required: Boolean\n\n    \"\"\"\n    If provided this will sort the results by the supplied column and direction\n    \"\"\"\n    orderBy: [ItemOrderBy]\n    where: GQLTQueryItemWhere\n    include: [GQLTItemIncludeObject]\n  ): ItemList\n  Task(\n    \"\"\"If provided it will return results after the provided cursor\"\"\"\n    after: String\n\n    \"\"\"\n    If provided the results will be the first ${amount} of records from provided cursor, if a cursor is not provided the results will be the first ${amount} of records.\n    \"\"\"\n    first: Int\n\n    \"\"\"If provided it will return results before the provided cursor\"\"\"\n    before: String\n\n    \"\"\"\n    If provided the results will be the first ${amount} of records from provided cursor, if a cursor is not provided  the results will be the last ${amount} of records.\n    \"\"\"\n    last: Int\n\n    \"\"\"\n    When true and this is a nested relationship, the relation is eager-loaded as an INNER JOIN so parents without a matching related row are excluded.\n    \"\"\"\n    required: Boolean\n\n    \"\"\"\n    If provided this will sort the results by the supplied column and direction\n    \"\"\"\n    orderBy: [TaskOrderBy]\n    where: GQLTQueryTaskWhere\n    include: [GQLTTaskIncludeObject]\n  ): TaskList\n}\n\ntype ItemList {\n  \"\"\"Pager object for cursor based operations\"\"\"\n  pageInfo: PageInfo!\n\n  \"\"\"Total amount of records available\"\"\"\n  total: Int\n\n  \"\"\"List of edges for Item\"\"\"\n  edges: [ItemEdge!]!\n}\n\ntype PageInfo {\n  hasNextPage: Boolean!\n  hasPreviousPage: Boolean!\n  startCursor: String\n  endCursor: String\n}\n\n\"\"\"Item edge\"\"\"\ntype ItemEdge {\n  node: Item\n  cursor: String!\n}\n\ntype Item implements Node {\n  \"\"\"The ID of an object\"\"\"\n  id: ID!\n  label: String!\n  tasks(\n    \"\"\"If provided it will return results after the provided cursor\"\"\"\n    after: String\n\n    \"\"\"\n    If provided the results will be the first ${amount} of records from provided cursor, if a cursor is not provided the results will be the first ${amount} of records.\n    \"\"\"\n    first: Int\n\n    \"\"\"If provided it will return results before the provided cursor\"\"\"\n    before: String\n\n    \"\"\"\n    If provided the results will be the first ${amount} of records from provided cursor, if a cursor is not provided  the results will be the last ${amount} of records.\n    \"\"\"\n    last: Int\n\n    \"\"\"\n    When true and this is a nested relationship, the relation is eager-loaded as an INNER JOIN so parents without a matching related row are excluded.\n    \"\"\"\n    required: Boolean\n\n    \"\"\"\n    If provided this will sort the results by the supplied column and direction\n    \"\"\"\n    orderBy: [TaskOrderBy]\n    where: GQLTQueryTaskWhere\n    include: [GQLTTaskIncludeObject]\n  ): TaskHasManyTasksList\n}\n\ntype TaskHasManyTasksList {\n  \"\"\"Pager object for cursor based operations\"\"\"\n  pageInfo: PageInfo!\n\n  \"\"\"Total amount of records available\"\"\"\n  total: Int\n\n  \"\"\"List of edges for TaskHasManyTasks\"\"\"\n  edges: [TaskHasManyTasksEdge!]!\n}\n\n\"\"\"TaskHasManyTasks edge\"\"\"\ntype TaskHasManyTasksEdge {\n  node: Task\n  cursor: String!\n}\n\ntype Task implements Node {\n  \"\"\"The ID of an object\"\"\"\n  id: ID!\n  name: String!\n  done: Boolean!\n\n  \"\"\"The ID of an object\"\"\"\n  itemId: ID\n  item(\n    \"\"\"\n    When true, the relation is eager-loaded as an INNER JOIN so parents without a matching related row are excluded.\n    \"\"\"\n    required: Boolean\n  ): Item\n}\n\nenum TaskOrderBy {\n  idASC\n  idDESC\n  nameASC\n  nameDESC\n  doneASC\n  doneDESC\n  itemIdASC\n  itemIdDESC\n}\n\ninput GQLTQueryTaskWhere {\n  id: GQLTQueryTaskWhereid\n  name: GQLTQueryTaskWherename\n  done: GQLTQueryTaskWheredone\n  itemId: GQLTQueryTaskWhereitemId\n  or: [GQLTQueryTaskWhere]\n  and: [GQLTQueryTaskWhere]\n}\n\ninput GQLTQueryTaskWhereid {\n  eq: ID\n  ne: ID\n  gt: ID\n  gte: ID\n  lte: ID\n  lt: ID\n  not: ID\n  is: ID\n  like: ID\n  notLike: ID\n  iLike: ID\n  notILike: ID\n  startsWith: ID\n  endsWith: ID\n  substring: ID\n  in: [ID]\n  notIn: [ID]\n  contains: [ID]\n  contained: [ID]\n  between: [ID]\n  notBetween: [ID]\n  overlap: [ID]\n  adjacent: [ID]\n  strictLeft: [ID]\n  strictRight: [ID]\n  noExtendRight: [ID]\n  noExtendLeft: [ID]\n}\n\ninput GQLTQueryTaskWherename {\n  eq: String\n  ne: String\n  gt: String\n  gte: String\n  lte: String\n  lt: String\n  not: String\n  is: String\n  like: String\n  notLike: String\n  iLike: String\n  notILike: String\n  startsWith: String\n  endsWith: String\n  substring: String\n  in: [String]\n  notIn: [String]\n  contains: [String]\n  contained: [String]\n  between: [String]\n  notBetween: [String]\n  overlap: [String]\n  adjacent: [String]\n  strictLeft: [String]\n  strictRight: [String]\n  noExtendRight: [String]\n  noExtendLeft: [String]\n}\n\ninput GQLTQueryTaskWheredone {\n  eq: Boolean\n  ne: Boolean\n  gt: Boolean\n  gte: Boolean\n  lte: Boolean\n  lt: Boolean\n  not: Boolean\n  is: Boolean\n  like: Boolean\n  notLike: Boolean\n  iLike: Boolean\n  notILike: Boolean\n  startsWith: Boolean\n  endsWith: Boolean\n  substring: Boolean\n  in: [Boolean]\n  notIn: [Boolean]\n  contains: [Boolean]\n  contained: [Boolean]\n  between: [Boolean]\n  notBetween: [Boolean]\n  overlap: [Boolean]\n  adjacent: [Boolean]\n  strictLeft: [Boolean]\n  strictRight: [Boolean]\n  noExtendRight: [Boolean]\n  noExtendLeft: [Boolean]\n}\n\ninput GQLTQueryTaskWhereitemId {\n  eq: ID\n  ne: ID\n  gt: ID\n  gte: ID\n  lte: ID\n  lt: ID\n  not: ID\n  is: ID\n  like: ID\n  notLike: ID\n  iLike: ID\n  notILike: ID\n  startsWith: ID\n  endsWith: ID\n  substring: ID\n  in: [ID]\n  notIn: [ID]\n  contains: [ID]\n  contained: [ID]\n  between: [ID]\n  notBetween: [ID]\n  overlap: [ID]\n  adjacent: [ID]\n  strictLeft: [ID]\n  strictRight: [ID]\n  noExtendRight: [ID]\n  noExtendLeft: [ID]\n}\n\ninput GQLTTaskIncludeObject {\n  item: GQLTTaskIncludeitemObject\n}\n\ninput GQLTTaskIncludeitemObject {\n  required: Boolean\n  separate: Boolean\n  where: GQLTQueryItemWhere\n  orderBy: [ItemOrderBy]\n  include: [GQLTItemIncludeObject]\n}\n\ninput GQLTQueryItemWhere {\n  id: GQLTQueryItemWhereid\n  label: GQLTQueryItemWherelabel\n  or: [GQLTQueryItemWhere]\n  and: [GQLTQueryItemWhere]\n}\n\ninput GQLTQueryItemWhereid {\n  eq: ID\n  ne: ID\n  gt: ID\n  gte: ID\n  lte: ID\n  lt: ID\n  not: ID\n  is: ID\n  like: ID\n  notLike: ID\n  iLike: ID\n  notILike: ID\n  startsWith: ID\n  endsWith: ID\n  substring: ID\n  in: [ID]\n  notIn: [ID]\n  contains: [ID]\n  contained: [ID]\n  between: [ID]\n  notBetween: [ID]\n  overlap: [ID]\n  adjacent: [ID]\n  strictLeft: [ID]\n  strictRight: [ID]\n  noExtendRight: [ID]\n  noExtendLeft: [ID]\n}\n\ninput GQLTQueryItemWherelabel {\n  eq: String\n  ne: String\n  gt: String\n  gte: String\n  lte: String\n  lt: String\n  not: String\n  is: String\n  like: String\n  notLike: String\n  iLike: String\n  notILike: String\n  startsWith: String\n  endsWith: String\n  substring: String\n  in: [String]\n  notIn: [String]\n  contains: [String]\n  contained: [String]\n  between: [String]\n  notBetween: [String]\n  overlap: [String]\n  adjacent: [String]\n  strictLeft: [String]\n  strictRight: [String]\n  noExtendRight: [String]\n  noExtendLeft: [String]\n}\n\nenum ItemOrderBy {\n  idASC\n  idDESC\n  labelASC\n  labelDESC\n}\n\ninput GQLTItemIncludeObject {\n  tasks: GQLTItemIncludetasksObject\n}\n\ninput GQLTItemIncludetasksObject {\n  required: Boolean\n  separate: Boolean\n  where: GQLTQueryTaskWhere\n  orderBy: [TaskOrderBy]\n  include: [GQLTTaskIncludeObject]\n}\n\ntype TaskList {\n  \"\"\"Pager object for cursor based operations\"\"\"\n  pageInfo: PageInfo!\n\n  \"\"\"Total amount of records available\"\"\"\n  total: Int\n\n  \"\"\"List of edges for Task\"\"\"\n  edges: [TaskEdge!]!\n}\n\n\"\"\"Task edge\"\"\"\ntype TaskEdge {\n  node: Task\n  cursor: String!\n}\n\ntype Mutation {\n  models: MutationModels\n}\n\ntype MutationModels {\n  Item(\n    \"\"\"This will create a new element for Item\"\"\"\n    create: [ItemRequiredInput]\n\n    \"\"\"This will update a new element for Item\"\"\"\n    update: [ItemUpdateInput]\n\n    \"\"\"\n    This will find elements for Item and run relationship mutations on them without modifying the elements themselves\n    \"\"\"\n    select: [ItemSelectInput]\n\n    \"\"\"This will delete a new element for Item\"\"\"\n    delete: [GQLTQueryItemWhere]\n  ): [Item]\n  Task(\n    \"\"\"This will create a new element for Task\"\"\"\n    create: [TaskRequiredInput]\n\n    \"\"\"This will update a new element for Task\"\"\"\n    update: [TaskUpdateInput]\n\n    \"\"\"\n    This will find elements for Task and run relationship mutations on them without modifying the elements themselves\n    \"\"\"\n    select: [TaskSelectInput]\n\n    \"\"\"This will delete a new element for Task\"\"\"\n    delete: [GQLTQueryTaskWhere]\n  ): [Task]\n}\n\n\"\"\"\"\"\"\ninput ItemRequiredInput {\n  label: String!\n\n  \"\"\"This is the mutation object for ItemTasksHasMany\"\"\"\n  tasks: ItemTasksHasManyInput\n}\n\n\"\"\"\"\"\"\ninput ItemTasksHasManyInput {\n  \"\"\"This will create a new element with a relationship to the current Item\"\"\"\n  create: [TaskRequiredInput]\n\n  \"\"\"\n  This will update any matching elements that have a relationship to the current Item\n  \"\"\"\n  update: [ItemTasksUpdate]\n\n  \"\"\"\n  This will add any matching elements with a relationship to the current Item\n  \"\"\"\n  add: [GQLTQueryTaskWhere]\n\n  \"\"\"\n  This will replace the entire tasks set with the matching existing elements\n  \"\"\"\n  set: [GQLTQueryTaskWhere]\n\n  \"\"\"\n  This will remove the relationship from any matching elements from the current Item\n  \"\"\"\n  remove: [GQLTQueryTaskWhere]\n\n  \"\"\"\n  This will delete any matching elements that have a relationship with the current Item\n  \"\"\"\n  delete: [GQLTQueryTaskWhere]\n\n  \"\"\"\n  This will restore any soft-deleted matching elements related to the current Item\n  \"\"\"\n  restore: [GQLTQueryTaskWhere]\n\n  \"\"\"\n  This will find matching related elements and run relationship mutations on them without modifying the elements themselves\n  \"\"\"\n  select: [ItemTasksSelect]\n}\n\n\"\"\"\"\"\"\ninput TaskRequiredInput {\n  name: String!\n  done: Boolean\n\n  \"\"\"This is the mutation object for TaskItemBelongsTo\"\"\"\n  item: TaskItemBelongsToInput\n}\n\n\"\"\"\"\"\"\ninput TaskItemBelongsToInput {\n  \"\"\"This will create a new element with a relationship to the current Task\"\"\"\n  create: ItemRequiredInput\n\n  \"\"\"\n  This will update any matching elements that have a relationship to the current Task\n  \"\"\"\n  update: TaskItemUpdate\n\n  \"\"\"This will associate an existing matching element with the current Task\"\"\"\n  set: GQLTQueryItemWhere\n\n  \"\"\"When true, this will disassociate the current item from the Task\"\"\"\n  remove: Boolean\n\n  \"\"\"\n  This will delete any matching elements that have a relationship with the current Task\n  \"\"\"\n  delete: GQLTQueryItemWhere\n\n  \"\"\"This will restore the soft-deleted item related to the current Task\"\"\"\n  restore: GQLTQueryItemWhere\n\n  \"\"\"\n  This will find the matching related item and run relationship mutations on it without modifying the element itself\n  \"\"\"\n  select: TaskItemSelect\n}\n\n\"\"\"\"\"\"\ninput TaskItemUpdate {\n  \"\"\"This will apply a filter to your mutation\"\"\"\n  where: GQLTQueryItemWhere\n\n  \"\"\"\n  This will update the items that you targeted with the filter in the where element\n  \"\"\"\n  input: ItemOptionalInput\n}\n\n\"\"\"\"\"\"\ninput ItemOptionalInput {\n  label: String\n\n  \"\"\"This is the mutation object for ItemTasksHasMany\"\"\"\n  tasks: ItemTasksHasManyInput\n}\n\n\"\"\"\"\"\"\ninput TaskItemSelect {\n  \"\"\"\n  Filter used to find the existing related elements to run relationship mutations on\n  \"\"\"\n  where: GQLTQueryItemWhere\n\n  \"\"\"\n  Relationship mutations to run on the selected elements. Scalar fields are ignored — the selected elements are not modified\n  \"\"\"\n  input: ItemOptionalInput\n}\n\n\"\"\"\"\"\"\ninput ItemTasksUpdate {\n  \"\"\"This will apply a filter to your mutation\"\"\"\n  where: GQLTQueryTaskWhere\n\n  \"\"\"\n  This will update the items that you targeted with the filter in the where element\n  \"\"\"\n  input: TaskOptionalInput\n}\n\n\"\"\"\"\"\"\ninput TaskOptionalInput {\n  name: String\n  done: Boolean\n\n  \"\"\"This is the mutation object for TaskItemBelongsTo\"\"\"\n  item: TaskItemBelongsToInput\n}\n\n\"\"\"\"\"\"\ninput ItemTasksSelect {\n  \"\"\"\n  Filter used to find the existing related elements to run relationship mutations on\n  \"\"\"\n  where: GQLTQueryTaskWhere\n\n  \"\"\"\n  Relationship mutations to run on the selected elements. Scalar fields are ignored — the selected elements are not modified\n  \"\"\"\n  input: TaskOptionalInput\n}\n\n\"\"\"\"\"\"\ninput ItemUpdateInput {\n  \"\"\"\n  If provided this will restrict to changes to only the elements that match\n  \"\"\"\n  where: GQLTQueryItemWhere\n\n  \"\"\"\n  If provided this will restrict the changes to only the first amount of ${limit}\n  \"\"\"\n  limit: Int\n\n  \"\"\"This is the input for the data\"\"\"\n  input: ItemOptionalInput\n}\n\n\"\"\"\"\"\"\ninput ItemSelectInput {\n  \"\"\"\n  Filter used to find the existing elements to run relationship mutations on\n  \"\"\"\n  where: GQLTQueryItemWhere\n\n  \"\"\"\n  If provided this will restrict the selection to only the first amount of ${limit}\n  \"\"\"\n  limit: Int\n\n  \"\"\"\n  Relationship mutations to run on the selected elements. Scalar fields are ignored — the selected elements are not modified\n  \"\"\"\n  input: ItemOptionalInput\n}\n\n\"\"\"\"\"\"\ninput TaskUpdateInput {\n  \"\"\"\n  If provided this will restrict to changes to only the elements that match\n  \"\"\"\n  where: GQLTQueryTaskWhere\n\n  \"\"\"\n  If provided this will restrict the changes to only the first amount of ${limit}\n  \"\"\"\n  limit: Int\n\n  \"\"\"This is the input for the data\"\"\"\n  input: TaskOptionalInput\n}\n\n\"\"\"\"\"\"\ninput TaskSelectInput {\n  \"\"\"\n  Filter used to find the existing elements to run relationship mutations on\n  \"\"\"\n  where: GQLTQueryTaskWhere\n\n  \"\"\"\n  If provided this will restrict the selection to only the first amount of ${limit}\n  \"\"\"\n  limit: Int\n\n  \"\"\"\n  Relationship mutations to run on the selected elements. Scalar fields are ignored — the selected elements are not modified\n  \"\"\"\n  input: TaskOptionalInput\n}",
+  "cases": [
+    {
+      "name": "list tasks",
+      "response": {
+        "data": {
+          "models": {
+            "Task": {
+              "total": 3,
+              "edges": [
+                {
+                  "cursor": "WyJUYXNrIiwwXQ==",
+                  "node": {
+                    "id": "VGFzazox",
+                    "name": "Buy milk",
+                    "done": false,
+                    "itemId": "SXRlbTox"
+                  }
+                },
+                {
+                  "cursor": "WyJUYXNrIiwxXQ==",
+                  "node": {
+                    "id": "VGFzazoy",
+                    "name": "Buy eggs",
+                    "done": true,
+                    "itemId": "SXRlbTox"
+                  }
+                },
+                {
+                  "cursor": "WyJUYXNrIiwyXQ==",
+                  "node": {
+                    "id": "VGFzazoz",
+                    "name": "Sweep",
+                    "done": false,
+                    "itemId": "SXRlbToy"
+                  }
+                }
+              ],
+              "pageInfo": {
+                "hasNextPage": false,
+                "hasPreviousPage": false,
+                "startCursor": "WyJUYXNrIiwwXQ==",
+                "endCursor": "WyJUYXNrIiwyXQ=="
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "relationship both ways",
+      "response": {
+        "data": {
+          "models": {
+            "Item": {
+              "edges": [
+                {
+                  "node": {
+                    "id": "SXRlbTox",
+                    "label": "Groceries",
+                    "tasks": {
+                      "total": 2,
+                      "edges": [
+                        {
+                          "node": {
+                            "name": "Buy eggs",
+                            "item": {
+                              "label": "Groceries"
+                            }
+                          }
+                        },
+                        {
+                          "node": {
+                            "name": "Buy milk",
+                            "item": {
+                              "label": "Groceries"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "node": {
+                    "id": "SXRlbToy",
+                    "label": "Chores",
+                    "tasks": {
+                      "total": 1,
+                      "edges": [
+                        {
+                          "node": {
+                            "name": "Sweep",
+                            "item": {
+                              "label": "Chores"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "where eq",
+      "response": {
+        "data": {
+          "models": {
+            "Task": {
+              "total": 1,
+              "edges": [
+                {
+                  "node": {
+                    "name": "Buy eggs"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "where or + like",
+      "response": {
+        "data": {
+          "models": {
+            "Task": {
+              "edges": [
+                {
+                  "node": {
+                    "name": "Buy milk"
+                  }
+                },
+                {
+                  "node": {
+                    "name": "Sweep"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "orderBy desc",
+      "response": {
+        "data": {
+          "models": {
+            "Task": {
+              "edges": [
+                {
+                  "node": {
+                    "name": "Sweep"
+                  }
+                },
+                {
+                  "node": {
+                    "name": "Buy milk"
+                  }
+                },
+                {
+                  "node": {
+                    "name": "Buy eggs"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "first 2",
+      "response": {
+        "data": {
+          "models": {
+            "Task": {
+              "total": 3,
+              "edges": [
+                {
+                  "cursor": "WyJUYXNrIiwwXQ==",
+                  "node": {
+                    "name": "Buy milk"
+                  }
+                },
+                {
+                  "cursor": "WyJUYXNrIiwxXQ==",
+                  "node": {
+                    "name": "Buy eggs"
+                  }
+                }
+              ],
+              "pageInfo": {
+                "hasNextPage": true,
+                "hasPreviousPage": false,
+                "endCursor": "WyJUYXNrIiwxXQ=="
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "last 1",
+      "response": {
+        "data": {
+          "models": {
+            "Task": {
+              "edges": [
+                {
+                  "node": {
+                    "name": "Sweep"
+                  }
+                }
+              ],
+              "pageInfo": {
+                "hasNextPage": false,
+                "hasPreviousPage": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "node lookup",
+      "response": {
+        "data": {
+          "node": {
+            "id": "VGFzazox",
+            "name": "Buy milk"
+          }
+        }
+      }
+    },
+    {
+      "name": "where by global id",
+      "response": {
+        "data": {
+          "models": {
+            "Task": {
+              "edges": [
+                {
+                  "node": {
+                    "name": "Sweep"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "wrong global id type",
+      "response": {
+        "errors": [
+          {
+            "message": "gqlize: \"Task.itemId\" expects a \"Item\" id, but the id given is a \"Task\" id",
+            "locations": [
+              {
+                "line": 1,
+                "column": 12
+              }
+            ],
+            "path": [
+              "models",
+              "Task"
+            ],
+            "extensions": {
+              "code": "GLOBAL_ID_TYPE_MISMATCH",
+              "field": "Task.itemId",
+              "expected": "Item",
+              "received": "Task"
+            }
+          }
+        ],
+        "data": {
+          "models": {
+            "Task": null
+          }
+        }
+      }
+    },
+    {
+      "name": "include required",
+      "response": {
+        "data": {
+          "models": {
+            "Item": {
+              "edges": [
+                {
+                  "node": {
+                    "label": "Groceries"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "create",
+      "response": {
+        "data": {
+          "models": {
+            "Task": [
+              {
+                "id": "VGFzazo0",
+                "name": "Buy bread",
+                "done": false,
+                "item": {
+                  "label": "Groceries"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "update",
+      "response": {
+        "data": {
+          "models": {
+            "Task": [
+              {
+                "id": "VGFzazoz",
+                "name": "Sweep",
+                "done": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "nested create",
+      "response": {
+        "data": {
+          "models": {
+            "Item": [
+              {
+                "label": "Garden",
+                "tasks": {
+                  "total": 2,
+                  "edges": [
+                    {
+                      "node": {
+                        "name": "Weed"
+                      }
+                    },
+                    {
+                      "node": {
+                        "name": "Water"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "delete",
+      "response": {
+        "data": {
+          "models": {
+            "Task": [
+              {
+                "name": "Weed"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "after mutations",
+      "response": {
+        "data": {
+          "models": {
+            "Task": {
+              "total": 5,
+              "edges": [
+                {
+                  "node": {
+                    "id": "VGFzazox",
+                    "name": "Buy milk",
+                    "done": false,
+                    "itemId": "SXRlbTox"
+                  }
+                },
+                {
+                  "node": {
+                    "id": "VGFzazoy",
+                    "name": "Buy eggs",
+                    "done": true,
+                    "itemId": "SXRlbTox"
+                  }
+                },
+                {
+                  "node": {
+                    "id": "VGFzazoz",
+                    "name": "Sweep",
+                    "done": true,
+                    "itemId": "SXRlbToy"
+                  }
+                },
+                {
+                  "node": {
+                    "id": "VGFzazo0",
+                    "name": "Buy bread",
+                    "done": false,
+                    "itemId": "SXRlbTox"
+                  }
+                },
+                {
+                  "node": {
+                    "id": "VGFzazo2",
+                    "name": "Water",
+                    "done": false,
+                    "itemId": "SXRlbToz"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}
