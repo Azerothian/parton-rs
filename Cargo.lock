@@ -2993,15 +2993,16 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "sandwich"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/sandwich-rs?rev=b1aede68d4a7fbc97eacec38817df007ee3ce1dc#b1aede68d4a7fbc97eacec38817df007ee3ce1dc"
+source = "git+https://github.com/Azerothian/sandwich-rs?rev=c715ca46695cd9a37925c629be2f373257a4adba#c715ca46695cd9a37925c629be2f373257a4adba"
 dependencies = [
  "sandwich-macros",
+ "tokio",
 ]
 
 [[package]]
 name = "sandwich-macros"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/sandwich-rs?rev=b1aede68d4a7fbc97eacec38817df007ee3ce1dc#b1aede68d4a7fbc97eacec38817df007ee3ce1dc"
+source = "git+https://github.com/Azerothian/sandwich-rs?rev=c715ca46695cd9a37925c629be2f373257a4adba#c715ca46695cd9a37925c629be2f373257a4adba"
 dependencies = [
  "proc-macro2",
  "quote",

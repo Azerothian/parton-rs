@@ -18,7 +18,7 @@ publish = false
 
 [workspace.dependencies]
 # The engine. Pinned to a commit: sandwich-rs is not on crates.io.
-sandwich = { git = "https://github.com/Azerothian/sandwich-rs", rev = "b1aede68d4a7fbc97eacec38817df007ee3ce1dc", features = ["macros"] }
+sandwich = { git = "https://github.com/Azerothian/sandwich-rs", rev = "c715ca46695cd9a37925c629be2f373257a4adba", features = ["macros"] }
 parton-sea-orm = { path = "crates/parton-sea-orm" }
 parton-axum = { path = "crates/parton-axum" }
 parton-temporal = { path = "crates/parton-temporal" }

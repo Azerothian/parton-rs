@@ -14,7 +14,7 @@ through events.
 | [`todo-api`](examples/todo-api) | Example: a CRUD REST API built on SeaORM and axum. |
 | [`greetings`](examples/greetings) | Example: `POST /greetings` runs a Temporal workflow whose activity writes to the database. Uses all three slices. |
 
-sandwich is pinned to commit `b1aede6` in the workspace `Cargo.toml`.
+sandwich is pinned to commit `c715ca4` (tokio-based handlers) in the workspace `Cargo.toml`.
 
 ## Writing a slice that uses both
 
