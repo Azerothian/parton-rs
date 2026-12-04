@@ -1,0 +1,789 @@
+//! `OAuthSlice` against an in-process fake OpenID provider, over real
+//! sockets.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Form, Query, State};
+use axum::http::header::{AUTHORIZATION, COOKIE, LOCATION, SET_COOKIE, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use parton_axum::{AxumSlice, HttpError, HTTP_ROUTES};
+use parton_axum_oauth::{AuthUser, MaybeAuthUser, OAuthSlice, OAUTH_LOGIN};
+use sandwich::{slice, Error, Jam, Loaf};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+// ----- a fake OpenID provider ------------------------------------------------------
+
+struct SigningKey {
+    kid: String,
+    encoding: EncodingKey,
+    jwk: Value,
+}
+
+impl SigningKey {
+    fn generate() -> Self {
+        use p256::pkcs8::{EncodePrivateKey, LineEnding};
+        let secret = loop {
+            let mut bytes = [0u8; 32];
+            rand::fill(&mut bytes[..]);
+            if let Ok(k) = p256::SecretKey::from_slice(&bytes) {
+                break k;
+            }
+        };
+        let pem = secret.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let kid = random(8);
+        let mut jwk: Value = serde_json::from_str(&secret.public_key().to_jwk_string()).unwrap();
+        jwk["kid"] = json!(kid);
+        jwk["alg"] = json!("ES256");
+        jwk["use"] = json!("sig");
+        SigningKey {
+            kid,
+            encoding: EncodingKey::from_ec_pem(pem.as_bytes()).unwrap(),
+            jwk,
+        }
+    }
+
+    fn sign(&self, claims: &Value) -> String {
+        let mut h = Header::new(Algorithm::ES256);
+        h.kid = Some(self.kid.clone());
+        jsonwebtoken::encode(&h, claims, &self.encoding).unwrap()
+    }
+}
+
+fn random(n: usize) -> String {
+    let mut b = vec![0u8; n];
+    rand::fill(&mut b[..]);
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Who the fake provider logs in next.
+#[derive(Clone)]
+struct Person {
+    sub: String,
+    name: String,
+    roles: Vec<String>,
+}
+
+struct Grant {
+    nonce: String,
+    challenge: String,
+    redirect_uri: String,
+    person: Person,
+}
+
+struct Idp {
+    issuer: String,
+    keys: Mutex<Vec<Arc<SigningKey>>>,
+    grants: Mutex<HashMap<String, Grant>>,
+    next: Mutex<Person>,
+    /// Basic-auth credentials seen by the token endpoint.
+    token_auth: Mutex<Vec<String>>,
+}
+
+impl Idp {
+    async fn start() -> Arc<Idp> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}/realms/test", listener.local_addr().unwrap());
+        let idp = Arc::new(Idp {
+            issuer,
+            keys: Mutex::new(vec![Arc::new(SigningKey::generate())]),
+            grants: Mutex::new(HashMap::new()),
+            next: Mutex::new(Person {
+                sub: "user-1".into(),
+                name: "Ada".into(),
+                roles: vec!["admin".into()],
+            }),
+            token_auth: Mutex::new(Vec::new()),
+        });
+        let app = Router::new()
+            .route(
+                "/realms/test/.well-known/openid-configuration",
+                get(discovery),
+            )
+            .route("/realms/test/jwks", get(jwks))
+            .route("/realms/test/authorize", get(authorize))
+            .route("/realms/test/token", post(token))
+            .with_state(idp.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        idp
+    }
+
+    fn key(&self) -> Arc<SigningKey> {
+        self.keys.lock().unwrap()[0].clone()
+    }
+
+    /// Replace the signing key (the old one leaves the JWKS).
+    fn rotate(&self) {
+        *self.keys.lock().unwrap() = vec![Arc::new(SigningKey::generate())];
+    }
+
+    /// An access token for `aud`, valid for `ttl` seconds (negative: expired).
+    fn access_token(&self, aud: &str, ttl: i64, roles: &[&str]) -> String {
+        self.key().sign(&json!({
+            "iss": self.issuer,
+            "sub": "api-user",
+            "aud": aud,
+            "exp": (now() as i64 + ttl),
+            "iat": now(),
+            "preferred_username": "api",
+            "realm_access": {"roles": roles},
+        }))
+    }
+}
+
+async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    let i = &idp.issuer;
+    Json(json!({
+        "issuer": i,
+        "authorization_endpoint": format!("{i}/authorize"),
+        "token_endpoint": format!("{i}/token"),
+        "jwks_uri": format!("{i}/jwks"),
+        "end_session_endpoint": format!("{i}/logout"),
+    }))
+}
+
+async fn jwks(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    let keys: Vec<Value> = idp
+        .keys
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|k| k.jwk.clone())
+        .collect();
+    // an encryption key and an unknown key type must be skipped, not fail
+    let mut all = keys;
+    all.push(json!({"kty": "RSA", "use": "enc", "kid": "enc", "n": "AQAB", "e": "AQAB"}));
+    all.push(json!({"kty": "weird", "kid": "w"}));
+    Json(json!({ "keys": all }))
+}
+
+async fn authorize(
+    State(idp): State<Arc<Idp>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["client_id"], "my-app");
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert!(q["scope"].split(' ').any(|s| s == "openid"));
+    let code = random(16);
+    idp.grants.lock().unwrap().insert(
+        code.clone(),
+        Grant {
+            nonce: q["nonce"].clone(),
+            challenge: q["code_challenge"].clone(),
+            redirect_uri: q["redirect_uri"].clone(),
+            person: idp.next.lock().unwrap().clone(),
+        },
+    );
+    let mut to = url::Url::parse(&q["redirect_uri"]).unwrap();
+    to.query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", &q["state"]);
+    Redirect::to(to.as_str()).into_response()
+}
+
+async fn token(
+    State(idp): State<Arc<Idp>>,
+    headers: HeaderMap,
+    Form(f): Form<HashMap<String, String>>,
+) -> Response {
+    if let Some(auth) = headers.get(AUTHORIZATION) {
+        let b64 = auth.to_str().unwrap().strip_prefix("Basic ").unwrap();
+        let creds = String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap();
+        idp.token_auth.lock().unwrap().push(creds);
+    }
+    let Some(grant) = idp.grants.lock().unwrap().remove(&f["code"]) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response();
+    };
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(f["code_verifier"].as_bytes()));
+    if challenge != grant.challenge || f["redirect_uri"] != grant.redirect_uri {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response();
+    }
+    let p = grant.person;
+    let key = idp.key();
+    let id_token = key.sign(&json!({
+        "iss": idp.issuer, "sub": p.sub, "aud": "my-app", "azp": "my-app",
+        "exp": now() + 300, "iat": now(), "nonce": grant.nonce,
+        "name": p.name, "email": "ada@example.com",
+    }));
+    // like Keycloak: roles only in the access token, whose aud is "account"
+    let access_token = key.sign(&json!({
+        "iss": idp.issuer, "sub": p.sub, "aud": "account", "exp": now() + 300,
+        "realm_access": {"roles": p.roles},
+    }));
+    Json(json!({"id_token": id_token, "access_token": access_token, "token_type": "Bearer"}))
+        .into_response()
+}
+
+// ----- the app under test ----------------------------------------------------------
+
+struct Api;
+
+#[slice(name = "api", allow(OAUTH_LOGIN))]
+impl Api {
+    #[on(HTTP_ROUTES)]
+    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
+        Ok(r.route("/private", get(private))
+            .route("/admin", get(admin))
+            .route("/maybe", get(maybe)))
+    }
+
+    /// Refuses `banned`, and tags everyone else.
+    #[on(OAUTH_LOGIN)]
+    async fn on_login(self: Arc<Self>, mut user: AuthUser) -> Result<AuthUser, Error> {
+        if user.subject == "banned" {
+            return Err(Error::msg("banned"));
+        }
+        user.roles.push("seen-by-hook".into());
+        Ok(user)
+    }
+}
+
+async fn private(user: AuthUser) -> String {
+    format!("{} {:?} {:?}", user.display_name(), user.source, user.roles)
+}
+
+async fn admin(user: AuthUser) -> Result<&'static str, HttpError> {
+    user.require_role("admin")?;
+    Ok("welcome, admin")
+}
+
+async fn maybe(MaybeAuthUser(user): MaybeAuthUser) -> String {
+    user.map_or("anonymous".into(), |u| u.subject)
+}
+
+struct App {
+    loaf: Loaf,
+    addr: SocketAddr,
+    idp: Arc<Idp>,
+    http: reqwest::Client,
+}
+
+async fn app(configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice) -> App {
+    let idp = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let oauth = OAuthSlice::new(&idp.issuer, "my-app").jwks_refresh_interval(Duration::ZERO);
+    let (loaf, report) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener))
+        .slice(configure(oauth, addr))
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    App {
+        loaf,
+        addr,
+        idp,
+        http,
+    }
+}
+
+fn with_login(o: OAuthSlice, addr: SocketAddr) -> OAuthSlice {
+    o.client_secret("s3cret:+&")
+        .login(&format!("http://{addr}/auth/callback"))
+        .unwrap()
+        .cookie_key(&[42u8; 64])
+        .unwrap()
+}
+
+impl App {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    async fn get(&self, path: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut req = self.http.get(self.url(path));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send().await.unwrap()
+    }
+
+    async fn bearer(&self, path: &str, token: &str) -> (u16, String) {
+        let res = self
+            .get(path, &[("authorization", &format!("Bearer {token}"))])
+            .await;
+        (res.status().as_u16(), res.text().await.unwrap())
+    }
+
+    /// Run the whole browser login; returns the callback response.
+    async fn login(&self, return_to: &str) -> reqwest::Response {
+        let start = self
+            .get(&format!("/auth/login?return_to={return_to}"), &[])
+            .await;
+        assert_eq!(start.status(), StatusCode::SEE_OTHER);
+        let flow_cookie = cookie_pairs(&start);
+        let to_idp = location(&start);
+        assert!(
+            to_idp.starts_with(&format!("{}/authorize?", self.idp.issuer)),
+            "{to_idp}"
+        );
+
+        let back = self.http.get(&to_idp).send().await.unwrap();
+        let callback = location(&back);
+        assert!(
+            callback.starts_with(&self.url("/auth/callback?")),
+            "{callback}"
+        );
+        self.http
+            .get(&callback)
+            .header(COOKIE, flow_cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+fn location(res: &reqwest::Response) -> String {
+    res.headers()[LOCATION].to_str().unwrap().to_owned()
+}
+
+/// The `name=value` pairs a response sets (deletions excluded), as a
+/// `Cookie` header.
+fn cookie_pairs(res: &reqwest::Response) -> String {
+    res.headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .filter(|v| !v.contains("Max-Age=0"))
+        .map(|v| v.split(';').next().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+// ----- bearer tokens ---------------------------------------------------------------
+
+#[tokio::test]
+async fn bearer_tokens_are_checked() {
+    let app = app(|o, _| o).await;
+    let idp = &app.idp;
+
+    let good = idp.access_token("my-app", 300, &["admin"]);
+    let (status, body) = app.bearer("/private", &good).await;
+    assert_eq!((status, body.as_str()), (200, r#"api Bearer ["admin"]"#));
+    assert_eq!(app.bearer("/admin", &good).await.0, 200);
+    let user = idp.access_token("my-app", 300, &["user"]);
+    assert_eq!(app.bearer("/admin", &user).await.0, 403);
+    assert_eq!(app.bearer("/maybe", &good).await.1, "api-user");
+
+    let missing = app.get("/private", &[]).await;
+    assert_eq!(missing.status(), 401);
+    assert_eq!(missing.headers()[WWW_AUTHENTICATE], "Bearer");
+    assert_eq!(
+        app.get("/maybe", &[]).await.text().await.unwrap(),
+        "anonymous"
+    );
+
+    let expired = idp.access_token("my-app", -120, &[]);
+    let wrong_aud = idp.access_token("someone-else", 300, &[]);
+    let wrong_iss = idp.key().sign(&json!({
+        "iss": "http://evil.example", "sub": "x", "aud": "my-app", "exp": now() + 300,
+    }));
+    let unknown_signer = SigningKey::generate().sign(&json!({
+        "iss": idp.issuer, "sub": "x", "aud": "my-app", "exp": now() + 300,
+    }));
+    let no_sub = idp
+        .key()
+        .sign(&json!({"iss": idp.issuer, "aud": "my-app", "exp": now() + 300}));
+    // HS256 "signed" with the public JWK as the secret, claiming the real kid
+    let mut hs = Header::new(Algorithm::HS256);
+    hs.kid = Some(idp.key().kid.clone());
+    let forged_hs = jsonwebtoken::encode(
+        &hs,
+        &json!({"iss": idp.issuer, "sub": "x", "aud": "my-app", "exp": now() + 300}),
+        &EncodingKey::from_secret(idp.key().jwk.to_string().as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let alg_none = format!(
+        "{}.{}.",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#),
+        URL_SAFE_NO_PAD.encode(
+            json!({"iss": idp.issuer, "sub": "x", "aud": "my-app", "exp": now() + 300}).to_string()
+        )
+    );
+    for (what, token) in [
+        ("expired", expired.as_str()),
+        ("wrong audience", &wrong_aud),
+        ("wrong issuer", &wrong_iss),
+        ("unknown signer", &unknown_signer),
+        ("no sub", &no_sub),
+        ("HS256 forgery", &forged_hs),
+        ("alg none", &alg_none),
+        ("garbage", "not.a.jwt"),
+    ] {
+        let res = app
+            .get("/private", &[("authorization", &format!("Bearer {token}"))])
+            .await;
+        assert_eq!(res.status(), 401, "{what}");
+        assert_eq!(
+            res.headers()[WWW_AUTHENTICATE],
+            r#"Bearer error="invalid_token""#,
+            "{what}"
+        );
+        assert_eq!(
+            res.text().await.unwrap(),
+            "invalid token",
+            "{what}: no details leak"
+        );
+    }
+    let basic = app
+        .get("/private", &[("authorization", "Basic dXNlcjpwdw==")])
+        .await;
+    assert_eq!(basic.status(), 400);
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rotated_key_is_fetched_on_first_use() {
+    let app = app(|o, _| o).await;
+    let before = app.idp.access_token("my-app", 300, &[]);
+    assert_eq!(app.bearer("/private", &before).await.0, 200);
+    app.idp.rotate();
+    let after = app.idp.access_token("my-app", 300, &[]);
+    assert_eq!(
+        app.bearer("/private", &after).await.0,
+        200,
+        "new kid: JWKS refetched"
+    );
+    assert_eq!(
+        app.bearer("/private", &before).await.0,
+        401,
+        "old key gone after refresh"
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn audience_options() {
+    let any = app(|o, _| o.any_audience()).await;
+    let t = any.idp.access_token("account", 300, &[]);
+    assert_eq!(any.bearer("/private", &t).await.0, 200);
+    any.loaf.shutdown().await.unwrap();
+
+    let listed = app(|o, _| o.audiences(["api-1", "api-2"])).await;
+    assert_eq!(
+        listed
+            .bearer("/private", &listed.idp.access_token("api-2", 300, &[]))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        listed
+            .bearer("/private", &listed.idp.access_token("my-app", 300, &[]))
+            .await
+            .0,
+        401
+    );
+    listed.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bearer_only_has_no_login_routes() {
+    let app = app(|o, _| o).await;
+    assert_eq!(app.get("/auth/login", &[]).await.status(), 404);
+    let t = app.idp.access_token("my-app", 300, &[]);
+    let (status, body) = app.bearer("/auth/me", &t).await;
+    assert_eq!(status, 200);
+    let me: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (me["subject"].as_str(), me["source"].as_str()),
+        (Some("api-user"), Some("bearer"))
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+// ----- browser login ---------------------------------------------------------------
+
+#[tokio::test]
+async fn browser_login_sets_a_session_and_logout_ends_it() {
+    let app = app(with_login).await;
+
+    let done = app.login("/private").await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&done), "/private");
+    let set: Vec<String> = done
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    let session = set
+        .iter()
+        .find(|c| c.starts_with("parton_session="))
+        .unwrap();
+    for attr in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=28800"] {
+        assert!(session.contains(attr), "{attr} in {session}");
+    }
+    assert!(!session.contains("Secure"), "http redirect URL: not Secure");
+    assert!(
+        set.iter()
+            .any(|c| c.starts_with("parton_session_flow=") && c.contains("Max-Age=0")),
+        "the flow cookie is cleared: {set:?}"
+    );
+    // the client secret went by Basic auth, form-encoded first (RFC 6749 2.3.1)
+    assert_eq!(
+        *app.idp.token_auth.lock().unwrap(),
+        ["my-app:s3cret%3A%2B%26"]
+    );
+
+    let cookie = cookie_pairs(&done);
+    let page = app.get("/private", &[("cookie", &cookie)]).await;
+    assert_eq!(page.status(), 200);
+    // roles from the access token, plus the OAUTH_LOGIN hook's
+    assert_eq!(
+        page.text().await.unwrap(),
+        r#"Ada Session ["admin", "seen-by-hook"]"#
+    );
+    assert_eq!(
+        app.get("/admin", &[("cookie", &cookie)]).await.status(),
+        200
+    );
+
+    let me: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["subject"], "user-1");
+    assert_eq!(me["email"], "ada@example.com");
+    assert!(me["expires_at"].as_u64().unwrap() > now() + 8 * 3600 - 60);
+
+    let out = app.get("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&out), "/");
+    let cleared = out.headers()[SET_COOKIE].to_str().unwrap();
+    assert!(
+        cleared.starts_with("parton_session=;") && cleared.contains("Max-Age=0"),
+        "{cleared}"
+    );
+    assert_eq!(app.get("/private", &[]).await.status(), 401);
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn logout_ends_the_provider_session_when_configured() {
+    let app = app(|o, a| with_login(o, a).after_logout("http://app.example/bye")).await;
+    let out = app.get("/auth/logout", &[]).await;
+    let to = url::Url::parse(&location(&out)).unwrap();
+    assert_eq!(
+        to.as_str().split('?').next().unwrap(),
+        format!("{}/logout", app.idp.issuer)
+    );
+    let q: HashMap<_, _> = to.query_pairs().into_owned().collect();
+    assert_eq!(q["client_id"], "my-app");
+    assert_eq!(q["post_logout_redirect_uri"], "http://app.example/bye");
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn login_rejects_bad_callbacks_and_unsafe_redirects() {
+    let app = app(with_login).await;
+
+    // open redirect: falls back to after_login
+    let done = app.login("//evil.example/x").await;
+    assert_eq!(location(&done), "/");
+
+    // a callback without the browser's flow cookie
+    let start = app.get("/auth/login", &[]).await;
+    let flow = cookie_pairs(&start);
+    let back = app.http.get(location(&start)).send().await.unwrap();
+    let callback = location(&back);
+    let res = app.http.get(&callback).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+
+    // a forged state
+    let forged = callback.replace("state=", "state=x");
+    let res = app
+        .http
+        .get(&forged)
+        .header(COOKIE, &flow)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+
+    // a code used twice: the provider refuses the second exchange
+    let first = app
+        .http
+        .get(&callback)
+        .header(COOKIE, &flow)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let second = app
+        .http
+        .get(&callback)
+        .header(COOKIE, &flow)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 401);
+
+    // the provider reports an error
+    let start = app.get("/auth/login", &[]).await;
+    let flow = cookie_pairs(&start);
+    let res = app
+        .http
+        .get(app.url("/auth/callback?error=access_denied&state=s"))
+        .header(COOKIE, &flow)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    // a tampered session cookie is ignored
+    let session = cookie_pairs(&first);
+    let (name, value) = session.split_once('=').unwrap();
+    let mut bytes = value.as_bytes().to_vec();
+    let mid = bytes.len() / 2;
+    bytes[mid] = if bytes[mid] == b'A' { b'B' } else { b'A' };
+    let tampered = format!("{name}={}", String::from_utf8(bytes).unwrap());
+    assert_eq!(
+        app.get("/private", &[("cookie", &tampered)]).await.status(),
+        401
+    );
+    assert_eq!(
+        app.get("/private", &[("cookie", &session)]).await.status(),
+        200
+    );
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_login_hook_can_refuse_a_user() {
+    let app = app(with_login).await;
+    app.idp.next.lock().unwrap().sub = "banned".into();
+    let res = app.login("/").await;
+    assert_eq!(res.status(), 403);
+    assert!(
+        !cookie_pairs(&res).contains("parton_session="),
+        "no session for a refused login"
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sessions_from_another_key_or_after_restart_with_a_random_key_are_ignored() {
+    // a random cookie key: a session from another app instance doesn't work
+    let a = app(|o, addr| {
+        o.client_secret("x")
+            .login(&format!("http://{addr}/auth/callback"))
+            .unwrap()
+    })
+    .await;
+    let cookie = cookie_pairs(&a.login("/").await);
+    assert_eq!(
+        a.get("/private", &[("cookie", &cookie)]).await.status(),
+        200
+    );
+    let b = app(with_login).await;
+    assert_eq!(
+        b.get("/private", &[("cookie", &cookie)]).await.status(),
+        401
+    );
+    a.loaf.shutdown().await.unwrap();
+    b.loaf.shutdown().await.unwrap();
+}
+
+// ----- lifecycle -------------------------------------------------------------------
+
+#[tokio::test]
+async fn discovery_problems_fail_start() {
+    // nothing listens
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(OAuthSlice::new("http://127.0.0.1:1/realms/x", "my-app"))
+        .load()
+        .await
+        .unwrap();
+    let e = loaf.start().await.unwrap_err();
+    assert!(e.to_string().contains("OpenID discovery failed"), "{e}");
+    loaf.shutdown().await.unwrap();
+
+    // the discovery document names another issuer
+    let idp = Idp::start().await;
+    let other = idp.issuer.replace("127.0.0.1", "localhost");
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(OAuthSlice::new(other, "my-app"))
+        .load()
+        .await
+        .unwrap();
+    let e = loaf.start().await.unwrap_err();
+    assert!(e.to_string().contains("issuer"), "{e}");
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn needs_the_axum_slice_and_rejects_without_the_oauth_slice() {
+    let (_loaf, report) = Jam::new("t")
+        .slice(OAuthSlice::new("http://127.0.0.1:1", "my-app"))
+        .load()
+        .await
+        .unwrap();
+    assert!(
+        report.failure("axum-oauth").is_some(),
+        "depends on AxumSlice"
+    );
+
+    // routes using AuthUser, but no OAuthSlice: 503, not a panic
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
+    let res = reqwest::get(format!("http://{addr}/private"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    loaf.shutdown().await.unwrap();
+}
+
+#[test]
+fn config_is_validated() {
+    assert!(OAuthSlice::new("i", "c").cookie_key(&[0u8; 32]).is_err());
+    assert!(OAuthSlice::new("i", "c").login("not a url").is_err());
+    assert!(OAuthSlice::new("i", "c").login("ftp://x/cb").is_err());
+    let s = OAuthSlice::new("i", "c").login("https://app/cb").unwrap();
+    assert!(s.login_enabled());
+}

@@ -1,0 +1,269 @@
+//! The OpenID provider: discovery, signing keys (JWKS) and token checks.
+
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, PublicKeyUse};
+use jsonwebtoken::{errors::ErrorKind, Algorithm, DecodingKey, Header, Validation};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The parts of the provider's discovery document this crate uses.
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct ProviderMetadata {
+    pub issuer: String,
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub jwks_uri: String,
+    pub end_session_endpoint: Option<String>,
+    pub userinfo_endpoint: Option<String>,
+}
+
+/// Signature algorithms a token may use. Symmetric (`HS*`) and `none` are
+/// never accepted: anyone holding a public key could forge those.
+const ALLOWED: &[Algorithm] = &[
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+    Algorithm::ES256,
+    Algorithm::ES384,
+    Algorithm::EdDSA,
+];
+
+/// Why a token was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenError {
+    /// Not a JWT.
+    Malformed,
+    /// A signature algorithm this crate never accepts.
+    UnsupportedAlgorithm(String),
+    /// No signing key matches, even after refreshing the JWKS.
+    UnknownKey,
+    /// `exp` is in the past.
+    Expired,
+    /// Bad signature, issuer, audience, nonce or claims.
+    Invalid(String),
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenError::Malformed => f.write_str("the token is not a JWT"),
+            TokenError::UnsupportedAlgorithm(a) => {
+                write!(f, "signature algorithm {a} is not accepted")
+            }
+            TokenError::UnknownKey => f.write_str("no signing key matches the token"),
+            TokenError::Expired => f.write_str("the token has expired"),
+            TokenError::Invalid(why) => write!(f, "invalid token: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+struct Keys {
+    set: Arc<Vec<Jwk>>,
+    fetched: Instant,
+}
+
+pub(crate) struct Provider {
+    pub(crate) metadata: ProviderMetadata,
+    http: reqwest::Client,
+    keys: RwLock<Keys>,
+    refresh: tokio::sync::Mutex<()>,
+    min_refresh: Duration,
+}
+
+impl Provider {
+    /// Fetch `{issuer}/.well-known/openid-configuration` and the JWKS.
+    pub(crate) async fn discover(
+        http: reqwest::Client,
+        issuer: &str,
+        min_refresh: Duration,
+    ) -> Result<Provider, String> {
+        let issuer = issuer.trim_end_matches('/');
+        let url = format!("{issuer}/.well-known/openid-configuration");
+        let metadata: ProviderMetadata = get_json(&http, &url).await?;
+        if metadata.issuer.trim_end_matches('/') != issuer {
+            return Err(format!(
+                "the discovery document's issuer `{}` is not `{issuer}`",
+                metadata.issuer
+            ));
+        }
+        let set = fetch_jwks(&http, &metadata.jwks_uri).await?;
+        Ok(Provider {
+            metadata,
+            http,
+            keys: RwLock::new(Keys {
+                set: Arc::new(set),
+                fetched: Instant::now(),
+            }),
+            refresh: tokio::sync::Mutex::new(()),
+            min_refresh,
+        })
+    }
+
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Verify a JWT's signature, `iss`, `exp`/`nbf` and, if `audiences` is
+    /// `Some`, `aud`. Returns its claims. An unknown `kid` refreshes the JWKS
+    /// once (at most every `min_refresh`), for key rotation.
+    pub(crate) async fn verify(
+        &self,
+        token: &str,
+        audiences: Option<&[String]>,
+        leeway: u64,
+    ) -> Result<Value, TokenError> {
+        let header = jsonwebtoken::decode_header(token).map_err(|_| TokenError::Malformed)?;
+        if !ALLOWED.contains(&header.alg) {
+            return Err(TokenError::UnsupportedAlgorithm(format!(
+                "{:?}",
+                header.alg
+            )));
+        }
+        match self.try_keys(token, &header, audiences, leeway) {
+            Err(TokenError::UnknownKey) => {
+                self.refresh_keys().await;
+                self.try_keys(token, &header, audiences, leeway)
+            }
+            other => other,
+        }
+    }
+
+    fn try_keys(
+        &self,
+        token: &str,
+        header: &Header,
+        audiences: Option<&[String]>,
+        leeway: u64,
+    ) -> Result<Value, TokenError> {
+        let set = self
+            .keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .set
+            .clone();
+        let candidates: Vec<&Jwk> = set
+            .iter()
+            .filter(|k| match &header.kid {
+                Some(kid) => k.common.key_id.as_deref() == Some(kid.as_str()),
+                None => true,
+            })
+            .filter(|k| key_fits(k, header.alg))
+            .collect();
+        if candidates.is_empty() {
+            return Err(TokenError::UnknownKey);
+        }
+
+        let mut v = Validation::new(header.alg);
+        v.leeway = leeway;
+        v.set_issuer(&[self.metadata.issuer.as_str()]);
+        v.set_required_spec_claims(&["exp", "iss", "sub"]);
+        match audiences {
+            Some(a) => v.set_audience(a),
+            None => v.validate_aud = false,
+        }
+
+        let mut last = TokenError::UnknownKey;
+        for k in candidates {
+            let key = DecodingKey::from_jwk(k).map_err(|e| TokenError::Invalid(e.to_string()))?;
+            match jsonwebtoken::decode::<Value>(token, &key, &v) {
+                Ok(data) => return Ok(data.claims),
+                Err(e) => {
+                    last = match e.kind() {
+                        ErrorKind::ExpiredSignature => return Err(TokenError::Expired),
+                        ErrorKind::InvalidSignature => TokenError::Invalid("bad signature".into()),
+                        ErrorKind::InvalidIssuer => TokenError::Invalid("wrong issuer".into()),
+                        ErrorKind::InvalidAudience => TokenError::Invalid("wrong audience".into()),
+                        ErrorKind::ImmatureSignature => TokenError::Invalid("not valid yet".into()),
+                        ErrorKind::MissingRequiredClaim(c) => {
+                            TokenError::Invalid(format!("missing `{c}`"))
+                        }
+                        _ => TokenError::Invalid(e.to_string()),
+                    };
+                    // with a matching kid there is exactly one key: stop
+                    if header.kid.is_some() {
+                        return Err(last);
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn refresh_keys(&self) {
+        // one refresh at a time; the others wait and reuse it
+        let _guard = self.refresh.lock().await;
+        let fetched = self.keys.read().unwrap_or_else(|e| e.into_inner()).fetched;
+        if fetched.elapsed() < self.min_refresh {
+            return;
+        }
+        match fetch_jwks(&self.http, &self.metadata.jwks_uri).await {
+            Ok(set) => {
+                *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Keys {
+                    set: Arc::new(set),
+                    fetched: Instant::now(),
+                };
+            }
+            Err(e) => tracing::warn!(error = %e, "oauth: could not refresh the JWKS"),
+        }
+    }
+}
+
+/// Whether `key` can verify a token signed with `alg`.
+fn key_fits(key: &Jwk, alg: Algorithm) -> bool {
+    if let Some(ka) = &key.common.key_algorithm {
+        if format!("{ka:?}") != format!("{alg:?}") {
+            return false;
+        }
+    }
+    use Algorithm::*;
+    matches!(
+        (&key.algorithm, alg),
+        (
+            AlgorithmParameters::RSA(_),
+            RS256 | RS384 | RS512 | PS256 | PS384 | PS512
+        ) | (AlgorithmParameters::EllipticCurve(_), ES256 | ES384)
+            | (AlgorithmParameters::OctetKeyPair(_), EdDSA)
+    )
+}
+
+/// The signing keys from a JWKS. Keys of a type this crate can't parse, and
+/// encryption keys, are skipped rather than failing the whole set.
+async fn fetch_jwks(http: &reqwest::Client, url: &str) -> Result<Vec<Jwk>, String> {
+    #[derive(Deserialize)]
+    struct Raw {
+        keys: Vec<Value>,
+    }
+    let raw: Raw = get_json(http, url).await?;
+    let keys: Vec<Jwk> = raw
+        .keys
+        .into_iter()
+        .filter_map(|k| serde_json::from_value::<Jwk>(k).ok())
+        .filter(|k| !matches!(k.common.public_key_use, Some(PublicKeyUse::Encryption)))
+        .collect();
+    if keys.is_empty() {
+        return Err(format!("the JWKS at {url} has no usable signing keys"));
+    }
+    Ok(keys)
+}
+
+async fn get_json<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<T, String> {
+    http.get(url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("GET {url}: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("GET {url}: {e}"))
+}

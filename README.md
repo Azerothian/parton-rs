@@ -1,13 +1,15 @@
 # parton-rs
 
 Slice crates for [sandwich-rs](https://github.com/Azerothian/sandwich-rs):
-a SeaORM database, an axum HTTP server and Temporal workers, each a sandwich
-slice that other slices plug into through events.
+a SeaORM database, an axum HTTP server (with OpenID Connect authentication)
+and Temporal workers, each a sandwich slice that other slices plug into
+through events.
 
 | Crate | What it does |
 | --- | --- |
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
 | [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. |
+| [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) with an encrypted session cookie. Handlers take `AuthUser` / `MaybeAuthUser`. |
 | [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` parameter. |
 | [`todo-api`](examples/todo-api) | Example: a CRUD REST API built on SeaORM and axum. |
 | [`greetings`](examples/greetings) | Example: `POST /greetings` runs a Temporal workflow whose activity writes to the database. Uses all three slices. |
@@ -58,9 +60,36 @@ loaf.shutdown().await?;
 | `HTTP_ROUTES` | `Event<Router<Loaf>>` | axum | add routes |
 | `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached) |
 | `HTTP_SERVING` | `Signal<SocketAddr>` | axum | the server is accepting connections |
+| `OAUTH_LOGIN` | `Event<AuthUser>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
 | `TEMPORAL_CONNECTED` | `Signal` | temporal | the client is connected |
 | `TEMPORAL_WORKER` | `Event<WorkerOptions>` | temporal | once per task queue: `register_workflow::<W>()`, `register_activities(..)`; check `opts.task_queue` |
 | `TEMPORAL_WORKERS_STARTED` | `Signal<Vec<String>>` | temporal | the workers are polling |
+
+### Authentication
+
+```rust
+let oauth = OAuthSlice::new("https://auth.example.com/realms/main", "my-app")
+    .client_secret(secret)                                  // confidential client
+    .login("https://app.example.com/auth/callback")?        // omit for bearer-only APIs
+    .cookie_key(&key_64_bytes)?;                            // same key on every replica
+
+Jam::new("app").slice(AxumSlice::bind("0.0.0.0:3000")).slice(oauth).slice(Api)
+
+async fn admin(user: AuthUser) -> Result<String, HttpError> {
+    user.require_role("admin")?;                            // 403 without it
+    Ok(format!("hello {}", user.display_name()))
+}
+```
+
+Routes: `GET /auth/login?return_to=/path`, the callback (the redirect URL's
+path), `GET|POST /auth/logout`, and `GET /auth/me` (the caller as JSON).
+Bearer tokens must name the client id in `aud`; Keycloak access tokens need
+an audience mapper for that, or use `.audiences([..])` / `.any_audience()`.
+Roles come from `roles`, `realm_access.roles` and
+`resource_access.<client>.roles`. Sessions last 8 h (`.session_ttl`) and
+aren't refreshed. The crate enables jsonwebtoken's `rust_crypto` backend; an
+app that also turns on `aws_lc_rs` must install a jsonwebtoken
+`CryptoProvider` itself.
 
 ### Temporal workflows and activities
 

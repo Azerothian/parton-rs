@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
-`crates/parton-temporal`, and the `examples/todo-api` and `examples/greetings` apps. See README.md for the design.
+`crates/parton-axum-oauth`, `crates/parton-temporal`, and the `examples/todo-api` and `examples/greetings` apps. See README.md for the design.
 
 - sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`.
   Bump it on purpose and re-run every test.
@@ -17,8 +17,14 @@ Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
 - Temporal server tests need `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` and
   skip without them. Use a namespace of your own on a shared server, and
   delete it afterwards.
-- The slice crates don't depend on each other. Cross-slice access over
-  HTTP goes through `Inject<T: FromCall<()>>`.
+- The slice crates don't depend on each other, except `parton-axum-oauth`,
+  which extends the axum slice (`depends(AxumSlice)`, `HTTP_ROUTES`,
+  `HttpError`). Other cross-slice access over HTTP goes through
+  `Inject<T: FromCall<()>>`.
+- `parton-axum-oauth` never accepts `HS*` or `none` tokens, never leaks why
+  a token failed to the client, and only redirects to on-site paths after
+  login. Its tests run against the in-process fake provider in
+  `tests/oauth.rs`; keep the forgery and bad-callback cases.
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`.
