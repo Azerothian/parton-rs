@@ -10,14 +10,13 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use parton_axum::tower_sessions::cookie::time::OffsetDateTime;
-use parton_axum::{Expiry, HttpError, Session};
+use parton_axum::{HttpError, Session};
 use sandwich::Loaf;
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::session::{self, Flow, SessionUser, FLOW_KEY, USER_KEY};
+use crate::session::{self, Flow, FLOW_KEY};
 use crate::{AuthSource, AuthUser, OAuthSlice, OAUTH_LOGIN};
 
 /// A login must come back from the provider within 10 minutes.
@@ -191,14 +190,9 @@ async fn callback(
     })?;
 
     // a new session id at login, so an id planted before it is useless
-    session.cycle_id().await.map_err(store_error)?;
-    session
-        .insert(USER_KEY, SessionUser { user, expires })
+    crate::begin_session(&session, user, expires)
         .await
         .map_err(store_error)?;
-    let at = OffsetDateTime::from_unix_timestamp(expires as i64)
-        .map_err(|e| HttpError::internal(format!("bad session expiry: {e}")))?;
-    session.set_expiry(Some(Expiry::AtDateTime(at)));
     Ok(Redirect::to(&flow.return_to).into_response())
 }
 

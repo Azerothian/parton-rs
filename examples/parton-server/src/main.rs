@@ -15,9 +15,16 @@
 //!   SpiceDB at start, before anything reads it; rows are row-level
 //!   security's job: items and files by their item grants, every model's
 //!   table by its role's `model:<Name>#query` / `#mutate`.
-//! - `/graphql.api` (by the caller's role), `/gqljdt.api/<roleHex>`, OIDC
-//!   login at `/auth.api/login` when `OIDC_ISSUER` is set (users are
-//!   provisioned by a workflow at login).
+//! - `/graphql.api` (by the caller's role), `/gqljdt.api/<roleHex>`, local
+//!   login (`POST /auth.api/login`, `/auth.api/logout`; admins get
+//!   `setPassword`), and OIDC login at `GET /auth.api/login` when
+//!   `OIDC_ISSUER` is set (users are provisioned by a workflow at login).
+//!   Both keep the user in the same session.
+//! - Email when `SMTP_HOST` and `EMAIL_FROM` are set (`SMTP_PORT`,
+//!   `SMTP_SECURITY`, `SMTP_USERNAME`, `SMTP_PASSWORD`; templates seeded from
+//!   `EMAIL_TEMPLATES`; a worker on `parton.email`); with it, `RESET_URL`
+//!   enables `/auth.api/forgot-password` and `/auth.api/reset-password`
+//!   (template `forgot-password`).
 //! - `/healthz` on 127.0.0.1:9876, `/metrics`, and CORS for `CORS_ORIGINS`.
 //! - `/file.api` on RustFS when `S3_ENDPOINT` (and `S3_BUCKET`,
 //!   `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`) are set.
@@ -29,10 +36,12 @@
 
 use std::sync::Arc;
 
+use parton_auth_local::AuthLocalSlice;
 use parton_axum::{AxumSlice, MemoryStore};
 use parton_axum_oauth::OAuthSlice;
 use parton_cors::CorsSlice;
 use parton_data::{DataSlice, FieldHashSlice, RoleUpsertSlice, APP_ROLE};
+use parton_email::{EmailSlice, SmtpConfig, EMAIL_QUEUE};
 use parton_event_log::EventLogSlice;
 use parton_files::{FilesSlice, S3Config};
 use parton_gqljdt::GqljdtSlice;
@@ -128,12 +137,34 @@ async fn main() -> Result<(), Error> {
     db.sqlx_logging(false);
     let addr = std::env::var("ADDR").unwrap_or_else(|_| "0.0.0.0:3000".into());
     let oidc = std::env::var("OIDC_ISSUER").ok();
-    // the browser login keeps its state in sessions (one process: memory;
-    // several: `AxumSlice::redis_sessions` with the `redis` feature)
-    let axum = match &oidc {
-        Some(_) => AxumSlice::bind(addr).sessions(MemoryStore::default()),
-        None => AxumSlice::bind(addr),
+    // both logins (local and OIDC) keep their state in sessions (one
+    // process: memory; several: `AxumSlice::redis_sessions` with the `redis`
+    // feature)
+    let axum = AxumSlice::bind(addr).sessions(MemoryStore::default());
+    // email when SMTP_HOST is set: templates seeded from EMAIL_TEMPLATES,
+    // sent by a worker on parton.email; RESET_URL then enables the
+    // forgot-password mail
+    let email = match std::env::var("SMTP_HOST") {
+        Ok(_) => {
+            let mut e = EmailSlice::new().smtp(SmtpConfig::from_env()?);
+            if let Ok(dir) = std::env::var("EMAIL_TEMPLATES") {
+                e = e.seed_dir(dir);
+            }
+            Some(e)
+        }
+        Err(_) => None,
     };
+    let mut local = AuthLocalSlice::new().admin_roles(["admin"]);
+    if let (Some(_), Ok(url)) = (&email, std::env::var("RESET_URL")) {
+        local = local.reset_url(url);
+    }
+    let mut temporal =
+        TemporalSlice::connect(&env("TEMPORAL_ADDRESS")?, env("TEMPORAL_NAMESPACE")?)?
+            .worker(CORE_QUEUE)
+            .worker(parton_temporalize::DEFAULT_QUEUE);
+    if email.is_some() {
+        temporal = temporal.worker(EMAIL_QUEUE);
+    }
     let mut jam = Jam::new("parton-server")
         .slice(SeaOrmSlice::new(db))
         .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new())))
@@ -152,11 +183,7 @@ async fn main() -> Result<(), Error> {
         .slice(Setup {
             files: std::env::var("S3_ENDPOINT").is_ok(),
         })
-        .slice(
-            TemporalSlice::connect(&env("TEMPORAL_ADDRESS")?, env("TEMPORAL_NAMESPACE")?)?
-                .worker(CORE_QUEUE)
-                .worker(parton_temporalize::DEFAULT_QUEUE),
-        )
+        .slice(temporal)
         // every call under RLS as parton_app (the default)
         .slice(TemporalizeSlice::new(
             env("PARTON_SIGNING_KEY")?.into_bytes(),
@@ -167,6 +194,9 @@ async fn main() -> Result<(), Error> {
             "Site", "SiteRole", "User", "Role", "Config",
         ]))
         .slice(axum)
+        // POST /auth.api/login (user name or email + password), logout,
+        // and setPassword for admins
+        .slice(local)
         .slice(ContextSlice::new())
         .slice(graphql(GraphqlOptions {
             admin_roles: vec!["admin".into()],
@@ -183,6 +213,9 @@ async fn main() -> Result<(), Error> {
             cors = cors.origin(o);
         }
         jam = jam.slice(cors);
+    }
+    if let Some(e) = email {
+        jam = jam.slice(e);
     }
     // /file.api on RustFS (or any S3) when S3_ENDPOINT is set
     if std::env::var("S3_ENDPOINT").is_ok() {

@@ -1,0 +1,12 @@
+<mjml>
+  <mj-body width="600px" background-color="#eee">
+    <mj-section>
+      <mj-column>
+        <mj-image src="cid:logo.png" alt="logo" />
+        <mj-text>Hello {{ firstName }},</mj-text>
+        <mj-text>Someone asked to reset the password of {{ userName }}.</mj-text>
+        <mj-button href="{{ resetUrl }}">Choose a new password</mj-button>
+      </mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>

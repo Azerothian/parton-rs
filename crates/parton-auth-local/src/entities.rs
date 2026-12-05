@@ -1,0 +1,46 @@
+//! The tables `AuthLocalSlice` owns. Neither is a gqlize model, and the
+//! request role (`parton_app`) is granted nothing on them: only the system
+//! (the connecting owner) reads or writes them.
+
+/// A user's local password: one per user.
+pub mod user_password {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "user_passwords")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub user_id: i32,
+        /// A PHC string: `$argon2id$...`, or a legacy bcrypt `$2b$...`
+        /// until the user's next login replaces it.
+        #[sea_orm(column_type = "Text")]
+        pub hash: String,
+        pub updated_at: DateTimeUtc,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// A password reset: single use, expiring; only the token's SHA-256 is
+/// kept.
+pub mod password_reset {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "password_resets")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub user_id: i32,
+        /// Hex SHA-256 of the token mailed to the user.
+        #[sea_orm(unique)]
+        pub token_hash: String,
+        pub created_at: DateTimeUtc,
+        pub expires_at: DateTimeUtc,
+        pub used_at: Option<DateTimeUtc>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}

@@ -299,11 +299,15 @@ impl AxumSlice {
 
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
+            // the peer address is a request extension (`ConnectInfo<SocketAddr>`)
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
         });
         *lock(&self.running) = Some(Running { stop, task });
         tracing::info!(%addr, "axum: serving");

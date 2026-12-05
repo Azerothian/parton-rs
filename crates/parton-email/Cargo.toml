@@ -1,0 +1,38 @@
+[package]
+name = "parton-email"
+description = "parton's email: templates (MJML rendered with mrml, values HTML-escaped), attachments and a queue of emails, sent by a Temporal workflow (`sendEmail`) over SMTP (lettre) with retries and scheduled sends."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# the Temporal Rust SDK needs 1.92
+rust-version = "1.92"
+publish.workspace = true
+
+[dependencies]
+parton-core = { workspace = true }
+parton-data = { workspace = true }
+parton-sea-orm = { workspace = true }
+parton-temporal = { workspace = true }
+gqlize = { workspace = true }
+sandwich = { workspace = true }
+sea-orm = { workspace = true, features = ["with-json", "with-chrono"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+anyhow = "1"
+futures = { workspace = true }
+mrml = { version = "7", default-features = false, features = ["parse", "render"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+temporalio-sdk = { workspace = true }
+temporalio-client = { workspace = true }
+temporalio-common = { workspace = true }
+temporalio-macros = { workspace = true }
+temporalio-workflow = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+
+[lints]
+workspace = true

@@ -10,8 +10,9 @@ use crate::AuthUser;
 
 /// Session key of a login in progress, between `/login` and the callback.
 pub(crate) const FLOW_KEY: &str = "parton.oauth.flow";
-/// Session key of the logged-in user.
-pub(crate) const USER_KEY: &str = "parton.oauth.user";
+/// Session key of the logged-in user (a [`SessionUser`]), whichever slice
+/// logged it in.
+pub const USER_KEY: &str = "parton.oauth.user";
 
 /// A login in progress.
 #[derive(Debug, Serialize, Deserialize)]
@@ -24,8 +25,8 @@ pub(crate) struct Flow {
 }
 
 /// The logged-in user, and when the login ends (unix seconds).
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct SessionUser {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionUser {
     pub user: AuthUser,
     pub expires: u64,
 }

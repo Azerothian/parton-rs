@@ -1,0 +1,52 @@
+[package]
+name = "parton-auth-local"
+description = "parton's local login (the TS auth-local module): user name or email and password (argon2id; legacy bcrypt verified and rehashed) into the same session the OIDC login uses, forgot / reset password by a mailed single-use link, rate limiting, and an admin set-password that runs as a system-only workflow."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# the Temporal Rust SDK needs 1.92
+rust-version = "1.92"
+publish.workspace = true
+
+[dependencies]
+parton-core = { workspace = true, features = ["axum"] }
+parton-data = { workspace = true }
+parton-sea-orm = { workspace = true }
+parton-axum = { workspace = true }
+parton-axum-oauth = { workspace = true }
+parton-temporal = { workspace = true }
+parton-temporalize = { workspace = true }
+parton-workflows = { workspace = true }
+parton-graphql = { workspace = true }
+parton-email = { workspace = true }
+gqlize = { workspace = true }
+sandwich = { workspace = true }
+axum = { workspace = true }
+sea-orm = { workspace = true, features = ["with-chrono"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+anyhow = "1"
+futures = { workspace = true }
+argon2 = { version = "0.5", features = ["std"] }
+bcrypt = "0.17"
+rand = "0.10"
+sha2 = "0.11"
+base64 = "0.22"
+url = "2"
+temporalio-sdk = { workspace = true }
+temporalio-client = { workspace = true }
+temporalio-common = { workspace = true }
+temporalio-macros = { workspace = true }
+temporalio-workflow = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+parton-spicedb = { workspace = true }
+tower ={ version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true
