@@ -1,0 +1,38 @@
+[package]
+name = "parton-spicedb"
+description = "SpiceDB for parton: a slice owning the SpiceDB client and schema, a materializer that copies permissions into Postgres tables for row-level security, provisional rows for read-your-writes, and the RLS policy generator."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sandwich = { workspace = true }
+parton-core = { workspace = true }
+parton-data = { workspace = true }
+parton-sea-orm = { workspace = true }
+# ormize's permission trait (re-exported as `gqlize::ormize`)
+gqlize = { workspace = true }
+serde_json = { workspace = true }
+sea-orm = { workspace = true }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen"] }
+tonic-prost = "0.14"
+prost = "0.14"
+prost-types = "0.14"
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+futures = { workspace = true }
+tracing = { workspace = true }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+
+[features]
+postgres = ["parton-sea-orm/postgres"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+parton-sea-orm = { workspace = true, features = ["postgres"] }
+
+[lints]
+workspace = true

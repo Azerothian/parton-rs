@@ -1,0 +1,28 @@
+[package]
+name = "parton-items"
+description = "parton's items: a site's item tree as rows under row-level security, folder grants in SpiceDB (subtree globs), the import, getPage, private template values, and a cache keyed by the caller's set memberships."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+parton-core = { workspace = true }
+parton-data = { workspace = true }
+parton-sea-orm = { workspace = true, features = ["postgres"] }
+parton-spicedb = { workspace = true }
+parton-graphql = { workspace = true }
+gqlize = { workspace = true }
+sandwich = { workspace = true }
+sea-orm = { workspace = true, features = ["with-json", "postgres-array"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

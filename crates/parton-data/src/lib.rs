@@ -1,0 +1,472 @@
+//! # parton-data
+//!
+//! The TS parton's `data` module as a sandwich slice over `parton-sea-orm`
+//! and ormize, plus its two small helpers:
+//!
+//! - [`DataSlice`]: the `roles`, `users`, `sites`, `site_roles` and
+//!   `configs` tables ([`entities`]); the [`DATA_MODELS`] waterfall that
+//!   gathers every slice's gqlize models; [`parton_core::ROLES`] from the
+//!   database; and [`parton_core::CONTEXT_CREATE`], which gives a request
+//!   its site (by id or hostname), role (the user's on that site, from the
+//!   [`RoleResolver`] — SpiceDB in `parton-spicedb` — else the site's
+//!   default) and site role. Sites, site roles and roles are cached
+//!   ([`DataSlice::cache_ttl`]); [`DataSlice::invalidate`] drops the cache.
+//!   There are no role documents: what a role may do is SpiceDB's.
+//! - [`RoleUpsertSlice`]: creates missing roles by name on `DB_READY`.
+//! - [`FieldHashSlice`]: keeps `docHash` in step with `doc` on gqlize writes.
+//!
+//! ```no_run
+//! use parton_data::{DataSlice, RoleUpsertSlice};
+//! use parton_sea_orm::SeaOrmSlice;
+//! use sandwich::Jam;
+//! # async fn run() -> Result<(), sandwich::Error> {
+//! let (loaf, _) = Jam::new("app")
+//!     .slice(SeaOrmSlice::from_url("sqlite::memory:"))
+//!     .slice(DataSlice::new())
+//!     .slice(RoleUpsertSlice::new().role("public"))
+//!     .load()
+//!     .await?;
+//! loaf.start().await
+//! # }
+//! ```
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gqlize::ormize::describe;
+use gqlize::Models;
+use parton_core::{
+    ContextRequest, PartonContext, RoleRef, SiteRef, SiteRoleRef, CONTEXT_CREATE, ROLES,
+};
+use parton_sea_orm::{Db, SeaOrmSlice, DB_READY, DB_SCHEMA};
+use sandwich::{slice, Dep, Error, Event, Loaf, ResultExt};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, SchemaBuilder, Set};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub mod entities;
+pub mod rls;
+
+pub use entities::{config, role, site, site_role, user};
+pub use rls::{enforced, request_txn, request_txn_json, rls_config, SystemDb, APP_ROLE};
+
+/// The slice name.
+pub const NAME: &str = "data";
+
+/// Waterfall: every slice adds its gqlize models (`models.model(describe::<E>("Name"))`)
+/// and global hooks. [`DataSlice`] adds `Role`, `User`, `Site`, `SiteRole`
+/// and `Config`. Read the result with [`models`].
+pub const DATA_MODELS: Event<Models> = Event::new("data:models");
+
+/// Every slice's gqlize models, from [`DATA_MODELS`].
+pub async fn models(loaf: &Loaf) -> Result<Models, Error> {
+    loaf.execute(DATA_MODELS, Models::new(), ()).await
+}
+
+/// The gqlize models of the [`entities`].
+pub fn data_models(models: Models) -> Models {
+    models
+        .model(
+            describe::<role::Entity>("Role")
+                .has_many("users", role::Relation::User)
+                .has_many("siteRoles", role::Relation::SiteRole),
+        )
+        .model(describe::<user::Entity>("User").belongs_to("role", user::Relation::Role))
+        .model(describe::<site::Entity>("Site").has_many("siteRoles", site::Relation::SiteRole))
+        .model(
+            describe::<site_role::Entity>("SiteRole")
+                .belongs_to("site", site_role::Relation::Site)
+                .belongs_to("role", site_role::Relation::Role),
+        )
+        .model(describe::<config::Entity>("Config"))
+}
+
+/// A stable hash of a JSON document (object keys sorted): the `docHash`
+/// columns.
+pub fn doc_hash(doc: &Value) -> String {
+    fn canonical(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(o) => {
+                let sorted: BTreeMap<&String, &Value> = o.iter().collect();
+                out.push('{');
+                for (i, (k, v)) in sorted.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    canonical(v, out);
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    canonical(v, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut s = String::new();
+    canonical(doc, &mut s);
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What the context waterfall reads, loaded together and cached.
+struct Snapshot {
+    at: Instant,
+    sites: Vec<site::Model>,
+    site_roles: Vec<site_role::Model>,
+    roles: HashMap<i32, role::Model>,
+}
+
+/// The data slice. See the [crate docs](crate).
+pub struct DataSlice {
+    ttl: Duration,
+    snapshot: Mutex<Option<Arc<Snapshot>>>,
+    resolver: Option<Arc<dyn RoleResolver>>,
+}
+
+/// Which of a site's roles a user holds there (one role per user per site).
+/// The default reads `users.role_id`; `parton-spicedb` answers from SpiceDB.
+pub trait RoleResolver: Send + Sync {
+    /// `candidates`: the site's site roles as `(site role id, role id)`, in
+    /// site role id order. Return the role id of the one the user holds, or
+    /// `None` (the site's default applies).
+    fn role_for<'a>(
+        &'a self,
+        loaf: &'a Loaf,
+        user: &'a parton_core::UserRef,
+        site_id: i64,
+        candidates: &'a [(i64, i64)],
+    ) -> futures_lite::BoxFuture<'a, Result<Option<i64>, Error>>;
+}
+
+mod futures_lite {
+    pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+}
+
+pub use futures_lite::BoxFuture;
+
+impl Default for DataSlice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn role_ref(r: &role::Model) -> RoleRef {
+    RoleRef {
+        id: r.id.into(),
+        name: r.name.clone(),
+    }
+}
+
+fn site_ref(s: &site::Model) -> SiteRef {
+    SiteRef {
+        id: s.id.into(),
+        name: s.name.clone(),
+        doc: s.doc.clone(),
+    }
+}
+
+fn site_role_ref(s: &site_role::Model) -> SiteRoleRef {
+    SiteRoleRef {
+        site_id: s.site_id.into(),
+        role_id: s.role_id.into(),
+        default: s.is_default,
+        doc: s.doc.clone(),
+    }
+}
+
+impl Snapshot {
+    /// The site whose `doc.hostnames` lists `host`, else the default site.
+    fn site_by_id(&self, id: i64) -> Option<&site::Model> {
+        self.sites.iter().find(|s| i64::from(s.id) == id)
+    }
+
+    fn site(&self, host: Option<&str>) -> Option<&site::Model> {
+        let by_host = host.and_then(|h| {
+            self.sites.iter().find(|s| {
+                s.doc
+                    .get("hostnames")
+                    .and_then(Value::as_array)
+                    .is_some_and(|hs| {
+                        hs.iter()
+                            .filter_map(Value::as_str)
+                            .any(|x| x.eq_ignore_ascii_case(h))
+                    })
+            })
+        });
+        by_host.or_else(|| self.sites.iter().find(|s| s.is_default))
+    }
+
+    fn role(&self, id: i64) -> Option<&role::Model> {
+        let id = i32::try_from(id).ok()?;
+        self.roles.get(&id).filter(|r| r.enabled)
+    }
+}
+
+#[slice(name = NAME, depends(SeaOrmSlice), allow(DATA_MODELS, CONTEXT_CREATE, ROLES))]
+impl DataSlice {
+    pub fn new() -> Self {
+        DataSlice {
+            ttl: Duration::from_secs(300),
+            snapshot: Mutex::new(None),
+            resolver: None,
+        }
+    }
+
+    /// Resolve a signed-in user's role per site with `resolver` instead of
+    /// `users.role_id`.
+    pub fn role_resolver(mut self, resolver: Arc<dyn RoleResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// How long sites, site roles and roles are cached for the context
+    /// waterfall (default five minutes; zero: always read).
+    pub fn cache_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    /// Drop the cache (after changing sites, site roles or roles).
+    pub fn invalidate(&self) {
+        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn snapshot(&self, db: &sea_orm::DatabaseConnection) -> Result<Arc<Snapshot>, Error> {
+        let cached = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(s) = cached.filter(|s| s.at.elapsed() < self.ttl) {
+            return Ok(s);
+        }
+        let sites = site::Entity::find().all(db).await.handler_err()?;
+        let site_roles = site_role::Entity::find().all(db).await.handler_err()?;
+        let roles = role::Entity::find()
+            .all(db)
+            .await
+            .handler_err()?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+        let s = Arc::new(Snapshot {
+            at: Instant::now(),
+            sites,
+            site_roles,
+            roles,
+        });
+        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+        Ok(s)
+    }
+
+    #[on(DB_SCHEMA)]
+    async fn schema(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
+        Ok(b.register(role::Entity)
+            .register(user::Entity)
+            .register(site::Entity)
+            .register(site_role::Entity)
+            .register(config::Entity))
+    }
+
+    #[on(DATA_MODELS)]
+    async fn models(self: Arc<Self>, models: Models) -> Result<Models, Error> {
+        Ok(data_models(models))
+    }
+
+    #[on(ROLES)]
+    async fn roles(
+        self: Arc<Self>,
+        db: Db,
+        mut roles: Vec<RoleRef>,
+    ) -> Result<Vec<RoleRef>, Error> {
+        let mut rows = role::Entity::find()
+            .filter(role::Column::Enabled.eq(true))
+            .all(&*db)
+            .await
+            .handler_err()?;
+        rows.sort_by_key(|r| r.id);
+        roles.extend(rows.iter().map(role_ref));
+        Ok(roles)
+    }
+
+    /// Site by hostname; role: an explicit one, else the user's, else the
+    /// site's default site role's; the site role for that pair.
+    #[on(CONTEXT_CREATE)]
+    async fn context(
+        self: Arc<Self>,
+        db: Db,
+        loaf: Loaf,
+        request: Arc<ContextRequest>,
+        mut ctx: PartonContext,
+    ) -> Result<PartonContext, Error> {
+        if ctx.override_ {
+            return Ok(ctx);
+        }
+        let snap = self.snapshot(&db).await?;
+        let site = match request.site_id {
+            Some(id) => snap.site_by_id(id),
+            None => snap.site(request.hostname.as_deref()),
+        };
+        ctx.site = site.map(site_ref);
+        if ctx.role.is_none() {
+            let role_id = match (&self.resolver, &ctx.user, site) {
+                (Some(r), Some(u), Some(site)) => {
+                    let mut candidates: Vec<(i64, i64)> = snap
+                        .site_roles
+                        .iter()
+                        .filter(|s| s.site_id == site.id)
+                        .map(|s| (i64::from(s.id), i64::from(s.role_id)))
+                        .collect();
+                    candidates.sort();
+                    r.role_for(&loaf, u, site.id.into(), &candidates)
+                        .await?
+                        .filter(|id| candidates.iter().any(|(_, r)| r == id))
+                }
+                (Some(_), _, _) => None,
+                (None, u, _) => u.as_ref().and_then(|u| u.role_id),
+            };
+            ctx.role = role_id.and_then(|id| snap.role(id)).map(role_ref);
+        }
+        if let Some(site) = site {
+            let on_site = |s: &&site_role::Model| s.site_id == site.id;
+            let pair = ctx.role.as_ref().and_then(|r| {
+                snap.site_roles
+                    .iter()
+                    .filter(on_site)
+                    .find(|s| i64::from(s.role_id) == r.id)
+            });
+            let chosen = match pair {
+                Some(p) => Some(p),
+                None => snap
+                    .site_roles
+                    .iter()
+                    .filter(on_site)
+                    .find(|s| s.is_default),
+            };
+            if let Some(sr) = chosen {
+                if ctx.role.is_none() {
+                    ctx.role = snap.role(sr.role_id.into()).map(role_ref);
+                }
+                ctx.site_role = Some(site_role_ref(sr));
+            }
+        }
+        Ok(ctx)
+    }
+}
+
+/// Creates missing roles by name on `DB_READY` (the TS `core-role-upsert`),
+/// then drops [`DataSlice`]'s cache. What a role may do is SpiceDB's.
+#[derive(Default)]
+pub struct RoleUpsertSlice {
+    roles: Vec<String>,
+}
+
+#[slice(name = "core-role-upsert", depends(DataSlice))]
+impl RoleUpsertSlice {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a role.
+    pub fn role(mut self, name: impl Into<String>) -> Self {
+        self.roles.push(name.into());
+        self
+    }
+
+    #[on(DB_READY)]
+    async fn upsert(self: Arc<Self>, db: Db, data: Dep<DataSlice>) -> Result<(), Error> {
+        for name in &self.roles {
+            let found = role::Entity::find()
+                .filter(role::Column::Name.eq(name.as_str()))
+                .one(&*db)
+                .await
+                .handler_err()?;
+            if found.is_none() {
+                role::ActiveModel {
+                    name: Set(name.clone()),
+                    enabled: Set(true),
+                    ..Default::default()
+                }
+                .insert(&*db)
+                .await
+                .handler_err()?;
+            }
+        }
+        data.invalidate();
+        Ok(())
+    }
+}
+
+/// Keeps hash fields in step on gqlize writes (the TS `core-field-hash`):
+/// a `beforeValidate` hook on every model sets `hash = doc_hash(source)`
+/// for each configured `(model, source, hash)`. By default `doc` →
+/// `docHash` on `Site` and `SiteRole`.
+pub struct FieldHashSlice {
+    fields: Arc<Vec<(String, String, String)>>,
+}
+
+impl Default for FieldHashSlice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[slice(name = "core-field-hash", depends(DataSlice))]
+impl FieldHashSlice {
+    /// `doc` → `docHash` on `Site` and `SiteRole`.
+    pub fn new() -> Self {
+        FieldHashSlice::empty()
+            .field("Site", "doc", "docHash")
+            .field("SiteRole", "doc", "docHash")
+    }
+
+    /// No fields.
+    pub fn empty() -> Self {
+        FieldHashSlice {
+            fields: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Hash `model.source` into `model.hash`.
+    pub fn field(
+        mut self,
+        model: impl Into<String>,
+        source: impl Into<String>,
+        hash: impl Into<String>,
+    ) -> Self {
+        Arc::make_mut(&mut self.fields).push((model.into(), source.into(), hash.into()));
+        self
+    }
+
+    #[on(DATA_MODELS)]
+    async fn hook(self: Arc<Self>, models: Models) -> Result<Models, Error> {
+        let fields = self.fields.clone();
+        Ok(models.global_hook("beforeValidate", move |model, inst| {
+            for (m, source, hash) in fields.iter() {
+                if m != model {
+                    continue;
+                }
+                if let Some(obj) = inst.as_object_mut() {
+                    if let Some(v) = obj.get(source) {
+                        let h = Value::String(doc_hash(v));
+                        obj.insert(hash.clone(), h);
+                    }
+                }
+            }
+            Ok(())
+        }))
+    }
+}

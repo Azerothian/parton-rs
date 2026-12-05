@@ -1,0 +1,176 @@
+# Porting parton (TypeScript) to parton-rs slice crates
+
+Source: [Azerothian/parton](https://github.com/Azerothian/parton),
+`packages/core/src/modules`. Every TS module is already a sandwich slice; each
+becomes a slice crate here (or a slice struct inside one, for the tiny ones).
+`packages/ui` is a client and is not ported; the server keeps its wire format.
+
+## Decisions
+
+- **Wire compatible with `@parton/ui`:** `/graphql.api` (the caller's role
+  picks the schema), `/auth.api/login`, `/auth.api/logout`,
+  `/gqljdt.api` → `/gqljdt.api/<roleHex>` (`roleHex` = hex of the role id's
+  decimal string).
+- **JTD 4.0** output (graphql-jtd-rs as is); `@parton/ui` moves to
+  graphql-jtd 4.
+- **New databases only.** Table names, token storage and the event log are
+  designed fresh; no compatibility with existing parton Postgres data.
+- **Tiny modules are slices inside `parton-data`:** `RoleUpsertSlice`,
+  `FieldHashSlice`.
+- `docs/modules/*.md` in the TS repo describes things that don't exist; port
+  from the code.
+
+## Authorization: SpiceDB is the source, Postgres RLS enforces
+
+Supersedes role documents (`RoleDoc` / `RoleDocPermission` in phase 1).
+
+- **SpiceDB owns grants**: who may do what (`viewer`, `editor`, role
+  `member`, site `admin`). Role assignments are SpiceDB relationships.
+- **Postgres RLS is the enforcement.** Policies can't call SpiceDB, so a
+  materializer slice follows SpiceDB's `Watch` stream into
+  `authz_member(set_id, user_id)` (each subject set's users, flattened) and
+  `authz_grant(resource_type, resource_id, permission, set_id)` (which sets
+  grant a permission on an object), with a revision checkpoint and one
+  instance (advisory lock). Arrows become set references, so a site-wide
+  change does not fan out to every row.
+- **RLS-enforced permissions use unions, arrows, wildcards and nested
+  sets only** (no `&`, `-` or caveats).
+- **Policies are generated** from a mapping (definition → table, permission →
+  `SELECT`/`INSERT`/`UPDATE`/`DELETE`) through ormize's `ModelOptions.rls`.
+- Requests run as a non-owner role under `FORCE ROW LEVEL SECURITY` with
+  `app.user_id` / `app.site_id` set per transaction (ormize `RlsConfig` from
+  `PartonContext`); the system override uses a `BYPASSRLS` role reachable only
+  through `SystemDb`. Only the materializer writes `authz_*`.
+- **Structure is owned by the row, grants by SpiceDB.** Structural
+  relations (`parent`, `site`) change with the row and are copied to SpiceDB
+  through an outbox; grants are written to SpiceDB and copied back.
+- Hierarchies (`parent->view`): only direct grants are materialized; the
+  policy checks grants on `ancestor_ids || id`, so subtree changes touch a
+  few rows and new children are visible at once.
+- **Read-your-writes: provisional rows.** A transaction that changes grants
+  writes the outbox entry and the `authz_*` rows it implies, marked
+  `provisional` with the outbox id; the materializer replaces them once its
+  checkpoint passes that write. Revocations fail closed: the transaction
+  removes the user from every set reachable from the revoked one (an
+  over-revoke), and the materializer restores what SpiceDB still grants.
+
+### Decisions (round 3)
+
+- **One role per user per site** (that role picks the schema and
+  `/gqljdt.api/<roleHex>`); **sites are mapped to roles**: users are
+  global, a site's roles say who gets in. Role membership per site lives in
+  SpiceDB.
+- **Per-role GraphQL schemas stay**; what each role sees is derived from
+  SpiceDB at startup.
+- **Grants are managed through system-only GraphQL mutations.**
+- **Postgres only** for anything under authz.
+- **Auth is `parton-axum-oauth` only** (prefix `/auth.api`); no local,
+  bearer or JWT-signing crates. `@parton/ui` makes no auth calls.
+- **Cron is Temporal schedules** through `parton-temporal`; no `parton-cron`.
+- **Port temporalize** (gqlize's `packages/temporalize`: Temporal
+  activities, workflows and per-model queues generated from ormize).
+- **temporalize-rs** (github.com/Azerothian/temporalize-rs, pinned by rev):
+  `Temporalize` runs every op in-process over ormize (guards, scopes, RLS,
+  projection); the `temporal` feature adds activities `temporalize.<op>`
+  (one per operation: the Rust SDK registers activities by compile-time
+  name), the TS-named generic workflows, `register` and
+  `TemporalizeClient`, plus `ModelProxy` for app workflows and request
+  hooks (`Options::validate`, with the call's `Origin`).
+- **`parton-temporalize`**: models from `DATA_MODELS`, one queue
+  (`parton.models`), signed contexts (HMAC; only user id, host, system),
+  rebuilt on the worker from the database, then the `TEMPORALIZE_REQUEST`
+  waterfall. gqlize pinned to `d9631ed` (ormize `41e534a`, shared with
+  temporalize).
+- **Core mutation logic runs as Temporal workflows** (row write with
+  provisional authz rows, then SpiceDB, as durable steps).
+
+### Items
+
+- Items are rows: `items(id, site_id, parent_id, ancestor_ids, path,
+  name, type, template_id, index, values)`, `path` unique per site;
+  `private` template fields in `item_private_values` (own policy on
+  `view_private`).
+- SpiceDB `item { site, parent, viewer, editor; view, edit, view_private }`,
+  `file { item; view = item->view }`.
+- **All glob sets are subtree shaped**: `{r: true, paths: ["/news/**"]}`
+  becomes a `viewer` grant on the `/news` folder; import rejects anything
+  else.
+- The per-SiteRole `cacheDoc` is replaced by a cache keyed by the caller's
+  set memberships (from `authz_member`) and indexed reads under RLS.
+
+## Module → crate
+
+| TS module | Crate / slice | Notes |
+| --- | --- | --- |
+| `system.ts` (cls sessions) | sandwich `Jam`/`Loaf` | context passed explicitly (`PartonContext`), no cls |
+| `core` | `parton-core` | `RoleDoc`, `PartonContext`, `CONTEXT_CREATE`, `ROLES`; no database |
+| `http`, `express` | `parton-axum` | done |
+| `cors` | `parton-cors` | `CorsLayer` on `HTTP_LAYERS`, `CORS_CONFIGURE` |
+| `data` | `parton-data` (`DataSlice`) | Site, SiteRole, Role, User, Config; `DATA_MODELS` waterfall; `RoleDocPermission`; site/role context |
+| `utils/role-upsert` | `parton-data::RoleUpsertSlice` | seeds roles on `DB_READY` |
+| `utils/field-hash` | `parton-data::FieldHashSlice` | `beforeValidate` hook: `doc` → `docHash` |
+| `data/event-logs` | `parton-event-log` | Postgres append-only `<table>_log` + triggers |
+| `migration` | `parton-migrate` | `sea-orm-migration`, before `DataSlice` |
+| `yoga` | `parton-gqlize` (per-role executors) | one executor per role from `ROLES`, picked by the request's role |
+| `gqljdt` | `parton-gqljdt` | graphql-jtd-rs over gqlize's SDL, per role, JSON or CBOR |
+| `auth`, `auth-jwt`, `auth-local`, `auth-bearer` | `parton-axum-oauth` | OIDC only, at `/auth.api`; user provisioning on `OAUTH_LOGIN` (a workflow) |
+| `items` (+ `import-site`) | `parton-items` | item rows under RLS, SpiceDB folder grants, membership-keyed cache, `getPage` |
+| `cron` | `parton-temporal` schedules | no crate; Temporal schedules |
+| `healthz` | `parton-healthz` | `HEALTHZ_CHECK`, own port |
+| `metrics` | `parton-metrics` | prometheus, `/metrics` |
+| `cli` | `parton-cli` | clap + `CLI_CONFIGURE` |
+
+Not ported (dead or broken): `src/index.ts`, `cache/redis.ts`,
+`utils/cache.ts`, `items/logic/role.ts`, `layout-gen.ts`, `generate-types`,
+the `EventLog` model, `HookDefinitions`, `@graphql-tools/stitch`,
+`express-data-transaction`, the `?jwt=` query token.
+
+TS bugs fixed rather than copied: event-logs rejects every non-system save
+(`event-logs.ts:347`); log table shape differs by boot mode; inverted cron
+healthz; healthz shutdown key undefined; auth-jwt passes the jwks object as a
+URL, refetches per request, ignores `kid`; auth-local leaks raw errors;
+migrator ordered before `data` but needs it; `data`'s context create
+overwrites an explicit role; `mutationClassMethods` checks `d` instead of `w`.
+
+## Status
+
+Done (each with tests; stack tests run with `test-support/spicedb-stack.sh`):
+
+- `parton-core`, `parton-data` (+ `RoleUpsertSlice`, `FieldHashSlice`, RLS
+  helpers: `rls_config`, `request_txn`, `SystemDb`, `RoleResolver`).
+- temporalize-rs, `parton-temporalize`.
+- `parton-spicedb`: client, typed schema, materializer (change stream,
+  lease, rebuild, provisional rows, sweep), RLS policy DDL, `SpiceDbRoles`
+  (one role per user per site via `site_role:<id>#member`).
+- `parton-workflows`: grant, assign role, provision user (`OAUTH_LOGIN`),
+  system-only.
+- `parton-gqlize` (deferred models, variants per role, batching),
+  `parton-graphql` (`/graphql.api`, SpiceDB model visibility, context layer,
+  admin mutations, `GRAPHQL_OPTIONS`), `parton-gqljdt`.
+- `parton-items` (rows, import, getPage, private values, cache),
+  `parton-event-log`.
+- `parton-cors`, `parton-healthz`, `parton-metrics`, `parton-migrate`,
+  `parton-cli`, Temporal schedules in `parton-temporal`.
+- `examples/parton-server`.
+
+- Round 4: no role documents (SpiceDB as ormize's permission plugin
+  everywhere); workflow injection as an ormize mutation plugin (upstream:
+  `ormize::plugin::MutationPlugin`, `ScopeCx::direct`; temporalize's
+  `mutate` op); `parton-migrate` over ormize's adapter interface;
+  `parton-files` on RustFS.
+
+- Round 5: field-level visibility from SpiceDB (`model_field:<M>/<f>#hide`
+  / `#readonly`); CSV uploads go through the mutation plugin
+  (`MutationPlugin::csv`, temporalize's `csv` op / `csvWorkflow`; a
+  multi-model import touching a claimed model is refused); items: subtree
+  moves (`move_item` / `moveItem`, under RLS) and dynamic web paths.
+
+Not done / deliberately different:
+
+- A multi-model CSV import (`csvImport`) into a model whose writes run as
+  workflows is refused rather than handed off (its cross-file references
+  can't travel).
+- Upstream: parton-rs pins the `mutation-plugin` branches of ormize-rs
+  (`76664d3`), gqlize-rs (`d6caff4`) and temporalize-rs (`a3c53fa`) until
+  they merge.
+- Upstream: ormize has no Postgres schema-name option.

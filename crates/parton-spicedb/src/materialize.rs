@@ -1,0 +1,906 @@
+//! `MaterializerSlice`: SpiceDB's permissions, copied into Postgres for
+//! row-level security.
+//!
+//! Policies cannot call SpiceDB, so the policy reads two tables this slice
+//! keeps in step with SpiceDB's change stream:
+//!
+//! - `authz_grant(resource_type, resource_id, permission, set_id)`: which
+//!   *sets* hold a permission on an object. A direct relation's subject is a
+//!   set (`user:7`, `*`, `role:3#member`); an arrow (`site->view`) is the
+//!   related object's set (`site:2#view`). Arrows through the hierarchy
+//!   relation are not materialized: the policy checks the row's ancestors.
+//! - `authz_member(set_id, user_id)`: who is in each set, flattened by
+//!   SpiceDB (`LookupSubjects`).
+//!
+//! A site-wide change therefore rewrites one set's members, not a row per
+//! object. One instance applies changes at a time (a lease in
+//! `authz_checkpoint`); the others stand by.
+//!
+//! **Provisional rows.** An application transaction that changes grants
+//! writes the rows those changes imply ([`MaterializerSlice::provisional`]),
+//! marked with the time, so the change is visible at once; the grant itself
+//! goes to SpiceDB (a workflow). A recompute keeps fresh provisional rows (it
+//! may be reading an older revision than the write); the truth confirms them,
+//! and rows still provisional after [`MaterializerSlice::provisional_ttl`] are
+//! recomputed from SpiceDB and dropped unless it grants them.
+//! Removals are applied pessimistically (the user leaves every set the
+//! removed one feeds), and the materializer restores what SpiceDB still
+//! grants.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
+use sandwich::{events, slice, Error, Loaf};
+use sea_orm::sea_query::{ExprTrait, OnConflict, Query};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
+    SchemaBuilder, Set, TransactionTrait,
+};
+use tokio::sync::{oneshot, watch};
+
+use crate::client::{Authz, AuthzError, Consistency, Filter, Object, Rel, Subject, Update};
+use crate::model::{AuthzSchema, Decomposition, SubjectType};
+use crate::slice::SpiceDbSlice;
+use crate::store::{authz_checkpoint, authz_grant, authz_member, now_secs};
+
+/// The set everyone (anonymous included) is in.
+pub const EVERYONE: &str = "*";
+
+/// The set id a subject stands for, when it can grant a user anything.
+pub fn subject_set(subject: &Subject, user_type: &str) -> Option<String> {
+    match &subject.relation {
+        Some(r) => Some(format!("{}:{}#{r}", subject.object.ty, subject.object.id)),
+        None if subject.object.ty == user_type && subject.object.id == "*" => {
+            Some(EVERYONE.to_string())
+        }
+        None if subject.object.ty == user_type => {
+            Some(format!("{user_type}:{}", subject.object.id))
+        }
+        None => None,
+    }
+}
+
+/// What the materializer knows about the schema.
+struct Plan {
+    targets: BTreeMap<String, Vec<String>>,
+    decomps: HashMap<(String, String), Decomposition>,
+    /// `(type, name)` of every set kind a grant can reference, with the
+    /// `(type, relation)` pairs its members depend on.
+    kinds: BTreeMap<(String, String), BTreeSet<(String, String)>>,
+    types: Vec<String>,
+    user_type: String,
+}
+
+impl Plan {
+    fn new(
+        schema: &AuthzSchema,
+        targets: &[(String, Vec<String>)],
+        user_type: &str,
+    ) -> Result<Self, Error> {
+        let mut decomps = HashMap::new();
+        let mut kinds = BTreeMap::new();
+        for (ty, perms) in targets {
+            for p in perms {
+                let d = schema.decompose(ty, p).map_err(Error::handler)?;
+                for r in &d.direct {
+                    for s in schema.relation_subjects(ty, r).unwrap_or_default() {
+                        if let SubjectType::Set(y, n) = s {
+                            kinds.insert((y, n), BTreeSet::new());
+                        }
+                    }
+                }
+                for (a, q) in &d.arrows {
+                    for s in schema.relation_subjects(ty, a).unwrap_or_default() {
+                        if let SubjectType::Type(y) = s {
+                            kinds.insert((y, q.clone()), BTreeSet::new());
+                        }
+                    }
+                }
+                decomps.insert((ty.clone(), p.clone()), d);
+            }
+        }
+        for ((y, n), deps) in kinds.iter_mut() {
+            *deps = schema.depends_on(y, n).map_err(Error::handler)?;
+        }
+        Ok(Plan {
+            targets: targets.iter().cloned().collect(),
+            decomps,
+            kinds,
+            types: schema.types(),
+            user_type: user_type.to_string(),
+        })
+    }
+
+    /// `(permission, set)` for one object, from its relationships.
+    fn grants(&self, ty: &str, rels: &[Rel]) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        for p in self.targets.get(ty).into_iter().flatten() {
+            let Some(d) = self.decomps.get(&(ty.to_string(), p.clone())) else {
+                continue;
+            };
+            for rel in rels {
+                if d.direct.contains(&rel.relation) {
+                    if let Some(set) = subject_set(&rel.subject, &self.user_type) {
+                        out.insert((p.clone(), set));
+                    }
+                }
+                for (a, q) in &d.arrows {
+                    if a == &rel.relation && rel.subject.relation.is_none() {
+                        out.insert((
+                            p.clone(),
+                            format!("{}:{}#{q}", rel.subject.object.ty, rel.subject.object.id),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The set kinds whose members a change to `(type, relation)` can move.
+    fn kinds_touched_by(&self, changed: &BTreeSet<(String, String)>) -> Vec<(String, String)> {
+        self.kinds
+            .iter()
+            .filter(|(_, deps)| deps.iter().any(|d| changed.contains(d)))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn parse_set(&self, set: &str) -> Option<(Object, String)> {
+        let (obj, name) = set.split_once('#')?;
+        let (ty, id) = obj.split_once(':')?;
+        Some((Object::new(ty, id), name.to_string()))
+    }
+
+    async fn members(
+        &self,
+        authz: &Authz,
+        set: &str,
+        c: &Consistency,
+    ) -> Result<Vec<String>, AuthzError> {
+        if set == EVERYONE {
+            return Ok(vec![EVERYONE.to_string()]);
+        }
+        if let Some(id) = set.strip_prefix(&format!("{}:", self.user_type)) {
+            if !id.contains('#') {
+                return Ok(vec![id.to_string()]);
+            }
+        }
+        match self.parse_set(set) {
+            Some((obj, name)) => {
+                authz
+                    .lookup_subjects(&obj, &name, &self.user_type, c.clone())
+                    .await
+            }
+            None => Ok(vec![]),
+        }
+    }
+}
+
+fn db_err(e: impl std::fmt::Display) -> Error {
+    Error::msg(format!("materializer: {e}"))
+}
+
+/// Grants and members to write for some objects and sets.
+#[derive(Default)]
+struct Delta {
+    resources: BTreeSet<(String, String)>,
+    grants: Vec<(String, String, String, String)>,
+    sets: BTreeSet<String>,
+    members: Vec<(String, String)>,
+}
+
+/// What to recompute: some objects' grants, the sets of some kinds that
+/// grants reference, some sets, read at `consistency`; with `revision`, the
+/// checkpoint moves there.
+struct Work {
+    resources: BTreeSet<(String, String)>,
+    kinds: Vec<(String, String)>,
+    sets: BTreeSet<String>,
+    consistency: Consistency,
+    revision: Option<String>,
+}
+
+/// The slice. See the [module docs](self).
+pub struct MaterializerSlice {
+    targets: Vec<(String, Vec<String>)>,
+    user_type: String,
+    lease: Duration,
+    provisional_ttl: Duration,
+    instance: String,
+    plan: Mutex<Option<Arc<Plan>>>,
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    applied: watch::Sender<u64>,
+}
+
+#[slice(name = "spicedb-materializer", depends(SeaOrmSlice, SpiceDbSlice))]
+impl MaterializerSlice {
+    pub fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        MaterializerSlice {
+            targets: Vec::new(),
+            user_type: "user".into(),
+            lease: Duration::from_secs(30),
+            provisional_ttl: Duration::from_secs(600),
+            instance: format!("{}-{nanos:x}", std::process::id()),
+            plan: Mutex::new(None),
+            stop: Mutex::new(None),
+            task: Mutex::new(None),
+            applied: watch::channel(0).0,
+        }
+    }
+
+    /// Materialize `permissions` of `ty` (the ones RLS policies check).
+    pub fn materialize(mut self, ty: &str, permissions: &[&str]) -> Self {
+        self.targets.push((
+            ty.to_string(),
+            permissions.iter().map(|p| p.to_string()).collect(),
+        ));
+        self
+    }
+
+    /// The type whose ids are user ids (default `user`).
+    pub fn user_type(mut self, ty: impl Into<String>) -> Self {
+        self.user_type = ty.into();
+        self
+    }
+
+    /// How long a lease lasts without renewal (default 30 s).
+    pub fn lease(mut self, d: Duration) -> Self {
+        self.lease = d;
+        self
+    }
+
+    /// How long a provisional row may wait for SpiceDB before it is
+    /// recomputed (default 10 minutes).
+    pub fn provisional_ttl(mut self, d: Duration) -> Self {
+        self.provisional_ttl = d;
+        self
+    }
+
+    /// Counts the batches applied (a rebuild, a change batch, a sweep).
+    pub fn applied(&self) -> watch::Receiver<u64> {
+        self.applied.subscribe()
+    }
+
+    fn plan(&self) -> Result<Arc<Plan>, Error> {
+        self.plan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| Error::NotReady("the materializer".into()))
+    }
+
+    /// Rebuild both tables from SpiceDB now, and restart the change stream
+    /// from that revision.
+    pub async fn rebuild(&self, db: &DatabaseConnection, authz: &Authz) -> Result<(), Error> {
+        let plan = self.plan()?;
+        let mut token: Option<String> = None;
+        let mut grants = Vec::new();
+        for ty in plan.targets.keys() {
+            let c = match &token {
+                Some(t) => Consistency::AtExact(t.clone()),
+                None => Consistency::Full,
+            };
+            let (rels, at) = authz
+                .read(&Filter::resource_type(ty.clone()), c)
+                .await
+                .map_err(Error::handler)?;
+            if token.is_none() && !at.is_empty() {
+                token = Some(at);
+            }
+            let mut by_id: BTreeMap<String, Vec<Rel>> = BTreeMap::new();
+            for r in rels {
+                by_id.entry(r.resource.id.clone()).or_default().push(r);
+            }
+            for (id, rels) in by_id {
+                for (p, set) in plan.grants(ty, &rels) {
+                    grants.push((ty.clone(), id.clone(), p, set));
+                }
+            }
+        }
+        let token = match token {
+            Some(t) => t,
+            // no relationships of the targets yet: a revision to start from
+            None => {
+                let (_, at) = authz
+                    .read(
+                        &Filter::resource_type(plan.user_type.clone()),
+                        Consistency::Full,
+                    )
+                    .await
+                    .map_err(Error::handler)?;
+                at
+            }
+        };
+        let c = Consistency::AtExact(token.clone());
+        let sets: BTreeSet<String> = grants.iter().map(|g| g.3.clone()).collect();
+        let mut members = Vec::new();
+        for s in &sets {
+            for u in plan.members(authz, s, &c).await.map_err(Error::handler)? {
+                members.push((s.clone(), u));
+            }
+        }
+        let cutoff = now_secs() - self.provisional_ttl.as_secs() as i64;
+        let txn = db.begin().await.map_err(db_err)?;
+        // keep fresh provisional rows: their writes may not have reached
+        // SpiceDB yet
+        let stale = authz_grant::Column::ProvisionalAt
+            .is_null()
+            .or(authz_grant::Column::ProvisionalAt.lt(cutoff));
+        authz_grant::Entity::delete_many()
+            .filter(stale)
+            .exec(&txn)
+            .await
+            .map_err(db_err)?;
+        let stale = authz_member::Column::ProvisionalAt
+            .is_null()
+            .or(authz_member::Column::ProvisionalAt.lt(cutoff));
+        authz_member::Entity::delete_many()
+            .filter(stale)
+            .exec(&txn)
+            .await
+            .map_err(db_err)?;
+        insert_grants(&txn, &grants, None).await?;
+        insert_members(&txn, &members, None).await?;
+        self.checkpoint(&txn, Some(token)).await?;
+        txn.commit().await.map_err(db_err)?;
+        self.applied.send_modify(|n| *n += 1);
+        tracing::info!(
+            grants = grants.len(),
+            sets = sets.len(),
+            "materializer: rebuilt"
+        );
+        Ok(())
+    }
+
+    /// Recompute some objects' grants and some sets' members at `c`, then
+    /// (with `revision`) move the checkpoint.
+    async fn recompute(
+        &self,
+        db: &DatabaseConnection,
+        authz: &Authz,
+        work: Work,
+    ) -> Result<(), Error> {
+        let Work {
+            resources,
+            kinds,
+            mut sets,
+            consistency: c,
+            revision,
+        } = work;
+        let plan = self.plan()?;
+        let mut delta = Delta {
+            resources: resources.clone(),
+            ..Default::default()
+        };
+        for (ty, id) in &resources {
+            let obj = Object::new(ty.clone(), id.clone());
+            let (rels, _) = authz
+                .read(&Filter::resource(&obj), c.clone())
+                .await
+                .map_err(Error::handler)?;
+            for (p, set) in plan.grants(ty, &rels) {
+                delta.grants.push((ty.clone(), id.clone(), p, set));
+            }
+        }
+        // sets of the touched kinds that grants reference
+        for (y, n) in &kinds {
+            let found: Vec<String> = authz_grant::Entity::find()
+                .select_only()
+                .column(authz_grant::Column::SetId)
+                .filter(authz_grant::Column::SetId.like(format!("{y}:%#{n}")))
+                .distinct()
+                .into_tuple()
+                .all(db)
+                .await
+                .map_err(db_err)?;
+            sets.extend(found);
+        }
+        // sets new grants reference that have no members yet
+        let new_sets: BTreeSet<String> = delta.grants.iter().map(|g| g.3.clone()).collect();
+        for s in new_sets {
+            let known = authz_member::Entity::find()
+                .filter(authz_member::Column::SetId.eq(s.as_str()))
+                .filter(authz_member::Column::ProvisionalAt.is_null())
+                .one(db)
+                .await
+                .map_err(db_err)?
+                .is_some();
+            if !known {
+                sets.insert(s);
+            }
+        }
+        for s in &sets {
+            for u in plan.members(authz, s, &c).await.map_err(Error::handler)? {
+                delta.members.push((s.clone(), u));
+            }
+        }
+        delta.sets = sets;
+        let txn = db.begin().await.map_err(db_err)?;
+        // a fresh provisional row may be newer than the revision read here:
+        // keep it until the truth confirms it, or the sweep drops it
+        let cutoff = now_secs() - self.provisional_ttl.as_secs() as i64;
+        for (ty, id) in &delta.resources {
+            authz_grant::Entity::delete_many()
+                .filter(authz_grant::Column::ResourceType.eq(ty.as_str()))
+                .filter(authz_grant::Column::ResourceId.eq(id.as_str()))
+                .filter(
+                    authz_grant::Column::ProvisionalAt
+                        .is_null()
+                        .or(authz_grant::Column::ProvisionalAt.lt(cutoff)),
+                )
+                .exec(&txn)
+                .await
+                .map_err(db_err)?;
+        }
+        insert_grants(&txn, &delta.grants, None).await?;
+        for s in &delta.sets {
+            authz_member::Entity::delete_many()
+                .filter(authz_member::Column::SetId.eq(s.as_str()))
+                .filter(
+                    authz_member::Column::ProvisionalAt
+                        .is_null()
+                        .or(authz_member::Column::ProvisionalAt.lt(cutoff)),
+                )
+                .exec(&txn)
+                .await
+                .map_err(db_err)?;
+        }
+        insert_members(&txn, &delta.members, None).await?;
+        // members of sets nothing references any more
+        authz_member::Entity::delete_many()
+            .filter(
+                authz_member::Column::SetId.not_in_subquery(
+                    Query::select()
+                        .distinct()
+                        .column(authz_grant::Column::SetId)
+                        .from(authz_grant::Entity)
+                        .to_owned(),
+                ),
+            )
+            .exec(&txn)
+            .await
+            .map_err(db_err)?;
+        if let Some(r) = revision {
+            self.checkpoint(&txn, Some(r)).await?;
+        }
+        txn.commit().await.map_err(db_err)?;
+        self.applied.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// Apply one batch of changes from the stream.
+    async fn apply(
+        &self,
+        db: &DatabaseConnection,
+        authz: &Authz,
+        updates: &[Update],
+        through: String,
+    ) -> Result<(), Error> {
+        let plan = self.plan()?;
+        let mut resources = BTreeSet::new();
+        let mut changed = BTreeSet::new();
+        for u in updates {
+            let r = u.rel();
+            if plan.targets.contains_key(&r.resource.ty) {
+                resources.insert((r.resource.ty.clone(), r.resource.id.clone()));
+            }
+            changed.insert((r.resource.ty.clone(), r.relation.clone()));
+        }
+        let kinds = plan.kinds_touched_by(&changed);
+        let work = Work {
+            resources,
+            kinds,
+            sets: BTreeSet::new(),
+            consistency: Consistency::AtExact(through.clone()),
+            revision: Some(through),
+        };
+        self.recompute(db, authz, work).await
+    }
+
+    /// Recompute what is still provisional after the TTL.
+    async fn sweep(&self, db: &DatabaseConnection, authz: &Authz) -> Result<(), Error> {
+        let cutoff = now_secs() - self.provisional_ttl.as_secs() as i64;
+        let grants: Vec<(String, String)> = authz_grant::Entity::find()
+            .select_only()
+            .column(authz_grant::Column::ResourceType)
+            .column(authz_grant::Column::ResourceId)
+            .filter(authz_grant::Column::ProvisionalAt.lt(cutoff))
+            .distinct()
+            .into_tuple()
+            .all(db)
+            .await
+            .map_err(db_err)?;
+        let sets: Vec<String> = authz_member::Entity::find()
+            .select_only()
+            .column(authz_member::Column::SetId)
+            .filter(authz_member::Column::ProvisionalAt.lt(cutoff))
+            .distinct()
+            .into_tuple()
+            .all(db)
+            .await
+            .map_err(db_err)?;
+        if grants.is_empty() && sets.is_empty() {
+            return Ok(());
+        }
+        let work = Work {
+            resources: grants.into_iter().collect(),
+            kinds: vec![],
+            sets: sets.into_iter().collect(),
+            consistency: Consistency::Full,
+            revision: None,
+        };
+        self.recompute(db, authz, work).await
+    }
+
+    async fn checkpoint<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        revision: Option<String>,
+    ) -> Result<(), Error> {
+        authz_checkpoint::Entity::update_many()
+            .col_expr(
+                authz_checkpoint::Column::Revision,
+                sea_orm::sea_query::Expr::value(revision),
+            )
+            .col_expr(
+                authz_checkpoint::Column::HeartbeatAt,
+                sea_orm::sea_query::Expr::value(now_secs()),
+            )
+            .filter(authz_checkpoint::Column::Id.eq(1))
+            .exec(db)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Take or renew the lease. Returns the revision to resume from (outer
+    /// `None`: another instance holds the lease).
+    async fn lead(&self, db: &DatabaseConnection) -> Result<Option<Option<String>>, Error> {
+        let now = now_secs();
+        let txn = db.begin().await.map_err(db_err)?;
+        let row = authz_checkpoint::Entity::find_by_id(1)
+            .one(&txn)
+            .await
+            .map_err(db_err)?;
+        let out = match row {
+            None => {
+                authz_checkpoint::Entity::insert(authz_checkpoint::ActiveModel {
+                    id: Set(1),
+                    revision: Set(None),
+                    owner: Set(Some(self.instance.clone())),
+                    heartbeat_at: Set(now),
+                })
+                .exec_without_returning(&txn)
+                .await
+                .map_err(db_err)?;
+                Some(None)
+            }
+            Some(r) => {
+                let mine = r.owner.as_deref() == Some(self.instance.as_str());
+                let expired = r.heartbeat_at < now - self.lease.as_secs() as i64;
+                if mine || expired || r.owner.is_none() {
+                    authz_checkpoint::Entity::update_many()
+                        .col_expr(
+                            authz_checkpoint::Column::Owner,
+                            sea_orm::sea_query::Expr::value(Some(self.instance.clone())),
+                        )
+                        .col_expr(
+                            authz_checkpoint::Column::HeartbeatAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        )
+                        .filter(authz_checkpoint::Column::Id.eq(1))
+                        .exec(&txn)
+                        .await
+                        .map_err(db_err)?;
+                    Some(r.revision)
+                } else {
+                    None
+                }
+            }
+        };
+        txn.commit().await.map_err(db_err)?;
+        Ok(out)
+    }
+
+    /// Lead, catch up, follow the stream; on losing the lease or an error,
+    /// start over.
+    async fn run(
+        self: Arc<Self>,
+        db: DatabaseConnection,
+        authz: Authz,
+        mut stop: oneshot::Receiver<()>,
+    ) {
+        let plan = match self.plan() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let renew = self.lease / 3;
+        loop {
+            let led = tokio::select! {
+                _ = &mut stop => return,
+                r = self.lead(&db) => r,
+            };
+            let revision = match led {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    tokio::select! {
+                        _ = &mut stop => return,
+                        _ = tokio::time::sleep(renew) => continue,
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "materializer: lease");
+                    tokio::select! {
+                        _ = &mut stop => return,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+            };
+            let from = match revision {
+                Some(r) => r,
+                None => {
+                    if let Err(e) = self.rebuild(&db, &authz).await {
+                        tracing::warn!(error = %e, "materializer: rebuild");
+                        tokio::select! {
+                            _ = &mut stop => return,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        }
+                    }
+                    match self.lead(&db).await {
+                        Ok(Some(Some(r))) => r,
+                        _ => continue,
+                    }
+                }
+            };
+            let mut stream = match authz.watch(&plan.types, Some(from)).await {
+                Ok(s) => Box::pin(s),
+                Err(e) => {
+                    self.on_stream_error(&db, e).await;
+                    tokio::select! {
+                        _ = &mut stop => return,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+            };
+            let mut ticker = tokio::time::interval(renew);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = &mut stop => return,
+                    _ = ticker.tick() => {
+                        if !matches!(self.lead(&db).await, Ok(Some(_))) {
+                            break;
+                        }
+                        if let Err(e) = self.sweep(&db, &authz).await {
+                            tracing::warn!(error = %e, "materializer: sweep");
+                        }
+                    }
+                    item = stream.next() => match item {
+                        Some(Ok(changes)) => {
+                            if changes.updates.is_empty() {
+                                continue;
+                            }
+                            if let Err(e) = self.apply(&db, &authz, &changes.updates, changes.through).await {
+                                tracing::warn!(error = %e, "materializer: apply");
+                                break;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            self.on_stream_error(&db, e).await;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    /// A cursor SpiceDB no longer has (garbage collected): rebuild.
+    async fn on_stream_error(&self, db: &DatabaseConnection, e: AuthzError) {
+        tracing::warn!(error = %e, "materializer: change stream");
+        if matches!(
+            e.code,
+            Some(
+                tonic::Code::FailedPrecondition
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::OutOfRange
+            )
+        ) {
+            if let Err(e) = self.checkpoint(db, None).await {
+                tracing::warn!(error = %e, "materializer: reset checkpoint");
+            }
+        }
+    }
+
+    /// Write the rows `updates` imply in the caller's transaction, ahead of
+    /// SpiceDB (see the [module docs](self)). A touch adds grants (and, for
+    /// a user put in a set, that membership); a delete removes them and
+    /// takes the user out of every set the changed one feeds. Deletes apply
+    /// before touches, so the batch's end state is what is visible.
+    pub async fn provisional<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        updates: &[Update],
+    ) -> Result<(), Error> {
+        let plan = self.plan()?;
+        let now = now_secs();
+        // removals first: they over-revoke, and an addition in the same
+        // batch must survive them
+        let ordered = updates
+            .iter()
+            .filter(|u| matches!(u, Update::Delete(_)))
+            .chain(updates.iter().filter(|u| matches!(u, Update::Touch(_))));
+        for u in ordered {
+            let r = u.rel();
+            let grants: Vec<(String, String, String, String)> = plan
+                .grants(&r.resource.ty, std::slice::from_ref(r))
+                .into_iter()
+                .map(|(p, set)| (r.resource.ty.clone(), r.resource.id.clone(), p, set))
+                .collect();
+            let set = format!("{}:{}#{}", r.resource.ty, r.resource.id, r.relation);
+            let user = (r.subject.object.ty == plan.user_type && r.subject.relation.is_none())
+                .then(|| r.subject.object.id.clone());
+            match u {
+                Update::Touch(_) => {
+                    insert_grants(db, &grants, Some(now)).await?;
+                    if let Some(user) = &user {
+                        insert_members(
+                            db,
+                            &[(format!("{}:{user}", plan.user_type), user.clone())],
+                            Some(now),
+                        )
+                        .await?;
+                        insert_members(db, &[(set.clone(), user.clone())], Some(now)).await?;
+                    }
+                }
+                Update::Delete(_) => {
+                    for (ty, id, p, s) in &grants {
+                        authz_grant::Entity::delete_many()
+                            .filter(authz_grant::Column::ResourceType.eq(ty.as_str()))
+                            .filter(authz_grant::Column::ResourceId.eq(id.as_str()))
+                            .filter(authz_grant::Column::Permission.eq(p.as_str()))
+                            .filter(authz_grant::Column::SetId.eq(s.as_str()))
+                            .exec(db)
+                            .await
+                            .map_err(db_err)?;
+                    }
+                    if let Some(user) = &user {
+                        let changed = BTreeSet::from([(r.resource.ty.clone(), r.relation.clone())]);
+                        let mut q = authz_member::Entity::delete_many()
+                            .filter(authz_member::Column::UserId.eq(user.as_str()));
+                        let mut any = authz_member::Column::SetId.eq(set.as_str());
+                        for (y, n) in plan.kinds_touched_by(&changed) {
+                            any = any.or(authz_member::Column::SetId.like(format!("{y}:%#{n}")));
+                        }
+                        q = q.filter(any);
+                        q.exec(db).await.map_err(db_err)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[on(DB_SCHEMA)]
+    async fn schema(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
+        Ok(b.register(authz_member::Entity)
+            .register(authz_grant::Entity)
+            .register(authz_checkpoint::Entity))
+    }
+
+    #[on(events::READY)]
+    async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        let spicedb = loaf
+            .get::<SpiceDbSlice>()
+            .ok_or_else(|| Error::missing(crate::slice::NAME))?;
+        let plan = Plan::new(&spicedb.schema()?, &self.targets, &self.user_type)?;
+        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(plan));
+        let db = SeaOrmSlice::from_loaf(&loaf)?;
+        if db.get_database_backend() == sea_orm::DbBackend::Postgres {
+            db.execute_unprepared(
+                "CREATE INDEX IF NOT EXISTS authz_member_user ON authz_member (user_id)",
+            )
+            .await
+            .map_err(db_err)?;
+        }
+        let authz = spicedb.authz()?;
+        let (tx, rx) = oneshot::channel();
+        *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let task = tokio::spawn(self.clone().run(db, authz, rx));
+        *self.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+        Ok(())
+    }
+
+    /// Stops following the stream (before the database closes: this slice
+    /// depends on it, so its `SHUTDOWN` runs first).
+    #[on(events::SHUTDOWN)]
+    async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
+        let stop = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(s) = stop {
+            let _ = s.send(());
+        }
+        let task = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = task {
+            let _ = tokio::time::timeout(Duration::from_secs(10), t).await;
+        }
+        Ok(())
+    }
+}
+
+impl Default for MaterializerSlice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Insert grants; a confirmed insert (`provisional_at: None`) confirms an
+/// existing provisional row, a provisional one leaves existing rows alone.
+async fn insert_grants<C: ConnectionTrait>(
+    db: &C,
+    grants: &[(String, String, String, String)],
+    provisional_at: Option<i64>,
+) -> Result<(), Error> {
+    for chunk in grants.chunks(500) {
+        let rows = chunk.iter().map(|(t, i, p, s)| authz_grant::ActiveModel {
+            resource_type: Set(t.clone()),
+            resource_id: Set(i.clone()),
+            permission: Set(p.clone()),
+            set_id: Set(s.clone()),
+            provisional_at: Set(provisional_at),
+        });
+        let mut conflict = OnConflict::columns([
+            authz_grant::Column::ResourceType,
+            authz_grant::Column::ResourceId,
+            authz_grant::Column::Permission,
+            authz_grant::Column::SetId,
+        ]);
+        if provisional_at.is_none() {
+            conflict.update_column(authz_grant::Column::ProvisionalAt);
+        } else {
+            conflict.do_nothing();
+        }
+        authz_grant::Entity::insert_many(rows)
+            .on_conflict(conflict)
+            .exec_without_returning(db)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+async fn insert_members<C: ConnectionTrait>(
+    db: &C,
+    members: &[(String, String)],
+    provisional_at: Option<i64>,
+) -> Result<(), Error> {
+    for chunk in members.chunks(500) {
+        let rows = chunk.iter().map(|(s, u)| authz_member::ActiveModel {
+            set_id: Set(s.clone()),
+            user_id: Set(u.clone()),
+            provisional_at: Set(provisional_at),
+        });
+        let mut conflict =
+            OnConflict::columns([authz_member::Column::SetId, authz_member::Column::UserId]);
+        if provisional_at.is_none() {
+            conflict.update_column(authz_member::Column::ProvisionalAt);
+        } else {
+            conflict.do_nothing();
+        }
+        authz_member::Entity::insert_many(rows)
+            .on_conflict(conflict)
+            .exec_without_returning(db)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}

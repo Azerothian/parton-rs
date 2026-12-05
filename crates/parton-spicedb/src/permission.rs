@@ -1,0 +1,285 @@
+//! SpiceDB as ormize's permission plugin.
+//!
+//! [`SpiceDbPermission`] implements ormize's [`Permission`] for one role:
+//! which models the role's GraphQL schema and temporalize calls reach comes
+//! from SpiceDB,
+//!
+//! - `model:<Name>#query@role:<role id>#member`: read the model;
+//! - `model:<Name>#mutate@role:<role id>#member`: write it (and run its
+//!   mutation class methods);
+//!
+//! - `model_field:<Model>/<field>#hide@role:<role id>#member`: the field
+//!   (or relationship, or instance method) is not in the role's schema at
+//!   all: not output, not filterable or sortable, not writable;
+//! - `model_field:<Model>/<field>#readonly@role:<role id>#member`: readable,
+//!   but not in the role's create / update inputs;
+//!
+//! and which *rows* is Postgres row-level security's job (so `scope` is
+//! unscoped). Everything else follows the model.
+//!
+//! [`SpiceDbPermissions`] keeps one per role and answers for a request
+//! context: the system is not gated, an unknown role gets nothing.
+//! [`model_schema`] adds the `model` definition.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, RwLock};
+
+use gqlize::ormize::permission::Permission;
+use serde_json::Value;
+
+use crate::client::{Authz, AuthzError, Consistency, Subject};
+use crate::model::{AuthzSchema, Definition};
+
+/// `definition model { relation query: role#member  relation mutate: role#member }`
+/// and `definition model_field { relation hide: role#member  relation readonly: role#member }`.
+pub fn model_schema(s: AuthzSchema) -> AuthzSchema {
+    s.definition(
+        Definition::new("model")
+            .relation("query", &["role#member"])
+            .relation("mutate", &["role#member"]),
+    )
+    .definition(
+        Definition::new("model_field")
+            .relation("hide", &["role#member"])
+            .relation("readonly", &["role#member"]),
+    )
+}
+
+/// One role's permissions, read from SpiceDB.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpiceDbPermission {
+    query: BTreeSet<String>,
+    mutate: BTreeSet<String>,
+    /// `Model/field`
+    hidden: BTreeSet<String>,
+    readonly: BTreeSet<String>,
+}
+
+impl SpiceDbPermission {
+    /// Nothing.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// `role`'s models.
+    pub async fn load(authz: &Authz, role_id: i64) -> Result<Self, AuthzError> {
+        let who = Subject::set("role", role_id, "member");
+        let query = authz
+            .lookup_resources("model", "query", &who, Consistency::Full)
+            .await?;
+        let mutate = authz
+            .lookup_resources("model", "mutate", &who, Consistency::Full)
+            .await?;
+        let hidden = authz
+            .lookup_resources("model_field", "hide", &who, Consistency::Full)
+            .await?;
+        let readonly = authz
+            .lookup_resources("model_field", "readonly", &who, Consistency::Full)
+            .await?;
+        Ok(SpiceDbPermission {
+            query: query.into_iter().collect(),
+            mutate: mutate.into_iter().collect(),
+            hidden: hidden.into_iter().collect(),
+            readonly: readonly.into_iter().collect(),
+        })
+    }
+
+    /// From model names (tests, tools).
+    pub fn from_models<I, J, S, T>(query: I, mutate: J) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        J: IntoIterator<Item = T>,
+        S: Into<String>,
+        T: Into<String>,
+    {
+        SpiceDbPermission {
+            query: query.into_iter().map(Into::into).collect(),
+            mutate: mutate.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Also hide `Model/field`s.
+    pub fn hide<I, S>(mut self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.hidden.extend(fields.into_iter().map(Into::into));
+        self
+    }
+
+    /// Also make `Model/field`s read-only.
+    pub fn readonly<I, S>(mut self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.readonly.extend(fields.into_iter().map(Into::into));
+        self
+    }
+
+    fn visible(&self, m: &str, f: &str) -> bool {
+        self.model(m) && !self.hidden.contains(&format!("{m}/{f}"))
+    }
+
+    fn writable(&self, m: &str, f: &str) -> bool {
+        self.mutate.contains(m)
+            && self.visible(m, f)
+            && !self.readonly.contains(&format!("{m}/{f}"))
+    }
+}
+
+impl Permission for SpiceDbPermission {
+    fn model(&self, m: &str) -> bool {
+        self.query.contains(m) || self.mutate.contains(m)
+    }
+    fn query(&self, m: &str) -> bool {
+        self.query.contains(m)
+    }
+    fn mutation(&self, m: &str) -> bool {
+        self.mutate.contains(m)
+    }
+    fn mutation_create(&self, m: &str) -> bool {
+        self.mutate.contains(m)
+    }
+    fn mutation_update(&self, m: &str) -> bool {
+        self.mutate.contains(m)
+    }
+    fn mutation_delete(&self, m: &str) -> bool {
+        self.mutate.contains(m)
+    }
+    fn mutation_restore(&self, m: &str) -> bool {
+        self.mutate.contains(m)
+    }
+    fn query_deleted(&self, m: &str) -> bool {
+        self.mutate.contains(m)
+    }
+    fn mutation_csv(&self, m: &str) -> bool {
+        self.mutate.contains(m)
+    }
+    fn query_csv(&self, m: &str) -> bool {
+        self.query.contains(m)
+    }
+    fn field(&self, m: &str, f: &str) -> bool {
+        self.visible(m, f)
+    }
+    fn relationship(&self, m: &str, rel: &str, target: &str) -> bool {
+        self.visible(m, rel) && self.model(target)
+    }
+    fn query_class_methods(&self, m: &str, _method: &str) -> bool {
+        self.query.contains(m)
+    }
+    fn mutation_class_methods(&self, m: &str, _method: &str) -> bool {
+        self.mutate.contains(m)
+    }
+    fn query_instance_methods(&self, m: &str, method: &str) -> bool {
+        self.visible(m, method)
+    }
+    fn mutation_instance_methods(&self, m: &str, method: &str) -> bool {
+        self.writable(m, method)
+    }
+    fn mutation_create_input(&self, m: &str, f: &str) -> bool {
+        self.writable(m, f)
+    }
+    fn mutation_update_input(&self, m: &str, f: &str) -> bool {
+        self.writable(m, f)
+    }
+}
+
+/// One [`SpiceDbPermission`] per role.
+#[derive(Clone, Default)]
+pub struct SpiceDbPermissions {
+    by_role: Arc<RwLock<HashMap<i64, Arc<SpiceDbPermission>>>>,
+}
+
+impl std::fmt::Debug for SpiceDbPermissions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpiceDbPermissions(..)")
+    }
+}
+
+impl SpiceDbPermissions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Re-read `roles` from SpiceDB (others are dropped).
+    pub async fn refresh(&self, authz: &Authz, roles: &[i64]) -> Result<(), AuthzError> {
+        let mut map = HashMap::new();
+        for r in roles {
+            map.insert(*r, Arc::new(SpiceDbPermission::load(authz, *r).await?));
+        }
+        *self.by_role.write().unwrap_or_else(|e| e.into_inner()) = map;
+        Ok(())
+    }
+
+    /// Set one role's permission (tests, tools).
+    pub fn set(&self, role: i64, p: SpiceDbPermission) {
+        self.by_role
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(role, Arc::new(p));
+    }
+
+    /// `role`'s permission; nothing for an unknown role.
+    pub fn role(&self, role: i64) -> Arc<SpiceDbPermission> {
+        self.by_role
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&role)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(SpiceDbPermission::none()))
+    }
+
+    /// For a request context (`PartonContext::to_json`): `None` (not gated)
+    /// for the system, else its role's (nothing without a role).
+    pub fn for_context(&self, ctx: &Value) -> Option<Arc<dyn Permission>> {
+        if parton_core::is_override(ctx) {
+            return None;
+        }
+        let role = ctx
+            .get("role")
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_i64);
+        let p: Arc<dyn Permission> = match role {
+            Some(r) => self.role(r),
+            None => Arc::new(SpiceDbPermission::none()),
+        };
+        Some(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fields_can_be_hidden_or_read_only() {
+        let p = SpiceDbPermission::from_models(["User"], ["User"])
+            .hide(["User/password"])
+            .readonly(["User/userName"]);
+        assert!(p.field("User", "email") && !p.field("User", "password"));
+        assert!(p.mutation_create_input("User", "email"));
+        assert!(!p.mutation_create_input("User", "password"));
+        assert!(p.field("User", "userName") && !p.mutation_update_input("User", "userName"));
+    }
+
+    #[test]
+    fn models_gate_everything_and_unknown_roles_get_nothing() {
+        let p = SpiceDbPermission::from_models(["Site", "User"], ["Site"]);
+        assert!(p.query("User") && !p.mutation_create("User"));
+        assert!(p.mutation_update("Site") && p.field("Site", "name"));
+        assert!(!p.model("Config") && !p.relationship("Site", "config", "Config"));
+        let all = SpiceDbPermissions::new();
+        all.set(3, p);
+        assert!(all.for_context(&json!({"override": true})).is_none());
+        let three = all.for_context(&json!({"role": {"id": 3}})).unwrap();
+        assert!(three.query("Site"));
+        let unknown = all.for_context(&json!({"role": {"id": 4}})).unwrap();
+        assert!(!unknown.model("Site"));
+        let anonymous = all.for_context(&json!({})).unwrap();
+        assert!(!anonymous.model("Site"));
+    }
+}

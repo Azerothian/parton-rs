@@ -1,0 +1,20 @@
+[package]
+name = "parton-event-log"
+description = "parton's event log: an append-only <table>_log per listed table, written by Postgres triggers with the request's app.user_id."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+parton-sea-orm = { workspace = true }
+sandwich = { workspace = true }
+sea-orm = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+parton-sea-orm = { workspace = true, features = ["postgres"] }
+
+[lints]
+workspace = true

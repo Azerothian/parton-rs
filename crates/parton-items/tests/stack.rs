@@ -1,0 +1,332 @@
+//! Items against Postgres and SpiceDB (`test-support/spicedb-stack.sh -p
+//! parton-items`); skipped without them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use parton_core::{ContextRequest, PartonContext, UserRef};
+use parton_data::DataSlice;
+use parton_items::{import_site, ImportItem, ImportSet, ImportSite, ItemsSlice, MATERIALIZE};
+use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
+use parton_spicedb::{
+    MaterializerSlice, PartonAuthzSlice, Rel, RlsPolicies, SpiceDbRoles, SpiceDbSlice, Update,
+};
+use sandwich::{Jam, Loaf};
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use serde_json::{json, Map, Value};
+
+fn env() -> Option<[String; 3]> {
+    let get = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
+    match (
+        get("DATABASE_URL"),
+        get("SPICEDB_ENDPOINT"),
+        get("SPICEDB_PRESHARED_KEY"),
+    ) {
+        (Some(d), Some(e), Some(k)) if d.starts_with("postgres") => Some([d, e, k]),
+        _ => {
+            eprintln!("skipped: needs DATABASE_URL (Postgres) and SPICEDB_*");
+            None
+        }
+    }
+}
+
+fn item(name: &str, values: Value, children: Vec<ImportItem>) -> ImportItem {
+    ImportItem {
+        name: name.into(),
+        item_type: "folder".into(),
+        template_path: None,
+        values: values.as_object().cloned().unwrap_or_default(),
+        private_values: Map::new(),
+        children,
+    }
+}
+
+async fn ctx(loaf: &Loaf, user: Option<i64>) -> Value {
+    let base = match user {
+        Some(id) => PartonContext::user(UserRef {
+            id,
+            user_name: String::new(),
+            email: None,
+            role_id: None,
+        }),
+        None => PartonContext::anonymous(),
+    };
+    base.create(loaf, ContextRequest::host("www.example"))
+        .await
+        .unwrap()
+        .to_json()
+}
+
+fn names(page: &Value) -> Vec<String> {
+    page["children"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .map(|x| x["name"].as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_follow_folder_grants() {
+    let Some([url, endpoint, key]) = env() else {
+        return;
+    };
+    let mut opts = ConnectOptions::new(url);
+    opts.max_connections(4).sqlx_logging(false);
+    let (loaf, report) = Jam::new("items-stack")
+        .slice(SeaOrmSlice::new(opts))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint, key))
+        .slice(PartonAuthzSlice)
+        .slice(
+            MaterializerSlice::new()
+                .materialize("item", &MATERIALIZE)
+                .lease(Duration::from_secs(3)),
+        )
+        .slice(ItemsSlice::new())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    for q in [
+        "INSERT INTO roles (id, name, enabled) VALUES (1, 'editor', true), (2, 'reader', true)",
+        "INSERT INTO sites (id, name, is_default, doc) VALUES (1, 'main', true, '{}')",
+        "INSERT INTO site_roles (id, site_id, role_id, is_default, doc) VALUES (1, 1, 1, false, '{}'), (2, 1, 2, true, '{}')",
+    ] {
+        db.execute_unprepared(q).await.unwrap();
+    }
+    db.execute_unprepared(
+        &parton_items::policies(RlsPolicies::new("parton_app"))
+            .sql()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    loaf.ready().await.unwrap();
+    let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
+
+    let mut a = item("a", json!({"title": "A"}), vec![]);
+    a.private_values = json!({"secret": "s"}).as_object().cloned().unwrap();
+    let mut b = item("b", json!({"title": "B"}), vec![]);
+    b.template_path = Some("/templates/t".into());
+    let site = |roles: Vec<(&str, ImportSet)>| ImportSite {
+        site_id: 1,
+        root: item(
+            "root",
+            json!({}),
+            vec![
+                item(
+                    "news",
+                    json!({}),
+                    vec![
+                        a.clone(),
+                        b.clone(),
+                        item("shop", json!({"dynamic": true, "title": "Shop"}), vec![]),
+                    ],
+                ),
+                item("private", json!({}), vec![]),
+                item(
+                    "templates",
+                    json!({}),
+                    vec![item("t", json!({"color": "red", "title": "T"}), vec![])],
+                ),
+            ],
+        ),
+        roles: roles.into_iter().fold(Default::default(), |mut m, (r, s)| {
+            m.entry(r.to_string()).or_insert_with(Vec::new).push(s);
+            m
+        }),
+    };
+    let set = |r: bool, w: bool, p: bool, path: &str| ImportSet {
+        r,
+        w,
+        p,
+        paths: vec![path.into()],
+    };
+
+    // a glob that is not a subtree is refused before anything is written
+    let bad = import_site(
+        &db,
+        &authz,
+        &site(vec![("reader", set(true, false, false, "**/news/*"))]),
+    )
+    .await;
+    assert!(bad.is_err());
+    let count = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT count(*)::int AS n FROM items",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i32>("", "n")
+        .unwrap();
+    assert_eq!(count, 0);
+
+    import_site(
+        &db,
+        &authz,
+        &site(vec![
+            ("reader", set(true, false, false, "/news/**")),
+            ("editor", set(true, true, true, "/**")),
+        ]),
+    )
+    .await
+    .unwrap();
+    authz
+        .write(&[
+            Update::Touch("site_role:1#member@user:9".parse::<Rel>().unwrap()),
+            Update::Touch("site_role:2#member@user:7".parse::<Rel>().unwrap()),
+        ])
+        .await
+        .unwrap();
+
+    let items = loaf.get::<ItemsSlice>().unwrap();
+    let reader = ctx(&loaf, Some(7)).await;
+    let editor = ctx(&loaf, Some(9)).await;
+    // the materializer follows SpiceDB; wait for the reader's folder grant
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        items.invalidate();
+        let p = items.page(&loaf, &reader, "/news", 1).await.unwrap();
+        if names(&p) == ["a", "b", "shop"] {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reader never saw /news: {p}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let news = items.page(&loaf, &reader, "/news", 1).await.unwrap();
+    // template values under the item's own; no private values for a reader
+    let b = &news["children"][1]["values"];
+    assert_eq!(b["color"], "red");
+    assert_eq!(b["title"], "B");
+    assert!(
+        news["children"][0]["values"].get("secret").is_none(),
+        "{news}"
+    );
+    // the reader sees nothing outside /news
+    assert_eq!(
+        items.page(&loaf, &reader, "/private", 1).await.unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        items.page(&loaf, &reader, "/", 1).await.unwrap(),
+        Value::Null
+    );
+
+    // the editor (granted on the root) sees everything, private values too;
+    // the cache does not hand the reader's page to the editor
+    let as_editor = loop {
+        let p = items.page(&loaf, &editor, "/news", 1).await.unwrap();
+        if p["children"][0]["values"].get("secret").is_some() {
+            break p;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the editor never saw secrets: {p}"
+        );
+        items.invalidate();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(as_editor["children"][0]["values"]["secret"], "s");
+    let root = items.page(&loaf, &editor, "/", 1).await.unwrap();
+    assert_eq!(names(&root), ["news", "private", "templates"]);
+
+    // anonymous: in no set, sees nothing
+    let anon = ctx(&loaf, None).await;
+    assert_eq!(
+        items.page(&loaf, &anon, "/news", 1).await.unwrap(),
+        Value::Null
+    );
+
+    // a dynamic item answers for everything under it, with the rest
+    let shop = items
+        .page(&loaf, &reader, "/news/shop/p/42", 0)
+        .await
+        .unwrap();
+    assert_eq!(shop["name"], "shop", "{shop}");
+    assert_eq!(shop["rest"], "p/42");
+    assert_eq!(
+        items
+            .page(&loaf, &reader, "/news/nothing/here", 0)
+            .await
+            .unwrap(),
+        Value::Null
+    );
+
+    // moving: the reader may not; an item cannot go under itself; the
+    // editor moves /news/a (with its private values) under /private
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let id_of = |path: &'static str| {
+        let db = db.clone();
+        async move {
+            db.query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT id FROM items WHERE path = $1",
+                [path.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i32>("", "id")
+            .unwrap()
+        }
+    };
+    let (a_id, news_id, private_id, b_id) = (
+        id_of("/news/a").await,
+        id_of("/news").await,
+        id_of("/private").await,
+        id_of("/news/b").await,
+    );
+    use parton_items::{move_item, MoveError};
+    assert_eq!(
+        move_item(&db, &authz, &reader, "parton_app", a_id, private_id).await,
+        Err(MoveError::NotFound),
+        "the reader cannot even see /private"
+    );
+    assert_eq!(
+        move_item(&db, &authz, &reader, "parton_app", a_id, b_id).await,
+        Err(MoveError::Forbidden),
+        "the reader sees /news/b but may not edit"
+    );
+    assert_eq!(
+        move_item(&db, &authz, &editor, "parton_app", news_id, b_id).await,
+        Err(MoveError::Cycle)
+    );
+    move_item(&db, &authz, &editor, "parton_app", a_id, private_id)
+        .await
+        .unwrap();
+    items.invalidate();
+    let news = items.page(&loaf, &reader, "/news", 1).await.unwrap();
+    assert_eq!(names(&news), ["b", "shop"]);
+    assert_eq!(
+        items.page(&loaf, &reader, "/private/a", 0).await.unwrap(),
+        Value::Null
+    );
+    let moved = items.page(&loaf, &editor, "/private/a", 0).await.unwrap();
+    assert_eq!(
+        moved["values"]["secret"], "s",
+        "private values followed: {moved}"
+    );
+    let parent = authz
+        .read(
+            &parton_spicedb::Filter::resource(&parton_spicedb::Object::new("item", a_id))
+                .relation("parent"),
+            parton_spicedb::Consistency::Full,
+        )
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(parent.len(), 1);
+    assert_eq!(parent[0].subject.object.id, private_id.to_string());
+
+    loaf.shutdown().await.unwrap();
+}

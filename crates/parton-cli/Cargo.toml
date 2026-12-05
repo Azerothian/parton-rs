@@ -1,0 +1,18 @@
+[package]
+name = "parton-cli"
+description = "parton's command line: a sandwich slice whose subcommands other slices add (`cli:configure`) and run (`cli:run`), with clap."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sandwich = { workspace = true }
+clap = { version = "4", features = ["string"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

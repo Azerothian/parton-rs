@@ -73,8 +73,41 @@ use gqlize::{DefinitionError, Models, Registry, SchemaOptions};
 /// Builds a request's context (gqlize's GraphQL context) from its parts.
 pub type ContextFn = Arc<dyn Fn(&Parts) -> Value + Send + Sync>;
 
+/// Builds the models from the jam (see [`GqlizeSlice::deferred`]).
+pub type DeferredModels = Arc<
+    dyn Fn(
+            Loaf,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Models, Error>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Lists the schema variants, `(key, options)` (see [`GqlizeSlice::variants`]).
+pub type VariantsFn = Arc<
+    dyn Fn(
+            Loaf,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<(String, SchemaOptions)>, Error>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// Picks a request's variant key from its parts.
+pub type SelectFn = Arc<dyn Fn(&Parts) -> Option<String> + Send + Sync>;
+
+/// How many operations one batched `POST` may carry.
+pub const MAX_BATCH: usize = 20;
+
 pub struct GqlizeSlice {
-    registry: Arc<Registry>,
+    registry: Mutex<Option<Arc<Registry>>>,
+    deferred: Option<DeferredModels>,
+    variants: Option<VariantsFn>,
+    select: Option<SelectFn>,
+    executors: Mutex<std::collections::HashMap<String, Arc<Executor>>>,
     options: SchemaOptions,
     path: String,
     graphiql: bool,
@@ -90,7 +123,11 @@ impl GqlizeSlice {
     /// problem is an error now rather than at request time).
     pub fn new(models: Models) -> Result<Self, DefinitionError> {
         Ok(GqlizeSlice {
-            registry: Arc::new(models.registry()?),
+            registry: Mutex::new(Some(Arc::new(models.registry()?))),
+            deferred: None,
+            variants: None,
+            select: None,
+            executors: Mutex::new(Default::default()),
             options: SchemaOptions::default(),
             path: "/graphql".into(),
             graphiql: false,
@@ -100,6 +137,111 @@ impl GqlizeSlice {
             ws_origins: Vec::new(),
             executor: Mutex::new(None),
         })
+    }
+
+    /// gqlize over models the jam supplies: `models` runs on `DB_SCHEMA`
+    /// (for example over every slice's contribution to an event).
+    pub fn deferred<F, Fut>(models: F) -> Self
+    where
+        F: Fn(Loaf) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Models, Error>> + Send + 'static,
+    {
+        GqlizeSlice {
+            registry: Mutex::new(None),
+            deferred: Some(Arc::new(move |l| Box::pin(models(l)))),
+            variants: None,
+            select: None,
+            executors: Mutex::new(Default::default()),
+            options: SchemaOptions::default(),
+            path: "/graphql".into(),
+            graphiql: false,
+            on_scope_miss: ScopeMiss::Silent,
+            context: None,
+            rls: None,
+            ws_origins: Vec::new(),
+            executor: Mutex::new(None),
+        }
+    }
+
+    /// One schema and executor per variant (say, per role), each with its
+    /// own options, built on `READY` (after every slice's `DB_READY`
+    /// seeding). [`Self::select`] picks a request's; with no match the
+    /// request is refused (`403`). The slice's own options are not used.
+    pub fn variants<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Loaf) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Vec<(String, SchemaOptions)>, Error>>
+            + Send
+            + 'static,
+    {
+        self.variants = Some(Arc::new(move |l| Box::pin(f(l))));
+        self
+    }
+
+    /// The variant key for a request (see [`Self::variants`]).
+    pub fn select<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Parts) -> Option<String> + Send + Sync + 'static,
+    {
+        self.select = Some(Arc::new(f));
+        self
+    }
+
+    /// The registry, once known.
+    pub fn registry(&self) -> Result<Arc<Registry>, Error> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| Error::NotReady("the gqlize models".into()))
+    }
+
+    /// Each variant's key and SDL (with no variants, one `""` entry), once
+    /// built.
+    pub fn sdls(&self) -> Vec<(String, String)> {
+        if self.variants.is_some() {
+            let mut out: Vec<(String, String)> = self
+                .executors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(k, e)| (k.clone(), e.schema.sdl()))
+                .collect();
+            out.sort();
+            return out;
+        }
+        self.executor()
+            .map(|e| vec![(String::new(), e.schema.sdl())])
+            .unwrap_or_default()
+    }
+
+    /// The executor for a request: its variant's, or the single one.
+    pub fn executor_for(&self, parts: &Parts) -> Result<Arc<Executor>, Error> {
+        if self.variants.is_none() {
+            return self.executor();
+        }
+        let key = self.select.as_ref().and_then(|f| f(parts));
+        let found = key.and_then(|k| {
+            self.executors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&k)
+                .cloned()
+        });
+        found.ok_or_else(|| Error::msg("no schema for this caller"))
+    }
+
+    fn build(
+        &self,
+        conn: sea_orm::DatabaseConnection,
+        options: &SchemaOptions,
+    ) -> Result<Arc<Executor>, Error> {
+        let registry = self.registry()?;
+        let schema = gqlize::try_build(&registry, options).map_err(Error::msg)?;
+        let mut engine = Engine::new(registry, conn).with_options(options);
+        engine.on_scope_miss = self.on_scope_miss;
+        engine.rls = self.rls.clone();
+        Ok(Arc::new(Executor::new(schema, Arc::new(engine))))
     }
 
     /// The schema options (`permission`, `extend`).
@@ -174,9 +316,19 @@ impl GqlizeSlice {
 #[slice(name = "gqlize", depends(SeaOrmSlice, AxumSlice))]
 impl GqlizeSlice {
     #[on(DB_SCHEMA)]
-    async fn schema(self: Arc<Self>, mut b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
+    async fn schema(
+        self: Arc<Self>,
+        loaf: Loaf,
+        mut b: SchemaBuilder,
+    ) -> Result<SchemaBuilder, Error> {
+        if let Some(f) = &self.deferred {
+            let models = f(loaf).await?;
+            let registry = models.registry().map_err(|e| Error::msg(e.0))?;
+            *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
+        }
+        let registry = self.registry()?;
         let mut joins = std::collections::BTreeMap::new();
-        for m in self.registry.models.values() {
+        for m in registry.models.values() {
             if let Some(e) = &m.entity {
                 b = e.0.register_schema(b);
             }
@@ -194,13 +346,25 @@ impl GqlizeSlice {
 
     #[on(DB_READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let conn = SeaOrmSlice::from_loaf(&loaf)?;
-        let schema = gqlize::try_build(&self.registry, &self.options).map_err(Error::msg)?;
-        let mut engine = Engine::new(self.registry.clone(), conn).with_options(&self.options);
-        engine.on_scope_miss = self.on_scope_miss;
-        engine.rls = self.rls.clone();
-        let executor = Arc::new(Executor::new(schema, Arc::new(engine)));
+        if self.variants.is_some() {
+            return Ok(());
+        }
+        let executor = self.build(SeaOrmSlice::from_loaf(&loaf)?, &self.options)?;
         *self.executor.lock().unwrap_or_else(|e| e.into_inner()) = Some(executor);
+        Ok(())
+    }
+
+    #[on(sandwich::events::READY)]
+    async fn variants_ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        let Some(f) = &self.variants else {
+            return Ok(());
+        };
+        let conn = SeaOrmSlice::from_loaf(&loaf)?;
+        let mut built = std::collections::HashMap::new();
+        for (key, options) in f(loaf).await? {
+            built.insert(key, self.build(conn.clone(), &options)?);
+        }
+        *self.executors.lock().unwrap_or_else(|e| e.into_inner()) = built;
         Ok(())
     }
 
@@ -259,7 +423,7 @@ async fn serve(Inject(slice): Inject<Dep<GqlizeSlice>>, request: Request) -> Res
             // a file is kept up to the largest CSV limit (and a byte over,
             // so the reader reports `CSV_TOO_LARGE` as gqlize does)
             let file_cap = slice
-                .executor()
+                .executor_for(&parts)
                 .ok()
                 .and_then(|e| {
                     e.engine
@@ -296,10 +460,12 @@ async fn serve(Inject(slice): Inject<Dep<GqlizeSlice>>, request: Request) -> Res
             };
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(o)) => o,
+                // a batch: each operation in turn, the answers in order
+                Ok(Value::Array(ops)) => return batch(&slice, &parts, ops).await,
                 _ => {
                     return error_body(
                         StatusCode::BAD_REQUEST,
-                        "The request body must be a JSON object.",
+                        "The request body must be a JSON object, or an array of them.",
                     )
                 }
             }
@@ -323,6 +489,10 @@ async fn serve(Inject(slice): Inject<Dep<GqlizeSlice>>, request: Request) -> Res
             }
             o
         };
+    let executor = match slice.executor_for(&parts) {
+        Ok(e) => e,
+        Err(e) => return refused(&slice, e),
+    };
     let Some(query) = params.get("query").and_then(|q| q.as_str()) else {
         return error_body(StatusCode::BAD_REQUEST, "Must provide query string.");
     };
@@ -355,10 +525,51 @@ async fn serve(Inject(slice): Inject<Dep<GqlizeSlice>>, request: Request) -> Res
     if let Some(f) = &slice.context {
         req = req.context(f(&parts));
     }
-    match slice.execute(req).await {
-        Ok(body) => Json(body).into_response(),
-        Err(e) => error_body(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    Json(executor.execute(req).await.to_json()).into_response()
+}
+
+/// No executor for the request: not ready yet, or (with variants) none for
+/// this caller.
+fn refused(slice: &GqlizeSlice, e: Error) -> Response {
+    if slice.variants.is_some() && !matches!(e, Error::NotReady(_)) {
+        error_body(StatusCode::FORBIDDEN, "No GraphQL schema for this caller.")
+    } else {
+        error_body(StatusCode::SERVICE_UNAVAILABLE, &e.to_string())
     }
+}
+
+/// A batched `POST`: up to [`MAX_BATCH`] operations, answered in order.
+async fn batch(slice: &GqlizeSlice, parts: &Parts, ops: Vec<Value>) -> Response {
+    if ops.is_empty() || ops.len() > MAX_BATCH {
+        return error_body(
+            StatusCode::BAD_REQUEST,
+            &format!("A batch carries 1 to {MAX_BATCH} operations."),
+        );
+    }
+    let executor = match slice.executor_for(parts) {
+        Ok(e) => e,
+        Err(e) => return refused(slice, e),
+    };
+    let context = slice.context.as_ref().map(|f| f(parts));
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        let Some(query) = op.get("query").and_then(|q| q.as_str()) else {
+            out.push(json!({ "errors": [{ "message": "Must provide query string." }] }));
+            continue;
+        };
+        let mut req = GqlRequest::new(query);
+        if let Some(name) = op.get("operationName").and_then(|o| o.as_str()) {
+            req = req.operation_name(name);
+        }
+        if let Some(Value::Object(vars)) = op.get("variables") {
+            req = req.variables(vars.clone());
+        }
+        if let Some(c) = &context {
+            req = req.context(c.clone());
+        }
+        out.push(executor.execute(req).await.to_json());
+    }
+    Json(Value::Array(out)).into_response()
 }
 
 // ----- subscriptions over a websocket (graphql-transport-ws) -------------------
@@ -409,7 +620,7 @@ async fn websocket(slice: Dep<GqlizeSlice>, parts: &mut Parts) -> Response {
         .as_ref()
         .map(|f| f(parts))
         .unwrap_or(Value::Null);
-    let executor = slice.executor();
+    let executor = slice.executor_for(parts);
     ws.protocols([WS_PROTOCOL])
         .on_upgrade(move |socket| async move {
             match executor {

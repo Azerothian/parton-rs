@@ -1,0 +1,306 @@
+//! # parton-cors
+//!
+//! The TS `cors` module: a [`CorsSlice`] that wraps the whole axum app
+//! (every route, whichever slice added it) in a tower-http [`CorsLayer`],
+//! through `parton-axum`'s [`HTTP_LAYERS`].
+//!
+//! - **Origins are an exact list**, compared byte for byte with the request's
+//!   `Origin` (`https://app.example.com`, scheme and port included). The
+//!   default is no origin: cross-origin requests get no CORS headers, so the
+//!   browser refuses them. `"*"` allows any origin.
+//! - **Credentials are never combined with a wildcard** (origin, method or
+//!   header `"*"`): the browser would refuse it anyway, and an app that asks
+//!   for it has a configuration bug. Building the layer then fails with an
+//!   [`Error`], which fails `loaf.start()`.
+//! - **Methods** default to `GET, HEAD, PUT, PATCH, POST, DELETE`.
+//!   **Headers**: an empty list (the default) allows the headers the
+//!   preflight asks for (`Access-Control-Request-Headers`), like the npm
+//!   `cors` package.
+//! - [`CORS_CONFIGURE`] is a waterfall run on `READY`, just before the layer
+//!   is built: other slices can add origins (or anything else) to the
+//!   options. The rules above are checked on its result.
+//!
+//! The layer is added where the slice sits in the [`HTTP_LAYERS`] chain: the
+//! first slice there is the innermost layer. Add `CorsSlice` after slices
+//! whose layers refuse requests (authentication), so a preflight is answered
+//! before reaching them.
+//!
+//! ```no_run
+//! use parton_axum::AxumSlice;
+//! use parton_cors::CorsSlice;
+//! # async fn run() -> Result<(), sandwich::Error> {
+//! let (loaf, _) = sandwich::Jam::new("app")
+//!     .slice(AxumSlice::bind("0.0.0.0:3000"))
+//!     .slice(CorsSlice::new().origin("https://app.example.com").credentials(true))
+//!     .load()
+//!     .await?;
+//! loaf.start().await
+//! # }
+//! ```
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::{HeaderName, HeaderValue, Method};
+use axum::Router;
+use parton_axum::{AxumSlice, HTTP_LAYERS};
+use sandwich::{slice, Error, Event, Loaf};
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, Any};
+
+pub use tower_http::cors::CorsLayer;
+
+/// The slice name.
+pub const NAME: &str = "cors";
+
+/// Waterfall, on `READY` before the layer is built: adjust the options
+/// (typically push to [`CorsOptions::origins`]) and return them.
+pub const CORS_CONFIGURE: Event<CorsOptions> = Event::new("cors:configure");
+
+/// The wildcard: any origin, method or header.
+pub const WILDCARD: &str = "*";
+
+/// What the layer allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorsOptions {
+    /// Exact origins (`https://app.example.com`), or `"*"` for any. Empty:
+    /// no cross-origin request is allowed.
+    pub origins: Vec<String>,
+    /// Allowed methods, or `"*"` for any.
+    pub methods: Vec<String>,
+    /// Allowed request headers, or `"*"` for any. Empty: whatever the
+    /// preflight asks for.
+    pub headers: Vec<String>,
+    /// Response headers the page may read (`Access-Control-Expose-Headers`).
+    pub expose_headers: Vec<String>,
+    /// `Access-Control-Allow-Credentials: true` (cookies, `Authorization`).
+    pub credentials: bool,
+    /// How long the browser may cache a preflight answer.
+    pub max_age: Option<Duration>,
+}
+
+impl Default for CorsOptions {
+    fn default() -> Self {
+        CorsOptions {
+            origins: Vec::new(),
+            methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"]
+                .map(String::from)
+                .to_vec(),
+            headers: Vec::new(),
+            expose_headers: Vec::new(),
+            credentials: false,
+            max_age: None,
+        }
+    }
+}
+
+fn is_wild(list: &[String]) -> bool {
+    list.iter().any(|s| s == WILDCARD)
+}
+
+fn header_values(what: &str, list: &[String]) -> Result<Vec<HeaderValue>, Error> {
+    list.iter()
+        .map(|s| {
+            HeaderValue::from_str(s)
+                .map_err(|_| Error::msg(format!("cors: `{s}` is not a valid {what}")))
+        })
+        .collect()
+}
+
+fn header_names(what: &str, list: &[String]) -> Result<Vec<HeaderName>, Error> {
+    list.iter()
+        .map(|s| {
+            HeaderName::from_bytes(s.as_bytes())
+                .map_err(|_| Error::msg(format!("cors: `{s}` is not a valid {what}")))
+        })
+        .collect()
+}
+
+impl CorsOptions {
+    /// Build the layer, or an [`Error`] for a bad value or credentials with
+    /// a wildcard.
+    pub fn layer(&self) -> Result<CorsLayer, Error> {
+        if self.credentials {
+            for (what, list) in [
+                ("origins", &self.origins),
+                ("methods", &self.methods),
+                ("headers", &self.headers),
+                ("expose_headers", &self.expose_headers),
+            ] {
+                if is_wild(list) {
+                    return Err(Error::msg(format!(
+                        "cors: credentials cannot be combined with a wildcard in {what}"
+                    )));
+                }
+            }
+        }
+        let origin = if is_wild(&self.origins) {
+            AllowOrigin::from(Any)
+        } else {
+            let origins = header_values("origin", &self.origins)?;
+            for (o, raw) in origins.iter().zip(&self.origins) {
+                // an origin is `scheme://host[:port]`, no path
+                let ok = raw.split_once("://").is_some_and(|(scheme, rest)| {
+                    !scheme.is_empty() && !rest.is_empty() && !rest.contains('/')
+                });
+                if !ok {
+                    return Err(Error::msg(format!(
+                        "cors: `{}` is not an origin (scheme://host[:port])",
+                        o.to_str().unwrap_or(raw)
+                    )));
+                }
+            }
+            AllowOrigin::list(origins)
+        };
+        let methods = if is_wild(&self.methods) {
+            AllowMethods::from(Any)
+        } else {
+            let methods = self
+                .methods
+                .iter()
+                .map(|m| {
+                    Method::from_bytes(m.as_bytes())
+                        .map_err(|_| Error::msg(format!("cors: `{m}` is not a valid method")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            AllowMethods::list(methods)
+        };
+        let headers = if self.headers.is_empty() {
+            AllowHeaders::mirror_request()
+        } else if is_wild(&self.headers) {
+            AllowHeaders::from(Any)
+        } else {
+            AllowHeaders::list(header_names("header", &self.headers)?)
+        };
+        let mut layer = CorsLayer::new()
+            .allow_origin(origin)
+            .allow_methods(methods)
+            .allow_headers(headers)
+            .allow_credentials(self.credentials);
+        if is_wild(&self.expose_headers) {
+            layer = layer.expose_headers(Any);
+        } else if !self.expose_headers.is_empty() {
+            layer = layer.expose_headers(header_names("header", &self.expose_headers)?);
+        }
+        if let Some(age) = self.max_age {
+            layer = layer.max_age(age);
+        }
+        Ok(layer)
+    }
+}
+
+/// The slice. Build it with [`CorsSlice::new`] (no origin allowed) or
+/// [`CorsSlice::with_options`].
+#[derive(Debug, Default)]
+pub struct CorsSlice {
+    options: CorsOptions,
+}
+
+#[slice(name = NAME, depends(AxumSlice), allow(CORS_CONFIGURE))]
+impl CorsSlice {
+    /// The default options: no cross-origin request is allowed until an
+    /// origin is added.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start from `options`.
+    pub fn with_options(options: CorsOptions) -> Self {
+        CorsSlice { options }
+    }
+
+    /// Allow `origin` (`https://app.example.com`, or `"*"`).
+    pub fn origin(mut self, origin: impl Into<String>) -> Self {
+        self.options.origins.push(origin.into());
+        self
+    }
+
+    /// Replace the allowed methods.
+    pub fn methods<I: IntoIterator<Item = S>, S: Into<String>>(mut self, methods: I) -> Self {
+        self.options.methods = methods.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Replace the allowed request headers (empty: mirror the preflight).
+    pub fn headers<I: IntoIterator<Item = S>, S: Into<String>>(mut self, headers: I) -> Self {
+        self.options.headers = headers.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Replace the response headers the page may read.
+    pub fn expose_headers<I: IntoIterator<Item = S>, S: Into<String>>(
+        mut self,
+        headers: I,
+    ) -> Self {
+        self.options.expose_headers = headers.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Allow credentials (never with a wildcard).
+    pub fn credentials(mut self, allow: bool) -> Self {
+        self.options.credentials = allow;
+        self
+    }
+
+    /// Cache preflight answers for `age`.
+    pub fn max_age(mut self, age: Duration) -> Self {
+        self.options.max_age = Some(age);
+        self
+    }
+
+    /// The options the slice was built with (before [`CORS_CONFIGURE`]).
+    pub fn options(&self) -> &CorsOptions {
+        &self.options
+    }
+
+    #[on(HTTP_LAYERS)]
+    async fn layers(self: Arc<Self>, loaf: Loaf, app: Router) -> Result<Router, Error> {
+        let options = loaf
+            .execute(CORS_CONFIGURE, self.options.clone(), ())
+            .await?;
+        Ok(app.layer(options.layer()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_with_a_wildcard_are_refused() {
+        let o = CorsOptions {
+            origins: vec!["*".into()],
+            credentials: true,
+            ..Default::default()
+        };
+        assert!(o.layer().is_err());
+        let o = CorsOptions {
+            origins: vec!["https://a.example".into()],
+            headers: vec!["*".into()],
+            credentials: true,
+            ..Default::default()
+        };
+        assert!(o.layer().is_err());
+        let o = CorsOptions {
+            origins: vec!["https://a.example".into()],
+            credentials: true,
+            ..Default::default()
+        };
+        assert!(o.layer().is_ok());
+    }
+
+    #[test]
+    fn bad_values_are_errors() {
+        for origin in ["https://a.example/path", "a.example", "https://bad\norigin"] {
+            let o = CorsOptions {
+                origins: vec![origin.into()],
+                ..Default::default()
+            };
+            assert!(o.layer().is_err(), "{origin}");
+        }
+        let o = CorsOptions {
+            methods: vec!["GE T".into()],
+            ..Default::default()
+        };
+        assert!(o.layer().is_err());
+    }
+}

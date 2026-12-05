@@ -1,6 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/parton-core",
+    "crates/parton-data",
+    "crates/parton-temporalize",
+    "crates/parton-spicedb",
+    "crates/parton-workflows",
+    "crates/parton-graphql",
+    "crates/parton-gqljdt",
+    "crates/parton-items",
+    "crates/parton-event-log",
+    "crates/parton-files",
+    "crates/parton-cors",
+    "crates/parton-healthz",
+    "crates/parton-metrics",
+    "crates/parton-migrate",
+    "crates/parton-cli",
     "crates/parton-sea-orm",
     "crates/parton-axum",
     "crates/parton-axum-oauth",
@@ -9,6 +24,7 @@ members = [
     "examples/todo-api",
     "examples/greetings",
     "examples/library-graphql",
+    "examples/parton-server",
 ]
 
 [workspace.package]
@@ -21,12 +37,21 @@ publish = false
 [workspace.dependencies]
 # The engine. Pinned to a commit: sandwich-rs is not on crates.io.
 sandwich = { git = "https://github.com/Azerothian/sandwich-rs", rev = "c715ca46695cd9a37925c629be2f373257a4adba", features = ["macros"] }
+parton-core = { path = "crates/parton-core" }
+parton-data = { path = "crates/parton-data" }
 parton-sea-orm = { path = "crates/parton-sea-orm" }
 parton-axum = { path = "crates/parton-axum" }
 parton-temporal = { path = "crates/parton-temporal" }
+parton-temporalize = { path = "crates/parton-temporalize" }
+parton-spicedb = { path = "crates/parton-spicedb" }
+parton-axum-oauth = { path = "crates/parton-axum-oauth" }
+parton-workflows = { path = "crates/parton-workflows" }
+parton-graphql = { path = "crates/parton-graphql" }
 parton-gqlize = { path = "crates/parton-gqlize" }
+# Temporal activities / workflows over ormize (keep it on gqlize's ormize rev)
+temporalize = { git = "https://github.com/Azerothian/temporalize-rs", rev = "a3c53fafa9a6f561d66d67d1cee1247315fefa73" }
 # the GraphQL projection (it re-exports its model layer, ormize)
-gqlize = { git = "https://github.com/Azerothian/gqlize-rs", rev = "8f6f5f1a7d9b0aea3d0477b892d2883c56be0260" }
+gqlize = { git = "https://github.com/Azerothian/gqlize-rs", rev = "d6caff49fdb15c9762951a57cc6b0c38dd59a1c7" }
 
 axum = "0.8"
 sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros"] }

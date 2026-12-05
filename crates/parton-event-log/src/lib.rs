@@ -1,0 +1,106 @@
+//! # parton-event-log
+//!
+//! The TS `event-logs` module: for each listed table, an append-only
+//! `<table>_log (id, at, operation, row_data, user_id)` written by an
+//! `AFTER INSERT OR UPDATE OR DELETE` trigger, with `app.user_id` (the
+//! request's user under row-level security; `NULL` for the system).
+//!
+//! - The trigger function is `SECURITY DEFINER`, so the request role needs no
+//!   privilege on the log, and is granted none: requests cannot read it.
+//! - Updating or deleting a log row is refused by a trigger.
+//! - One shape, whatever the boot mode, created idempotently on `DB_READY`.
+//!   Postgres only (elsewhere the slice does nothing).
+//!
+//! Fixed from the TS: it refused every non-system save
+//! (`event-logs.ts:347`), its table shape depended on reset vs sync, and it
+//! built SQL by interpolating names.
+
+use std::sync::Arc;
+
+use parton_sea_orm::{Db, DB_READY};
+use sandwich::{slice, Error, ResultExt};
+use sea_orm::{ConnectionTrait, DbBackend};
+
+/// The slice.
+#[derive(Debug, Default)]
+pub struct EventLogSlice {
+    tables: Vec<String>,
+}
+
+fn ident(s: &str) -> Result<&str, Error> {
+    let ok = !s.is_empty()
+        && s.len() <= 59
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !s.starts_with(|c: char| c.is_ascii_digit());
+    if ok {
+        Ok(s)
+    } else {
+        Err(Error::msg(format!(
+            "event log: `{s}` is not a plain table name"
+        )))
+    }
+}
+
+/// The DDL for `table`'s log (idempotent).
+pub fn ddl(table: &str) -> Result<String, Error> {
+    let t = ident(table)?;
+    Ok(format!(
+        "CREATE TABLE IF NOT EXISTS \"{t}_log\" (\
+           id bigserial PRIMARY KEY, \
+           at timestamptz NOT NULL DEFAULT now(), \
+           operation text NOT NULL, \
+           row_data jsonb NOT NULL, \
+           user_id text);\n\
+         REVOKE ALL ON \"{t}_log\" FROM PUBLIC;\n\
+         CREATE OR REPLACE FUNCTION \"{t}_log_write\"() RETURNS trigger LANGUAGE plpgsql \
+           SECURITY DEFINER SET search_path = pg_catalog, public AS $$ BEGIN \
+           INSERT INTO \"{t}_log\" (operation, row_data, user_id) VALUES (TG_OP, \
+             to_jsonb(CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END), \
+             NULLIF(current_setting('app.user_id', true), '')); \
+           RETURN NULL; END $$;\n\
+         CREATE OR REPLACE FUNCTION \"{t}_log_append_only\"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           RAISE EXCEPTION '{t}_log is append-only'; END $$;\n\
+         DROP TRIGGER IF EXISTS \"{t}_log_write\" ON \"{t}\";\n\
+         CREATE TRIGGER \"{t}_log_write\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
+           FOR EACH ROW EXECUTE FUNCTION \"{t}_log_write\"();\n\
+         DROP TRIGGER IF EXISTS \"{t}_log_append_only\" ON \"{t}_log\";\n\
+         CREATE TRIGGER \"{t}_log_append_only\" BEFORE UPDATE OR DELETE ON \"{t}_log\" \
+           FOR EACH ROW EXECUTE FUNCTION \"{t}_log_append_only\"();\n"
+    ))
+}
+
+#[slice(name = "event-log", depends(parton_sea_orm::SeaOrmSlice))]
+impl EventLogSlice {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Log `table`.
+    pub fn table(mut self, table: impl Into<String>) -> Self {
+        self.tables.push(table.into());
+        self
+    }
+
+    /// Create the logs and triggers (after the tables exist: list slices that
+    /// create tables in `DB_READY` before this one).
+    #[on(DB_READY)]
+    async fn ready(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        if db.get_database_backend() != DbBackend::Postgres {
+            return Ok(());
+        }
+        for t in &self.tables {
+            db.execute_unprepared(&ddl(t)?).await.handler_err()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_are_checked() {
+        assert!(super::ddl("items").is_ok());
+        assert!(super::ddl("items; drop table x").is_err());
+    }
+}

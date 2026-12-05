@@ -1,0 +1,366 @@
+//! Against a real Postgres and SpiceDB. Reads `DATABASE_URL` (a superuser on
+//! a database of the run's own) and `SPICEDB_ENDPOINT` /
+//! `SPICEDB_PRESHARED_KEY`; skipped without them. `test-support/spicedb-stack.sh`
+//! runs it on the machine's test foundation.
+//!
+//! One test, in steps: the SpiceDB schema and the database are shared.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use parton_core::{ContextRequest, PartonContext, UserRef};
+use parton_data::DataSlice;
+use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice};
+use parton_spicedb::{
+    Authz, AuthzSchema, Command, Consistency, Definition, MaterializerSlice, Object,
+    PartonAuthzSlice, RlsPolicies, SpiceDbRoles, SpiceDbSlice, Subject, TablePolicy, Update,
+    SPICEDB_SCHEMA,
+};
+use sandwich::{slice, Error, Jam, Loaf};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
+
+struct Schema;
+
+#[slice(name = "test-schema")]
+impl Schema {
+    #[on(SPICEDB_SCHEMA)]
+    async fn schema(self: Arc<Self>, s: AuthzSchema) -> Result<AuthzSchema, Error> {
+        Ok(s.definition(
+            Definition::new("site")
+                .relation("admin", &["user", "role#member"])
+                .relation("viewer", &["user", "user:*", "role#member"])
+                .permission("manage", &["admin"])
+                .permission("view", &["viewer", "manage"]),
+        )
+        .definition(
+            Definition::new("item")
+                .relation("site", &["site"])
+                .relation("parent", &["item"])
+                .relation("viewer", &["user", "user:*", "role#member"])
+                .relation("editor", &["user", "role#member"])
+                .permission("edit", &["editor", "parent->edit", "site->manage"])
+                .permission("view", &["viewer", "edit", "parent->view", "site->view"])
+                .hierarchy("parent"),
+        ))
+    }
+}
+
+fn env() -> Option<(String, String, String)> {
+    let get = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
+    match (
+        get("DATABASE_URL"),
+        get("SPICEDB_ENDPOINT"),
+        get("SPICEDB_PRESHARED_KEY"),
+    ) {
+        (Some(d), Some(e), Some(k)) if d.starts_with("postgres") => Some((d, e, k)),
+        _ => {
+            eprintln!("skipped: set DATABASE_URL (Postgres), SPICEDB_ENDPOINT and SPICEDB_PRESHARED_KEY to run");
+            None
+        }
+    }
+}
+
+async fn sql(db: &DatabaseConnection, q: &str) {
+    db.execute_unprepared(q)
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+}
+
+/// The items `user` sees as the request role (`None`: anonymous).
+async fn visible(db: &DatabaseConnection, user: Option<&str>) -> Vec<i32> {
+    let txn = db.begin().await.unwrap();
+    txn.execute_unprepared("SET LOCAL ROLE parton_app")
+        .await
+        .unwrap();
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT set_config('app.user_id', $1, true)",
+        [user.unwrap_or("").into()],
+    ))
+    .await
+    .unwrap();
+    let rows = txn
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT id FROM items ORDER BY id",
+        ))
+        .await
+        .unwrap();
+    txn.rollback().await.unwrap();
+    rows.iter()
+        .map(|r| r.try_get::<i32>("", "id").unwrap())
+        .collect()
+}
+
+/// Insert an item as `user`; `Err` when the policy refuses.
+async fn insert_as(
+    db: &DatabaseConnection,
+    user: &str,
+    id: i32,
+    parent: i32,
+    ancestors: &str,
+) -> Result<(), String> {
+    let txn = db.begin().await.unwrap();
+    txn.execute_unprepared("SET LOCAL ROLE parton_app")
+        .await
+        .unwrap();
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT set_config('app.user_id', $1, true)",
+        [user.into()],
+    ))
+    .await
+    .unwrap();
+    let r = txn
+        .execute_unprepared(&format!(
+            "INSERT INTO items (id, site_id, parent_id, ancestor_ids, name) VALUES ({id}, 1, {parent}, '{ancestors}', 'n{id}')"
+        ))
+        .await;
+    match r {
+        Ok(_) => {
+            txn.commit().await.unwrap();
+            Ok(())
+        }
+        Err(e) => {
+            txn.rollback().await.ok();
+            Err(e.to_string())
+        }
+    }
+}
+
+/// Poll until `f` holds (the materializer follows the stream).
+async fn eventually<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// Every user's RLS view agrees with SpiceDB's own answer.
+async fn agrees_with_spicedb(
+    db: &DatabaseConnection,
+    authz: &Authz,
+    users: &[&str],
+    items: &[i32],
+) {
+    for u in users {
+        let seen = visible(db, Some(u)).await;
+        for i in items {
+            let can = authz
+                .check(
+                    &Object::new("item", i),
+                    "view",
+                    &Subject::user(u),
+                    Consistency::Full,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                seen.contains(i),
+                can,
+                "user {u}, item {i}: RLS {seen:?}, SpiceDB {can}"
+            );
+        }
+    }
+}
+
+fn rel(s: &str) -> Update {
+    Update::Touch(s.parse().unwrap())
+}
+
+fn unrel(s: &str) -> Update {
+    Update::Delete(s.parse().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rls_follows_spicedb() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let mut opts = ConnectOptions::new(url);
+    opts.max_connections(4).sqlx_logging(false);
+    let (loaf, report) = Jam::new("spicedb-stack")
+        .slice(SeaOrmSlice::new(opts).schema_mode(SchemaMode::Apply))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint, key))
+        .slice(PartonAuthzSlice)
+        .slice(Schema)
+        .slice(
+            MaterializerSlice::new()
+                .materialize("item", &["view", "edit"])
+                .lease(Duration::from_secs(3))
+                .provisional_ttl(Duration::from_secs(2)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    // INITIALIZE connects both; the materializer starts on READY
+    loaf.initialize().await.unwrap();
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    sql(&db, "CREATE TABLE items (id int PRIMARY KEY, site_id int NOT NULL, parent_id int, ancestor_ids int[] NOT NULL DEFAULT '{}', name text)").await;
+    sql(&db, "INSERT INTO items VALUES (1, 1, NULL, '{}', '/'), (2, 1, 1, '{1}', '/news'), (3, 1, 2, '{1,2}', '/news/a'), (4, 1, 1, '{1}', '/private'), (5, 1, 1, '{1}', '/public')").await;
+    let policies = RlsPolicies::new("parton_app").table(
+        TablePolicy::new("items", "item")
+            .ancestors("ancestor_ids")
+            .rule(Command::Select, "view")
+            .rule(Command::Insert, "edit")
+            .rule(Command::Update, "edit")
+            .rule(Command::Delete, "edit"),
+    );
+    sql(&db, &policies.sql().unwrap()).await;
+
+    let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
+    authz
+        .write(&[
+            rel("item:1#site@site:1"),
+            rel("item:2#parent@item:1"),
+            rel("item:3#parent@item:2"),
+            rel("item:4#parent@item:1"),
+            rel("item:5#parent@item:1"),
+            rel("item:2#viewer@role:1#member"),
+            rel("role:1#member@user:7"),
+            rel("site:1#admin@user:9"),
+            rel("item:4#viewer@user:8"),
+            rel("item:5#viewer@user:*"),
+        ])
+        .await
+        .unwrap();
+    loaf.ready().await.unwrap();
+
+    // the rebuild, then the change stream, bring the tables up to date
+    eventually("user 7 sees /news", || async {
+        visible(&db, Some("7")).await == [2, 3, 5]
+    })
+    .await;
+    assert_eq!(visible(&db, Some("8")).await, [4, 5]);
+    assert_eq!(visible(&db, Some("9")).await, [1, 2, 3, 4, 5]);
+    assert_eq!(visible(&db, None).await, [5]);
+    assert_eq!(visible(&db, Some("10")).await, [5]);
+    let users = ["7", "8", "9", "10"];
+    let items = [1, 2, 3, 4, 5];
+    agrees_with_spicedb(&db, &authz, &users, &items).await;
+
+    // incremental: a new member of a role, a removed grant
+    authz.write(&[rel("role:1#member@user:10")]).await.unwrap();
+    authz.write(&[unrel("item:4#viewer@user:8")]).await.unwrap();
+    eventually("user 10 joins readers", || async {
+        visible(&db, Some("10")).await == [2, 3, 5]
+    })
+    .await;
+    eventually("user 8 loses /private", || async {
+        visible(&db, Some("8")).await == [5]
+    })
+    .await;
+    agrees_with_spicedb(&db, &authz, &users, &items).await;
+
+    // inserts are checked against the new row's ancestors
+    assert!(
+        insert_as(&db, "7", 6, 2, "{1,2}").await.is_err(),
+        "a viewer may not add"
+    );
+    authz
+        .write(&[rel("item:2#editor@user:7"), rel("item:6#parent@item:2")])
+        .await
+        .unwrap();
+    eventually("user 7 may edit /news", || async {
+        insert_as(&db, "7", 6, 2, "{1,2}").await.is_ok()
+    })
+    .await;
+    assert_eq!(visible(&db, Some("7")).await, [2, 3, 5, 6]);
+
+    // provisional: visible at once, recomputed from SpiceDB when it never
+    // arrives
+    let materializer = loaf.get::<MaterializerSlice>().unwrap();
+    let txn = db.begin().await.unwrap();
+    materializer
+        .provisional(&txn, &[rel("item:4#viewer@user:11")])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(
+        visible(&db, Some("11")).await,
+        [4, 5],
+        "provisional grant is visible at once"
+    );
+    eventually("an unconfirmed provisional grant is dropped", || async {
+        visible(&db, Some("11")).await == [5]
+    })
+    .await;
+
+    // provisional removal fails closed; the real change keeps it removed
+    let txn = db.begin().await.unwrap();
+    materializer
+        .provisional(&txn, &[unrel("role:1#member@user:10")])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(
+        visible(&db, Some("10")).await,
+        [5],
+        "removal applies at once"
+    );
+    authz
+        .write(&[unrel("role:1#member@user:10")])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(visible(&db, Some("10")).await, [5]);
+    agrees_with_spicedb(&db, &authz, &users, &[1, 2, 3, 4, 5, 6]).await;
+
+    // a request's role on a site comes from SpiceDB role membership
+    sql(
+        &db,
+        "INSERT INTO roles (id, name, enabled) VALUES (1, 'readers', true), (2, 'guests', true)",
+    )
+    .await;
+    sql(&db, "INSERT INTO sites (id, name, is_default, doc) VALUES (1, 'main', true, '{\"hostnames\": [\"www.example\"]}')").await;
+    sql(&db, "INSERT INTO site_roles (id, site_id, role_id, is_default, doc) VALUES (1, 1, 1, false, '{}'), (2, 1, 2, true, '{}')").await;
+    authz
+        .write(&[rel("site_role:1#member@user:7")])
+        .await
+        .unwrap();
+    let role_of = |id: i64| {
+        let loaf = loaf.clone();
+        async move {
+            PartonContext::user(UserRef {
+                id,
+                user_name: String::new(),
+                email: None,
+                role_id: None,
+            })
+            .create(&loaf, ContextRequest::host("www.example"))
+            .await
+            .unwrap()
+            .role
+            .map(|r| r.name)
+        }
+    };
+    assert_eq!(role_of(7).await.as_deref(), Some("readers"));
+    // not a member of any site role: the site's default
+    assert_eq!(role_of(99).await.as_deref(), Some("guests"));
+
+    // the system (the connecting role) is not filtered
+    let all = db
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT id FROM items",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 6);
+
+    shutdown(&loaf).await;
+}
+
+async fn shutdown(loaf: &Loaf) {
+    loaf.shutdown().await.unwrap();
+}

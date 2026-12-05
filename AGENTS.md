@@ -1,6 +1,12 @@
 # AGENTS.md
 
-Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
+Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
+`crates/parton-temporalize`, `crates/parton-spicedb`, `crates/parton-workflows`,
+`crates/parton-graphql`, `crates/parton-gqljdt`, `crates/parton-items`,
+`crates/parton-event-log`, `crates/parton-cors`, `crates/parton-healthz`,
+`crates/parton-metrics`, `crates/parton-migrate`, `crates/parton-cli`,
+`crates/parton-files`,
+`crates/parton-sea-orm`, `crates/parton-axum`,
 `crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, and the `examples/todo-api`, `examples/greetings` and `examples/library-graphql` apps. See README.md for the design.
 
 - sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`.
@@ -26,8 +32,36 @@ Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
 - The slice crates don't depend on each other, except `parton-axum-oauth`,
   which extends the axum slice (`depends(AxumSlice)`, `HTTP_ROUTES`,
   `HttpError`), and `parton-gqlize`, which uses `parton-sea-orm` and serves
-  through `parton-axum` (`GqlizeSlice`). Other cross-slice access over HTTP
+  through `parton-axum` (`GqlizeSlice`). The ported parton modules (see
+  `docs/porting-plan.md`) may depend on `parton-core` (types and events, no
+  slice dependencies of its own) and `parton-data` (`DataSlice`, which uses
+  `parton-sea-orm` and gqlize's model layer); `parton-temporalize`,
+  `parton-workflows`, `parton-graphql`, `parton-gqljdt` and `parton-items`
+  build on the slices they extend (temporal, spicedb, axum, axum-oauth,
+  gqlize) and on each other in that order. Other cross-slice access over HTTP
   goes through `Inject<T: FromCall<()>>`.
+- Porting the TS parton: one slice crate per module, tiny modules as slices
+  inside `parton-data`; wire-compatible with `@parton/ui`; JTD 4.0; new
+  databases only. Fix the TS bugs listed in `docs/porting-plan.md` rather
+  than copying them.
+- `parton-temporalize` never trusts a context it did not sign: it verifies
+  the HMAC, reloads the user (missing or disabled: refused) and rebuilds
+  role and site through `CONTEXT_CREATE`; a refusal never says why. Keep the
+  forged / tampered / disabled cases in its tests. temporalize
+  (github.com/Azerothian/temporalize-rs) is pinned by `rev`; keep it on the
+  same ormize rev as gqlize. Fix temporalize behaviour upstream, then bump.
+- Authorization: SpiceDB is the source, Postgres RLS the enforcement
+  (`parton-spicedb`). Requests run as `parton_app` with `app.user_id` /
+  `app.site_id`; the system connects as the owner. Keep the stack test that
+  checks every user's RLS view against SpiceDB's own answer, and the
+  provisional cases (visible at once; dropped when SpiceDB never confirms;
+  removals fail closed and apply before additions). Core mutations
+  (`parton-workflows`) are system-only. There are no role documents: what a
+  role reaches comes from SpiceDB through its ormize permission plugin
+  (`SpiceDbPermission`), and workflow injection is an ormize mutation plugin
+  (`WorkflowMutationsSlice`); temporalize writes directly (`ScopeCx::direct`)
+  so it never re-dispatches. Migrations go through ormize's adapter
+  interface, files through S3 (RustFS).
 - Slices only. The gqlize port lives in its own repositories, pinned by
   `rev` in the workspace `Cargo.toml`: github.com/Azerothian/gqlize-rs (the
   GraphQL projection: schema, executor, CLI, conformance goldens) and
@@ -48,4 +82,11 @@ Slice crates for sandwich-rs: `crates/parton-sea-orm`, `crates/parton-axum`,
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),
-  `cargo test --workspace`.
+  `cargo test --workspace`, and the stack tests:
+  `test-support/spicedb-stack.sh` for each of `parton-spicedb` (default),
+  `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
+  `-p parton-event-log`, `-p parton-files` (a run of its own on the
+  foundation with its own Postgres, SpiceDB and RustFS, torn down on exit).
+  If you patch in sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
+  cargo with a wrapper that mounts them (`CARGO_WRAPPER=...` for the stack
+  script), and remove the patches before committing.

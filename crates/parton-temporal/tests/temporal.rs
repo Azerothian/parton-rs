@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use parton_temporal::{
-    TemporalClient, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED, TEMPORAL_WORKER,
-    TEMPORAL_WORKERS_STARTED,
+    ScheduleSpec, TemporalClient, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED,
+    TEMPORAL_SCHEDULES, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
 };
 use sandwich::{events, slice, Dep, Error, Jam, LoadError, Loaf, ResultExt};
 use temporalio_client::{NamespacedClient, WorkflowGetResultOptions, WorkflowStartOptions};
@@ -354,4 +354,128 @@ async fn client_parameter_is_not_ready_before_start() {
         TemporalSlice::client_from_loaf(&loaf),
         Err(Error::NotReady(_))
     ));
+}
+
+// ----- schedules ------------------------------------------------------------------
+
+#[test]
+fn a_schedule_spec_builds_create_options() {
+    use parton_temporal::client::schedules::{ScheduleAction, ScheduleOverlapPolicy};
+
+    let s = ScheduleSpec::new("nightly", "0 2 * * *", "ReportWorkflow", "reports")
+        .input(serde_json::json!({"days": 1}));
+    let o = s.create_options().unwrap();
+    assert_eq!(o.spec.cron_strings, ["0 2 * * *"]);
+    assert!(o.spec.calendars.is_empty() && o.spec.intervals.is_empty());
+    assert_eq!(o.overlap_policy, ScheduleOverlapPolicy::Skip);
+    assert!(!o.paused && !o.trigger_immediately);
+    match o.action {
+        ScheduleAction::StartWorkflow {
+            workflow_type,
+            task_queue,
+            workflow_id,
+            input,
+        } => {
+            assert_eq!(workflow_type, "ReportWorkflow");
+            assert_eq!(task_queue, "reports");
+            assert_eq!(workflow_id, "nightly");
+            assert!(input.is_some());
+        }
+        other => panic!("unexpected action {other:?}"),
+    }
+
+    // no input: the workflow starts with no argument
+    let o = ScheduleSpec::new("n", "@hourly", "W", "q")
+        .create_options()
+        .unwrap();
+    assert!(matches!(
+        o.action,
+        ScheduleAction::StartWorkflow { input: None, .. }
+    ));
+
+    for bad in [
+        ScheduleSpec::new("", "@hourly", "W", "q"),
+        ScheduleSpec::new("n", "", "W", "q"),
+        ScheduleSpec::new("n", "@hourly", "", "q"),
+        ScheduleSpec::new("n", "@hourly", "W", ""),
+    ] {
+        assert!(bad.create_options().is_err(), "{bad:?}");
+    }
+}
+
+/// Returns one schedule; the task queue and input change between starts.
+struct Cron {
+    id: String,
+    queue: Mutex<String>,
+}
+
+#[slice(name = "cron", depends(TemporalSlice))]
+impl Cron {
+    #[on(TEMPORAL_SCHEDULES)]
+    async fn schedules(
+        self: Arc<Self>,
+        mut s: Vec<ScheduleSpec>,
+    ) -> Result<Vec<ScheduleSpec>, Error> {
+        let queue = self.queue.lock().unwrap().clone();
+        s.push(
+            ScheduleSpec::new(&self.id, "0 3 * * *", "GreetWorkflow", &queue)
+                .input(serde_json::json!(queue)),
+        );
+        Ok(s)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schedules_are_created_then_updated_on_restart() {
+    use parton_temporal::client::schedules::{DeleteScheduleOptions, ScheduleDescriptionAction};
+    use parton_temporal::client::RpcOptions;
+
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let id = unique("parton-cron");
+    let cron = Arc::new(Cron {
+        id: id.clone(),
+        queue: Mutex::new("queue-a".into()),
+    });
+    let (loaf, report) = Jam::new("t")
+        .slice(TemporalSlice::connect(&address, &namespace).unwrap())
+        .slice_arc(cron.clone())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+
+    let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+    let handle = client.get_schedule_handle(id.as_str());
+    let check = |queue: &'static str| {
+        let handle = handle.clone();
+        async move {
+            let d = handle.describe(RpcOptions::default()).await.unwrap();
+            let policies = d.raw().schedule.as_ref().unwrap().policies.as_ref();
+            assert_eq!(policies.map(|p| p.overlap_policy), Some(1), "skip");
+            let ScheduleDescriptionAction::StartWorkflow(a) = d.action() else {
+                panic!("not a start-workflow action");
+            };
+            assert_eq!(a.workflow_type(), "GreetWorkflow");
+            assert_eq!(a.task_queue(), queue);
+            assert_eq!(a.workflow_id(), handle.schedule_id());
+            let input: serde_json::Value = a.args().await.unwrap().expect("an input");
+            assert_eq!(input, serde_json::json!(queue));
+        }
+    };
+    check("queue-a").await;
+
+    // a restart with a changed spec updates the existing schedule
+    loaf.shutdown().await.unwrap();
+    *cron.queue.lock().unwrap() = "queue-b".into();
+    loaf.start().await.unwrap();
+    check("queue-b").await;
+
+    handle
+        .delete(DeleteScheduleOptions::default())
+        .await
+        .unwrap();
+    loaf.shutdown().await.unwrap();
 }

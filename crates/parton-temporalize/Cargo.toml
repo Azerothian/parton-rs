@@ -1,0 +1,30 @@
+[package]
+name = "parton-temporalize"
+description = "A sandwich slice serving temporalize (Temporal activities and workflows over ormize) for parton: signed caller contexts, rebuilt from parton's own data on the worker, and a TEMPORALIZE_REQUEST waterfall for slices to validate every request."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+parton-core = { workspace = true }
+parton-data = { workspace = true }
+parton-spicedb = { workspace = true }
+parton-sea-orm = { workspace = true }
+parton-temporal = { workspace = true }
+sandwich = { workspace = true }
+temporalize = { workspace = true }
+# the model layer temporalize runs over (`gqlize::ormize`)
+gqlize = { workspace = true }
+sea-orm = { workspace = true }
+serde_json = { workspace = true }
+hmac = "0.12"
+sha2 = "0.10"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

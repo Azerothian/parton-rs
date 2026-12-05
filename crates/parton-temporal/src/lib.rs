@@ -10,7 +10,9 @@
 //!   [`TemporalSlice::worker`]. For each queue it runs the
 //!   [`TEMPORAL_WORKER`] waterfall, where slices register their workflows and
 //!   activities on the [`WorkerOptions`]. Then it starts the workers and
-//!   emits [`TEMPORAL_WORKERS_STARTED`].
+//!   emits [`TEMPORAL_WORKERS_STARTED`]. Last, it runs the
+//!   [`TEMPORAL_SCHEDULES`] waterfall and creates or updates each
+//!   [`ScheduleSpec`] it returns (see [Cron](#cron)).
 //! - **`SHUTDOWN`**: the workers stop polling and finish in-flight tasks (up
 //!   to [`TemporalSlice::shutdown_timeout`]) **before any slice's `SHUTDOWN`
 //!   handler runs**, so activities can still use the slices they depend on.
@@ -54,6 +56,27 @@
 //! }
 //! ```
 //!
+//! ## Cron
+//!
+//! The TS cron module ran jobs in-process and held a lock so a run never
+//! overlapped the previous one. Here a cron job is a Temporal
+//! [schedule](https://docs.temporal.io/schedule) that starts a workflow:
+//! slices return [`ScheduleSpec`]s from [`TEMPORAL_SCHEDULES`], and `READY`
+//! creates each schedule, or, when its id exists, updates its cron
+//! expression, action and overlap policy (a pause set by an operator is
+//! kept). The overlap policy is **skip**: a run due while the previous one
+//! is still running is skipped, on every replica, without a lock. Schedules
+//! are never deleted for you: one a slice stops returning stays on the
+//! server (delete it with `client.get_schedule_handle(id).delete(..)`).
+//!
+//! ```ignore
+//! #[on(TEMPORAL_SCHEDULES)]
+//! async fn schedules(self: Arc<Self>, mut s: Vec<ScheduleSpec>) -> Result<Vec<ScheduleSpec>, Error> {
+//!     s.push(ScheduleSpec::new("nightly-report", "0 2 * * *", "ReportWorkflow", "reports"));
+//!     Ok(s)
+//! }
+//! ```
+//!
 //! ## Runtime
 //!
 //! Temporal workflows are `!Send` (the SDK runs them on a `LocalSet`), so
@@ -66,6 +89,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
+use temporalio_client::schedules::{
+    CreateScheduleOptions, ScheduleAction, ScheduleError, ScheduleOverlapPolicy,
+};
+use temporalio_client::RpcOptions;
+use temporalio_common::{HasWorkflowDefinition, WorkflowDefinition};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -87,6 +115,180 @@ pub const TEMPORAL_WORKER: Event<WorkerOptions> = Event::new("temporal:worker");
 
 /// Emitted once every worker is running, with their task queues.
 pub const TEMPORAL_WORKERS_STARTED: Signal<Vec<String>> = Signal::new("temporal:workers-started");
+
+/// Waterfall on `READY`, after the workers start: add the schedules (cron
+/// jobs) your slice needs and return the list. Each is created or updated.
+pub const TEMPORAL_SCHEDULES: Event<Vec<ScheduleSpec>> = Event::new("temporal:schedules");
+
+/// A cron job: start `workflow_type` on `task_queue` with `input` at every
+/// time `cron` matches (UTC). Overlapping runs are skipped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSpec {
+    /// The schedule id, unique in the namespace (also the prefix of each
+    /// run's workflow id).
+    pub id: String,
+    /// A cron expression (`"*/5 * * * *"`, `"0 2 * * MON-FRI"`, `"@hourly"`).
+    pub cron: String,
+    /// The workflow type name.
+    pub workflow_type: String,
+    /// The task queue the workflow runs on.
+    pub task_queue: String,
+    /// The workflow's argument; `Null` starts it with no argument.
+    pub input: serde_json::Value,
+}
+
+/// A workflow known only by its name, taking and returning JSON.
+struct JsonWorkflow(String);
+
+impl WorkflowDefinition for JsonWorkflow {
+    type Input = serde_json::Value;
+    type Output = serde_json::Value;
+    fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+impl HasWorkflowDefinition for JsonWorkflow {
+    type Run = Self;
+}
+
+impl ScheduleSpec {
+    /// A schedule with no input.
+    pub fn new(
+        id: impl Into<String>,
+        cron: impl Into<String>,
+        workflow_type: impl Into<String>,
+        task_queue: impl Into<String>,
+    ) -> Self {
+        ScheduleSpec {
+            id: id.into(),
+            cron: cron.into(),
+            workflow_type: workflow_type.into(),
+            task_queue: task_queue.into(),
+            input: serde_json::Value::Null,
+        }
+    }
+
+    /// Start the workflow with `input`.
+    pub fn input(mut self, input: serde_json::Value) -> Self {
+        self.input = input;
+        self
+    }
+
+    /// An error if a field is empty (the server checks the cron syntax).
+    pub fn validate(&self) -> Result<(), Error> {
+        for (field, v) in [
+            ("id", &self.id),
+            ("cron", &self.cron),
+            ("workflow_type", &self.workflow_type),
+            ("task_queue", &self.task_queue),
+        ] {
+            if v.trim().is_empty() {
+                return Err(Error::msg(format!(
+                    "temporal schedule `{}`: `{field}` is empty",
+                    self.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// When it triggers: the cron expression.
+    pub fn trigger(&self) -> client::schedules::ScheduleSpec {
+        let mut spec = client::schedules::ScheduleSpec::default();
+        spec.cron_strings = vec![self.cron.clone()];
+        spec
+    }
+
+    /// What it does: start the workflow, with the input when not `Null`.
+    pub fn action(&self) -> ScheduleAction {
+        if self.input.is_null() {
+            ScheduleAction::StartWorkflow {
+                workflow_type: self.workflow_type.clone(),
+                task_queue: self.task_queue.clone(),
+                workflow_id: self.id.clone(),
+                input: None,
+            }
+        } else {
+            ScheduleAction::start_workflow(
+                JsonWorkflow(self.workflow_type.clone()),
+                self.input.clone(),
+                self.task_queue.clone(),
+                self.id.clone(),
+            )
+        }
+    }
+
+    /// The options [`apply_schedules`] creates the schedule with: the
+    /// trigger, the action, overlap policy skip.
+    pub fn create_options(&self) -> Result<CreateScheduleOptions, Error> {
+        self.validate()?;
+        Ok(CreateScheduleOptions::builder()
+            .action(self.action())
+            .spec(self.trigger())
+            .overlap_policy(ScheduleOverlapPolicy::Skip)
+            .build())
+    }
+}
+
+/// Create each schedule, or update it if its id exists. Every schedule is
+/// tried; the first error is returned. Duplicate ids are an error, and
+/// nothing is applied then.
+pub async fn apply_schedules(client: &Client, specs: &[ScheduleSpec]) -> Result<(), Error> {
+    check_schedules(specs)?;
+    let mut first_err = None;
+    for s in specs {
+        if let Err(e) = apply_schedule(client, s).await {
+            tracing::error!(schedule = %s.id, error = %e, "temporal: could not apply the schedule");
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+/// Every spec valid, no id twice.
+fn check_schedules(specs: &[ScheduleSpec]) -> Result<(), Error> {
+    for (i, s) in specs.iter().enumerate() {
+        s.validate()?;
+        if specs[..i].iter().any(|o| o.id == s.id) {
+            return Err(Error::msg(format!(
+                "temporal schedule `{}` is given twice",
+                s.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn apply_schedule(client: &Client, s: &ScheduleSpec) -> Result<(), Error> {
+    match client
+        .create_schedule(s.id.as_str(), s.create_options()?)
+        .await
+    {
+        Ok(_) => {
+            tracing::info!(schedule = %s.id, cron = %s.cron, "temporal: schedule created");
+            Ok(())
+        }
+        Err(ScheduleError::Rpc(status)) if status.code() == client::tonic::Code::AlreadyExists => {
+            let (trigger, action) = (s.trigger(), s.action());
+            client
+                .get_schedule_handle(s.id.as_str())
+                .update(
+                    move |u| {
+                        u.set_spec(trigger)
+                            .set_action(action)
+                            .set_overlap_policy(ScheduleOverlapPolicy::Skip);
+                    },
+                    RpcOptions::default(),
+                )
+                .await
+                .map_err(|e| Error::msg(format!("temporal schedule `{}`: {e}", s.id)))?;
+            tracing::info!(schedule = %s.id, cron = %s.cron, "temporal: schedule updated");
+            Ok(())
+        }
+        Err(e) => Err(Error::msg(format!("temporal schedule `{}`: {e}", s.id))),
+    }
+}
 
 /// How long `SHUTDOWN` waits for each worker's in-flight tasks by default.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -114,7 +316,15 @@ pub struct TemporalSlice {
     drain_registered: AtomicBool,
 }
 
-#[slice(name = NAME, allow(TEMPORAL_CONNECTED, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED))]
+#[slice(
+    name = NAME,
+    allow(
+        TEMPORAL_CONNECTED,
+        TEMPORAL_WORKER,
+        TEMPORAL_WORKERS_STARTED,
+        TEMPORAL_SCHEDULES
+    )
+)]
 impl TemporalSlice {
     /// A slice with explicit connection and client options.
     pub fn new(connection: ConnectionOptions, client_options: ClientOptions) -> Self {
@@ -268,6 +478,15 @@ impl TemporalSlice {
 
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        self.start_workers(&loaf).await?;
+        let schedules = loaf.execute(TEMPORAL_SCHEDULES, Vec::new(), ()).await?;
+        if schedules.is_empty() {
+            return Ok(());
+        }
+        apply_schedules(&self.client()?, &schedules).await
+    }
+
+    async fn start_workers(&self, loaf: &Loaf) -> Result<(), Error> {
         if self.task_queues.is_empty() {
             return Ok(());
         }
@@ -389,4 +608,20 @@ impl<A: Send + Sync + 'static> FromCall<A> for TemporalClient {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedules_are_checked_before_any_is_applied() {
+        let a = ScheduleSpec::new("a", "* * * * *", "W", "q");
+        let b = ScheduleSpec::new("b", "@hourly", "W", "q");
+        assert!(check_schedules(&[a.clone(), b.clone()]).is_ok());
+        assert!(check_schedules(&[a.clone(), b, a.clone()]).is_err());
+        let mut empty = a;
+        empty.task_queue = " ".into();
+        assert!(check_schedules(&[empty]).is_err());
+    }
 }

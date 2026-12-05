@@ -1,0 +1,29 @@
+[package]
+name = "parton-gqljdt"
+description = "parton's gqljdt module: each role's GraphQL schema as a minified JSON Type Definition (graphql-jtd 4.0), JSON or CBOR, at /gqljdt.api/<roleHex> for the caller's role."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+parton-core = { workspace = true, features = ["axum"] }
+parton-axum = { workspace = true }
+parton-gqlize = { workspace = true }
+graphql-jtd = { git = "https://github.com/Azerothian/graphql-jtd-rs", rev = "179bdead901e4730f90ae6c1dbad2631aab086f2" }
+ciborium = "0.2"
+sandwich = { workspace = true }
+axum = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+reqwest = { version = "0.12", default-features = false }
+gqlize = { workspace = true }
+parton-sea-orm = { workspace = true }
+sea-orm = { workspace = true }
+
+[lints]
+workspace = true

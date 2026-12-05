@@ -7,6 +7,17 @@ through events.
 
 | Crate | What it does |
 | --- | --- |
+| [`parton-core`](crates/parton-core) | parton's shared types and events, no database: role documents (`RoleDoc`), the per-request `PartonContext` (user, role, site, site role, system override) built by the `CONTEXT_CREATE` waterfall, and `ROLES`. `CoreSlice` allows them; the `axum` feature makes `PartonContext` an extractor. |
+| [`parton-data`](crates/parton-data) | parton's data module: roles, users, sites, site roles and configs on the SeaORM slice; the `DATA_MODELS` waterfall of gqlize models; `RoleDocPermission` (a role document as a gqlize permission, with `"self"` row scopes); site by hostname and role by user or site default for `CONTEXT_CREATE`. Also `RoleUpsertSlice` and `FieldHashSlice`. |
+| [`parton-temporalize`](crates/parton-temporalize) | [temporalize](https://github.com/Azerothian/temporalize-rs) (Temporal activities and generic workflows over ormize) as a slice: every gqlize model's operations on one queue (`parton.models`). Caller contexts travel **signed** (`TemporalizeSlice::sign`); the worker verifies them, reloads the user and rebuilds role and site through `CONTEXT_CREATE`, then runs the `TEMPORALIZE_REQUEST` waterfall so slices can validate or refuse each request. |
+| [`parton-spicedb`](crates/parton-spicedb) | SpiceDB as the source of authorization, Postgres row-level security as the enforcement. `SpiceDbSlice` (client generated from the official protos, schema declared by slices through `SPICEDB_SCHEMA` as a typed model), `MaterializerSlice` (follows SpiceDB's change stream into `authz_grant` / `authz_member`, which the policies read; provisional rows for read-your-writes), `RlsPolicies` (the policy DDL), `SpiceDbRoles` (a user's one role per site from `site_role#member`), and `SpiceDbPermission(s)`: SpiceDB as ormize's permission plugin (which models a role reaches: `model:<Name>#query` / `#mutate`; fields hidden or read-only per role: `model_field:<Model>/<field>#hide` / `#readonly`). There are no role documents. |
+| [`parton-workflows`](crates/parton-workflows) | Core mutations as Temporal workflows, system-only (a signed system context): grants (provisional rows, then SpiceDB), per-site role assignment, and user provisioning at OIDC login (`OAUTH_LOGIN`). `WorkflowMutationsSlice`: workflow injection as an ormize mutation plugin (claimed models' writes and CSV uploads, from GraphQL or any writer, run as temporalize's `mutateWorkflow` / `csvWorkflow` with the caller's context signed). |
+| [`parton-files`](crates/parton-files) | `/file.api` on S3-compatible storage (RustFS): files attached to items, read and added under RLS as their item allows, streamed from a private bucket. |
+| [`parton-migrate`](crates/parton-migrate) | Migrations over ormize's adapter interface (`Sql`, `Tables` from ormize's DDL, or your own `Migration`), recorded in `parton_migrations`, run before any other `DB_READY` handler. |
+| [`parton-graphql`](crates/parton-graphql) | The TS `yoga` module: `/graphql.api` with one schema per role (model visibility from SpiceDB), each request's `PartonContext` from its login and host, RLS, batching, and the admin roles' `grant` / `assignRole` mutations. `GRAPHQL_OPTIONS` lets slices add extensions per role. |
+| [`parton-gqljdt`](crates/parton-gqljdt) | The TS `gqljdt` module: each role's schema as minified JTD 4.0 (CBOR or JSON) at `/gqljdt.api/<roleHex>`, for the caller's own role. |
+| [`parton-items`](crates/parton-items) | The TS `items` module: the item tree as rows under RLS (folder grants in SpiceDB, inherited through `ancestor_ids`), the import (subtree globs only), private values, `getPage` (with dynamic paths) and a cache keyed by the caller's set memberships, and subtree moves under RLS (`moveItem`). |
+| [`parton-event-log`](crates/parton-event-log) | Append-only `<table>_log` per listed table, written by triggers with the request's `app.user_id`. |
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
 | [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature). |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. |
@@ -14,13 +25,23 @@ through events.
 | [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` parameter. |
 | [`todo-api`](examples/todo-api) | Example: a CRUD REST API built on SeaORM and axum. |
 | [`greetings`](examples/greetings) | Example: `POST /greetings` runs a Temporal workflow whose activity writes to the database. Uses all three slices. |
+| [`parton-server`](examples/parton-server) | Example: the TS parton `apps/server` on these slices (admin and public roles, RLS, SpiceDB, Temporal, OIDC). |
 | [`library-graphql`](examples/library-graphql) | Example: a gqlize GraphQL API (authors and books) with GraphiQL and a row scope from a request header. |
 
 sandwich is pinned to commit `c715ca4` (tokio-based handlers) in the workspace `Cargo.toml`.
+temporalize-rs is pinned by `rev` there too, on the same ormize rev as gqlize.
+gqlize-rs, ormize-rs and temporalize-rs are pinned to their `mutation-plugin`
+branches (the mutation plugin, `ScopeCx::direct`, temporalize's `mutate` /
+`csv` operations) until those merge.
 gqlize-rs is pinned by `rev` there too. The schema, the executor, the CLI and
 the gqlize conformance tests live in gqlize-rs; the GraphQL-free model layer
 (filters, reads, writes, permissions, scopes, RLS, hooks, CSV, the read cache)
 and the RLS goldens live in ormize-rs.
+
+The TS [parton](https://github.com/Azerothian/parton) modules are ported to
+slice crates here; see [docs/porting-plan.md](docs/porting-plan.md). Tests that
+need Postgres, SpiceDB and Temporal run on the machine's test foundation with
+`test-support/spicedb-stack.sh [-p <crate>]`; they skip without those services.
 
 ## Writing a slice that uses both
 
@@ -61,6 +82,10 @@ loaf.shutdown().await?;
 
 | Key | Kind | Owner | Use |
 | --- | --- | --- | --- |
+| `CONTEXT_CREATE` | `Event<PartonContext, ContextRequest>` | core | fill in a request's site, role and site role |
+| `ROLES` | `Event<Vec<RoleRef>>` | core | append the roles you know (data: the database's) |
+| `DATA_MODELS` | `Event<Models>` | data | add your gqlize models and global hooks |
+| `TEMPORALIZE_REQUEST` | `Event<Request, RequestInfo>` | temporalize | validate, rewrite or refuse a temporalize request (with the rebuilt `PartonContext` and its origin) |
 | `DB_SCHEMA` | `Event<SchemaBuilder>` | sea-orm | `b.register(Entity)`; order doesn't matter (SeaORM sorts foreign keys) |
 | `DB_READY` | `Signal` | sea-orm | seed data after the schema exists |
 | `HTTP_ROUTES` | `Event<Router<Loaf>>` | axum | add routes |

@@ -1,0 +1,29 @@
+[package]
+name = "parton-data"
+description = "parton's data slice: sites, roles, users and site roles on the SeaORM slice, role-document permissions for gqlize, and the per-request site / role context. Also RoleUpsertSlice and FieldHashSlice."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+parton-core = { workspace = true }
+parton-sea-orm = { workspace = true }
+sandwich = { workspace = true }
+# the model layer (`ormize`, re-exported by gqlize) and `Models`
+gqlize = { workspace = true }
+sea-orm = { workspace = true, features = ["with-json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tracing = { workspace = true }
+
+[features]
+postgres = ["parton-sea-orm/postgres", "gqlize/postgres"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
