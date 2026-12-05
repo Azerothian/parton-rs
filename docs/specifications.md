@@ -21,7 +21,7 @@ and the code disagree, the code and its tests (`crates/*/tests`,
   `spec-gaps`; only
   `parton-gqljdt`). gqlize-rs, ormize-rs and temporalize-rs are on their
   `mutation-plugin` branches until those merge.
-- **Scope:** the 21 crates under `crates/`, the four examples under
+- **Scope:** the 23 crates under `crates/`, the four examples under
   `examples/`, and `test-support/spicedb-stack.sh`. The behaviour of gqlize,
   ormize and temporalize themselves (schema generation, filters, guards,
   CSV parsing, the generic workflows) is specified in those repositories and
@@ -60,6 +60,8 @@ and the code disagree, the code and its tests (`crates/*/tests`,
 26. [Configuration and environment variables](#26-configuration-and-environment-variables)
 27. [Tests and stack tests](#27-tests-and-stack-tests)
 28. [Known gaps and deliberate differences](#28-known-gaps-and-deliberate-differences)
+29. [parton-auth-local](#29-parton-auth-local)
+30. [parton-email](#30-parton-email)
 
 ---
 
@@ -148,6 +150,8 @@ From AGENTS.md, and as the `[dependencies]` sections stand:
 | `parton-items` | core, data, sea-orm (`postgres`), spicedb, graphql, temporalize, workflows (+ gqlize) |
 | `parton-files` | core (`axum`), data, sea-orm (`postgres`), axum, spicedb |
 | `parton-authz` | core, data, sea-orm (`postgres`), spicedb, cli (+ gqlize, serde_norway) |
+| `parton-email` | core, data, sea-orm, temporal (+ gqlize) |
+| `parton-auth-local` | core (`axum`), data, sea-orm, axum, axum-oauth, temporal, temporalize, workflows, graphql, email (+ gqlize) |
 
 - gqlize/ormize/temporalize behaviour is fixed upstream and the `rev`
   bumped; `parton-sea-orm` depends on none of them.
@@ -183,6 +187,8 @@ From AGENTS.md, and as the `[dependencies]` sections stand:
 | `HealthzSlice` | `healthz` | — | `HEALTHZ_CHECK` |
 | `MetricsSlice` | `metrics` | `AxumSlice` | `METRICS_REGISTRY` |
 | `CliSlice` | `cli` | — | `CLI_CONFIGURE`, `CLI_RUN` |
+| `EmailSlice` | `email` | `DataSlice` | — |
+| `AuthLocalSlice` | `auth-local` | `DataSlice`, `AxumSlice`; on `HTTP_LAYERS` optionally after `parton-context` | — |
 
 A slice whose handlers use another slice it does not `depends` on finds it
 at call time (`loaf.get::<S>()`) and fails with `Error::missing` /
@@ -363,6 +369,10 @@ after shutdown reconnects.
 | `.local_addr()`, `.is_serving()`, `.sessions_enabled()`, `.stop()` | inspection; `stop()` is idempotent |
 | `build_router(&loaf)` | the app as `READY` builds it, without serving (for `oneshot` tests) |
 
+The server is served with `into_make_service_with_connect_info::<SocketAddr>()`,
+so requests carry the peer address as `ConnectInfo<SocketAddr>` (absent in
+`oneshot` tests unless inserted).
+
 ### 4.3 Sessions
 
 `default_session_layer(store)` (also `DEFAULT_SESSION_COOKIE` =
@@ -425,7 +435,11 @@ or adjust the user; an error refuses the login with `403 login refused`
 | `.session_ttl(d)` | 8 h | login lifetime; not refreshed |
 
 `verify_token(token)` and `authenticate(headers, session)` are public, for
-middleware.
+middleware; `prefix()` returns the route prefix. `begin_session(session,
+user, expires)` is what the callback does after `OAUTH_LOGIN` (cycle the id,
+store `SessionUser {user, expires}` under `SESSION_USER_KEY` =
+`"parton.oauth.user"`, expiry `AtDateTime(expires)`); `parton-auth-local`
+calls it too, so both logins leave the same session.
 
 ### 5.3 Token validation
 
@@ -1860,9 +1874,11 @@ The TS `apps/server` on these slices. Slices: `SeaOrmSlice`, `DataSlice`
 `parton.core` and `parton.models`), `TemporalizeSlice` (key
 `PARTON_SIGNING_KEY`; RLS as `parton_app`, the default), `WorkflowsSlice`,
 `WorkflowMutationsSlice` for `Site`, `SiteRole`, `User`, `Role`, `Config`,
-`AxumSlice` (memory sessions when OIDC is configured), `ContextSlice`,
+`AxumSlice` (memory sessions), `AuthLocalSlice` (admin role `admin`;
+forgot / reset password with `RESET_URL` when email is on), `ContextSlice`,
 `graphql` (admin role `admin`), `GqljdtSlice`, `HealthzSlice`,
-`MetricsSlice`; optionally `CorsSlice` (`CORS_ORIGINS`, credentials on),
+`MetricsSlice`; optionally `EmailSlice` (`SMTP_HOST`; templates from
+`EMAIL_TEMPLATES`; a worker on `parton.email`), `CorsSlice` (`CORS_ORIGINS`, credentials on),
 `FilesSlice` (`S3_ENDPOINT` set) and `OAuthSlice` (`OIDC_ISSUER`; prefix
 `/auth.api`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` enables the browser
 login).
@@ -2091,6 +2107,34 @@ kept.
     expires (at most 7 days); its overrides and signed headers cannot be
     changed without breaking the signature.
 
+**Local login and email** (`parton-auth-local` `tests/auth_local.rs`,
+`parton-email`)
+
+26. A local login uses the OIDC login's session (`begin_session`: new
+    session id, `SessionUser` under `parton.oauth.user`); logout flushes it
+    from the store; a user disabled or deleted after the login loses the
+    session on the next request.
+27. Every failed local login answers `401 {"error": "Invalid username or
+    password"}` (unknown user, wrong password, disabled user, no local
+    password, oversized password); the reason is logged. Unknown users
+    verify a dummy argon2id hash, and a failed legacy check is padded the
+    same way.
+28. Failed logins are limited per account name (unknown names too) and per
+    client address; forgot-password per address, and reset mails per
+    account (silently). In-process, per replica.
+29. Its `POST`s accept only `application/json` (`415` otherwise).
+30. Forgot-password answers `200 {"ok": true}` before doing anything that
+    depends on the account. Reset tokens are 256 random bits, stored as
+    SHA-256, expire (1 h), are used up by one conditional update, and a
+    reset drops the user's other pending tokens.
+31. Passwords are stored as argon2id; legacy bcrypt is only verified, then
+    replaced. `setPassword` is admin-only, runs as a system-only workflow
+    (a user's or forged context is refused) and carries the hash, never the
+    password. The password tables are granted to no request role.
+32. Email values are HTML-escaped into the rendered HTML (no raw form, no
+    template logic); secret values are not exposed as model fields and are
+    cleared once the email is sent or failed.
+
 ---
 
 ## 26. Configuration and environment variables
@@ -2106,6 +2150,9 @@ listed; everything else is builder configuration.
 | `AUTHZ_FILE` | `parton-server` | the authorization file (default: the built-in `authz.yaml`) |
 | `ADDR`, `DATABASE_URL` | examples | listen address; database (`todo-api`, `greetings`, `library-graphql` default to `sqlite::memory:`; `parton-server` requires it) |
 | `PARTON_SIGNING_KEY` | `parton-server` | the `TemporalizeSlice` HMAC key (≥ 32 random bytes) |
+| `SMTP_HOST`, `EMAIL_FROM`, `SMTP_PORT`, `SMTP_SECURITY` (`none` / `starttls` / `tls`), `SMTP_USERNAME`, `SMTP_PASSWORD` | `SmtpConfig::from_env` (`parton-email`) | `parton-server` loads `EmailSlice` when `SMTP_HOST` is set |
+| `EMAIL_TEMPLATES`, `RESET_URL` | `parton-server` | template seed directory; the reset page (enables forgot / reset password, with email) |
+| `MAILHOG_SMTP`, `MAILHOG_API` | `parton-email` tests | your own MailHog (`host:port`, `http://host:port`) |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` | `parton-server` | OIDC; the redirect enables browser login (`/auth.api/...`) |
 | `CORS_ORIGINS` | `parton-server` | comma-separated origins (credentials on) |
 | `REDIS_URL` | session tests | Redis session tests (feature `redis`) |
@@ -2149,6 +2196,8 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-core` | `role_hex`; context JSON; waterfall; extractor from host and user |
 | `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) unit test; `tests/core_model.rs`: an app entity adds `users.is_booking_target` (core entity still writes the table, the gqlize model reads and writes the field), a missing core column or unknown model fails start |
 | `parton-authz` | `tests/file.rs`: the parton-server file parses; problems name their place; unknown keys and bad YAML; copies and relationships may not overlap; definitions, policies and materialization |
+| `parton-auth-local` | argon2id / bcrypt (c2's `$2b$05$`) verification and rehash flags; rate limiter windows; over HTTP (SQLite, memory sessions, with `ContextSlice` listed after it): **login cycles the session id, logout flushes**, email as name; **every failure answers the same** (wrong password, unknown, disabled, no password, oversized, non-JSON `415`); **legacy hash rehashed on first login**; **rate limits per account (unknown names too) and per address**; **forgot answers the same for any name, reset token single use and expiring**, stored hashed; disabled after login loses the session; needs sessions |
+| `parton-email` | placeholders escaped / flattened / not rescanned; MJML renders and a value cannot inject markup or leave an attribute; seeding from a directory (idempotent, attachments, bad file fails start); unknown template and bad recipient refused; queued without Temporal; models hide `secretData` and attachment `data` |
 | `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request |
 | `parton-gqljdt` | `GQLTDate` → timestamp; each role gets only its own document (redirects, CBOR); documents follow a schema rebuild |
 | `parton-migrate` | migrations before every other `DB_READY` handler; a failing one fails start first; needs sea-orm |
@@ -2167,6 +2216,13 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 - Redis sessions (`parton-axum`, `parton-axum-oauth`): feature `redis` and
   `REDIS_URL` (survive restart, reconnect, unreachable fails start). Use a
   throwaway Redis and remove it afterwards.
+- `parton-auth-local` `set_password_is_a_system_only_workflow`:
+  `TEMPORAL_ADDRESS` (the system sets a password; a user's, forged or
+  unsigned context changes nothing).
+- `parton-email` `queued_emails_go_out_through_the_workflow`:
+  `TEMPORAL_ADDRESS` and a MailHog (`MAILHOG_SMTP`, `MAILHOG_API`): sent with
+  inline part and attachment, secret cleared, not sent twice; a scheduled
+  email waits; a template that does not render fails at once.
 - `parton-event-log`: `DATABASE_URL` (Postgres): writes logged with the user,
   request role cannot read the log, append-only for the owner.
 
@@ -2220,7 +2276,8 @@ From `docs/porting-plan.md`:
   `utils/cache.ts`, `items/logic/role.ts`, `layout-gen.ts`,
   `generate-types`, the `EventLog` model, `HookDefinitions`,
   `@graphql-tools/stitch`, `express-data-transaction`, the `?jwt=` query
-  token; auth is OIDC only (no local, bearer-issuing or JWT-signing auth);
+  token; auth is OIDC and local passwords (`parton-auth-local`, §29), with
+  no bearer-issuing or JWT-signing auth;
   new databases only (no compatibility with existing parton data); JTD 4.0
   output (`@parton/ui` moves to graphql-jtd 4); all item glob sets must be
   subtrees.
@@ -2247,3 +2304,173 @@ Current limits (deliberate):
 - **`moveItem` without Temporal** copies the parent to SpiceDB in-process
   after the commit (3 tries); if they fail, the rows have moved and
   SpiceDB's parent has not until `structure::sync` runs again.
+
+---
+
+## 29. parton-auth-local
+
+**Purpose.** The TS `auth-local` module: user name or email and password
+into the same session as the OIDC login. Wire-compatible with `@parton/ui`'s
+`POST /auth.api/login`.
+
+### 29.1 Tables
+
+| Table | Columns |
+| --- | --- |
+| `user_passwords` | `user_id` (pk; the user), `hash` (text: `$argon2id$…` PHC, or a legacy bcrypt `$2a$` / `$2b$` / `$2y$` until the next login), `updated_at` |
+| `password_resets` | `id`, `user_id`, `token_hash` (unique, hex SHA-256 of the mailed token), `created_at`, `expires_at`, `used_at` |
+
+Neither is a gqlize model; no policy or grant gives the request role
+access, so only the system (the owner) reads them.
+
+### 29.2 Builder
+
+| Method | Default |
+| --- | --- |
+| `AuthLocalSlice::new()` | — |
+| `.route_prefix(p)` | `/auth.api` |
+| `.session_ttl(d)` | 8 h (not refreshed) |
+| `.reset_url(url)` | off; enables forgot / reset (needs `EmailSlice`) |
+| `.reset_template(name)` / `.reset_ttl(d)` | `forgot-password` / 1 h |
+| `.admin_roles([..])` | none (`setPassword` in their GraphQL schema) |
+| `.min_password_len(n)` | 8 characters (at most `MAX_PASSWORD_BYTES` = 1024 bytes) |
+| `.account_limit(l)` / `.ip_limit(l)` | 5 / 30 failed logins per 15 min |
+| `.forgot_limits(per_ip, per_account)` | 10 requests / 3 mails per hour |
+| `.trust_forwarded_for(b)` | off: the peer address (`ConnectInfo`); on: the last `X-Forwarded-For` entry |
+| `.queue(q)` | `parton.core` (`setPasswordWorkflow`) |
+| `.hash_params(HashParams)` | argon2id 19 MiB, t = 2, p = 1 |
+
+`INITIALIZE` fails without axum sessions or with a bad reset URL.
+
+### 29.3 Routes (`{prefix}` = `route_prefix`)
+
+| Route | Request | Answer |
+| --- | --- | --- |
+| `POST {prefix}/login` | `application/json` `{"username" (or "userName" / "email"), "password"}` | `200 {"id", "userName", "firstName", "lastName", "email", "disabled", "role": {"id", "name"} \| null}` (the role `CONTEXT_CREATE` gives the user on the request's host) and the session; `401 {"error": "Invalid username or password"}`; `429 {"error": "Too many attempts; try again later"}` with `Retry-After`; `415` for another content type |
+| `GET` / `POST {prefix}/logout` | — | `session.flush()`, redirect `/`; not served when `OAuthSlice` has login on the same prefix (its logout does the same) |
+| `POST {prefix}/forgot-password` | `{"username"}` (user name or email) | always `200 {"ok": true}` (`429` per address); the mail is queued after the answer |
+| `POST {prefix}/reset-password` | `{"token", "password"}` | `200 {"ok": true}`; `400 {"error": "<password rule>"}`; `400 {"error": "The reset link is invalid or has expired"}` |
+
+A name matches `lower(user_name)`, else `lower(email)` (up to 5 users,
+each password tried), after trimming and lowercasing. Login steps: rate
+limit check (account `login:a:<name>`, address `login:i:<ip>`); candidates
+and their passwords; verification off the runtime (`spawn_blocking`), or a
+dummy argon2id verification when there is none; a disabled user, an
+oversized password or no match → `401` and both counters count; success
+clears the account counter, rehashes a legacy or old-parameter hash
+(conditional update on the old hash), and calls `begin_session` with an
+`AuthUser { subject: users.subject or "local:<id>", username, email, name,
+roles: [], source: Session, claims: {sub, preferred_username, email,
+given_name, family_name, amr: ["pwd"], exp, "parton:user_id": id,
+"parton:auth": "local"} }`.
+
+Forgot: the first matching user that is enabled, has a local password and
+an email gets, at most `per_account` times an hour, a `password_resets` row
+and an email (`NewEmail` to the user's address: data `firstName`,
+`lastName`, `userName`, `email`, `expiresMinutes`; secret `resetUrl`
+(`{reset_url}?token=…`) and `token`). Reset: password rules, then in one
+transaction: find the row by token hash; `UPDATE … SET used_at = now WHERE
+id = … AND used_at IS NULL AND expires_at > now` must change one row; the
+user must exist and be enabled; store the hash; delete the user's other
+unused tokens.
+
+### 29.4 Layer
+
+On `HTTP_LAYERS`, ordered outside `ContextSlice` (`depends(on(HTTP_LAYERS)
+.optional_before(["parton-context"]))`): a request without `Authorization`
+whose session holds an unexpired `SessionUser` with `parton:auth = "local"`
+gets the user, reloaded by `parton:user_id`, as a `UserRef` extension
+(ContextSlice step 1). A disabled or missing user's session is flushed.
+
+### 29.5 `setPassword` and the API
+
+- `setPassword(userId: Int!, password: String!): Boolean` (admin roles, via
+  `GRAPHQL_OPTIONS`): password rules, argon2id hash, then
+  `setPasswordWorkflow` (`SetPasswordWorkflow` on `.queue`) with a system
+  context signed by `TemporalizeSlice`. Activities
+  `parton.authLocal.authorize` (system-only, as `parton.authorize`) and
+  `parton.authLocal.setPassword` (argon2id only; stores it and deletes the
+  user's unused reset tokens). Errors answer `the password change failed`.
+- `AuthLocalSlice::admin_set_password(loaf, user, password)` runs the same;
+  `set_password(db, hasher, user, password)` and `import_hash(db, user,
+  hash)` (argon2id or bcrypt only) write directly, for system code and
+  migrations.
+
+### 29.6 Legacy hashes
+
+The old SNP app (`@vostro/c2-module-core` 2.0.1, `models/user-auth.js`)
+stored `bcrypt.hash(token, await bcrypt.genSalt(5))` (node `bcrypt` 5) in
+`"user-auths".token` for rows with `type = 'local'`, i.e.
+`$2b$05$<53 chars>`. Migrations copy that string unchanged into
+`user_passwords.hash` (`import_hash`); the first successful login replaces
+it with argon2id. c2's `beforeUpdate` hook hashed the token on every update
+of a `local` row, so a row updated for another reason holds a hash of a
+hash, which no password matches; those users reset their password.
+
+---
+
+## 30. parton-email
+
+**Purpose.** Email templates, attachments and a queue, sent by Temporal.
+
+### 30.1 Tables and models
+
+| Table (model) | Columns |
+| --- | --- |
+| `email_templates` (`EmailTemplate`) | `id`, `name` (unique), `kind` (`generic`), `subject`, `body` (MJML), `fields` (JSON) |
+| `email_template_attachments` (`EmailTemplateAttachment`) | `id`, `template_id` → templates (cascade), `name` (file name or content id), `kind` (`attachment` / `inline`), `content_type`, `contents` (text, not sent), `data` (bytes; not a GraphQL field) |
+| `emails` (`Email`) | `id`, `to`, `user_id`, `template_id` → templates (cascade), `data` (JSON), `secret_data` (JSON; not a GraphQL field; cleared when sent or failed), `schedule`, `sent`, `failed`, `attempts`, `error`, `sent_at`, `created_at` |
+
+The models are added to `DATA_MODELS` (unless `.without_models()`), so
+`parton-server` gives them model policies and admin grants like every
+model.
+
+### 30.2 Rendering (`render`)
+
+MJML → HTML with mrml (default options), then each `{{ path }}` (letters,
+digits, `_`, `.`-separated; numbers index arrays) is replaced: HTML-escaped
+(`& < > " '`) in the body, control characters as spaces in the subject.
+Missing, `null`, objects and arrays render as nothing; numbers and booleans
+as JSON text. Anything else between braces is left as is; values are not
+rescanned. There is no raw output and no logic: templates are admin data.
+
+### 30.3 Builder and API
+
+| Item | Behaviour |
+| --- | --- |
+| `EmailSlice::new()` | tables, models, enqueue API |
+| `.smtp(SmtpConfig)` | sending from this process; a worker on the queue without it fails `READY` |
+| `.queue(q)` | `EMAIL_QUEUE` = `"parton.email"` |
+| `.seed_dir(dir)` | `seed_templates` on `DB_READY` |
+| `.max_attempts(n)` | 8 (10 s doubling to 10 min) |
+| `.sweep(Some(cron) \| None)` | `*/5 * * * *` (`SWEEP_SCHEDULE` = `parton-email-sweep`, only with SMTP) |
+| `SmtpConfig::new(host, from)`, `.port`, `.security(None \| StartTls \| Tls)`, `.credentials`, `from_env()` | STARTTLS by default |
+| `NewEmail::new(to, template).user(id).data(v).secret(v).schedule(t)` | — |
+| `EmailSlice::enqueue(loaf, email)` | insert, then start; returns the id; without Temporal it stays queued |
+| `insert(conn, &email)` / `start(loaf, id)` | inside a caller's transaction, then start after the commit |
+
+`insert` refuses an unknown template (`EmailError::UnknownTemplate`) and a
+recipient that is not a mailbox (`BadRecipient`).
+
+`seed_templates(db, dir)`: each `<name>.json` (`subject`, `template` (path
+relative to `dir`), `type`, `fields`, `attachments: [{name, type, file |
+contents, contentType}]`; `CIDEmbed` / `inline` → inline, else attachment;
+content type guessed from the extension) upserted by name; MJML must
+render; any error names the file and fails `DB_READY`.
+
+### 30.4 Workflows
+
+- `sendEmail` (`SendEmailWorkflow`, input `{email_id, schedule_ms,
+  max_attempts}`, id `<queue>-email-<id>` (`parton.email-email-7`); a
+  running one is left alone):
+  timer until `schedule`; `parton.email.send` (render, build: HTML, inline
+  parts in `multipart/related`, attachments in `multipart/mixed`; SMTP;
+  mark `sent`, `sent_at`, `attempts`, clear `secret_data`; a sent or failed
+  email is `skipped`) with the retry policy; a render or address error, or
+  an SMTP 5xx, is non-retryable. On failure `parton.email.markFailed` sets
+  `failed`, keeps the recorded error and clears `secret_data`.
+- `sweepEmails` (`SweepEmailsWorkflow`): `parton.email.sweep` starts
+  `sendEmail` for up to 500 unsent, unfailed emails older than a minute.
+
+Delivery is at least once: an SMTP success followed by a failed update is
+sent again on retry.

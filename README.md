@@ -14,6 +14,8 @@ through events.
 | [`parton-workflows`](crates/parton-workflows) | Core mutations as Temporal workflows, system-only (a signed system context): grants (provisional rows, then SpiceDB), per-site role assignment, user provisioning at OIDC login (`OAUTH_LOGIN`), and `syncStructureWorkflow` (a row's structure, such as an item's parent, copied to SpiceDB with retries). `WorkflowMutationsSlice`: workflow injection as an ormize mutation plugin (claimed models' writes and CSV uploads, from GraphQL or any writer, run as temporalize's `mutateWorkflow` / `csvWorkflow` with the caller's context signed). |
 | [`parton-files`](crates/parton-files) | `/file.api` on S3-compatible storage (RustFS): files attached to items, read, added and removed under RLS as their item allows, streamed from a private bucket. `Store` for apps and workers: presigned GET / PUT (expiry, content-disposition / content-type), list and delete by prefix, streamed GET. |
 | [`parton-authz`](crates/parton-authz) | A deployment's authorization as one YAML file (roles, site roles, model / field / item grants, extra SpiceDB definitions, static relationships, relationships copied from rows, row policies with conditions and foreign keys), checked with the place of every problem and applied idempotently to SpiceDB and Postgres: on `INITIALIZE` (`AuthzFileSlice`) or `authz apply [--dry-run]`. It only removes what it wrote. |
+| [`parton-auth-local`](crates/parton-auth-local) | Local login (the TS `auth-local` module): `POST /auth.api/login` with a user name or email and a password (argon2id; the old app's bcrypt hashes verify once and are rehashed) into the **same** session as the OIDC login, logout, forgot / reset password by a mailed single-use link (through `parton-email`), per-account and per-address rate limits, one answer to every failed login, and the admins' `setPassword` as a system-only workflow. |
+| [`parton-email`](crates/parton-email) | Email templates (MJML rendered with mrml, `{{ value }}` placeholders HTML-escaped), attachments and the email queue as tables and gqlize models; `sendEmail`, a Temporal workflow per email (waits for `schedule`, SMTP through lettre with retries, marks sent / failed), a sweep for unsent ones, `EmailSlice::enqueue` for other slices, and template seeding from a directory. |
 | [`parton-migrate`](crates/parton-migrate) | Migrations over ormize's adapter interface (`Sql`, `Tables` from ormize's DDL, or your own `Migration`), recorded in `parton_migrations`, run before any other `DB_READY` handler. |
 | [`parton-graphql`](crates/parton-graphql) | The TS `yoga` module: `/graphql.api` with one schema per role (model visibility from SpiceDB, rebuilt when it changes), each request's `PartonContext` from its login and host, RLS on every request, batching, and the admin roles' `grant` / `assignRole` mutations (grantable relations only; role membership and site admins on sites the caller manages). `GRAPHQL_OPTIONS` lets slices add extensions per role. |
 | [`parton-gqljdt`](crates/parton-gqljdt) | The TS `gqljdt` module: each role's schema as minified JTD 4.0 (CBOR or JSON) at `/gqljdt.api/<roleHex>`, for the caller's own role. |
@@ -147,6 +149,24 @@ last 8 h (`.session_ttl`) and aren't refreshed. The crate enables jsonwebtoken's
 app that also turns on `aws_lc_rs` must install a jsonwebtoken
 `CryptoProvider` itself.
 
+Local passwords (`parton-auth-local`) log into the same session
+(`parton_axum_oauth::begin_session`), so the rest of parton sees the same
+user either way, and a user may have both:
+
+```rust
+Jam::new("app")
+    .slice(AxumSlice::bind("0.0.0.0:3000").redis_sessions(redis_url))
+    .slice(EmailSlice::new().smtp(SmtpConfig::from_env()?).seed_dir("data/emails"))
+    .slice(AuthLocalSlice::new()
+        .admin_roles(["admin"])                              // GraphQL `setPassword`
+        .reset_url("https://app.example.com/reset-password")) // forgot / reset password
+```
+
+`POST /auth.api/login` takes `{"username", "password"}` as JSON and answers
+the user, or `401 {"error": "Invalid username or password"}` for every kind of
+failure; `/auth.api/forgot-password` always answers `200`. Migrations carry
+the old bcrypt hashes with `parton_auth_local::import_hash`.
+
 ### Temporal workflows and activities
 
 ```rust
@@ -202,6 +222,8 @@ Building `parton-temporal` needs `protoc` and the protobuf includes
 cargo test --workspace                       # Temporal server tests are skipped
 TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
   cargo test -p parton-temporal              # with `temporal server start-dev`
+TEMPORAL_ADDRESS=... TEMPORAL_NAMESPACE=... MAILHOG_SMTP=127.0.0.1:1025 \
+  MAILHOG_API=http://127.0.0.1:8025 cargo test -p parton-email   # your own MailHog
 REDIS_URL=redis://127.0.0.1:6379/0 \
   cargo test -p parton-axum -p parton-axum-oauth --features parton-axum/redis,parton-axum-oauth/redis
 cargo clippy --workspace --all-targets -- -D warnings

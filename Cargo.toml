@@ -22,6 +22,8 @@ members = [
     "crates/parton-axum-oauth",
     "crates/parton-gqlize",
     "crates/parton-temporal",
+    "crates/parton-email",
+    "crates/parton-auth-local",
     "examples/todo-api",
     "examples/greetings",
     "examples/library-graphql",
@@ -49,6 +51,8 @@ parton-axum-oauth = { path = "crates/parton-axum-oauth" }
 parton-workflows = { path = "crates/parton-workflows" }
 parton-graphql = { path = "crates/parton-graphql" }
 parton-gqlize = { path = "crates/parton-gqlize" }
+parton-email = { path = "crates/parton-email" }
+parton-auth-local = { path = "crates/parton-auth-local" }
 # Temporal activities / workflows over ormize (keep it on gqlize's ormize rev)
 temporalize = { git = "https://github.com/Azerothian/temporalize-rs", rev = "b6b3f748ab72d98a82e01f7dce42850b5be00ec9" }
 # the GraphQL projection (it re-exports its model layer, ormize)

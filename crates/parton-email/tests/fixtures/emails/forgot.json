@@ -1,0 +1,12 @@
+{
+  "subject": "Reset your password, {{ firstName }}",
+  "template": "./mjml/forgot.mjml",
+  "fields": {
+    "firstName": { "id": "firstName", "name": "firstName", "type": "text", "required": false },
+    "resetUrl": { "id": "resetUrl", "name": "resetUrl", "type": "text", "required": true }
+  },
+  "attachments": [
+    { "name": "logo.png", "type": "CIDEmbed", "file": "./logo.png" },
+    { "name": "terms.txt", "type": "PDF", "file": "./terms.txt", "contentType": "text/plain" }
+  ]
+}

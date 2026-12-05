@@ -26,6 +26,8 @@ parton-healthz = { path = "../../crates/parton-healthz" }
 parton-metrics = { path = "../../crates/parton-metrics" }
 parton-cors = { path = "../../crates/parton-cors" }
 parton-files = { path = "../../crates/parton-files" }
+parton-auth-local = { workspace = true }
+parton-email = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 
 [lints]

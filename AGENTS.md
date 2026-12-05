@@ -6,6 +6,7 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
 `crates/parton-event-log`, `crates/parton-cors`, `crates/parton-healthz`,
 `crates/parton-metrics`, `crates/parton-migrate`, `crates/parton-cli`,
 `crates/parton-files`, `crates/parton-authz`,
+`crates/parton-auth-local`, `crates/parton-email`,
 `crates/parton-sea-orm`, `crates/parton-axum`,
 `crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, and the `examples/todo-api`, `examples/greetings` and `examples/library-graphql` apps. See README.md for the design.
 
@@ -39,7 +40,9 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `parton-workflows`, `parton-graphql`, `parton-gqljdt` and `parton-items`
   build on the slices they extend (temporal, spicedb, axum, axum-oauth,
   gqlize) and on each other in that order; `parton-authz` builds on
-  `parton-spicedb` and `parton-cli`. Other cross-slice access over HTTP
+  `parton-spicedb` and `parton-cli`; `parton-email` on temporal, and
+  `parton-auth-local` on all of those and `parton-email`. Other cross-slice
+  access over HTTP
   goes through `Inject<T: FromCall<()>>`.
 - Porting the TS parton: one slice crate per module, tiny modules as slices
   inside `parton-data`; wire-compatible with `@parton/ui`; JTD 4.0; new
@@ -101,6 +104,26 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   value on the callback; it is logged), and only redirects to on-site paths after
   login. Its tests run against the in-process fake provider in
   `tests/oauth.rs`; keep the forgery and bad-callback cases.
+- `parton-auth-local` (local login; builds on axum-oauth's session, graphql,
+  temporalize and `parton-email`) logs into the same session as the OIDC
+  login (`parton_axum_oauth::begin_session`: a new session id, a
+  `SessionUser` under `parton.oauth.user` with `parton:user_id`); logout
+  flushes. Every failed login answers the same `401` (unknown user, wrong
+  password, disabled user, no local password); the reason is only logged.
+  Unknown users verify a dummy hash; failures are rate limited per account
+  and per address, unknown names included. Its `POST`s take
+  `application/json` only. Forgot-password always answers `200` and works
+  after the answer; reset tokens are random, stored as SHA-256, single use
+  and expiring. Passwords are argon2id; legacy bcrypt hashes are only
+  verified, then rehashed. `setPassword` is a system-only workflow carrying
+  the hash, never the password. Its layer must stay outside `ContextSlice`'s
+  (`on(HTTP_LAYERS).optional_before(["parton-context"])`) and drops a
+  disabled user's session. Keep `tests/auth_local.rs`'s cases.
+- `parton-email` renders MJML first and HTML-escapes every value into the
+  HTML (no raw form, no logic in templates); `NewEmail::secret` values are
+  never exposed as fields and are cleared once the email is sent or failed.
+  MailHog tests (`MAILHOG_SMTP`, `MAILHOG_API`) use a MailHog of your own,
+  bound to 127.0.0.1 and removed afterwards; never the foundation's.
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),

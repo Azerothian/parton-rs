@@ -93,7 +93,31 @@ use url::Url;
 
 use provider::Provider;
 pub use provider::{ProviderMetadata, TokenError};
+pub use session::{SessionUser, USER_KEY as SESSION_USER_KEY};
 pub use user::{AuthRejection, AuthSource, AuthUser, MaybeAuthUser};
+
+/// Log `user` into `session` until `expires` (unix seconds), as the OIDC
+/// callback does: a new session id first (an id planted before the login is
+/// useless), then the user under [`SESSION_USER_KEY`] as a [`SessionUser`],
+/// and the session's expiry at `expires`. Other login slices
+/// (`parton-auth-local`) call it so that a session looks the same whichever
+/// way the user logged in.
+pub async fn begin_session(
+    session: &Session,
+    user: AuthUser,
+    expires: u64,
+) -> Result<(), parton_axum::tower_sessions::session::Error> {
+    session.cycle_id().await?;
+    session
+        .insert(session::USER_KEY, SessionUser { user, expires })
+        .await?;
+    if let Ok(at) = parton_axum::tower_sessions::cookie::time::OffsetDateTime::from_unix_timestamp(
+        i64::try_from(expires).unwrap_or(i64::MAX),
+    ) {
+        session.set_expiry(Some(parton_axum::Expiry::AtDateTime(at)));
+    }
+    Ok(())
+}
 
 /// The slice name.
 pub const NAME: &str = "axum-oauth";
@@ -246,6 +270,11 @@ impl OAuthSlice {
 
     pub fn client_id(&self) -> &str {
         &self.client_id
+    }
+
+    /// Where `login`, `logout` and `me` are served ([`OAuthSlice::route_prefix`]).
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// Whether [`OAuthSlice::login`] was set.

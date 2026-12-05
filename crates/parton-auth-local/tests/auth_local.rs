@@ -1,0 +1,663 @@
+//! `AuthLocalSlice` over HTTP, on SQLite and memory sessions.
+//!
+//! The set-password workflow test also needs a Temporal server
+//! (`TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`) and is skipped without one.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{header, Request, StatusCode};
+use axum::routing::get;
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use parton_auth_local::{
+    import_hash, password_reset, set_password, user_password, AuthLocalSlice, HashParams,
+    RateLimit, SetPasswordInput, LOGIN_FAILED, RESET_FAILED,
+};
+use parton_axum::{AxumSlice, MemoryStore, Session, HTTP_ROUTES};
+use parton_core::PartonContext;
+use parton_data::{user, DataSlice};
+use parton_email::{email, EmailSlice};
+use parton_sea_orm::{ConnectOptions, Db, SeaOrmSlice, DB_READY};
+use parton_temporal::TemporalSlice;
+use parton_temporalize::TemporalizeSlice;
+use sandwich::{slice, Error, Jam, Loaf};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const KEY: &[u8] = b"auth-local-test-signing-key-0123456789";
+
+fn fast() -> HashParams {
+    HashParams {
+        memory_kib: 64,
+        iterations: 1,
+        lanes: 1,
+    }
+}
+
+/// `alice` (password), `bob` (disabled, password), `carol` (legacy bcrypt
+/// hash), `dave` (no local password).
+struct Seed;
+
+#[slice(name = "seed", depends(DataSlice))]
+impl Seed {
+    #[on(DB_READY)]
+    async fn seed(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        for (name, disabled) in [
+            ("alice", false),
+            ("bob", true),
+            ("carol", false),
+            ("dave", false),
+        ] {
+            user::ActiveModel {
+                user_name: Set(name.into()),
+                email: Set(Some(format!("{name}@example.test"))),
+                first_name: Set(Some(name.to_uppercase())),
+                disabled: Set(disabled),
+                ..Default::default()
+            }
+            .insert(&*db)
+            .await
+            .map_err(Error::handler)?;
+        }
+        let h = parton_auth_local::Hasher::new(fast());
+        set_password(&*db, &h, 1, "alice-password").await?;
+        set_password(&*db, &h, 2, "bob-password").await?;
+        // what the old app stored: bcrypt, cost 5
+        let legacy = bcrypt::hash_with_result("carol-password", 5)
+            .map_err(Error::handler)?
+            .format_for_version(bcrypt::Version::TwoB);
+        import_hash(&*db, 3, &legacy).await?;
+        Ok(())
+    }
+}
+
+/// `/whoami` (the request's context user id) and `/touch` (starts a
+/// session).
+struct Probe;
+
+#[slice(name = "probe")]
+impl Probe {
+    #[on(HTTP_ROUTES)]
+    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
+        Ok(r.route(
+            "/whoami",
+            get(|ctx: PartonContext| async move { Json(json!(ctx.user.map(|u| u.id))) }),
+        )
+        .route(
+            "/touch",
+            get(|s: Session| async move {
+                s.insert("planted", 1).await.unwrap();
+                "ok"
+            }),
+        ))
+    }
+}
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/emails")
+}
+
+fn sqlite() -> SeaOrmSlice {
+    let mut opts = ConnectOptions::new("sqlite::memory:");
+    opts.max_connections(1).sqlx_logging(false);
+    SeaOrmSlice::new(opts)
+}
+
+fn local() -> AuthLocalSlice {
+    AuthLocalSlice::new()
+        .hash_params(fast())
+        .reset_url("https://app.example.test/reset-password")
+}
+
+async fn app(auth: AuthLocalSlice) -> (Loaf, Router) {
+    let (loaf, report) = Jam::new("auth-local-test")
+        .slice(sqlite())
+        .slice(DataSlice::new())
+        .slice(Seed)
+        .slice(EmailSlice::new().seed_dir(fixtures()))
+        .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))
+        .slice(auth)
+        // listed after auth-local on purpose: auth-local's layer must still
+        // end up outside it, or the context would not see the login
+        .slice(parton_graphql::ContextSlice::new())
+        .slice(Probe)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let router = parton_axum::build_router(&loaf).await.unwrap();
+    (loaf, router)
+}
+
+struct Reply {
+    status: StatusCode,
+    cookie: Option<String>,
+    location: Option<String>,
+    body: Value,
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    cookie: Option<&str>,
+    ip: &str,
+) -> Reply {
+    let mut b = Request::builder().method(method).uri(path);
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    let req_body = match body {
+        Some(v) => {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let mut req = b.body(req_body).unwrap();
+    let peer: SocketAddr = format!("{ip}:40000").parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(peer));
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let cookie = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::to_string);
+    let location = res
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Reply {
+        status,
+        cookie,
+        location,
+        body,
+    }
+}
+
+async fn login(app: &Router, name: &str, password: &str, ip: &str) -> Reply {
+    call(
+        app,
+        "POST",
+        "/auth.api/login",
+        Some(json!({"username": name, "password": password})),
+        None,
+        ip,
+    )
+    .await
+}
+
+async fn whoami(app: &Router, cookie: &str) -> Value {
+    call(app, "GET", "/whoami", None, Some(cookie), "10.0.0.1")
+        .await
+        .body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_changes_the_session_id_and_logout_flushes_it() {
+    let (loaf, app) = app(local()).await;
+    // a session planted before the login
+    let planted = call(&app, "GET", "/touch", None, None, "10.0.0.1")
+        .await
+        .cookie
+        .expect("a session cookie");
+    assert_eq!(whoami(&app, &planted).await, Value::Null);
+
+    let r = call(
+        &app,
+        "POST",
+        "/auth.api/login",
+        Some(json!({"username": "  ALICE ", "password": "alice-password"})),
+        Some(&planted),
+        "10.0.0.1",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["id"], json!(1));
+    assert_eq!(r.body["userName"], json!("alice"));
+    assert_eq!(r.body["firstName"], json!("ALICE"));
+    assert_eq!(r.body["disabled"], json!(false));
+    let cookie = r.cookie.expect("the login sets a cookie");
+    assert_ne!(cookie, planted, "the session id changes at login");
+    assert_eq!(whoami(&app, &cookie).await, json!(1));
+    assert_eq!(
+        whoami(&app, &planted).await,
+        Value::Null,
+        "the old id is dead"
+    );
+
+    // email works as the name too
+    let r = login(&app, "Alice@Example.test", "alice-password", "10.0.0.2").await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // logout deletes the session from the store
+    let out = call(
+        &app,
+        "GET",
+        "/auth.api/logout",
+        None,
+        Some(&cookie),
+        "10.0.0.1",
+    )
+    .await;
+    assert!(out.status.is_redirection());
+    assert_eq!(out.location.as_deref(), Some("/"));
+    assert_eq!(whoami(&app, &cookie).await, Value::Null);
+    // POST works too
+    let c2 = login(&app, "alice", "alice-password", "10.0.0.1")
+        .await
+        .cookie
+        .unwrap();
+    let out = call(
+        &app,
+        "POST",
+        "/auth.api/logout",
+        None,
+        Some(&c2),
+        "10.0.0.1",
+    )
+    .await;
+    assert!(out.status.is_redirection());
+    assert_eq!(whoami(&app, &c2).await, Value::Null);
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_failed_login_answers_the_same() {
+    let (loaf, app) = app(local()).await;
+    let cases = [
+        ("alice", "wrong-password"),  // wrong password
+        ("nobody", "alice-password"), // unknown user
+        ("bob", "bob-password"),      // disabled user, right password
+        ("dave", "anything-at-all"),  // no local password
+        ("", ""),                     // empty
+    ];
+    for (i, (name, pw)) in cases.iter().enumerate() {
+        let r = login(&app, name, pw, &format!("10.1.0.{i}")).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{name}");
+        assert_eq!(r.body, json!({"error": LOGIN_FAILED}), "{name}");
+        assert!(r.cookie.is_none(), "{name}: no session");
+    }
+    let long = "x".repeat(2000);
+    let r = login(&app, "alice", &long, "10.1.1.1").await;
+    assert_eq!(r.body, json!({"error": LOGIN_FAILED}));
+
+    // not JSON: a cross-site form can't log anyone in
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/auth.api/login")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("username=alice&password=alice-password"))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo("10.1.2.1:1".parse::<SocketAddr>().unwrap()));
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_hash_verifies_once_and_is_replaced_by_argon2id() {
+    let (loaf, app) = app(local()).await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let before = user_password::Entity::find_by_id(3)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before.hash.starts_with("$2b$05$"));
+
+    assert_eq!(
+        login(&app, "carol", "wrong", "10.2.0.1").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let still = user_password::Entity::find_by_id(3)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.hash, before.hash, "a failed login changes nothing");
+
+    let r = login(&app, "carol", "carol-password", "10.2.0.1").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let after = user_password::Entity::find_by_id(3)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        after.hash.starts_with("$argon2id$v=19$m=64,t=1,p=1$"),
+        "{}",
+        after.hash
+    );
+    assert_eq!(
+        login(&app, "carol", "carol-password", "10.2.0.2")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        login(&app, "carol", "wrong", "10.2.0.3").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // migrations may only import hashes this crate verifies
+    assert!(import_hash(&db, 4, "plaintext").await.is_err());
+    assert!(import_hash(&db, 4, "$1$md5$crypt").await.is_err());
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_logins_are_rate_limited_per_account_and_per_address() {
+    let (loaf, app) = app(local()
+        .account_limit(RateLimit::new(3, Duration::from_secs(60)))
+        .ip_limit(RateLimit::new(5, Duration::from_secs(60))))
+    .await;
+    // per account: the right password from another address is refused too
+    for i in 0..3 {
+        let r = login(&app, "alice", "wrong", &format!("10.3.0.{i}")).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let r = login(&app, "alice", "alice-password", "10.3.1.1").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.cookie.is_none());
+    // an unknown name is limited the same way, so a 429 says nothing
+    for i in 0..3 {
+        login(&app, "nobody", "wrong", &format!("10.3.2.{i}")).await;
+    }
+    assert_eq!(
+        login(&app, "nobody", "wrong", "10.3.3.1").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // per address: many names from one address
+    for i in 0..5 {
+        login(&app, &format!("guess{i}"), "wrong", "10.3.4.1").await;
+    }
+    let r = login(&app, "carol", "carol-password", "10.3.4.1").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // other addresses and accounts are unaffected
+    assert_eq!(
+        login(&app, "carol", "carol-password", "10.3.5.1")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+async fn reset_mail(loaf: &Loaf, user_id: i32, after: i32) -> email::Model {
+    let db = SeaOrmSlice::from_loaf(loaf).unwrap();
+    let start = Instant::now();
+    loop {
+        let found = email::Entity::find()
+            .filter(email::Column::UserId.eq(user_id))
+            .filter(email::Column::Id.gt(after))
+            .one(&db)
+            .await
+            .unwrap();
+        if let Some(e) = found {
+            return e;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no reset mail");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn token_of(mail: &email::Model) -> String {
+    mail.secret_data.as_ref().unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn reset(app: &Router, token: &str, password: &str) -> Reply {
+    call(
+        app,
+        "POST",
+        "/auth.api/reset-password",
+        Some(json!({"token": token, "password": password})),
+        None,
+        "10.4.9.9",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_tokens_are_single_use_and_expire() {
+    let (loaf, app) = app(local()).await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let forgot = |name: &'static str| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                "/auth.api/forgot-password",
+                Some(json!({"username": name})),
+                None,
+                "10.4.0.1",
+            )
+            .await
+        }
+    };
+    // the same answer whether or not the account exists
+    for name in ["nobody", "bob", "dave", "alice"] {
+        let r = forgot(name).await;
+        assert_eq!(
+            (r.status, r.body.clone()),
+            (StatusCode::OK, json!({"ok": true})),
+            "{name}"
+        );
+    }
+    let mail = reset_mail(&loaf, 1, 0).await;
+    assert_eq!(mail.to, "alice@example.test");
+    assert_eq!(mail.data["userName"], json!("alice"));
+    assert_eq!(mail.data["expiresMinutes"], json!(60));
+    let token = token_of(&mail);
+    let url = mail.secret_data.as_ref().unwrap()["resetUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        url,
+        format!("https://app.example.test/reset-password?token={token}")
+    );
+    // only alice (enabled, with a password and an email) gets a mail
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let all = email::Entity::find().all(&db).await.unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    // the token itself is not stored
+    let stored = password_reset::Entity::find().all(&db).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_ne!(stored[0].token_hash, token);
+    assert_eq!(stored[0].token_hash.len(), 64);
+
+    // the password rules apply, and a refused password does not use the token
+    let r = reset(&app, &token, "short").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_ne!(r.body, json!({"error": RESET_FAILED}));
+    let r = reset(&app, &token, "a-new-password").await;
+    assert_eq!((r.status, r.body), (StatusCode::OK, json!({"ok": true})));
+    assert_eq!(
+        login(&app, "alice", "a-new-password", "10.4.1.1")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        login(&app, "alice", "alice-password", "10.4.1.2")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    // single use
+    let r = reset(&app, &token, "another-password").await;
+    assert_eq!(
+        (r.status, r.body),
+        (StatusCode::BAD_REQUEST, json!({"error": RESET_FAILED}))
+    );
+    // unknown token
+    let r = reset(&app, "not-a-token", "another-password").await;
+    assert_eq!(r.body, json!({"error": RESET_FAILED}));
+
+    // an expired token is refused
+    forgot("alice@example.test").await;
+    let mail2 = reset_mail(&loaf, 1, mail.id).await;
+    let token2 = token_of(&mail2);
+    let row = password_reset::Entity::find()
+        .filter(password_reset::Column::UsedAt.is_null())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut am: password_reset::ActiveModel = row.into();
+    am.expires_at = Set(chrono::Utc::now() - chrono::Duration::seconds(1));
+    am.update(&db).await.unwrap();
+    let r = reset(&app, &token2, "expired-password").await;
+    assert_eq!(
+        (r.status, r.body),
+        (StatusCode::BAD_REQUEST, json!({"error": RESET_FAILED}))
+    );
+    assert_eq!(
+        login(&app, "alice", "expired-password", "10.4.1.3")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_disabled_after_login_is_logged_out() {
+    let (loaf, app) = app(local()).await;
+    let cookie = login(&app, "alice", "alice-password", "10.5.0.1")
+        .await
+        .cookie
+        .unwrap();
+    assert_eq!(whoami(&app, &cookie).await, json!(1));
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let u = user::Entity::find_by_id(1).one(&db).await.unwrap().unwrap();
+    let mut am: user::ActiveModel = u.clone().into();
+    am.disabled = Set(true);
+    am.update(&db).await.unwrap();
+    assert_eq!(whoami(&app, &cookie).await, Value::Null);
+    // enabling the user again does not bring the session back
+    let mut am: user::ActiveModel = u.into();
+    am.disabled = Set(false);
+    am.update(&db).await.unwrap();
+    assert_eq!(whoami(&app, &cookie).await, Value::Null);
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_login_needs_sessions() {
+    let (loaf, report) = Jam::new("auth-local-no-sessions")
+        .slice(sqlite())
+        .slice(DataSlice::new())
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(local())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty());
+    let err = loaf.start().await.unwrap_err().to_string();
+    assert!(err.contains("sessions"), "{err}");
+    loaf.shutdown().await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_password_is_a_system_only_workflow() {
+    let Ok(address) = std::env::var("TEMPORAL_ADDRESS") else {
+        eprintln!("skipped: set TEMPORAL_ADDRESS (and TEMPORAL_NAMESPACE) to run");
+        return;
+    };
+    let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".into());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let queue = format!("auth-local-test-{nanos:x}");
+    let (loaf, report) = Jam::new("auth-local-workflow")
+        .slice(sqlite())
+        .slice(DataSlice::new())
+        .slice(Seed)
+        .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))
+        .slice(
+            TemporalSlice::connect(&address, namespace)
+                .unwrap()
+                .worker(queue.clone()),
+        )
+        .slice(TemporalizeSlice::new(KEY).permissions(parton_spicedb::SpiceDbPermissions::new()))
+        .slice(local().queue(queue.clone()))
+        .slice(Probe)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let app = parton_axum::build_router(&loaf).await.unwrap();
+    let slice = loaf.get::<AuthLocalSlice>().unwrap();
+
+    // the system (what the admin mutation runs as) sets it
+    slice
+        .admin_set_password(&loaf, 1, "set-by-an-admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        login(&app, "alice", "set-by-an-admin", "10.6.0.1")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert!(slice.admin_set_password(&loaf, 1, "short").await.is_err());
+
+    // a user's signed context, or a forged one, is refused and changes nothing
+    let signer = loaf.get::<TemporalizeSlice>().unwrap();
+    let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+    let hash = slice.hasher().hash("by-a-user-1").unwrap();
+    let alice = PartonContext::user(parton_core::UserRef {
+        id: 1,
+        user_name: "alice".into(),
+        email: None,
+        role_id: None,
+    });
+    let mut forged = signer.sign(&PartonContext::system(), None);
+    forged["sig"] = json!("AAAA");
+    for context in [signer.sign(&alice, None), forged, json!({"system": true})] {
+        let err = parton_auth_local::workflow::run_set_password(
+            &client,
+            &queue,
+            SetPasswordInput {
+                context,
+                user_id: 1,
+                hash: hash.clone(),
+            },
+        )
+        .await;
+        assert!(err.is_err());
+    }
+    assert_eq!(
+        login(&app, "alice", "by-a-user-1", "10.6.0.2").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        login(&app, "alice", "set-by-an-admin", "10.6.0.3")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    loaf.shutdown().await.unwrap();
+}
