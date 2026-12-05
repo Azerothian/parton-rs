@@ -42,8 +42,6 @@ use parton_axum::{Inject, HTTP_ROUTES};
 use parton_core::PartonContext;
 use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
 use parton_spicedb::{Command, RlsPolicies, TablePolicy};
-use rusty_s3::actions::{CreateBucket, DeleteObject, GetObject, HeadBucket, PutObject, S3Action};
-use rusty_s3::{Bucket, Credentials, UrlStyle};
 use sandwich::{events, slice, Dep, Error, Loaf};
 use sea_orm::{ConnectionTrait, DbBackend, SchemaBuilder, Statement};
 use serde_json::json;
@@ -84,116 +82,11 @@ pub fn policies(p: RlsPolicies) -> RlsPolicies {
     )
 }
 
-/// Where the objects are stored.
-#[derive(Clone)]
-pub struct S3Config {
-    pub endpoint: String,
-    pub bucket: String,
-    pub access_key: String,
-    pub secret_key: String,
-    pub region: String,
-}
+mod store;
 
-impl std::fmt::Debug for S3Config {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("S3Config")
-            .field("endpoint", &self.endpoint)
-            .field("bucket", &self.bucket)
-            .finish_non_exhaustive()
-    }
-}
-
-impl S3Config {
-    /// From `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
-    /// `S3_SECRET_ACCESS_KEY` and `S3_REGION` (default `us-east-1`).
-    pub fn from_env() -> Result<Self, Error> {
-        let get = |k: &str| std::env::var(k).map_err(|_| Error::msg(format!("{k} is not set")));
-        Ok(S3Config {
-            endpoint: get("S3_ENDPOINT")?,
-            bucket: get("S3_BUCKET")?,
-            access_key: get("S3_ACCESS_KEY_ID")?,
-            secret_key: get("S3_SECRET_ACCESS_KEY")?,
-            region: std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
-        })
-    }
-}
-
-/// A bucket on an S3-compatible store (presigned requests over reqwest).
-#[derive(Clone)]
-pub struct Store {
-    bucket: Bucket,
-    credentials: Credentials,
-    http: reqwest::Client,
-}
-
-const SIGNED_FOR: Duration = Duration::from_secs(60);
-
-impl Store {
-    pub fn new(c: &S3Config) -> Result<Self, Error> {
-        let endpoint = c.endpoint.parse().map_err(Error::handler)?;
-        let bucket = Bucket::new(endpoint, UrlStyle::Path, c.bucket.clone(), c.region.clone())
-            .map_err(Error::handler)?;
-        Ok(Store {
-            bucket,
-            credentials: Credentials::new(c.access_key.clone(), c.secret_key.clone()),
-            http: reqwest::Client::new(),
-        })
-    }
-
-    fn check(r: reqwest::Response, what: &str) -> Result<reqwest::Response, Error> {
-        if r.status().is_success() {
-            Ok(r)
-        } else {
-            Err(Error::msg(format!(
-                "object store: {what} answered {}",
-                r.status()
-            )))
-        }
-    }
-
-    /// Create the bucket unless it exists.
-    pub async fn ensure_bucket(&self) -> Result<(), Error> {
-        let head = HeadBucket::new(&self.bucket, Some(&self.credentials)).sign(SIGNED_FOR);
-        let r = self.http.head(head).send().await.map_err(Error::handler)?;
-        if r.status().is_success() {
-            return Ok(());
-        }
-        let create = CreateBucket::new(&self.bucket, &self.credentials).sign(SIGNED_FOR);
-        let r = self.http.put(create).send().await.map_err(Error::handler)?;
-        Self::check(r, "create bucket").map(|_| ())
-    }
-
-    /// Store `body` at `key`.
-    pub async fn put(&self, key: &str, content_type: &str, body: Vec<u8>) -> Result<(), Error> {
-        let url = PutObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
-        let r = self
-            .http
-            .put(url)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(body)
-            .send()
-            .await
-            .map_err(Error::handler)?;
-        Self::check(r, "put").map(|_| ())
-    }
-
-    /// Remove the object at `key` (a missing one is not an error).
-    pub async fn delete(&self, key: &str) -> Result<(), Error> {
-        let url = DeleteObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
-        let r = self.http.delete(url).send().await.map_err(Error::handler)?;
-        if r.status() == StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        Self::check(r, "delete").map(|_| ())
-    }
-
-    /// The object at `key`, as a streaming response.
-    pub async fn get(&self, key: &str) -> Result<reqwest::Response, Error> {
-        let url = GetObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
-        let r = self.http.get(url).send().await.map_err(Error::handler)?;
-        Self::check(r, "get")
-    }
-}
+pub use store::{
+    Bytes, GetOptions, ObjectInfo, ObjectStream, Presigned, PutOptions, S3Config, Store, MAX_EXPIRY,
+};
 
 /// The slice. See the [crate docs](crate).
 pub struct FilesSlice {

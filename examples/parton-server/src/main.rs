@@ -5,16 +5,17 @@
 //! TEMPORAL_ADDRESS=temporal:7233 TEMPORAL_NAMESPACE=default PARTON_SIGNING_KEY=<32+ random bytes> \
 //! [OIDC_ISSUER=https://auth.example/realms/main OIDC_CLIENT_ID=parton OIDC_CLIENT_SECRET=... \
 //!  OIDC_REDIRECT=https://app.example/auth.api/callback] [ADDR=0.0.0.0:3000] \
-//! cargo run -p parton-server
+//! [AUTHZ_FILE=authz.yaml] cargo run -p parton-server
 //! ```
 //!
-//! - Roles `admin` and `public` (the site's default). `admin` sees and writes
-//!   every model and gets the `grant` / `assignRole` mutations (model, field
-//!   and item grants; role membership and site admins only on sites it
-//!   manages); `public` reads sites and items. Model visibility is written to
-//!   SpiceDB at start, before anything reads it; rows are row-level
-//!   security's job: items and files by their item grants, every model's
-//!   table by its role's `model:<Name>#query` / `#mutate`.
+//! - Roles `admin` and `public`, from `authz.yaml` (built in; `AUTHZ_FILE`
+//!   names another), applied at start by `parton-authz` before anything
+//!   reads a grant. `admin` sees and writes every model and gets the
+//!   `grant` / `assignRole` mutations (model, field and item grants; role
+//!   membership and site admins only on sites it manages); `public` reads
+//!   sites and items. Rows are row-level security's job: items and files by
+//!   their item grants, every model's table by its role's
+//!   `model:<Name>#query` / `#mutate`.
 //! - `/graphql.api` (by the caller's role), `/gqljdt.api/<roleHex>`, OIDC
 //!   login at `/auth.api/login` when `OIDC_ISSUER` is set (users are
 //!   provisioned by a workflow at login).
@@ -29,10 +30,11 @@
 
 use std::sync::Arc;
 
+use parton_authz::{AuthzFile, AuthzFileSlice};
 use parton_axum::{AxumSlice, MemoryStore};
 use parton_axum_oauth::OAuthSlice;
 use parton_cors::CorsSlice;
-use parton_data::{DataSlice, FieldHashSlice, RoleUpsertSlice, APP_ROLE};
+use parton_data::{DataSlice, FieldHashSlice};
 use parton_event_log::EventLogSlice;
 use parton_files::{FilesSlice, S3Config};
 use parton_gqljdt::GqljdtSlice;
@@ -40,86 +42,24 @@ use parton_graphql::{graphql, ContextSlice, GraphqlOptions, ModelSchemaSlice};
 use parton_healthz::HealthzSlice;
 use parton_items::{ItemsSlice, MATERIALIZE};
 use parton_metrics::MetricsSlice;
-use parton_sea_orm::{ConnectOptions, Db, SeaOrmSlice, DB_READY};
-use parton_spicedb::{
-    MaterializerSlice, Object, PartonAuthzSlice, Rel, RlsPolicies, SpiceDbRoles, SpiceDbSlice,
-    Subject, Update, MODEL_PERMISSIONS,
-};
+use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
+use parton_spicedb::{MaterializerSlice, PartonAuthzSlice, SpiceDbRoles, SpiceDbSlice};
 use parton_temporal::TemporalSlice;
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice, CORE_QUEUE};
-use sandwich::{events, slice, Error, Jam, Loaf, ResultExt};
-use sea_orm::ConnectionTrait;
+use sandwich::{Error, Jam};
 
 fn env(k: &str) -> Result<String, Error> {
     std::env::var(k).map_err(|_| Error::msg(format!("{k} is not set")))
 }
 
-/// Applies the RLS policies (after the tables exist) and writes the roles'
-/// model visibility to SpiceDB before anything reads it.
-struct Setup {
-    /// `FilesSlice` is loaded (the `files` table exists).
-    files: bool,
-}
-
-#[slice(name = "server-setup", depends(DataSlice, SpiceDbSlice))]
-impl Setup {
-    /// Every table the request role touches gets policies: items and files
-    /// by their item grants, every model's table by the model grants.
-    #[on(DB_READY)]
-    async fn policies(self: Arc<Self>, loaf: Loaf, db: Db) -> Result<(), Error> {
-        let mut policies = parton_items::policies(RlsPolicies::new(APP_ROLE));
-        if self.files {
-            policies = parton_files::policies(policies);
-        }
-        let registry = parton_data::models(&loaf)
-            .await?
-            .registry()
-            .map_err(|e| Error::msg(e.0))?;
-        for m in registry.models.values() {
-            policies = policies.model(&m.table, &m.name);
-        }
-        let sql = policies.sql().map_err(Error::handler)?;
-        db.execute_unprepared(&sql).await.handler_err()?;
-        Ok(())
+/// The authorization file: `AUTHZ_FILE`, else the one built in.
+fn authz_file() -> Result<AuthzFile, Error> {
+    match std::env::var("AUTHZ_FILE") {
+        Ok(path) => AuthzFile::load(path),
+        Err(_) => AuthzFile::from_yaml(include_str!("../authz.yaml")),
     }
-
-    /// On `INITIALIZE`, after SpiceDB connected (this slice depends on it)
-    /// and the roles were seeded (`DB_READY`), so before any slice's
-    /// `READY` (the materializer, temporalize, the GraphQL schemas) reads
-    /// the grants.
-    #[on(events::INITIALIZE)]
-    async fn visibility(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let roles = parton_core::roles(&loaf).await?;
-        let id = |name: &str| roles.iter().find(|r| r.name == name).map(|r| r.id);
-        let registry = parton_data::models(&loaf)
-            .await?
-            .registry()
-            .map_err(|e| Error::msg(e.0))?;
-        let mut updates = Vec::new();
-        let grant = |model: &str, perm: &str, role: i64| {
-            Update::Touch(Rel::new(
-                Object::new("model", model),
-                perm,
-                Subject::set("role", role, "member"),
-            ))
-        };
-        if let Some(admin) = id("admin") {
-            for model in registry.models.keys() {
-                updates.push(grant(model, "query", admin));
-                updates.push(grant(model, "mutate", admin));
-            }
-        }
-        if let Some(public) = id("public") {
-            updates.push(grant("Site", "query", public));
-        }
-        let authz = loaf
-            .get::<SpiceDbSlice>()
-            .ok_or_else(|| Error::missing("spicedb"))?
-            .authz()?;
-        authz.write(&updates).await.map_err(Error::handler)?;
-        Ok(())
-    }
+    .map_err(Error::handler)
 }
 
 #[tokio::main]
@@ -134,24 +74,31 @@ async fn main() -> Result<(), Error> {
         Some(_) => AxumSlice::bind(addr).sessions(MemoryStore::default()),
         None => AxumSlice::bind(addr),
     };
+    let authz = authz_file()?;
+    // `FilesSlice` is loaded (so the `files` table exists)
+    let files = std::env::var("S3_ENDPOINT").is_ok();
     let mut jam = Jam::new("parton-server")
         .slice(SeaOrmSlice::new(db))
         .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new())))
         .slice(FieldHashSlice::new())
-        .slice(RoleUpsertSlice::new().role("admin").role("public"))
         .slice(SpiceDbSlice::from_env()?)
         .slice(PartonAuthzSlice)
         .slice(ModelSchemaSlice)
-        .slice(
-            MaterializerSlice::new()
-                .materialize("item", &MATERIALIZE)
-                .materialize("model", &MODEL_PERMISSIONS),
-        )
+        // what the policies check (the file's, and the model grants)
+        .slice(authz.materialize(MaterializerSlice::new().materialize("item", &MATERIALIZE)))
         .slice(ItemsSlice::new())
         .slice(EventLogSlice::new().table("items"))
-        .slice(Setup {
-            files: std::env::var("S3_ENDPOINT").is_ok(),
-        })
+        // roles, model grants and every table's row policies, applied on
+        // INITIALIZE (after DataSlice and SpiceDbSlice), before any READY
+        // handler reads a grant
+        .slice(AuthzFileSlice::new(authz).base_policies(move |p| {
+            let p = parton_items::policies(p);
+            if files {
+                parton_files::policies(p)
+            } else {
+                p
+            }
+        }))
         .slice(
             TemporalSlice::connect(&env("TEMPORAL_ADDRESS")?, env("TEMPORAL_NAMESPACE")?)?
                 .worker(CORE_QUEUE)
@@ -185,7 +132,7 @@ async fn main() -> Result<(), Error> {
         jam = jam.slice(cors);
     }
     // /file.api on RustFS (or any S3) when S3_ENDPOINT is set
-    if std::env::var("S3_ENDPOINT").is_ok() {
+    if files {
         jam = jam.slice(FilesSlice::new(S3Config::from_env()?));
     }
     if let Some(issuer) = oidc {

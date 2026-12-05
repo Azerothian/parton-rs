@@ -5,7 +5,7 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
 `crates/parton-graphql`, `crates/parton-gqljdt`, `crates/parton-items`,
 `crates/parton-event-log`, `crates/parton-cors`, `crates/parton-healthz`,
 `crates/parton-metrics`, `crates/parton-migrate`, `crates/parton-cli`,
-`crates/parton-files`,
+`crates/parton-files`, `crates/parton-authz`,
 `crates/parton-sea-orm`, `crates/parton-axum`,
 `crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, and the `examples/todo-api`, `examples/greetings` and `examples/library-graphql` apps. See README.md for the design.
 
@@ -38,7 +38,8 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `parton-sea-orm` and gqlize's model layer); `parton-temporalize`,
   `parton-workflows`, `parton-graphql`, `parton-gqljdt` and `parton-items`
   build on the slices they extend (temporal, spicedb, axum, axum-oauth,
-  gqlize) and on each other in that order. Other cross-slice access over HTTP
+  gqlize) and on each other in that order; `parton-authz` builds on
+  `parton-spicedb` and `parton-cli`. Other cross-slice access over HTTP
   goes through `Inject<T: FromCall<()>>`.
 - Porting the TS parton: one slice crate per module, tiny modules as slices
   inside `parton-data`; wire-compatible with `@parton/ui`; JTD 4.0; new
@@ -71,6 +72,14 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   (`WorkflowMutationsSlice`); temporalize writes directly (`ScopeCx::direct`)
   so it never re-dispatches. Migrations go through ormize's adapter
   interface, files through S3 (RustFS).
+- A deployment's authorization is one YAML file applied by `parton-authz`
+  (`AuthzFileSlice` on `INITIALIZE`, or `authz apply [--dry-run]`). It
+  only deletes relationships recorded as its own (`authz_file_owned`) and
+  those in a copy's relation, and re-applying an unchanged file is a no-op.
+  Row conditions (`when`, `filter`, `insert_check`) are trusted SQL, never
+  request input. Keep its stack test: dry run, apply, re-apply no-op,
+  revoke, unowned relationships untouched, every user's RLS view equal to
+  SpiceDB plus the condition (foreign key and two-hop cases).
 - Slices only. The gqlize port lives in its own repositories, pinned by
   `rev` in the workspace `Cargo.toml`: github.com/Azerothian/gqlize-rs (the
   GraphQL projection: schema, executor, CLI, conformance goldens) and
@@ -98,7 +107,7 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `cargo test --workspace`, and the stack tests:
   `test-support/spicedb-stack.sh` for each of `parton-spicedb` (default),
   `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
-  `-p parton-event-log`, `-p parton-files` (a run of its own on the
+  `-p parton-event-log`, `-p parton-authz`, `-p parton-files` (a run of its own on the
   foundation with its own Postgres, SpiceDB and RustFS, torn down on exit).
   If you patch in sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
   cargo with a wrapper that mounts them (`CARGO_WRAPPER=...` for the stack

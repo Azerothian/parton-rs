@@ -238,12 +238,35 @@ impl MaterializerSlice {
     }
 
     /// Materialize `permissions` of `ty` (the ones RLS policies check).
+    /// Calls for the same type add up.
     pub fn materialize(mut self, ty: &str, permissions: &[&str]) -> Self {
-        self.targets.push((
-            ty.to_string(),
-            permissions.iter().map(|p| p.to_string()).collect(),
-        ));
+        let i = match self.targets.iter().position(|(t, _)| t == ty) {
+            Some(i) => i,
+            None => {
+                self.targets.push((ty.to_string(), Vec::new()));
+                self.targets.len() - 1
+            }
+        };
+        for p in permissions {
+            if !self.targets[i].1.iter().any(|x| x == p) {
+                self.targets[i].1.push(p.to_string());
+            }
+        }
         self
+    }
+
+    /// Whether `READY` has compiled the plan ([`MaterializerSlice::provisional`]
+    /// and [`MaterializerSlice::rebuild`] need it).
+    pub fn is_ready(&self) -> bool {
+        self.plan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// The `(type, permissions)` materialized.
+    pub fn targets(&self) -> &[(String, Vec<String>)] {
+        &self.targets
     }
 
     /// The type whose ids are user ids (default `user`).

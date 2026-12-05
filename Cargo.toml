@@ -5,6 +5,7 @@ members = [
     "crates/parton-data",
     "crates/parton-temporalize",
     "crates/parton-spicedb",
+    "crates/parton-authz",
     "crates/parton-workflows",
     "crates/parton-graphql",
     "crates/parton-gqljdt",

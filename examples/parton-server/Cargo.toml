@@ -9,12 +9,12 @@ publish.workspace = true
 
 [dependencies]
 sandwich = { workspace = true }
-parton-core = { workspace = true }
 parton-data = { workspace = true }
 parton-sea-orm = { workspace = true, features = ["postgres"] }
 parton-axum = { workspace = true }
 parton-axum-oauth = { workspace = true }
 parton-spicedb = { workspace = true }
+parton-authz = { path = "../../crates/parton-authz" }
 parton-temporal = { workspace = true }
 parton-temporalize = { workspace = true }
 parton-workflows = { workspace = true }
@@ -26,7 +26,6 @@ parton-healthz = { path = "../../crates/parton-healthz" }
 parton-metrics = { path = "../../crates/parton-metrics" }
 parton-cors = { path = "../../crates/parton-cors" }
 parton-files = { path = "../../crates/parton-files" }
-sea-orm = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 
 [lints]
