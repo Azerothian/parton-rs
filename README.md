@@ -10,12 +10,17 @@ through events.
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
 | [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature). |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. |
-| [`parton-gqlize`](crates/parton-gqlize) | A Rust port of [gqlize](https://github.com/Azerothian/gqlize), wire-compatible: the same SDL byte for byte and the same responses, from gqlize-style definitions. In progress: schema generation is done, execution is next (see its `ROADMAP.md`). |
+| [`parton-gqlize`](crates/parton-gqlize) | Serves [gqlize-rs](https://github.com/Azerothian/gqlize-rs) (a wire-compatible Rust port of [gqlize](https://github.com/Azerothian/gqlize), over its model layer [ormize-rs](https://github.com/Azerothian/ormize-rs)) as a slice: `DB_SCHEMA` registers the models' entities, `DB_READY` builds the schema, `HTTP_ROUTES` serves `POST`/`GET`, multipart uploads, GraphiQL and `graphql-transport-ws` subscriptions. Re-exports the `gqlize` crate. |
 | [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` parameter. |
 | [`todo-api`](examples/todo-api) | Example: a CRUD REST API built on SeaORM and axum. |
 | [`greetings`](examples/greetings) | Example: `POST /greetings` runs a Temporal workflow whose activity writes to the database. Uses all three slices. |
+| [`library-graphql`](examples/library-graphql) | Example: a gqlize GraphQL API (authors and books) with GraphiQL and a row scope from a request header. |
 
 sandwich is pinned to commit `c715ca4` (tokio-based handlers) in the workspace `Cargo.toml`.
+gqlize-rs is pinned by `rev` there too. The schema, the executor, the CLI and
+the gqlize conformance tests live in gqlize-rs; the GraphQL-free model layer
+(filters, reads, writes, permissions, scopes, RLS, hooks, CSV, the read cache)
+and the RLS goldens live in ormize-rs.
 
 ## Writing a slice that uses both
 
@@ -174,4 +179,5 @@ REDIS_URL=redis://127.0.0.1:6379/0 \
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p todo-api      # ADDR=127.0.0.1:3000, DATABASE_URL=sqlite::memory:
 cargo run -p greetings     # also needs Temporal (TEMPORAL_ADDRESS, default localhost:7233)
+cargo run -p library-graphql  # GraphiQL on http://127.0.0.1:3000/graphql
 ```

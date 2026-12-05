@@ -8,6 +8,7 @@ members = [
     "crates/parton-temporal",
     "examples/todo-api",
     "examples/greetings",
+    "examples/library-graphql",
 ]
 
 [workspace.package]
@@ -23,6 +24,9 @@ sandwich = { git = "https://github.com/Azerothian/sandwich-rs", rev = "c715ca466
 parton-sea-orm = { path = "crates/parton-sea-orm" }
 parton-axum = { path = "crates/parton-axum" }
 parton-temporal = { path = "crates/parton-temporal" }
+parton-gqlize = { path = "crates/parton-gqlize" }
+# the GraphQL projection (it re-exports its model layer, ormize)
+gqlize = { git = "https://github.com/Azerothian/gqlize-rs", rev = "9fc0c43167afc2140ba73d0e058f34dac964ba83" }
 
 axum = "0.8"
 sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros"] }
@@ -45,3 +49,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# local development against ../gqlize-rs and ../ormize-rs (removed before a
+# release, once those commits are pushed)
+[patch."https://github.com/Azerothian/gqlize-rs"]
+gqlize = { path = "../gqlize-rs" }
+[patch."https://github.com/Azerothian/ormize-rs"]
+ormize = { path = "../ormize-rs" }
