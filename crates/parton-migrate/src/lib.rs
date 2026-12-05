@@ -23,6 +23,13 @@
 //! the wrong order). `DB_SCHEMA` still runs first: with migrations, build the
 //! `SeaOrmSlice` with `SchemaMode::None`.
 //!
+//! Migrations added with [`MigrateSlice::before_schema`] run earlier, at the
+//! front of `DB_CONNECTED` (`migrate:before-schema`): after the connection
+//! is made and **before** the schema is collected and applied, for what the
+//! schema step itself needs (`CREATE EXTENSION IF NOT EXISTS postgis` before
+//! `SchemaMode::Sync` creates a geometry column). They are recorded in the
+//! same table; a name may appear once across both lists.
+//!
 //! ```ignore
 //! let (loaf, _) = Jam::new("app")
 //!     .slice(SeaOrmSlice::from_url(url).schema_mode(SchemaMode::None))
@@ -38,7 +45,7 @@ use std::sync::Arc;
 
 use gqlize::ormize::adapter::{Backend, BoxFut, ColumnSpec, Connection, Pool, Stmt};
 use gqlize::ormize::{OrmError, Registry};
-use parton_sea_orm::{SeaOrmSlice, DB_READY};
+use parton_sea_orm::{SeaOrmSlice, DB_CONNECTED, DB_READY};
 use sandwich::{events, slice, Error, Loaf};
 use sea_orm::sea_query::{ColumnType, Value as SqlValue};
 
@@ -47,6 +54,10 @@ pub const NAME: &str = "migrate";
 
 /// The label of the handler at the front of `DB_READY`.
 pub const HANDLER: &str = "migrate:up";
+
+/// The label of the handler at the front of `DB_CONNECTED` (the
+/// [`MigrateSlice::before_schema`] migrations).
+pub const BEFORE_SCHEMA_HANDLER: &str = "migrate:before-schema";
 
 /// Where applied migrations are recorded.
 pub const TABLE: &str = "parton_migrations";
@@ -246,6 +257,7 @@ pub async fn run(
 
 /// The slice. See the [crate docs](crate).
 pub struct MigrateSlice {
+    early: Vec<Arc<dyn Migration>>,
     migrations: Vec<Arc<dyn Migration>>,
     pool: PoolFn,
     registered: AtomicBool,
@@ -254,6 +266,10 @@ pub struct MigrateSlice {
 impl std::fmt::Debug for MigrateSlice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MigrateSlice")
+            .field(
+                "before_schema",
+                &self.early.iter().map(|m| m.name()).collect::<Vec<_>>(),
+            )
             .field(
                 "migrations",
                 &self.migrations.iter().map(|m| m.name()).collect::<Vec<_>>(),
@@ -274,6 +290,7 @@ impl MigrateSlice {
     /// SeaORM adapter).
     pub fn new() -> Self {
         MigrateSlice {
+            early: Vec::new(),
             migrations: Vec::new(),
             pool: Arc::new(|loaf: &Loaf| {
                 Ok(gqlize::ormize::adapter::sea_orm::pool(
@@ -290,6 +307,15 @@ impl MigrateSlice {
         self
     }
 
+    /// Add a migration that runs before the schema is collected and
+    /// applied (on `DB_CONNECTED`), in the order added: what the schema
+    /// itself needs, such as `CREATE EXTENSION IF NOT EXISTS postgis` for a
+    /// geometry column that `SchemaMode::Sync` (or `Apply`) creates.
+    pub fn before_schema(mut self, m: impl Migration + 'static) -> Self {
+        self.early.push(Arc::new(m));
+        self
+    }
+
     /// Run on another ormize adapter (say, Diesel's).
     pub fn pool<F>(mut self, f: F) -> Self
     where
@@ -299,12 +325,34 @@ impl MigrateSlice {
         self
     }
 
-    /// Put the migrations at the front of `DB_READY` (once; the handler
-    /// stays for restarts, which find nothing pending).
+    /// Put the migrations at the front of `DB_READY`, and the
+    /// `before_schema` ones at the front of `DB_CONNECTED` (once; the
+    /// handlers stay for restarts, which find nothing pending).
     #[on(events::LOAD)]
     async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         if self.registered.swap(true, Ordering::SeqCst) {
             return Ok(());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for m in self.early.iter().chain(&self.migrations) {
+            if !seen.insert(m.name()) {
+                return Err(Error::msg(format!(
+                    "migrate: `{}` is listed twice",
+                    m.name()
+                )));
+            }
+        }
+        if !self.early.is_empty() {
+            let me = Arc::downgrade(&self);
+            loaf.unshift_signal(DB_CONNECTED, BEFORE_SCHEMA_HANDLER, move |cx| {
+                let me = me.upgrade();
+                async move {
+                    let Some(me) = me else { return Ok(()) };
+                    let pool = (me.pool)(&cx.loaf)?;
+                    run(&*pool, &me.early).await.map_err(Error::handler)?;
+                    Ok(())
+                }
+            })?;
         }
         let me = Arc::downgrade(&self);
         loaf.unshift_signal(DB_READY, HANDLER, move |cx| {

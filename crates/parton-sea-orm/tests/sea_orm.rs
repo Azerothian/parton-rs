@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use parton_sea_orm::{Db, SchemaMode, SeaOrmSlice, DB_READY, DB_SCHEMA};
+use parton_sea_orm::{Db, SchemaMode, SeaOrmSlice, DB_CONNECTED, DB_READY, DB_SCHEMA};
 use sandwich::{events, slice, Ctx, Error, Jam, LoadError, Registrar, Slice};
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, DbErr, EntityTrait, SchemaBuilder, Set,
@@ -165,6 +165,60 @@ async fn contribution_order_does_not_matter_for_foreign_keys() {
     .insert(&db)
     .await;
     assert!(orphan.is_err(), "the foreign key exists");
+    loaf.shutdown().await.unwrap();
+}
+
+/// On `DB_CONNECTED`, a table the schema step does not know about (as an
+/// extension a column type needs would be), and what it saw.
+#[derive(Default)]
+struct Bootstrap(Mutex<Vec<String>>);
+
+#[slice(name = "bootstrap", depends(SeaOrmSlice))]
+impl Bootstrap {
+    #[on(DB_CONNECTED)]
+    async fn connected(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        // the schema is not applied yet
+        let note = db.execute_unprepared("SELECT 1 FROM note").await.is_ok();
+        db.execute_unprepared("CREATE TABLE ext (id INTEGER PRIMARY KEY)")
+            .await
+            .map_err(Error::handler)?;
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("connected note={note}"));
+        Ok(())
+    }
+
+    #[on(DB_SCHEMA)]
+    async fn schema(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
+        self.0.lock().unwrap().push("schema".into());
+        Ok(b)
+    }
+
+    #[on(DB_READY)]
+    async fn ready(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        let ext = db.execute_unprepared("SELECT 1 FROM ext").await.is_ok();
+        self.0.lock().unwrap().push(format!("ready ext={ext}"));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn db_connected_runs_before_the_schema_with_the_connection() {
+    let boot = Arc::new(Bootstrap::default());
+    let (loaf, report) = Jam::new("t")
+        .slice(memory())
+        .slice(Notes::default())
+        .slice_arc(boot.clone())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    assert_eq!(
+        *boot.0.lock().unwrap(),
+        ["connected note=false", "schema", "ready ext=true"]
+    );
     loaf.shutdown().await.unwrap();
 }
 

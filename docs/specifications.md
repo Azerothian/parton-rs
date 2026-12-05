@@ -103,7 +103,7 @@ own a resource and expose events that other slices extend:
 
 | Slice (crate) | Owns | Extended through |
 | --- | --- | --- |
-| `SeaOrmSlice` (`parton-sea-orm`) | the SeaORM connection | `DB_SCHEMA`, `DB_READY` |
+| `SeaOrmSlice` (`parton-sea-orm`) | the SeaORM connection | `DB_CONNECTED`, `DB_SCHEMA`, `DB_READY` |
 | `AxumSlice` (`parton-axum`) | the HTTP listener, router, sessions | `HTTP_ROUTES`, `HTTP_LAYERS`, `HTTP_SERVING` |
 | `OAuthSlice` (`parton-axum-oauth`) | the OpenID provider metadata and JWKS | `OAUTH_LOGIN` |
 | `TemporalSlice` (`parton-temporal`) | the Temporal client and workers | `TEMPORAL_WORKER`, `TEMPORAL_SCHEDULES`, … |
@@ -162,7 +162,7 @@ From AGENTS.md, and as the `[dependencies]` sections stand:
 
 | Slice | Name | `depends` | `allow` |
 | --- | --- | --- | --- |
-| `SeaOrmSlice` | `sea-orm` | — | `DB_SCHEMA`, `DB_READY` |
+| `SeaOrmSlice` | `sea-orm` | — | `DB_CONNECTED`, `DB_SCHEMA`, `DB_READY` |
 | `AxumSlice` | `axum` | — | `HTTP_ROUTES`, `HTTP_LAYERS`, `HTTP_SERVING` |
 | `OAuthSlice` | `axum-oauth` | `AxumSlice` | `OAUTH_LOGIN` |
 | `TemporalSlice` | `temporal` | — | `TEMPORAL_CONNECTED`, `TEMPORAL_WORKER`, `TEMPORAL_WORKERS_STARTED`, `TEMPORAL_SCHEDULES` |
@@ -202,13 +202,16 @@ at call time (`loaf.get::<S>()`) and fails with `Error::missing` /
 ### 2.4 Lifecycle ordering
 
 **`LOAD`.** `MigrateSlice` unshifts a `DB_READY` handler labelled
-`migrate:up`, so migrations run before any other `DB_READY` handler (§18).
+`migrate:up`, so migrations run before any other `DB_READY` handler, and
+(with `before_schema` migrations) a `DB_CONNECTED` handler labelled
+`migrate:before-schema` (§18).
 
 **`INITIALIZE`** (dependency order):
 
-1. `SeaOrmSlice` connects, runs the `DB_SCHEMA` waterfall, applies the
-   schema per its `SchemaMode`, stores the connection, **then emits
-   `DB_READY` from inside its own `INITIALIZE`**. So every `DB_READY`
+1. `SeaOrmSlice` connects, stores the connection and emits `DB_CONNECTED`
+   (`migrate:before-schema` first), runs the `DB_SCHEMA` waterfall, applies
+   the schema per its `SchemaMode`, **then emits `DB_READY` from inside its
+   own `INITIALIZE`**. So every `DB_READY`
    handler runs during `SeaOrmSlice`'s initialize: `migrate:up` first, then
    slice handlers in dependency order (`DataSlice`-dependent seeding such as
    `RoleUpsertSlice`, `TemporalizeSlice` building its engine, a non-variant
@@ -261,6 +264,7 @@ stop taking work before any other slice's `SHUTDOWN`; the tests
 
 | Constant | Key | Type | Owner |
 | --- | --- | --- | --- |
+| `DB_CONNECTED` | `sea-orm:connected` | `Signal` | sea-orm |
 | `DB_SCHEMA` | `sea-orm:schema` | `Event<SchemaBuilder>` | sea-orm |
 | `DB_READY` | `sea-orm:ready` | `Signal` | sea-orm |
 | `HTTP_ROUTES` | `axum:routes` | `Event<Router<Loaf>>` | axum |
@@ -286,7 +290,8 @@ stop taking work before any other slice's `SHUTDOWN`; the tests
 | `CLI_RUN` | `cli:run` | `Event<CliOutcome, ArgMatches>` (run with `condition`) | cli |
 
 Runtime handler labels: `axum:drain`, `temporal:drain`, `healthz:stopping`
-(all on `SHUTDOWN`) and `migrate:up` (on `DB_READY`).
+(all on `SHUTDOWN`), `migrate:up` (on `DB_READY`) and
+`migrate:before-schema` (on `DB_CONNECTED`).
 
 ### 2.6 A request's path through a full parton app
 
@@ -319,7 +324,10 @@ For `examples/parton-server` (§23.4):
 **Purpose.** Owns one SeaORM `DatabaseConnection`; other slices register
 entities and seed data.
 
-**Events.** `DB_SCHEMA` = `"sea-orm:schema"`: `Event<SchemaBuilder>`
+**Events.** `DB_CONNECTED` = `"sea-orm:connected"`: `Signal`, emitted right
+after connecting (the connection is already available to `Db` and `db()`),
+before `DB_SCHEMA` runs: for what the schema step needs first (a database
+extension a column type comes from). `DB_SCHEMA` = `"sea-orm:schema"`: `Event<SchemaBuilder>`
 (contributors call `.register(Entity)`; SeaORM orders tables by foreign key,
 so contribution order does not matter). `DB_READY` = `"sea-orm:ready"`:
 `Signal`, emitted right after the schema is applied, inside `INITIALIZE`.
@@ -331,15 +339,15 @@ so contribution order does not matter). `DB_READY` = `"sea-orm:ready"`:
 | `SeaOrmSlice::new(opts: impl Into<ConnectOptions>)` | connect with these options |
 | `SeaOrmSlice::from_url(url)` | default pool options, SQL logging off |
 | `.schema_mode(SchemaMode)` | `Apply` (default: create every table; fails if one exists), `Sync` (feature `schema-sync`: diff and add), `None` (leave the schema; `DB_SCHEMA` still runs) |
-| `.db()` | the connection; `Error::NotReady` before `INITIALIZE` or after `SHUTDOWN` |
+| `.db()` | the connection, from `DB_CONNECTED` on; `Error::NotReady` before `INITIALIZE` or after `SHUTDOWN` |
 | `SeaOrmSlice::from_loaf(&loaf)` | `loaf.get::<SeaOrmSlice>()?.db()`; `Error::missing("sea-orm")` without the slice |
 
 **Handler parameter.** `Db` (`FromCall<A>` for every `A`), derefs to
 `DatabaseConnection`. With no connection the call fails and the handler does
 not run.
 
-**Behaviour.** `INITIALIZE`: connect → `DB_SCHEMA` → apply per mode → store
-→ emit `DB_READY`. `SHUTDOWN`: take and close the connection. A restart
+**Behaviour.** `INITIALIZE`: connect → store → emit `DB_CONNECTED` →
+`DB_SCHEMA` → apply per mode → emit `DB_READY`. `SHUTDOWN`: take and close the connection. A restart
 after shutdown reconnects.
 
 **Features.** `sqlite` (default), `postgres`, `mysql` (both with
@@ -1823,7 +1831,15 @@ non-system save rejected, boot-mode-dependent shape, interpolated names.
   (`HANDLER`) on `DB_READY` once, so migrations run right after the
   connection, **before any other `DB_READY` handler**, and a failure fails
   `start()`. `DB_SCHEMA` still runs first: use `SchemaMode::None` with
-  migrations. Constants: `NAME` = `migrate`, `TABLE` = `parton_migrations`.
+  migrations, or create what the schema step itself needs first with
+  `before_schema`.
+- `.before_schema(m)`: migrations that run on `DB_CONNECTED` instead
+  (unshifted `migrate:before-schema`, `BEFORE_SCHEMA_HANDLER`): after the
+  connection, **before** `DB_SCHEMA` and the schema step (`CREATE EXTENSION
+  IF NOT EXISTS postgis` before `SchemaMode::Sync` creates a geometry
+  column). Same table and rules; a name may appear once across both lists
+  (checked at `LOAD`). Constants: `NAME` = `migrate`, `TABLE` =
+  `parton_migrations`.
 
 ---
 
@@ -2266,7 +2282,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 
 | Crate | Tests |
 | --- | --- |
-| `parton-sea-orm` | schema collected, applied and seeded; FK order irrelevant; `SchemaMode::None`; not ready before start / after shutdown; missing slice fails dependents without panic; connect failure fails start; restart reconnects |
+| `parton-sea-orm` | `DB_CONNECTED` before the schema, with the connection; schema collected, applied and seeded; FK order irrelevant; `SchemaMode::None`; not ready before start / after shutdown; missing slice fails dependents without panic; connect failure fails start; restart reconnects |
 | `parton-axum` | routes with injection and layers; **drain before dependents shut down**; restart; port in use; `from_listener`; status mapping; `build_router`; memory sessions, `sessions_with`, extractor without sessions |
 | `parton-axum-oauth` | against an in-process fake provider (ES256, key rotation): bearer checks incl. **HS256 and `alg: none` forgeries**, wrong issuer, expiry; rotated key fetched on use; audience options; bearer-only has no login routes; login sets a session and logout ends it (Basic auth form-encoded, roles from access token, hook's tags); provider logout; **bad callbacks and unsafe redirects** (open redirect, foreign session, forged state, single use, provider error not echoed, tampered id); hook can refuse; sessions live in the store; login needs sessions; discovery problems fail start; 503 without the slice; config validation; PKCE vector (RFC 7636 App. B) |
 | `parton-gqlize` | `tests/http_upload.rs`: multipart CSV uploads, the preflight guard, JSON-only (`text/plain` → 415), byte limits; `tests/ws.rs`: subscriptions over `graphql-transport-ws` and a refused foreign `Origin` |
@@ -2277,7 +2293,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-email` | placeholders escaped / flattened / not rescanned; MJML renders and a value cannot inject markup or leave an attribute; seeding from a directory (idempotent, attachments, bad file fails start); unknown template and bad recipient refused; queued without Temporal; models hide `secretData` and attachment `data` |
 | `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request |
 | `parton-gqljdt` | `GQLTDate` → timestamp; each role gets only its own document (redirects, CBOR); documents follow a schema rebuild |
-| `parton-migrate` | migrations before every other `DB_READY` handler; a failing one fails start first; needs sea-orm |
+| `parton-migrate` | migrations before every other `DB_READY` handler; a failing one fails start first; `before_schema` migrations before the schema step; a name once across both lists; needs sea-orm |
 | `parton-cors`, `parton-healthz`, `parton-metrics`, `parton-cli` | preflight allowed / not; no origin by default; credentials + wildcard fails start; OK → Not OK → stopped; OK without checks; busy port; counter at `/metrics`, custom path, bad label; subcommand dispatch, unhandled, help/parse errors before initialize, shutdown after failure, load failure is an error |
 | `parton-spicedb` (unit) | zed rendering, decomposition, dependencies, merging, bad schemas; RLS DDL for hierarchies, model tables, OR-ed checks with conditions, foreign keys, other types and fixed objects, identifier and condition checks; permission plugin fields and roles; relationship parsing; structure specs; copies (checks, ownership, diff order) |
 | `parton-items` (unit) | subtree globs; dynamic prefixes; schema valid |

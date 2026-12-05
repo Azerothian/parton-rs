@@ -5,7 +5,9 @@
 //!
 //! During `INITIALIZE` the slice:
 //!
-//! 1. connects with the [`ConnectOptions`] it was built with,
+//! 1. connects with the [`ConnectOptions`] it was built with, and emits
+//!    [`DB_CONNECTED`] (what the schema itself needs, such as a database
+//!    extension a column type comes from),
 //! 2. runs the [`DB_SCHEMA`] waterfall: every contributing slice registers its
 //!    entities on the [`SchemaBuilder`] and returns it,
 //! 3. applies the collected schema according to its [`SchemaMode`],
@@ -77,6 +79,14 @@ pub const DB_SCHEMA: Event<SchemaBuilder> = Event::new("sea-orm:schema");
 /// Emitted right after the schema is applied, still inside `INITIALIZE`.
 pub const DB_READY: Signal = Signal::new("sea-orm:ready");
 
+/// Emitted right after connecting, before [`DB_SCHEMA`] runs and the schema
+/// is applied (still inside `INITIALIZE`). The connection is available
+/// ([`Db`], [`SeaOrmSlice::db`]). For what the schema needs to exist first:
+/// a database extension a column type comes from (`CREATE EXTENSION
+/// postgis`), say; `parton-migrate` runs its `before_schema` migrations
+/// here.
+pub const DB_CONNECTED: Signal = Signal::new("sea-orm:connected");
+
 /// What to do with the schema collected from [`DB_SCHEMA`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SchemaMode {
@@ -101,7 +111,7 @@ pub struct SeaOrmSlice {
     db: Mutex<Option<DatabaseConnection>>,
 }
 
-#[slice(name = NAME, allow(DB_SCHEMA, DB_READY))]
+#[slice(name = NAME, allow(DB_CONNECTED, DB_SCHEMA, DB_READY))]
 impl SeaOrmSlice {
     /// A slice that connects with `opts` during `INITIALIZE`.
     pub fn new(opts: impl Into<ConnectOptions>) -> Self {
@@ -126,9 +136,9 @@ impl SeaOrmSlice {
         self
     }
 
-    /// The connection (a cheap clone of the pool handle). An
-    /// `Error::NotReady` before `INITIALIZE` has connected, and after
-    /// `SHUTDOWN` has closed it.
+    /// The connection (a cheap clone of the pool handle), from
+    /// [`DB_CONNECTED`] on. An `Error::NotReady` before `INITIALIZE` has
+    /// connected, and after `SHUTDOWN` has closed it.
     pub fn db(&self) -> Result<DatabaseConnection, Error> {
         self.db
             .lock()
@@ -147,6 +157,10 @@ impl SeaOrmSlice {
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         let db = Database::connect(self.opts.clone()).await.handler_err()?;
+        // available to DB_CONNECTED handlers; a temporary guard, dropped at
+        // the `;`: never held across `.await`
+        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
+        loaf.emit(DB_CONNECTED, ()).await?;
         let builder = loaf.execute(DB_SCHEMA, db.get_schema_builder(), ()).await?;
         match self.schema {
             SchemaMode::Apply => builder.apply(&db).await.handler_err()?,

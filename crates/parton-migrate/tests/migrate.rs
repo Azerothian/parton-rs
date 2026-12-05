@@ -149,3 +149,90 @@ async fn needs_sea_orm() {
         .unwrap();
     assert!(report.failure("migrate").is_some());
 }
+
+/// What the schema step finds: `DB_SCHEMA` runs after the `before_schema`
+/// migrations and before the `DB_READY` ones.
+#[derive(Default)]
+struct Schema(Mutex<Vec<String>>);
+
+#[slice(name = "schema-probe", depends(SeaOrmSlice))]
+impl Schema {
+    #[on(parton_sea_orm::DB_SCHEMA)]
+    async fn schema(
+        self: Arc<Self>,
+        loaf: Loaf,
+        b: sea_orm::SchemaBuilder,
+    ) -> Result<sea_orm::SchemaBuilder, Error> {
+        let db = SeaOrmSlice::from_loaf(&loaf)?;
+        let has = |t: &'static str| {
+            let db = db.clone();
+            async move {
+                db.execute_unprepared(&format!("SELECT 1 FROM {t}"))
+                    .await
+                    .is_ok()
+            }
+        };
+        let seen = format!(
+            "schema: kinds={} notes={}",
+            has("kinds").await,
+            has("notes").await
+        );
+        self.0.lock().unwrap().push(seen);
+        Ok(b)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn before_schema_migrations_run_before_the_schema_step() {
+    let notes = Arc::new(Notes::default());
+    let probe = Arc::new(Schema::default());
+    let (loaf, report) = Jam::new("t")
+        .slice(sqlite())
+        .slice_arc(notes.clone())
+        .slice_arc(probe.clone())
+        .slice(
+            MigrateSlice::new()
+                .before_schema(Sql::new(
+                    "0000_kinds",
+                    ["CREATE TABLE kinds (id INTEGER PRIMARY KEY)"],
+                ))
+                .migration(notes_migration()),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(loaf.handler_count(parton_sea_orm::DB_CONNECTED), 1);
+    loaf.initialize().await.unwrap();
+    assert_eq!(*probe.0.lock().unwrap(), ["schema: kinds=true notes=false"]);
+    assert_eq!(*notes.seen.lock().unwrap(), ["notes:0"]);
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let n: i64 = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT count(*) AS n FROM parton_migrations",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "n")
+        .unwrap();
+    assert_eq!(n, 2, "both lists are recorded in the one table");
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_name_may_appear_once_across_both_lists() {
+    let (_, report) = Jam::new("t")
+        .slice(sqlite())
+        .slice(
+            MigrateSlice::new()
+                .before_schema(notes_migration())
+                .migration(notes_migration()),
+        )
+        .load()
+        .await
+        .unwrap();
+    let f = report.failure("migrate").expect("refused at load");
+    assert!(f.to_string().contains("listed twice"), "{f}");
+}
