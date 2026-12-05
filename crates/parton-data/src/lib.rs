@@ -41,7 +41,10 @@ use parton_core::{
 };
 use parton_sea_orm::{Db, SeaOrmSlice, DB_READY, DB_SCHEMA};
 use sandwich::{slice, Dep, Error, Event, Loaf, ResultExt};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, SchemaBuilder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, IdenStatic, Iterable, QueryFilter, SchemaBuilder,
+    Set,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -66,20 +69,79 @@ pub async fn models(loaf: &Loaf) -> Result<Models, Error> {
 
 /// The gqlize models of the [`entities`].
 pub fn data_models(models: Models) -> Models {
-    models
-        .model(
+    CORE_MODELS
+        .iter()
+        .fold(models, |m, (name, _)| core_model_default(name, m))
+}
+
+/// parton's core models and their tables, in registration order.
+pub const CORE_MODELS: [(&str, &str); 5] = [
+    ("Role", "roles"),
+    ("User", "users"),
+    ("Site", "sites"),
+    ("SiteRole", "site_roles"),
+    ("Config", "configs"),
+];
+
+/// One core model's default description.
+fn core_model_default(name: &str, models: Models) -> Models {
+    match name {
+        "Role" => models.model(
             describe::<role::Entity>("Role")
                 .has_many("users", role::Relation::User)
                 .has_many("siteRoles", role::Relation::SiteRole),
-        )
-        .model(describe::<user::Entity>("User").belongs_to("role", user::Relation::Role))
-        .model(describe::<site::Entity>("Site").has_many("siteRoles", site::Relation::SiteRole))
-        .model(
+        ),
+        "User" => {
+            models.model(describe::<user::Entity>("User").belongs_to("role", user::Relation::Role))
+        }
+        "Site" => models.model(
+            describe::<site::Entity>("Site").has_many("siteRoles", site::Relation::SiteRole),
+        ),
+        "SiteRole" => models.model(
             describe::<site_role::Entity>("SiteRole")
                 .belongs_to("site", site_role::Relation::Site)
                 .belongs_to("role", site_role::Relation::Role),
-        )
-        .model(describe::<config::Entity>("Config"))
+        ),
+        "Config" => models.model(describe::<config::Entity>("Config")),
+        _ => models,
+    }
+}
+
+/// One core table's default entity.
+fn core_entity_default(table: &str, b: SchemaBuilder) -> SchemaBuilder {
+    match table {
+        "roles" => b.register(role::Entity),
+        "users" => b.register(user::Entity),
+        "sites" => b.register(site::Entity),
+        "site_roles" => b.register(site_role::Entity),
+        "configs" => b.register(config::Entity),
+        _ => b,
+    }
+}
+
+/// The column names of a core table's entity.
+fn core_columns(table: &str) -> Vec<String> {
+    fn names<E: EntityTrait>() -> Vec<String> {
+        E::Column::iter().map(|c| c.as_str().to_string()).collect()
+    }
+    match table {
+        "roles" => names::<role::Entity>(),
+        "users" => names::<user::Entity>(),
+        "sites" => names::<site::Entity>(),
+        "site_roles" => names::<site_role::Entity>(),
+        "configs" => names::<config::Entity>(),
+        _ => Vec::new(),
+    }
+}
+
+type ModelsFn = Arc<dyn Fn(Models) -> Models + Send + Sync>;
+type SchemaFn = Arc<dyn Fn(SchemaBuilder) -> SchemaBuilder + Send + Sync>;
+
+/// An app's description of a core model (see [`DataSlice::core_model`]).
+#[derive(Clone)]
+struct CoreOverride {
+    models: ModelsFn,
+    schema: SchemaFn,
 }
 
 /// A stable hash of a JSON document (object keys sorted): the `docHash`
@@ -134,6 +196,11 @@ pub struct DataSlice {
     ttl: Duration,
     snapshot: Mutex<Option<Arc<Snapshot>>>,
     resolver: Option<Arc<dyn RoleResolver>>,
+    /// By core model name.
+    overrides: HashMap<String, CoreOverride>,
+    /// Problems with [`DataSlice::core_model`] calls, reported by
+    /// `DB_SCHEMA` (so `start()` fails instead of a panic).
+    override_errors: Vec<String>,
 }
 
 /// Which of a site's roles a user holds there (one role per user per site).
@@ -222,7 +289,66 @@ impl DataSlice {
             ttl: Duration::from_secs(300),
             snapshot: Mutex::new(None),
             resolver: None,
+            overrides: HashMap::new(),
+            override_errors: Vec::new(),
         }
+    }
+
+    /// Describe core model `name` (`"User"`, `"Role"`, `"Site"`,
+    /// `"SiteRole"`, `"Config"`) with an app's own SeaORM entity on the same
+    /// table, so the app can add columns (`users.is_booking_target`): the
+    /// entity must use the core table and keep every core column (checked;
+    /// a mismatch fails `start()`), and `describe` must name the model
+    /// `name` and keep the core relationships the app needs
+    /// (`.belongs_to("role", ..)` for `User`).
+    ///
+    /// The entity is registered on `DB_SCHEMA` in place of the core one
+    /// (with `SchemaMode::Apply` the table gets the new columns; with
+    /// migrations, add them in a migration), and the gqlize model (GraphQL,
+    /// temporalize, CSV) reads and writes them. Other slices keep using the
+    /// core entity, which neither reads nor writes the extra columns, so
+    /// every added column must be nullable or have a default.
+    pub fn core_model<E, F>(mut self, name: &str, describe: F) -> Self
+    where
+        E: EntityTrait + Sync,
+        E::Model: Sync + sea_orm::IntoActiveModel<E::ActiveModel>,
+        E::ActiveModel:
+            sea_orm::ActiveModelTrait<Entity = E> + sea_orm::ActiveModelBehavior + Send + Sync,
+        F: Fn() -> gqlize::ormize::entity::ModelBuilder<E> + Send + Sync + 'static,
+    {
+        let Some((_, table)) = CORE_MODELS.iter().find(|(n, _)| *n == name) else {
+            self.override_errors
+                .push(format!("`{name}` is not a core model"));
+            return self;
+        };
+        let own = E::default().table_name().to_string();
+        if own != *table {
+            self.override_errors.push(format!(
+                "core model `{name}` lives in `{table}`, but the entity given uses `{own}`"
+            ));
+            return self;
+        }
+        let have: Vec<String> = E::Column::iter().map(|c| c.as_str().to_string()).collect();
+        let missing: Vec<String> = core_columns(table)
+            .into_iter()
+            .filter(|c| !have.contains(c))
+            .collect();
+        if !missing.is_empty() {
+            self.override_errors.push(format!(
+                "the entity given for core model `{name}` lacks the core column(s) {}",
+                missing.join(", ")
+            ));
+            return self;
+        }
+        let describe = Arc::new(describe);
+        self.overrides.insert(
+            name.to_string(),
+            CoreOverride {
+                models: Arc::new(move |m: Models| m.model(describe())),
+                schema: Arc::new(|b: SchemaBuilder| b.register(E::default())),
+            },
+        );
+        self
     }
 
     /// Resolve a signed-in user's role per site with `resolver` instead of
@@ -274,16 +400,28 @@ impl DataSlice {
 
     #[on(DB_SCHEMA)]
     async fn schema(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
-        Ok(b.register(role::Entity)
-            .register(user::Entity)
-            .register(site::Entity)
-            .register(site_role::Entity)
-            .register(config::Entity))
+        if !self.override_errors.is_empty() {
+            return Err(Error::msg(format!(
+                "data: {}",
+                self.override_errors.join("; ")
+            )));
+        }
+        Ok(CORE_MODELS
+            .iter()
+            .fold(b, |b, (name, table)| match self.overrides.get(*name) {
+                Some(o) => (o.schema)(b),
+                None => core_entity_default(table, b),
+            }))
     }
 
     #[on(DATA_MODELS)]
     async fn models(self: Arc<Self>, models: Models) -> Result<Models, Error> {
-        Ok(data_models(models))
+        Ok(CORE_MODELS
+            .iter()
+            .fold(models, |m, (name, _)| match self.overrides.get(*name) {
+                Some(o) => (o.models)(m),
+                None => core_model_default(name, m),
+            }))
     }
 
     #[on(ROLES)]

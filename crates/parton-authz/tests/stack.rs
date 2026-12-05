@@ -1,0 +1,665 @@
+//! The authorization file against Postgres and SpiceDB
+//! (`test-support/spicedb-stack.sh -p parton-authz --test stack`); skipped
+//! without `DATABASE_URL` (Postgres) and `SPICEDB_*`.
+//!
+//! One test, in steps (the database and SpiceDB are shared): a dry run
+//! changes nothing; apply; re-apply is a no-op; relationships the file does
+//! not own are never touched; a removed grant is revoked; copies follow
+//! their rows; every user's RLS view of `locations` and `documents` (a
+//! foreign key, a condition per permission, and a two-hop resource through
+//! a materialized arrow) agrees with SpiceDB plus the condition; and the
+//! checks that need the app name their place in the file.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gqlize::ormize::describe;
+use gqlize::Models;
+use parton_authz::{AuthzFile, AuthzFileSlice};
+use parton_cli::{CliOutcome, CliSlice};
+use parton_data::{DataSlice, DATA_MODELS};
+use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice, DB_SCHEMA};
+use parton_spicedb::{
+    model_schema, Authz, AuthzSchema, Consistency, MaterializerSlice, Object, PartonAuthzSlice,
+    Rel, RelationCopy, SpiceDbRoles, SpiceDbSlice, Subject, Update, SPICEDB_SCHEMA,
+};
+use sandwich::{slice, Error, Jam, Loaf};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, SchemaBuilder, Statement, TransactionTrait,
+};
+
+mod client {
+    use sea_orm::entity::prelude::*;
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "clients")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: i32,
+        pub name: String,
+    }
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod location {
+    use sea_orm::entity::prelude::*;
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "locations")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: i32,
+        pub client_id: i32,
+        pub state: String,
+    }
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod document {
+    use sea_orm::entity::prelude::*;
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "documents")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: i32,
+        pub location_id: i32,
+        pub published: bool,
+        pub processed: bool,
+    }
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod user_client {
+    use sea_orm::entity::prelude::*;
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "user_clients")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub user_id: i32,
+        pub client_id: i32,
+    }
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// The app: its tables, models and the model definitions.
+struct App;
+
+#[slice(name = "test-app", depends(DataSlice))]
+impl App {
+    #[on(DB_SCHEMA)]
+    async fn tables(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
+        Ok(b.register(client::Entity)
+            .register(location::Entity)
+            .register(document::Entity)
+            .register(user_client::Entity))
+    }
+
+    #[on(DATA_MODELS)]
+    async fn models(self: Arc<Self>, m: Models) -> Result<Models, Error> {
+        Ok(m.model(describe::<client::Entity>("Client"))
+            .model(describe::<location::Entity>("Location"))
+            .model(describe::<document::Entity>("Document"))
+            .model(describe::<user_client::Entity>("UserClient")))
+    }
+
+    #[on(SPICEDB_SCHEMA)]
+    async fn schema(self: Arc<Self>, s: AuthzSchema) -> Result<AuthzSchema, Error> {
+        Ok(model_schema(s))
+    }
+}
+
+const FILE: &str = r#"
+sites:
+  main: { default: true, hostnames: [www.example] }
+roles:
+  admin:
+    models: { "*": [query, mutate] }
+  client:
+    models: { Client: [query], Location: [query], Document: [query] }
+    fields: { Location.state: [readonly], User.email: [hide] }
+    items: [{ path: /portal/**, grant: [viewer] }]
+  public:
+    models: { Site: [query] }
+site_roles:
+  - { site: main, role: public, default: true }
+  - { site: main, role: client }
+  - { site: main, role: admin }
+definitions:
+  platform:
+    relations: { staff: ["role#member"] }
+  client:
+    relations: { platform: [platform], member: [user] }
+    permissions:
+      staff: ["platform->staff"]
+      view: [staff]
+      view_published: [member, view]
+      edit: [staff]
+  location:
+    relations: { client: [client] }
+    permissions:
+      view: ["client->view"]
+      view_published: ["client->view_published"]
+      edit: ["client->edit"]
+  item:
+    relations: { viewer: ["site_role#member", "user"] }
+    permissions: { view: [viewer] }
+relationships:
+  - platform:main#staff@role:admin#member
+copies:
+  - { table: user_clients, resource: client, column: client_id, relation: member, subject: user, subject_column: user_id }
+  - { table: clients, resource: client, relation: platform, subject: platform, subject_id: main }
+  - { table: locations, resource: location, relation: client, subject: client, subject_column: client_id }
+policies:
+  clients:
+    resource: client
+    select: [view_published]
+    update: [edit]
+  locations:
+    resource: client
+    foreign_key: client_id
+    select: [view, { permission: view_published, when: "state <> 'Hidden'" }]
+    insert: [edit]
+    update: [edit]
+    delete: [edit]
+  documents:
+    resource: location
+    foreign_key: location_id
+    select: [view, { permission: view_published, when: "published AND processed" }]
+    insert: [edit]
+    update: [edit]
+    delete: [edit]
+  user_clients:
+    resource: client
+    foreign_key: client_id
+    select: [edit]
+  items:
+    resource: item
+    select: [view]
+"#;
+
+fn env() -> Option<(String, String, String)> {
+    let get = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
+    match (
+        get("DATABASE_URL"),
+        get("SPICEDB_ENDPOINT"),
+        get("SPICEDB_PRESHARED_KEY"),
+    ) {
+        (Some(d), Some(e), Some(k)) if d.starts_with("postgres") => Some((d, e, k)),
+        _ => {
+            eprintln!("skipped: set DATABASE_URL (Postgres), SPICEDB_ENDPOINT and SPICEDB_PRESHARED_KEY to run");
+            None
+        }
+    }
+}
+
+async fn sql(db: &DatabaseConnection, q: &str) {
+    db.execute_unprepared(q)
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+}
+
+/// The ids of `table` `user` sees as the request role.
+async fn visible(db: &DatabaseConnection, table: &str, user: &str) -> Vec<i32> {
+    let txn = db.begin().await.unwrap();
+    txn.execute_unprepared("SET LOCAL ROLE parton_app")
+        .await
+        .unwrap();
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT set_config('app.user_id', $1, true)",
+        [user.into()],
+    ))
+    .await
+    .unwrap();
+    let rows = txn
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!("SELECT id FROM {table} ORDER BY id"),
+        ))
+        .await
+        .unwrap();
+    txn.rollback().await.unwrap();
+    rows.iter()
+        .map(|r| r.try_get::<i32>("", "id").unwrap())
+        .collect()
+}
+
+/// As `user`: run `q`; `Err` when a policy refuses it.
+async fn run_as(db: &DatabaseConnection, user: &str, q: &str) -> Result<u64, String> {
+    let txn = db.begin().await.unwrap();
+    txn.execute_unprepared("SET LOCAL ROLE parton_app")
+        .await
+        .unwrap();
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT set_config('app.user_id', $1, true)",
+        [user.into()],
+    ))
+    .await
+    .unwrap();
+    let r = txn.execute_unprepared(q).await;
+    txn.rollback().await.ok();
+    r.map(|r| r.rows_affected()).map_err(|e| e.to_string())
+}
+
+async fn eventually<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+async fn can(authz: &Authz, ty: &str, id: i32, perm: &str, user: &str) -> bool {
+    authz
+        .check(
+            &Object::new(ty, id),
+            perm,
+            &Subject::user(user),
+            Consistency::Full,
+        )
+        .await
+        .unwrap()
+}
+
+/// The rows SpiceDB plus the condition give `user`.
+async fn expected(db: &DatabaseConnection, authz: &Authz, user: &str) -> (Vec<i32>, Vec<i32>) {
+    let rows = |q: &str| {
+        let q = q.to_string();
+        async move {
+            db.query_all_raw(Statement::from_string(DbBackend::Postgres, q))
+                .await
+                .unwrap()
+        }
+    };
+    let mut locations = Vec::new();
+    for r in rows("SELECT id, client_id, state FROM locations ORDER BY id").await {
+        let (id, client, state): (i32, i32, String) = (
+            r.try_get("", "id").unwrap(),
+            r.try_get("", "client_id").unwrap(),
+            r.try_get("", "state").unwrap(),
+        );
+        if can(authz, "client", client, "view", user).await
+            || (can(authz, "client", client, "view_published", user).await && state != "Hidden")
+        {
+            locations.push(id);
+        }
+    }
+    let mut documents = Vec::new();
+    for r in rows("SELECT id, location_id, published, processed FROM documents ORDER BY id").await {
+        let (id, loc, published, processed): (i32, i32, bool, bool) = (
+            r.try_get("", "id").unwrap(),
+            r.try_get("", "location_id").unwrap(),
+            r.try_get("", "published").unwrap(),
+            r.try_get("", "processed").unwrap(),
+        );
+        if can(authz, "location", loc, "view", user).await
+            || (can(authz, "location", loc, "view_published", user).await && published && processed)
+        {
+            documents.push(id);
+        }
+    }
+    (locations, documents)
+}
+
+async fn agrees(db: &DatabaseConnection, authz: &Authz, users: &[&str]) {
+    for u in users {
+        let (l, d) = expected(db, authz, u).await;
+        assert_eq!(visible(db, "locations", u).await, l, "user {u}: locations");
+        assert_eq!(visible(db, "documents", u).await, d, "user {u}: documents");
+    }
+}
+
+async fn exists(authz: &Authz, rel: &str) -> bool {
+    let r: Rel = rel.parse().unwrap();
+    let (rels, _) = authz
+        .read(
+            &parton_spicedb::Filter::resource(&r.resource).relation(r.relation.clone()),
+            Consistency::Full,
+        )
+        .await
+        .unwrap();
+    rels.contains(&r)
+}
+
+async fn id_of(db: &DatabaseConnection, q: &str) -> i32 {
+    db.query_one_raw(Statement::from_string(DbBackend::Postgres, q))
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no row: {q}"))
+        .try_get("", "id")
+        .unwrap()
+}
+
+fn connect(url: &str, mode: SchemaMode) -> SeaOrmSlice {
+    let mut opts = ConnectOptions::new(url.to_string());
+    opts.max_connections(4).sqlx_logging(false);
+    SeaOrmSlice::new(opts).schema_mode(mode)
+}
+
+fn apply_slice(file: &str, on_start: bool) -> AuthzFileSlice {
+    AuthzFileSlice::new(AuthzFile::from_yaml(file).unwrap()).on_start(on_start)
+}
+
+async fn apply(loaf: &Loaf, file: &str, dry_run: bool) -> Result<parton_authz::Report, Error> {
+    // the same slice applies another version of the file: the ledger
+    // (source `authz`) carries over
+    let f = AuthzFile::from_yaml(file).map_err(Error::handler)?;
+    AuthzFileSlice::new(f).apply(loaf, dry_run).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_file_applies_idempotently_and_rls_follows_it() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let file = AuthzFile::from_yaml(FILE).unwrap();
+    let (loaf, report) = Jam::new("authz-stack")
+        .slice(connect(&url, SchemaMode::Apply))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
+        .slice(PartonAuthzSlice)
+        .slice(App)
+        .slice(
+            file.materialize(MaterializerSlice::new())
+                .lease(Duration::from_secs(3))
+                .provisional_ttl(Duration::from_secs(5)),
+        )
+        // applied by hand below (the tables need rows first)
+        .slice(apply_slice(FILE, false))
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
+
+    // the app's rows; items as a plain table
+    sql(
+        &db,
+        "CREATE TABLE items (id int PRIMARY KEY, site_id int NOT NULL, path text NOT NULL)",
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO sites (name, is_default, doc) VALUES ('main', true, '{}')",
+    )
+    .await;
+    let main = id_of(&db, "SELECT id FROM sites WHERE name = 'main'").await;
+    sql(&db, &format!("INSERT INTO items VALUES (1, {main}, '/'), (2, {main}, '/portal'), (3, {main}, '/private')")).await;
+    sql(&db, "INSERT INTO clients VALUES (1, 'acme'), (2, 'globex')").await;
+    sql(
+        &db,
+        "INSERT INTO locations VALUES (10, 1, 'Visible'), (11, 1, 'Hidden'), (20, 2, 'Visible')",
+    )
+    .await;
+    sql(&db, "INSERT INTO documents VALUES (100, 10, true, true), (101, 10, false, true), (102, 11, true, true), (103, 10, true, false), (200, 20, true, true)").await;
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (7, 1), (9, 2)",
+    )
+    .await;
+
+    // relationships the file does not own: written by others, never touched
+    let unowned = [
+        "model:Client#query@role:999#member",
+        "item:3#viewer@user:77",
+    ];
+    authz
+        .write(&unowned.map(|r| Update::Touch(r.parse().unwrap())))
+        .await
+        .unwrap();
+
+    // a dry run reports and changes nothing
+    let dry = apply(&loaf, FILE, true).await.unwrap();
+    assert!(dry.dry_run && !dry.is_noop());
+    let text = dry.to_string();
+    for want in [
+        "+ role admin",
+        "+ site role main/public (default)",
+        "~ site main",
+        "+ model:Client#query@role:new(client)#member",
+        "+ platform:main#staff@role:new(admin)#member",
+        "+ client:1#member@user:7 (copy client#member@user)",
+        "~ row policies",
+    ] {
+        assert!(text.contains(want), "`{want}` not in:\n{text}");
+    }
+    assert_eq!(
+        id_of(&db, "SELECT count(*)::int AS id FROM roles").await,
+        0,
+        "the dry run wrote roles"
+    );
+    assert!(!exists(&authz, "client:1#member@user:7").await);
+
+    // apply
+    let first = apply(&loaf, FILE, false).await.unwrap();
+    assert!(!first.is_noop());
+    println!("{first}");
+    let admin = id_of(&db, "SELECT id FROM roles WHERE name = 'admin'").await;
+    let client = id_of(&db, "SELECT id FROM roles WHERE name = 'client'").await;
+    let sr_client = id_of(
+        &db,
+        &format!("SELECT id FROM site_roles WHERE role_id = {client}"),
+    )
+    .await;
+    for r in [
+        format!("model:Location#query@role:{client}#member"),
+        format!("model:UserClient#mutate@role:{admin}#member"),
+        format!("model_field:User/email#hide@role:{client}#member"),
+        format!("item:2#viewer@site_role:{sr_client}#member"),
+        format!("platform:main#staff@role:{admin}#member"),
+        "client:1#member@user:7".into(),
+        "client:2#platform@platform:main".into(),
+        "location:11#client@client:1".into(),
+    ] {
+        assert!(exists(&authz, &r).await, "{r} missing");
+    }
+    // the anonymous default
+    assert_eq!(
+        id_of(&db, "SELECT role_id AS id FROM site_roles WHERE is_default").await,
+        id_of(&db, "SELECT id FROM roles WHERE name = 'public'").await
+    );
+
+    // re-apply: nothing to do
+    let again = apply(&loaf, FILE, false).await.unwrap();
+    assert!(again.is_noop(), "re-apply changed:\n{again}");
+    assert!(apply(&loaf, FILE, true).await.unwrap().is_noop());
+
+    // the users: 8 is admin (staff), 7 a member of client 1, 9 of client 2,
+    // 10 nobody
+    authz
+        .write(&[Update::Touch(
+            format!("role:{admin}#member@user:8").parse().unwrap(),
+        )])
+        .await
+        .unwrap();
+    loaf.ready().await.unwrap();
+    eventually("staff see every location", || async {
+        visible(&db, "locations", "8").await == [10, 11, 20]
+    })
+    .await;
+    eventually("members see their client's", || async {
+        visible(&db, "locations", "7").await == [10]
+    })
+    .await;
+    // a member: published and processed documents of their visible client's
+    // locations, through location->client (materialized arrow)
+    assert_eq!(visible(&db, "documents", "7").await, [100, 102]);
+    assert_eq!(
+        visible(&db, "documents", "8").await,
+        [100, 101, 102, 103, 200]
+    );
+    assert_eq!(visible(&db, "locations", "9").await, [20]);
+    assert_eq!(visible(&db, "documents", "9").await, [200]);
+    assert!(visible(&db, "locations", "10").await.is_empty());
+    assert!(visible(&db, "documents", "10").await.is_empty());
+    assert_eq!(visible(&db, "clients", "7").await, [1]);
+    let users = ["7", "8", "9", "10"];
+    agrees(&db, &authz, &users).await;
+
+    // the foreign key gates inserts and updates too
+    assert!(
+        run_as(&db, "7", "INSERT INTO locations VALUES (12, 1, 'Visible')")
+            .await
+            .is_err()
+    );
+    assert!(
+        run_as(&db, "8", "INSERT INTO locations VALUES (12, 1, 'Visible')")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        run_as(&db, "7", "UPDATE locations SET state = 'x'").await,
+        Ok(0)
+    );
+    assert_eq!(
+        run_as(&db, "8", "UPDATE locations SET state = state").await,
+        Ok(3)
+    );
+    // a model table without row grants follows the role's model grants
+    assert!(
+        visible(&db, "roles", "7").await.is_empty(),
+        "no role in context"
+    );
+
+    // copies follow their rows: a new membership, then a removed one
+    let copy = RelationCopy::new(
+        "user_clients",
+        "client_id",
+        "client",
+        "member",
+        "user",
+        "user_id",
+    );
+    let materializer = loaf.get::<MaterializerSlice>().unwrap();
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (10, 2)",
+    )
+    .await;
+    let written = copy
+        .sync_resource(&db, &authz, Some(&materializer), "2")
+        .await
+        .unwrap();
+    assert_eq!(written.len(), 1);
+    // provisional rows: visible at once
+    assert_eq!(visible(&db, "locations", "10").await, [20]);
+    sql(&db, "DELETE FROM user_clients WHERE user_id = 9").await;
+    copy.sync_all(&db, &authz, Some(&materializer))
+        .await
+        .unwrap();
+    assert!(
+        visible(&db, "locations", "9").await.is_empty(),
+        "removal fails closed"
+    );
+    eventually("the materializer confirms", || async {
+        visible(&db, "locations", "10").await == [20]
+            && visible(&db, "locations", "9").await.is_empty()
+    })
+    .await;
+    assert!(copy.sync_all(&db, &authz, None).await.unwrap().is_empty());
+    agrees(&db, &authz, &users).await;
+
+    // a removed grant is revoked; unowned relationships are untouched
+    let revoked = FILE
+        .replace(
+            "Client: [query], Location: [query], Document: [query]",
+            "Client: [query], Location: [query]",
+        )
+        .replace("  - platform:main#staff@role:admin#member\n", "");
+    let report = apply(&loaf, &revoked, false).await.unwrap();
+    let text = report.to_string();
+    assert!(
+        text.contains(&format!("- model:Document#query@role:{client}#member")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("- platform:main#staff@role:{admin}#member")),
+        "{text}"
+    );
+    assert!(
+        !exists(
+            &authz,
+            &format!("model:Document#query@role:{client}#member")
+        )
+        .await
+    );
+    for r in unowned {
+        assert!(exists(&authz, r).await, "{r} was touched");
+    }
+    eventually("staff lose the platform", || async {
+        visible(&db, "locations", "8").await.is_empty()
+    })
+    .await;
+    agrees(&db, &authz, &users).await;
+    assert!(apply(&loaf, &revoked, false).await.unwrap().is_noop());
+    // and back
+    apply(&loaf, FILE, false).await.unwrap();
+    assert!(exists(&authz, &format!("platform:main#staff@role:{admin}#member")).await);
+    for r in unowned {
+        assert!(exists(&authz, r).await, "{r} was touched");
+    }
+
+    // the checks that need the app name their place in the file
+    let bad = FILE
+        .replace("Document: [query]", "Documnet: [query]")
+        .replace("User.email: [hide]", "User.mail: [hide]")
+        .replace(
+            "permission: view_published, when: \"state",
+            "permission: view_publishd, when: \"state",
+        )
+        .replace("subject_column: user_id", "subject_column: person_id");
+    let e = apply(&loaf, &bad, false).await.unwrap_err().to_string();
+    for want in [
+        "roles.client.models.Documnet: unknown model",
+        "roles.client.fields.User.mail: `User` has no field `mail`",
+        "policies.locations.select: `client` has no `view_publishd`",
+        "copies[0]: `user_clients` has no column `person_id`",
+    ] {
+        assert!(e.contains(want), "`{want}` not in {e}");
+    }
+    let unmaterialized = FILE.replace(
+        "insert: [edit]\n    update: [edit]\n    delete: [edit]\n  documents",
+        "insert: [edit]\n    update: [{ permission: staff }]\n    delete: [edit]\n  documents",
+    );
+    let e = apply(&loaf, &unmaterialized, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains(
+            "policies.locations.update: the materializer does not materialize `client#staff`"
+        ),
+        "{e}"
+    );
+
+    // from the command line: a dry run of the applied file is a no-op
+    let outcome = parton_cli::run(
+        Jam::new("authz-cli")
+            .slice(connect(&url, SchemaMode::None))
+            .slice(DataSlice::new())
+            .slice(SpiceDbSlice::new(endpoint, key).write_schema(false))
+            .slice(PartonAuthzSlice)
+            .slice(App)
+            .slice(apply_slice(FILE, false))
+            .slice(CliSlice::new()),
+        ["app", "authz", "apply", "--dry-run"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, CliOutcome::Exit(0));
+
+    loaf.shutdown().await.unwrap();
+}

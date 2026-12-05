@@ -1,0 +1,15 @@
+# parton-server's authorization, applied on start by parton-authz
+# (AuthzFileSlice): the roles, what each role's GraphQL schema reaches, and
+# the row policies. Items and files follow their item grants (the base
+# policies in main.rs); every other model's table follows the role's model
+# grants (the loader adds those).
+roles:
+  # every model, read and write, and the `grant` / `assignRole` mutations
+  # (GraphqlOptions::admin_roles)
+  admin:
+    models:
+      "*": [query, mutate]
+  # sites; items as their folder grants allow
+  public:
+    models:
+      Site: [query]

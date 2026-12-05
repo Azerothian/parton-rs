@@ -21,7 +21,7 @@ and the code disagree, the code and its tests (`crates/*/tests`,
   `spec-gaps`; only
   `parton-gqljdt`). gqlize-rs, ormize-rs and temporalize-rs are on their
   `mutation-plugin` branches until those merge.
-- **Scope:** the 20 crates under `crates/`, the four examples under
+- **Scope:** the 21 crates under `crates/`, the four examples under
   `examples/`, and `test-support/spicedb-stack.sh`. The behaviour of gqlize,
   ormize and temporalize themselves (schema generation, filters, guards,
   CSV parsing, the generic workflows) is specified in those repositories and
@@ -147,6 +147,7 @@ From AGENTS.md, and as the `[dependencies]` sections stand:
 | `parton-gqljdt` | core (`axum`), axum, gqlize (+ graphql-jtd) |
 | `parton-items` | core, data, sea-orm (`postgres`), spicedb, graphql, temporalize, workflows (+ gqlize) |
 | `parton-files` | core (`axum`), data, sea-orm (`postgres`), axum, spicedb |
+| `parton-authz` | core, data, sea-orm (`postgres`), spicedb, cli (+ gqlize, serde_norway) |
 
 - gqlize/ormize/temporalize behaviour is fixed upstream and the `rev`
   bumped; `parton-sea-orm` depends on none of them.
@@ -174,7 +175,7 @@ From AGENTS.md, and as the `[dependencies]` sections stand:
 | `ContextSlice` (`ContextSlice::new()`) | `parton-context` | `DataSlice` | `GRAPHQL_OPTIONS` |
 | `GqljdtSlice` | `gqljdt` | `GqlizeSlice` | — |
 | `ItemsSlice` | `items` | `DataSlice` | `ITEM_PROCESS` |
-| `Setup` (`parton-server`) | `server-setup` | `DataSlice`, `SpiceDbSlice` | — |
+| `AuthzFileSlice` | `authz-file` | `DataSlice`, `SpiceDbSlice` | — |
 | `FilesSlice` | `files` | `SeaOrmSlice` | — |
 | `EventLogSlice` | `event-log` | `SeaOrmSlice` | — |
 | `MigrateSlice` | `migrate` | `SeaOrmSlice` | — |
@@ -215,10 +216,11 @@ at call time (`loaf.get::<S>()`) and fails with `Error::missing` /
 5. `OAuthSlice` fetches discovery and JWKS; `FilesSlice` ensures its bucket
    (up to 20 tries, 500 ms apart); `HealthzSlice` binds and unshifts
    `healthz:stopping`; `MetricsSlice` builds its registry and emits
-   `METRICS_REGISTRY`; `parton-server`'s `Setup` (which depends on
-   `DataSlice` and `SpiceDbSlice`, so it runs after both, and after the
-   `DB_READY` seeding) writes the roles' model grants to SpiceDB, so they
-   exist before any `READY` handler reads them (§23.4).
+   `METRICS_REGISTRY`; `AuthzFileSlice` (which depends on `DataSlice`
+   and `SpiceDbSlice`, so it runs after both, and after the `DB_READY`
+   seeding) applies the authorization file (roles, site roles, grants,
+   copies, row policies), so they exist before any `READY` handler reads
+   them (§10.13, §23.4).
 
 **`READY`** (dependency order): `AxumSlice` builds the router
 (`HTTP_ROUTES`, then `HTTP_LAYERS`, then the session layer) and serves, then
@@ -713,7 +715,22 @@ There are no role documents: what a role may do comes from SpiceDB.
      none was set. An explicit role is never overwritten (a TS bug fixed).
 - Builder: `DataSlice::new()`, `.role_resolver(Arc<dyn RoleResolver>)`,
   `.cache_ttl(d)` (sites, site roles and roles cached together; default
-  5 min; zero: always read), `.invalidate()`.
+  5 min; zero: always read), `.invalidate()`, `.core_model(name, || describe)`.
+- **App columns on core models.** `.core_model::<E, _>("User", ||
+  describe::<app::user::Entity>("User").belongs_to("role", ..))` describes a
+  core model (`CORE_MODELS`: `Role`/`roles`, `User`/`users`, `Site`/`sites`,
+  `SiteRole`/`site_roles`, `Config`/`configs`) with an app's own SeaORM
+  entity on the same table. The entity must use the core table and keep
+  every core column (checked against the core entity's columns; a mismatch,
+  or an unknown model name, fails `start()` from `DB_SCHEMA`). `DB_SCHEMA`
+  registers it in place of the core entity (with `SchemaMode::Apply` the
+  table gets the new columns; with migrations the app adds them), and
+  `DATA_MODELS` describes the model with the closure, so GraphQL,
+  temporalize and CSV read and write the new fields. Other slices keep using
+  the core entity, which neither reads nor writes the extra columns: every
+  added column must be nullable or have a database default
+  (`is_booking_target BOOLEAN NOT NULL DEFAULT false`). The model keeps its
+  place in the registry order.
 - `RoleResolver::role_for(loaf, user, site_id, candidates) ->
   BoxFuture<Result<Option<i64>>>`. `parton-spicedb`'s `SpiceDbRoles`
   implements it (§10.8).
@@ -844,7 +861,8 @@ off Postgres); caches of what RLS shows a caller key on it (§15.4).
 ### 10.6 `MaterializerSlice`
 
 Builder: `MaterializerSlice::new()`, `.materialize(ty, &[perms])` (the
-permissions RLS policies check), `.user_type(ty)` (default `user`),
+permissions RLS policies check; calls for one type add up), `.targets()`,
+`.is_ready()` (the plan is compiled on `READY`), `.user_type(ty)` (default `user`),
 `.lease(d)` (default 30 s), `.provisional_ttl(d)` (default 10 min),
 `.applied()` (a `watch::Receiver<u64>` counting applied batches),
 `.rebuild(db, authz)`, `.provisional(conn, &updates)`.
@@ -925,17 +943,51 @@ idempotent DDL (run as the tables' owner):
   match). That is the caller's role on the site, as the rebuilt context
   names it, holding the permission.
 - Per `TablePolicy::new(table, resource_type)` (`.id_column(c)` default
-  `id`, `.ancestors(col)`, `.rule(Command, perm)`, `.insert_check(sql)`):
-  `GRANT SELECT, INSERT, UPDATE, DELETE` to the app role, `ENABLE` and
-  `FORCE ROW LEVEL SECURITY`, and per rule a policy
-  `<table>_parton_<cmd>` (dropped and recreated):
-  - `SELECT` / `DELETE`: `USING (parton_can(type, rows, perm))`;
-  - `UPDATE`: the same in `USING` and `WITH CHECK`;
-  - `INSERT`: `WITH CHECK` the `insert_check` SQL if given, else (with
-    ancestors) `parton_can(type, ancestors, perm)`, else `false` (inserts
-    only through the system);
-  - `rows` = `ARRAY[id::text]`, or with ancestors
-    `COALESCE(ancestors::text[], '{}') || id::text`.
+  `id`, `.foreign_key(c)`, `.ancestors(col)`, `.rule(Command, perm)`,
+  `.rule_when(Command, perm, sql)`, `.check(Command, Check)`,
+  `.insert_check(sql)`): `GRANT SELECT, INSERT, UPDATE, DELETE` to the app
+  role, `ENABLE` and `FORCE ROW LEVEL SECURITY`, every
+  `<table>_parton_<cmd>` policy dropped (so a command no longer listed
+  loses its policy), and per command with checks one policy whose
+  expression is the **OR of its checks**:
+  - `SELECT` / `DELETE`: `USING (any)`; `UPDATE`: the same in `USING` and
+    `WITH CHECK`; `INSERT`: `WITH CHECK` the `insert_check` SQL if given,
+    else the OR of the insert checks over the ids the new row already has.
+- A `Check { resource_type, ids, permission, condition }` is
+  `parton_can(type, ids, perm)`, AND-ed with `(condition)` when given:
+  - `Check::new(perm)`: the table's type, `Ids::Row`: `ARRAY[id::text]`, or
+    with ancestors `COALESCE(ancestors::text[], '{}') || id::text`. On
+    `INSERT` the row's own id does not exist yet: with ancestors the
+    ancestors are checked, with a foreign key the column, else `false`
+    (inserts only through the system);
+  - `.on(type).column(c)` (`Ids::Column`): an object of another type named
+    by the row's column `c`; `.on(type).literal(id)` (`Ids::Literal`): one
+    fixed object (`platform:main`; SpiceDB id characters only);
+  - `.when(sql)`: a **trusted** SQL boolean over the row, checked for
+    syntax slips (`condition()`: not empty, no `;`, no comments, balanced
+    parentheses and quotes) but never built from input. Because each check
+    has its own condition, the relation that granted access decides what is
+    seen: with `view = staff` and `view_published = member + view`, the
+    checks `view` and `view_published when state <> 'Hidden'` give staff
+    every row and members the rows that are not hidden.
+- **Foreign keys.** `.foreign_key(c)` (`locations.client_id` → `client`)
+  checks the object the column names for every command, inserts included
+  (the value exists before the row; `id_column(c)` alone checks reads,
+  updates and deletes but refuses inserts, as before).
+- **Two hops** (document → location → client): the middle type is a
+  SpiceDB definition whose permissions walk an arrow (`location { relation
+  client: client; permission view = client->view }`), its relationship is
+  copied from the rows (`location:<id>#client@client:<client_id>`,
+  §10.12), and it is materialized; the outer table checks it through its
+  foreign key (`documents.location_id` → `location#view`). Chosen over a
+  SQL join so SpiceDB stays the one answer (a `check` on the location agrees
+  with RLS), the policy stays one `parton_can`, and a change of the
+  location's client or the client's members moves through the
+  materializer like any other change (one grant row per location and
+  permission, members per client set).
+- `TablePolicy::checked()` lists the `(type, permission)`s a table's checks
+  need materialized; `RlsPolicies::covers(table)` says whether a table has
+  policies already.
 - `.model(table, model)`: a table with no row grants of its own (parton's
   core tables, an app's plain models) gated by the model-level grants the
   permission plugin reads: `GRANT SELECT, INSERT, UPDATE, DELETE`, `ENABLE`
@@ -947,8 +999,10 @@ idempotent DDL (run as the tables' owner):
   these to see grants.
 - `.lock(table)`: RLS enabled and forced with no policy: the request role
   sees and writes nothing.
+- `.lock(table)`: also drops the table's `<table>_parton_*` policies.
 - Every identifier is checked (`[a-z_][a-z0-9_]*`, ≤ 63 chars); a bad one is
-  an `RlsError`. `insert_check` is trusted SQL and never built from input.
+  an `RlsError`. `insert_check` and conditions are trusted SQL (from code or
+  the authorization file) and never built from input.
 
 The system does not `SET ROLE`; it connects as the owner, which must have
 `BYPASSRLS` or be a superuser.
@@ -1013,6 +1067,164 @@ touches the row's value (a missing row or `NULL`: none), writes the
 provisional rows for those updates (with a materializer), writes SpiceDB,
 then commits. Idempotent; returns the updates written. `SyncError::Invalid`
 (bad spec, not Postgres) is never worth retrying; `Failed` is.
+
+### 10.12 Relationships copied from rows (`copy`)
+
+`RelationCopy { table, resource_column, resource_type, relation,
+subject_type, subject: SubjectSource::{Column(c), Fixed(id)},
+subject_relation, filter }` mirrors a table into one relation:
+`<resource_type>:<row.resource_column>#<relation>@<subject_type>:<subject>`
+(`RelationCopy::new("user_clients", "client_id", "client", "member",
+"user", "user_id")`; `RelationCopy::fixed("clients", "id", "client",
+"platform", "platform", "main")`; `.subject_relation(r)` for a set subject;
+`.filter(sql)`, trusted SQL). A copy **owns** every relationship
+`<resource_type>#<relation>` whose subject is a `<subject_type>` (with that
+subject relation): `owns()`, `owns_rel(rel)`.
+
+- `expected(db, resource)`: the relationships the committed rows imply
+  (`SELECT DISTINCT`, non-null columns, the filter); `current(authz,
+  resource)`: SpiceDB's owned ones (`Full`); `plan(..)`: `diff(have, want)`,
+  deletes first, then touches.
+- `sync_all(db, authz, materializer)` / `sync_resource(.., id)` (Postgres):
+  in one transaction, `pg_advisory_xact_lock(hashtext('parton.copy.<table>.<owns>'))`
+  (syncs of one copy never interleave), read the rows, diff, write the
+  provisional rows (with a ready materializer), write SpiceDB in chunks of
+  500, commit. Idempotent; returns the updates. An app calls
+  `sync_resource` after it changes a resource's rows (from a hook or a
+  workflow, as `structure::sync` for items); the authorization file runs
+  `sync_all` on every apply.
+
+### 10.13 The authorization file (crate `parton-authz`)
+
+One YAML file declares everything a deployment's authorization needs; the
+loader applies it, idempotently, to SpiceDB and Postgres. YAML is read with
+[serde_norway](https://crates.io/crates/serde_norway) (the maintained fork
+of the archived `serde_yaml`); unknown keys are errors.
+
+```yaml
+sites:                                   # created or updated by name
+  main: { default: true, hostnames: [www.example], display_name: Main }
+roles:                                   # every role the file names
+  admin:
+    enabled: true                        # default true
+    models: { "*": [query, mutate] }     # model (or * = every model) -> query / mutate
+  client:
+    models: { Client: [query], Location: [query], Document: [query] }
+    fields: { Location.state: [readonly], User.email: [hide] }   # Model.field -> hide / readonly
+    items:                               # subtree grants to the role's site role
+      - { site: main, path: /portal/**, grant: [viewer] }        # site optional with one site
+site_roles:
+  - { site: main, role: public, default: true }   # the anonymous / no-role default
+  - { site: main, role: client }
+definitions:                             # merged with the slices' AuthzSchema
+  platform: { relations: { staff: ["role#member"] } }
+  client:
+    relations: { platform: [platform], member: [user] }
+    permissions:
+      staff: ["platform->staff"]
+      view: [staff]
+      view_published: [member, view]
+      edit: [staff]
+  location:
+    relations: { client: [client] }
+    permissions: { view: ["client->view"], view_published: ["client->view_published"] }
+relationships:                           # role / site / site_role ids are names
+  - platform:main#staff@role:admin#member          # site_role:<site>/<role>
+copies:                                  # RelationCopy (§10.12)
+  - { table: user_clients, resource: client, column: client_id, relation: member, subject: user, subject_column: user_id }
+  - { table: clients, resource: client, relation: platform, subject: platform, subject_id: main }
+  - { table: locations, resource: location, relation: client, subject: client, subject_column: client_id }
+materialize: { client: [view] }          # extra; the policies' own are added
+policies:                                # TablePolicy per table (§10.7)
+  locations:
+    resource: client
+    foreign_key: client_id               # or id_column (default id), ancestors
+    select: [view, { permission: view_published, when: "state <> 'Hidden'" }]
+    insert: [edit]
+    update: [edit]
+    delete: [edit]
+  documents:
+    resource: location
+    foreign_key: location_id
+    select: [view, { permission: view_published, when: "published AND processed" }]
+    # a check on another object: { permission: staff, on: platform, id: main }
+    #                            { permission: view, on: location, column: location_id }
+```
+
+Reference (`format::FileSpec`):
+
+| Key | Shape | Becomes |
+| --- | --- | --- |
+| `sites.<name>` | `display_name?`, `default` (≤ 1), `hostnames` | `sites` row by name (`doc.hostnames`, other `doc` keys kept, `doc_hash`) |
+| `roles.<name>` | `enabled` (true), `models`, `fields`, `items` | `roles` row by name |
+| `roles.<r>.models.<Model or *>` | `[query \| mutate]` | `model:<Model>#<grant>@role:<id>#member` |
+| `roles.<r>.fields.<Model.field>` | `[hide \| readonly]` | `model_field:<Model>/<field>#<rule>@role:<id>#member` |
+| `roles.<r>.items[]` | `site?`, `path` (subtree), `grant` (`item` relations) | `item:<id>#<grant>@site_role:<id>#member` |
+| `site_roles[]` | `site`, `role`, `default` (≤ 1 per site) | `site_roles` row |
+| `definitions.<type>` | `relations`, `permissions`, `hierarchy?` | `Definition` added on `SPICEDB_SCHEMA` |
+| `relationships[]` | `type:id#rel@type:id[#rel]` | the relationship; `role` / `site` / `site_role` ids are names |
+| `copies[]` | `table`, `resource`, `column` (`id`), `relation`, `subject`, `subject_column` or `subject_id`, `subject_relation?`, `filter?` | a `RelationCopy` synced on apply |
+| `materialize.<type>` | `[permission]` | added by `AuthzFile::materialize` |
+| `policies.<table>` | `resource`, `id_column?` or `foreign_key?`, `ancestors?`, `select` / `insert` / `update` / `delete`: `[permission \| {permission, on?, column? \| id?, when?}]`, `insert_check?` | a `TablePolicy` |
+
+**Checks.** `AuthzFile::from_yaml` / `load` / `from_spec` check what needs no
+database: names, grants and rules, subtree paths, item sites, duplicate or
+second default site roles, relationship syntax, definition identifiers and
+terms, copies (identifiers, one subject source, one owner per relation, no
+static relationship inside a copy's relation), policies (identifiers,
+conditions, `column` / `id` with `on`, at least one check). `apply` checks
+the rest against the app: sites exist (file or database), models and
+fields (`DATA_MODELS`, fields, relationships and instance methods), the
+merged schema validates, relationships' relations and subject types,
+copies' relations and their tables' columns, policies' permissions (they
+must decompose) and their tables' columns, and that the running
+materializer materializes every `(type, permission)` a policy checks. Every
+problem names its place: `roles.client.models.Documnet: unknown model`,
+`policies.locations.select: `client` has no `view_publishd``,
+`copies[0]: `user_clients` has no column `person_id``.
+
+**Apply** (`AuthzFile::apply(&Env, dry_run) -> Report`, Postgres): holds
+`pg_advisory_xact_lock(hashtext('parton.authz.<source>'))` in a transaction of
+its own until it ends (instances starting together take turns), creates
+`authz_file_owned (source, rel)` and `authz_file_state (source,
+policies_sha)` if missing (no grants to the request role); upserts sites,
+roles and site roles in one transaction (rows are never deleted); writes the
+schema when it differs from SpiceDB's (compared per definition, ignoring
+layout); computes the relationships the file implies (model, field, item
+grants and `relationships`, with the role / site / site role ids) and makes
+SpiceDB match **within what it owns**: it deletes a relationship only if it
+is recorded in `authz_file_owned` for this source and no longer implied,
+and touches the implied ones SpiceDB lacks (the ledger first records both
+sets, so a failure part way never leaves an owned relationship unrecorded;
+then deletes and touches in chunks of 500; then stale entries leave the
+ledger). Relationships it did not write (the admin `grant`, workflows) are
+never deleted; one the file adds that already existed becomes owned.
+Copies are synced (`sync_all`). Row policies (`Env::base_policies`, e.g.
+items and files, plus the file's, plus `RlsPolicies::model` for every
+`DATA_MODELS` table nothing covers when `model_policies`) are applied in one
+transaction when the SHA-256 of their DDL differs from the stored one. A
+`dry_run` computes the same report and writes nothing (ids not created yet
+show as `role:new(admin)`). `Report { changes, dry_run }`: `+` / `-` / `~`
+lines, `is_noop()`; a second apply of the same file is a no-op.
+
+**`AuthzFileSlice::new(file)`** (`authz-file`, depends on `DataSlice`,
+`SpiceDbSlice`): `SPICEDB_SCHEMA` adds the file's definitions; `INITIALIZE`
+applies it (`.on_start(false)` to leave it to the command line), so roles,
+grants and policies exist before any `READY` reads them; `CLI_CONFIGURE` /
+`CLI_RUN` add `authz apply [--dry-run]` (prints the report; for a dry run
+that writes nothing at all, give that jam `SpiceDbSlice::write_schema(false)`:
+apply writes the schema itself when it differs). Builder: `.source(name)`
+(ledger key, default `authz`), `.model_policies(bool)` (default on),
+`.base_policies(|p| ..)`, `.apply(&loaf, dry_run)`, `.last_report()`.
+Provisional rows for copies are written only once the materializer is
+ready; before `READY` its rebuild or stream picks the changes up.
+`AuthzFile::materialize(MaterializerSlice)` adds what the file needs
+materialized (the policies' checks, `materialize`, `model` `query` /
+`mutate`).
+
+Conditions (`when`, `filter`, `insert_check`) are trusted SQL written by the
+deployment, never request input; the file is part of the deployment, like
+its migrations.
 
 ---
 
@@ -1428,10 +1640,34 @@ storage (RustFS; path-style URLs).
   `ancestor_ids`; SELECT `view`, INSERT `edit`, DELETE `edit`. A file is
   its item's (apply them only when the `files` table exists, i.e. with
   `FilesSlice`).
-- `S3Config { endpoint, bucket, access_key, secret_key, region }`,
-  `from_env()` (`S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
-  `S3_SECRET_ACCESS_KEY`, `S3_REGION` default `us-east-1`); `Debug` hides
-  the keys. `Store` uses presigned requests (60 s) over reqwest.
+- `S3Config { endpoint, bucket, access_key, secret_key, region,
+  public_endpoint }`, `from_env()` (`S3_ENDPOINT`, `S3_BUCKET`,
+  `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` default
+  `us-east-1`, `S3_PUBLIC_ENDPOINT` optional); `Debug` hides the keys.
+  `Store` uses presigned requests (60 s) over reqwest (rusty-s3).
+- `Store` (from `FilesSlice::store()` or `Store::new(&config)`), for apps
+  and workers:
+  - `put(key, content_type, body)`, `get(key)` (a `reqwest::Response`),
+    `delete(key)` (missing is done), `ensure_bucket()`;
+  - `get_stream(key) -> Option<ObjectStream { content_type,
+    content_length, stream }>`: the body as a `Stream` of `Bytes` chunks,
+    never buffered whole (`None`: no such object; `.collect()` for small
+    ones);
+  - `presign_get(key, expires_in, &GetOptions { content_disposition,
+    content_type })` and `presign_put(key, expires_in, &PutOptions {
+    content_type, content_disposition }) -> Presigned { url, headers,
+    expires_at }`: URLs on `public_endpoint` (else `endpoint`; the
+    signature covers the host). GET overrides travel as
+    `response-content-*` query parameters (signed); PUT values are signed
+    headers the uploader must send exactly (`Presigned::headers`), else S3
+    answers 403. `expires_in` must be 1 s to 7 days (`MAX_EXPIRY`); values
+    with control characters are refused. Anyone holding a URL can use it
+    until it expires: hand them out only after the caller's own check;
+  - `list(prefix) -> Vec<ObjectInfo { key, size, last_modified, etag }>`
+    (ListObjectsV2, every page, key order);
+  - `delete_prefix(prefix) -> usize`: lists, then `DeleteObjects` in
+    batches of 1000 (`Content-MD5`); an empty prefix (the whole bucket) is
+    refused; a per-key error fails the call.
 - `FilesSlice::new(config)`, `.max_bytes(n)` (default 64 MiB), `.store()`.
   `INITIALIZE` ensures the bucket (HEAD, else create; 20 tries); `DB_SCHEMA`
   registers `files`.
@@ -1616,11 +1852,11 @@ write their own. `src/bin/gqlize.rs` runs gqlize's CLI (`build`, `print`,
 ### 23.4 `parton-server`
 
 The TS `apps/server` on these slices. Slices: `SeaOrmSlice`, `DataSlice`
-(with `SpiceDbRoles`), `FieldHashSlice`, `RoleUpsertSlice` (`admin`,
-`public`), `SpiceDbSlice::from_env`, `PartonAuthzSlice`, `ModelSchemaSlice`,
-`MaterializerSlice::materialize("item", MATERIALIZE).materialize("model",
-MODEL_PERMISSIONS)`, `ItemsSlice`,
-`EventLogSlice` (`items`), `Setup`, `TemporalSlice` (workers on
+(with `SpiceDbRoles`), `FieldHashSlice`, `SpiceDbSlice::from_env`, `PartonAuthzSlice`,
+`ModelSchemaSlice`, `authz.materialize(MaterializerSlice::new()
+.materialize("item", MATERIALIZE))`, `ItemsSlice`, `EventLogSlice`
+(`items`), `AuthzFileSlice` (base policies: items, and files when loaded),
+`TemporalSlice` (workers on
 `parton.core` and `parton.models`), `TemporalizeSlice` (key
 `PARTON_SIGNING_KEY`; RLS as `parton_app`, the default), `WorkflowsSlice`,
 `WorkflowMutationsSlice` for `Site`, `SiteRole`, `User`, `Role`, `Config`,
@@ -1631,15 +1867,14 @@ MODEL_PERMISSIONS)`, `ItemsSlice`,
 `/auth.api`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` enables the browser
 login).
 
-`Setup { files }` (depends on `DataSlice`, `SpiceDbSlice`; `files` is true
-when `S3_ENDPOINT` is set, i.e. `FilesSlice` is loaded): on `DB_READY`
-applies `RlsPolicies::new(parton_app)` with the items policies, the files
-policies only with `files`, and `.model(table, name)` for every
-`DATA_MODELS` model (so every table the request role touches has
-policies); on **`INITIALIZE`** (after SpiceDB connected and the roles were
-seeded, before any `READY` reads grants) writes `model:<every model>#query`
-and `#mutate` for `role:<admin>#member` and `model:Site#query` for
-`role:<public>#member`.
+The authorization is `examples/parton-server/authz.yaml` (built in;
+`AUTHZ_FILE` names another file), applied by `AuthzFileSlice` on
+**`INITIALIZE`** (after SpiceDB connected and `DB_READY`, before any
+`READY` reads grants): roles `admin` (`"*": [query, mutate]`) and
+`public` (`Site: [query]`); the row policies are the items policies, the
+files policies when `S3_ENDPOINT` is set (`FilesSlice` is loaded), and
+`.model(table, name)` for every other `DATA_MODELS` model, so every table
+the request role touches has policies.
 
 ---
 
@@ -1661,6 +1896,11 @@ and `#mutate` for `role:<admin>#member` and `model:Site#query` for
   only; the schema model refuses anything else.
 - Postgres only for anything under authz (`request_txn` refuses other
   backends; items and files enable sea-orm's `postgres` feature).
+- **One file per deployment** (`parton-authz`, §10.13) declares roles, site
+  roles, model / field / item grants, extra definitions, static
+  relationships, relationships copied from rows and row policies; the loader
+  writes them to SpiceDB and Postgres idempotently and only ever removes
+  what it wrote.
 
 ### 24.2 The caller: `PartonContext` and `CONTEXT_CREATE`
 
@@ -1837,6 +2077,20 @@ kept.
     `Handle::block_on`, never `tokio::spawn`.
 22. axum and Temporal drain before any other slice's `SHUTDOWN`.
 
+**Authorization file** (`parton-authz` stack test)
+
+23. The loader deletes only relationships recorded as its own in
+    `authz_file_owned` (per source), plus the relations its copies own;
+    relationships written by anything else survive apply, revoke and
+    re-grant. Re-applying an unchanged file changes nothing.
+24. Row conditions (`when`, `filter`, `insert_check`) are trusted SQL from
+    code or the deployment's file, never request input; they are checked
+    for slips (no `;`, comments or unbalanced parentheses / quotes), and
+    every identifier and fixed object id is checked before it reaches DDL.
+25. A presigned URL (`parton-files`) is a bearer capability until it
+    expires (at most 7 days); its overrides and signed headers cannot be
+    changed without breaking the signature.
+
 ---
 
 ## 26. Configuration and environment variables
@@ -1848,7 +2102,8 @@ listed; everything else is builder configuration.
 | --- | --- | --- |
 | `SPICEDB_ENDPOINT`, `SPICEDB_PRESHARED_KEY` | `SpiceDbSlice::from_env` | gRPC endpoint (`http://host:50051`) and key; both required |
 | `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE` | `TemporalSlice::from_env` (Temporal's config loader; also `temporal.toml`) | default `localhost:7233`, `default` |
-| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` | `S3Config::from_env` | region defaults to `us-east-1` |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_PUBLIC_ENDPOINT` | `S3Config::from_env` | region defaults to `us-east-1`; the public endpoint (optional) is the host presigned URLs name |
+| `AUTHZ_FILE` | `parton-server` | the authorization file (default: the built-in `authz.yaml`) |
 | `ADDR`, `DATABASE_URL` | examples | listen address; database (`todo-api`, `greetings`, `library-graphql` default to `sqlite::memory:`; `parton-server` requires it) |
 | `PARTON_SIGNING_KEY` | `parton-server` | the `TemporalizeSlice` HMAC key (≥ 32 random bytes) |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` | `parton-server` | OIDC; the redirect enables browser login (`/auth.api/...`) |
@@ -1892,12 +2147,13 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-axum-oauth` | against an in-process fake provider (ES256, key rotation): bearer checks incl. **HS256 and `alg: none` forgeries**, wrong issuer, expiry; rotated key fetched on use; audience options; bearer-only has no login routes; login sets a session and logout ends it (Basic auth form-encoded, roles from access token, hook's tags); provider logout; **bad callbacks and unsafe redirects** (open redirect, foreign session, forged state, single use, provider error not echoed, tampered id); hook can refuse; sessions live in the store; login needs sessions; discovery problems fail start; 503 without the slice; config validation; PKCE vector (RFC 7636 App. B) |
 | `parton-gqlize` | `tests/http_upload.rs`: multipart CSV uploads, the preflight guard, JSON-only (`text/plain` → 415), byte limits; `tests/ws.rs`: subscriptions over `graphql-transport-ws` and a refused foreign `Origin` |
 | `parton-core` | `role_hex`; context JSON; waterfall; extractor from host and user |
-| `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) unit test |
+| `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) unit test; `tests/core_model.rs`: an app entity adds `users.is_booking_target` (core entity still writes the table, the gqlize model reads and writes the field), a missing core column or unknown model fails start |
+| `parton-authz` | `tests/file.rs`: the parton-server file parses; problems name their place; unknown keys and bad YAML; copies and relationships may not overlap; definitions, policies and materialization |
 | `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request |
 | `parton-gqljdt` | `GQLTDate` → timestamp; each role gets only its own document (redirects, CBOR); documents follow a schema rebuild |
 | `parton-migrate` | migrations before every other `DB_READY` handler; a failing one fails start first; needs sea-orm |
 | `parton-cors`, `parton-healthz`, `parton-metrics`, `parton-cli` | preflight allowed / not; no origin by default; credentials + wildcard fails start; OK → Not OK → stopped; OK without checks; busy port; counter at `/metrics`, custom path, bad label; subcommand dispatch, unhandled, help/parse errors before initialize, shutdown after failure, load failure is an error |
-| `parton-spicedb` (unit) | zed rendering, decomposition, dependencies, merging, bad schemas; RLS DDL for hierarchies, model tables and identifier checks; permission plugin fields and roles; relationship parsing; structure specs |
+| `parton-spicedb` (unit) | zed rendering, decomposition, dependencies, merging, bad schemas; RLS DDL for hierarchies, model tables, OR-ed checks with conditions, foreign keys, other types and fixed objects, identifier and condition checks; permission plugin fields and roles; relationship parsing; structure specs; copies (checks, ownership, diff order) |
 | `parton-items` (unit) | subtree globs; dynamic prefixes; schema valid |
 | examples | `todo-api` CRUD; `library-graphql` over HTTP; `greetings` (needs Temporal) |
 
@@ -1929,7 +2185,7 @@ parton-spicedb --test stack`.
 
 AGENTS.md requires a run for each of: default (`parton-spicedb`),
 `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
-`-p parton-event-log`, `-p parton-files`.
+`-p parton-event-log`, `-p parton-files`, `-p parton-authz`.
 
 | Stack test | Covers |
 | --- | --- |
@@ -1938,6 +2194,8 @@ AGENTS.md requires a run for each of: default (`parton-spicedb`),
 | `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow`; anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`** |
 | `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
+| `parton-files` `presigns_lists_streams_and_deletes_by_prefix` | list by prefix (pages, sizes); a 3 MiB object streams in several chunks; a missing object is `None`; presigned GET with content-disposition / content-type overrides, a tampered URL and an expired one are 403; presigned PUT refuses another content type and stores the signed one; expiry bounds and header injection refused; delete by prefix removes only under it and refuses the empty prefix |
+| `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants, static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; copies follow their rows (provisional at once, removal fails closed, confirmed by the materializer); **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
 | `parton-event-log` | as §27.3, on the run's Postgres |
 
 When patching sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
