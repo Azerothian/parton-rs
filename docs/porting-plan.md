@@ -76,8 +76,10 @@ Supersedes the role documents of phase 1 (removed in round 4).
 - **Postgres only** for anything under authz.
 - **Auth is `parton-axum-oauth` only** (prefix `/auth.api`); no local,
   bearer or JWT-signing crates. (Superseded: `@parton/ui` now calls
-  `POST /auth.api/login` and `GET /auth.api/logout` for local login, which
-  `parton-auth-local` serves, and sends the browser to the OIDC login.)
+  `POST /auth.api/login`, `GET /auth.api/logout` and
+  `/auth.api/forgot-password` / `reset-password` for local login, which
+  `parton-auth-local` serves, reads the user from `getCurrentUser`, and
+  sends the browser to the OIDC login.)
 - **Cron is Temporal schedules** through `parton-temporal`; no `parton-cron`.
 - **Port temporalize** (gqlize's `packages/temporalize`: Temporal
   activities, workflows and per-model queues generated from ormize).
@@ -188,14 +190,26 @@ Done (each with tests; stack tests run with `test-support/spicedb-stack.sh`):
   `moveItem`'s SpiceDB parent copied by a workflow; signed contexts expire;
   `DELETE /file.api/<id>`; `parton-server` ordering and optional files.
 
+- Round 8 (`snp-support`, for the SNP port): `parton-authz` (the
+  authorization as one YAML file; conditional, foreign-key and two-hop row
+  policies; relationships copied from rows, which follow their rows at run
+  time through row triggers and a queue the slice drains);
+  `parton-auth-local` (local login into the OIDC session, forgot / reset
+  password, `setPassword`, legacy bcrypt rehash) and `parton-email`
+  (templates, queue, `sendEmail` workflow); `parton-files` presigning and
+  streaming; `DataSlice::core_model`; `@parton/ui` moved into
+  `packages/ui` and tested live against parton-server's slices (local
+  login included); `classMethods.User.getCurrentUser` in every role's
+  schema; upstream moved onto the PostGIS revs.
+
 Not done / deliberately different:
 
 - A multi-model CSV import (`csvImport`) into a model whose writes run as
   workflows is refused rather than handed off (its cross-file references
   can't travel).
-- Upstream: parton-rs pins the `mutation-plugin` branches of ormize-rs
-  (`4e76d85`), gqlize-rs (`af910da`) and temporalize-rs (`b6b3f74`), and
-  graphql-jtd-rs's `spec-gaps` branch (`7c238e7`, 0.3.0), until they merge.
+- Upstream: parton-rs pins the `postgis` branches of ormize-rs
+  (`bf4c023`), gqlize-rs (`fa8467b`) and temporalize-rs (`be537c3`), and
+  graphql-jtd-rs `7c238e7` (0.3.0), until they merge.
 - Round 7: on those revs upstream opens the RLS transaction from the config
   alone and reports only the rows the database wrote, so parton no longer
   marks every model RLS-enabled; graphql-jtd validates each role's SDL.

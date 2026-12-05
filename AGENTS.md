@@ -82,7 +82,16 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   Row conditions (`when`, `filter`, `insert_check`) are trusted SQL, never
   request input. Keep its stack test: dry run, apply, re-apply no-op,
   revoke, unowned relationships untouched, every user's RLS view equal to
-  SpiceDB plus the condition (foreign key and two-hop cases).
+  SpiceDB plus the condition (foreign key and two-hop cases), and copies
+  following their rows at run time (writes through GraphQL and plain SQL
+  reach SpiceDB and RLS with no sync call). A copy's table gets a row
+  trigger that queues each write in the writing transaction; the slice
+  drains the queue and deletes queued rows only after SpiceDB took them.
+- `classMethods.User.getCurrentUser` is in every role's schema
+  (`parton_data::with_current_user`, applied by `parton-graphql`): it
+  answers only the caller's own user (no arguments; `null` for anonymous),
+  and a role that may not read `User` gets nothing else of it. Keep the
+  `parton-data` test and the `ui_live` login case.
 - Slices only. The gqlize port lives in its own repositories, pinned by
   `rev` in the workspace `Cargo.toml`: github.com/Azerothian/gqlize-rs (the
   GraphQL projection: schema, executor, CLI, conformance goldens) and

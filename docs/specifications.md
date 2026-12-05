@@ -15,12 +15,12 @@ and the code disagree, the code and its tests (`crates/*/tests`,
   (keys, slices, dependency sorting, chains, crumbs, errors) are in
   sandwich-rs's `docs/specifications.md`; this document only restates what a
   parton crate relies on.
-- **Upstream model layer:** gqlize-rs `rev af910da8…` (it re-exports
-  ormize-rs, which it pins at `4e76d85`), temporalize-rs `rev b6b3f748…`
-  (on the same ormize rev), graphql-jtd-rs `rev 7c238e76…` (0.3.0, branch
-  `spec-gaps`; only
+- **Upstream model layer:** gqlize-rs `rev fa8467b8…` (it re-exports
+  ormize-rs, which it pins at `bf4c023`), temporalize-rs `rev be537c38…`
+  (on the same ormize rev), graphql-jtd-rs `rev 7c238e76…` (0.3.0; only
   `parton-gqljdt`). gqlize-rs, ormize-rs and temporalize-rs are on their
-  `mutation-plugin` branches until those merge.
+  `postgis` branches (PostGIS geometry columns in ormize / gqlize) until
+  those merge.
 - **Scope:** the 23 crates under `crates/`, the four examples under
   `examples/`, the `@parton/ui` client in `packages/ui` (§31), and
   `test-support/spicedb-stack.sh`. The behaviour of gqlize,
@@ -227,8 +227,8 @@ at call time (`loaf.get::<S>()`) and fails with `Error::missing` /
    `METRICS_REGISTRY`; `AuthzFileSlice` (which depends on `DataSlice`
    and `SpiceDbSlice`, so it runs after both, and after the `DB_READY`
    seeding) applies the authorization file (roles, site roles, grants,
-   copies, row policies), so they exist before any `READY` handler reads
-   them (§10.13, §23.4).
+   copies and their triggers, row policies), so they exist before any
+   `READY` handler reads them (§10.13, §23.4).
 
 **`READY`** (dependency order): `AxumSlice` builds the router
 (`HTTP_ROUTES`, then `HTTP_LAYERS`, then the session layer) and serves, then
@@ -236,7 +236,8 @@ emits `HTTP_SERVING`; `TemporalSlice` runs `TEMPORAL_WORKER` once per task
 queue, starts each worker, emits `TEMPORAL_WORKERS_STARTED`, then applies
 `TEMPORAL_SCHEDULES`; `MaterializerSlice` creates its index and the
 `authz_version` sequence and triggers, compiles its plan and starts its
-follower task; `TemporalizeSlice` refreshes every role's permissions from
+follower task; `AuthzFileSlice` starts following its copies' queue
+(§10.12); `TemporalizeSlice` refreshes every role's permissions from
 SpiceDB and starts following SpiceDB's `model` / `model_field` changes;
 `ContextSlice` starts following the same changes to rebuild the GraphQL
 schemas; a variant `GqlizeSlice` builds one executor per variant (so after
@@ -713,9 +714,12 @@ There are no role documents: what a role may do comes from SpiceDB.
 
 - `DATA_MODELS` = `"data:models"`: `Event<Models>`; `models(&loaf)` runs it
   from `Models::new()`. `DataSlice` adds `Role` (hasMany `users`,
-  `siteRoles`), `User` (belongsTo `role`), `Site` (hasMany `siteRoles`),
-  `SiteRole` (belongsTo `site`, `role`) and `Config` (`data_models`).
-- `DB_SCHEMA`: registers the five entities.
+  `siteRoles`), `User` (belongsTo `role`; the query class method
+  `getCurrentUser`, §9.5), `Site` (hasMany `siteRoles`), `SiteRole`
+  (belongsTo `site`, `role`) and `Config` (`data_models` gives the same
+  models without `getCurrentUser`).
+- `DB_SCHEMA`: registers the five entities. `DB_READY`: keeps the owner
+  connection `getCurrentUser` reads with.
 - `ROLES`: appends enabled roles from the database, sorted by id.
 - `CONTEXT_CREATE` (the handler takes `Db`, `Loaf` and the request):
   1. the system override passes through unchanged;
@@ -786,6 +790,35 @@ There are no role documents: what a role may do comes from SpiceDB.
   `parton-spicedb`'s).
 
 ---
+
+### 9.5 `getCurrentUser` (`current_user`)
+
+`classMethods { User { getCurrentUser { id userName firstName lastName
+email disabled role { id name } } } }` (the TS `auth` module's class
+method, which `@parton/ui`'s `AuthManager` reads):
+
+- returns `CurrentUser { id: Int!, userName: String!, firstName: String,
+  lastName: String, email: String, disabled: Boolean!, role:
+  CurrentUserRole }` (`CurrentUserRole { id: Int!, name: String! }`): the
+  **context's own** user (`user.id`), read by id as the owner (so a role
+  that may not read `users` still gets its own row), with the context's
+  role on this site; `null` for an anonymous caller, an unknown user id and
+  the system. It takes no arguments: there is no way to ask for another
+  user. Field rules (`model_field:User/<f>#hide`) do not apply to it: it is
+  the caller's own data.
+- The method is on `User` whether the app describes it or the core does
+  (`.core_model("User", ..)` gets it too).
+- `with_current_user(SchemaOptions) -> SchemaOptions` makes it part of a
+  schema: adds the two object types (once) and wraps the permission (if
+  any) in `CurrentUserGate`, which allows the method for **every role** and
+  keeps the `User` model in the schema for it; for a role without
+  `model:User#query` / `#mutate`, `User` has no list, no field but `id`
+  (gqlize drops a model with no visible field, and the class method
+  container hangs off the model; nothing names the `User` type, so it is
+  not printed), no relationship to or from it, no instance methods, no
+  writes. Everything else is the wrapped permission's answer. A schema
+  built from `models(&loaf)` without it fails to build (the method names
+  `CurrentUser`); `parton-graphql` applies it to every role's schema.
 
 ## 10. parton-spicedb
 
@@ -1105,10 +1138,35 @@ subject relation): `owns()`, `owns_rel(rel)`.
   in one transaction, `pg_advisory_xact_lock(hashtext('parton.copy.<table>.<owns>'))`
   (syncs of one copy never interleave), read the rows, diff, write the
   provisional rows (with a ready materializer), write SpiceDB in chunks of
-  500, commit. Idempotent; returns the updates. An app calls
-  `sync_resource` after it changes a resource's rows (from a hook or a
-  workflow, as `structure::sync` for items); the authorization file runs
+  500, commit. Idempotent; returns the updates. The authorization file runs
   `sync_all` on every apply.
+
+**Following the rows at run time.**
+
+- `install_triggers(db, source, copies)` (Postgres; idempotent): creates
+  `authz_copy_queue (id bigserial, copy text, resource text, queued_at)`
+  (no grants: the request role cannot read or write it) and the trigger
+  function `parton_copy_enqueue()` (`SECURITY DEFINER`, `search_path`
+  pinned), and puts one row trigger per copy on its table
+  (`parton_copy_<source>_<hash>`, `AFTER INSERT OR UPDATE OR DELETE FOR EACH
+  ROW`, arguments: the copy key `owns()` and the resource column). Each
+  write queues its old and its new resource id (once if unchanged) in the
+  writing transaction: every writer is covered (GraphQL, temporalize,
+  workflows, CSV, plain SQL) and a rolled-back write queues nothing.
+  Triggers `source` installed for copies it no longer lists are dropped,
+  with their queued rows.
+- `drain(db, authz, materializer, copies, limit)`: in one transaction,
+  takes up to `limit` queue rows of these copies (`FOR UPDATE SKIP LOCKED`:
+  several instances share the queue), runs `sync_resource` once per
+  distinct `(copy, resource)` and deletes the rows only if every sync
+  succeeded (otherwise they stay for the next try). `Ok(0)` when the queue
+  table does not exist yet.
+- `CopyFollower::new(copies).every(d)` (default 250 ms): `start(db, authz,
+  materializer)` drains in a loop (again at once while there is work; after
+  a failure it backs off, doubling up to 30 s, and logs), `stop()` ends it.
+  With a ready materializer each sync writes provisional rows, so
+  row-level security follows as soon as the row is drained; before
+  `READY` the materializer's stream picks the change up.
 
 ### 10.13 The authorization file (crate `parton-authz`)
 
@@ -1179,7 +1237,7 @@ Reference (`format::FileSpec`):
 | `site_roles[]` | `site`, `role`, `default` (≤ 1 per site) | `site_roles` row |
 | `definitions.<type>` | `relations`, `permissions`, `hierarchy?` | `Definition` added on `SPICEDB_SCHEMA` |
 | `relationships[]` | `type:id#rel@type:id[#rel]` | the relationship; `role` / `site` / `site_role` ids are names |
-| `copies[]` | `table`, `resource`, `column` (`id`), `relation`, `subject`, `subject_column` or `subject_id`, `subject_relation?`, `filter?` | a `RelationCopy` synced on apply |
+| `copies[]` | `table`, `resource`, `column` (`id`), `relation`, `subject`, `subject_column` or `subject_id`, `subject_relation?`, `filter?` | a `RelationCopy` synced on apply and followed at run time (its table's trigger queues each write; `AuthzFileSlice` drains the queue, §10.12) |
 | `materialize.<type>` | `[permission]` | added by `AuthzFile::materialize` |
 | `policies.<table>` | `resource`, `id_column?` or `foreign_key?`, `ancestors?`, `select` / `insert` / `update` / `delete`: `[permission \| {permission, on?, column? \| id?, when?}]`, `insert_check?` | a `TablePolicy` |
 
@@ -1231,8 +1289,11 @@ grants and policies exist before any `READY` reads them; `CLI_CONFIGURE` /
 that writes nothing at all, give that jam `SpiceDbSlice::write_schema(false)`:
 apply writes the schema itself when it differs). Builder: `.source(name)`
 (ledger key, default `authz`), `.model_policies(bool)` (default on),
-`.base_policies(|p| ..)`, `.apply(&loaf, dry_run)`, `.last_report()`.
-Provisional rows for copies are written only once the materializer is
+`.base_policies(|p| ..)`, `.apply(&loaf, dry_run)`, `.last_report()`,
+`.follow_copies(bool)` (default on: from `READY` to `SHUTDOWN` a
+`CopyFollower` syncs what the copies' triggers queued; apply installs the
+triggers, before the full sync, so no write after it is missed; a dry run
+installs nothing). Provisional rows for copies are written only once the materializer is
 ready; before `READY` its rebuild or stream picks the changes up.
 `AuthzFile::materialize(MaterializerSlice)` adds what the file needs
 materialized (the policies' checks, `materialize`, `model` `query` /
@@ -1472,7 +1533,9 @@ uploads off) }`. The slice is:
 - context: the request's `PartonContext::to_json()` (anonymous if none);
 - `select`: `role_hex(role.id)` of the request's role (no role → 403);
 - `variants` on `READY`: for every role from `ROLES`, `SpiceDbPermission::
-  load` from SpiceDB as the schema's `permission`, the CSV limits, the admin
+  load` from SpiceDB as the schema's `permission`, wrapped by
+  `parton_data::with_current_user` (every role, the anonymous site default
+  included, gets `classMethods.User.getCurrentUser`, §9.5), the CSV limits, the admin
   mutations if the role's name is in `admin_roles`, then the
   `GRAPHQL_OPTIONS` waterfall; key `role_hex(role.id)`. Rebuilt (and swapped
   in without holding up requests) after each `grant`, on SpiceDB changes and
@@ -2137,6 +2200,18 @@ kept.
     template logic); secret values are not exposed as model fields and are
     cleared once the email is sent or failed.
 
+**Current user and copies** (`parton-data` `tests/data.rs`, `parton-authz`
+and `ui_live` stack tests)
+
+33. `getCurrentUser` answers only the context's own user (no arguments;
+    `null` for anonymous and the system), and gives a role that may not
+    read `User` nothing else of it: no list, no field but `id`, no
+    relationship, no write.
+34. A copy's trigger queues in the writing transaction, through a
+    `SECURITY DEFINER` function; the request role has no grant on
+    `authz_copy_queue`. Queued rows are deleted only after SpiceDB took the
+    sync; a failed sync leaves them for the next try.
+
 ---
 
 ## 26. Configuration and environment variables
@@ -2196,7 +2271,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-axum-oauth` | against an in-process fake provider (ES256, key rotation): bearer checks incl. **HS256 and `alg: none` forgeries**, wrong issuer, expiry; rotated key fetched on use; audience options; bearer-only has no login routes; login sets a session and logout ends it (Basic auth form-encoded, roles from access token, hook's tags); provider logout; **bad callbacks and unsafe redirects** (open redirect, foreign session, forged state, single use, provider error not echoed, tampered id); hook can refuse; sessions live in the store; login needs sessions; discovery problems fail start; 503 without the slice; config validation; PKCE vector (RFC 7636 App. B) |
 | `parton-gqlize` | `tests/http_upload.rs`: multipart CSV uploads, the preflight guard, JSON-only (`text/plain` → 415), byte limits; `tests/ws.rs`: subscriptions over `graphql-transport-ws` and a refused foreign `Origin` |
 | `parton-core` | `role_hex`; context JSON; waterfall; extractor from host and user |
-| `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) unit test; `tests/core_model.rs`: an app entity adds `users.is_booking_target` (core entity still writes the table, the gqlize model reads and writes the field), a missing core column or unknown model fails start |
+| `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) unit test; `tests/core_model.rs`: an app entity adds `users.is_booking_target` (core entity still writes the table, the gqlize model reads and writes the field), a missing core column or unknown model fails start; **`getCurrentUser` for a role that may not read `User`**: the caller's own row and role, `null` for anonymous, no `User` list or other field |
 | `parton-authz` | `tests/file.rs`: the parton-server file parses; problems name their place; unknown keys and bad YAML; copies and relationships may not overlap; definitions, policies and materialization |
 | `parton-auth-local` | argon2id / bcrypt (c2's `$2b$05$`) verification and rehash flags; rate limiter windows; over HTTP (SQLite, memory sessions, with `ContextSlice` listed after it): **login cycles the session id, logout flushes**, email as name; **every failure answers the same** (wrong password, unknown, disabled, no password, oversized, non-JSON `415`); **legacy hash rehashed on first login**; **rate limits per account (unknown names too) and per address**; **forgot answers the same for any name, reset token single use and expiring**, stored hashed; disabled after login loses the session; needs sessions |
 | `parton-email` | placeholders escaped / flattened / not rescanned; MJML renders and a value cannot inject markup or leave an attribute; seeding from a directory (idempotent, attachments, bad file fails start); unknown template and bad recipient refused; queued without Temporal; models hide `secretData` and attachment `data` |
@@ -2207,7 +2282,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-spicedb` (unit) | zed rendering, decomposition, dependencies, merging, bad schemas; RLS DDL for hierarchies, model tables, OR-ed checks with conditions, foreign keys, other types and fixed objects, identifier and condition checks; permission plugin fields and roles; relationship parsing; structure specs; copies (checks, ownership, diff order) |
 | `parton-items` (unit) | subtree globs; dynamic prefixes; schema valid |
 | examples | `todo-api` CRUD; `library-graphql` over HTTP; `greetings` (needs Temporal) |
-| `packages/ui` (vitest, `pnpm test`) | the JTD cleaner on graphql-jtd 4.0 shapes (lists, unions, interfaces, enums, fragments, unused variables); the client's wire (JSON POST, multipart with `GraphQL-Require-Preflight`, login / logout, CBOR and JSON schemas, errors); the managers (schema then page, layouts and placeholders, 404, schema reload on login / logout, redirect to `to`); contract tests on fixtures parton-rs served (§31.6) |
+| `packages/ui` (vitest, `pnpm test`) | the JTD cleaner on graphql-jtd 4.0 shapes (lists, unions, interfaces, enums, fragments, unused variables); the client's wire (JSON POST, multipart with `GraphQL-Require-Preflight`, login / logout, forgot / reset password, CBOR and JSON schemas, errors); the managers (schema then page, layouts and placeholders, 404, schema reload on login / logout, redirect to `to`); contract tests on fixtures parton-rs served (§31.6) |
 
 ### 27.3 Tests that skip without services
 
@@ -2255,9 +2330,9 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`** |
 | `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
 | `parton-files` `presigns_lists_streams_and_deletes_by_prefix` | list by prefix (pages, sizes); a 3 MiB object streams in several chunks; a missing object is `None`; presigned GET with content-disposition / content-type overrides, a tampered URL and an expired one are 403; presigned PUT refuses another content type and stores the signed one; expiry bounds and header injection refused; delete by prefix removes only under it and refuses the empty prefix |
-| `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants, static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; copies follow their rows (provisional at once, removal fails closed, confirmed by the materializer); **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
+| `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants, static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; **copies follow their rows at run time**: memberships created, deleted and moved through GraphQL, and written with plain SQL, reach SpiceDB and RLS with no sync call (the slice's follower drains what the triggers queued), a rolled-back write queues nothing, the queue drains, a full sync afterwards has nothing to do; **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
 | `parton-event-log` | as §27.3, on the run's Postgres |
-| `parton-server` `ui_live` | `@parton/ui`'s live tests (`packages/ui/__tests__/live`) against these slices: each role's graphql-jtd 4.0 document through the `/gqljdt.api` redirect; pages through `getPage` (layout and sublayouts from values, children, dynamic `rest`, invisible and missing pages `null`); operations the role cannot run are not sent; roles for the admin; multipart upload with the preflight header; `text/plain` → 415 and multipart without preflight → 400. Needs `node` in the cargo container (`PARTON_DOCKER_EXTRA`) and `packages/ui/node_modules`; skipped otherwise |
+| `parton-server` `ui_live` | `@parton/ui`'s live tests (`packages/ui/__tests__/live`) against these slices: each role's graphql-jtd 4.0 document through the `/gqljdt.api` redirect; pages through `getPage` (layout and sublayouts from values, children, dynamic `rest`, invisible and missing pages `null`); operations the role cannot run are not sent; roles for the admin; `getCurrentUser` in every role's schema (`null` for anonymous, the admin as itself); **local login through `parton-auth-local`** (`POST /auth.api/login`, a wrong password refused the same way, the answer carries the user with email and role, the session cookie): the schema reloads to the user's role (`admin`), `getCurrentUser` is that user, logout ends it (the old cookie no longer works); multipart upload with the preflight header; `text/plain` → 415 and multipart without preflight → 400. Needs `node` in the cargo container (`PARTON_DOCKER_EXTRA`) and `packages/ui/node_modules`; skipped otherwise |
 
 When patching sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
 cargo through a wrapper that mounts them (`CARGO_WRAPPER=...`) and remove the
@@ -2272,9 +2347,10 @@ From `docs/porting-plan.md`:
 - A multi-model CSV import (`csvImport`) into a model whose writes run as
   workflows is **refused** rather than handed off: its cross-file
   references cannot travel.
-- parton-rs pins the `mutation-plugin` branches of ormize-rs (`4e76d85`),
-  gqlize-rs (`af910da`) and temporalize-rs (`b6b3f74`), and graphql-jtd-rs's
-  `spec-gaps` branch (`7c238e7`), until they merge.
+- parton-rs pins the `postgis` branches of ormize-rs (`bf4c023`),
+  gqlize-rs (`fa8467b`) and temporalize-rs (`be537c3`), and graphql-jtd-rs
+  `7c238e7`; the `postgis` branches are local until they are pushed and
+  merged (cargo resolves them from its git cache).
 - ormize has no Postgres schema-name option (everything is in `public`; the
   RLS DDL grants on schema `public`).
 - Deliberately not ported: `src/index.ts`, `cache/redis.ts`,
@@ -2292,8 +2368,9 @@ From `docs/porting-plan.md`:
   leaking raw errors; migrator ordering; `data`'s context create overwriting
   an explicit role; `mutationClassMethods` checking `d` instead of `w`.
 
-`packages/ui` against the server: see §31.5 (no `getCurrentUser` yet; local
-login is `parton-auth-local`'s).
+`packages/ui` against the server: see §31.5 (everything the UI calls is
+served; a full URL in `getPage`'s `uri`, which only the old TS UI sent, is
+not accepted).
 
 Current limits (deliberate):
 
@@ -2312,6 +2389,12 @@ Current limits (deliberate):
 - **`moveItem` without Temporal** copies the parent to SpiceDB in-process
   after the commit (3 tries); if they fail, the rows have moved and
   SpiceDB's parent has not until `structure::sync` runs again.
+- **Copies follow their rows after the commit**: a write to a copy's table
+  reaches SpiceDB and RLS when the follower drains it (about 250 ms, longer
+  while SpiceDB fails); until then the old relationship holds. A request
+  that must see its own change at once calls `RelationCopy::sync_resource`
+  itself. Only `AuthzFileSlice` runs a follower; an app with copies of its
+  own runs a `CopyFollower`.
 
 ---
 
@@ -2542,6 +2625,8 @@ merged into every request.
 | `login(username, password)` | `POST {host}{authPath}/login`, JSON `{"username", "password"}` | 2xx: the JSON body (`LoginUser`); otherwise `PartonLoginError` (`"Invalid username or password"` for 401, `"Login failed"` else; the server's body is not shown) |
 | `logout()` | `GET {host}{authPath}/logout`, `redirect: "manual"` | a redirect is success; ≥ 400 → error |
 | `loginUrl(returnTo?)` / `logoutUrl()` | `{host}{authPath}/login?return_to=<encoded>` / `{host}{authPath}/logout` | for a browser navigation (OIDC) |
+| `forgotPassword(username)` | `POST {host}{authPath}/forgot-password`, JSON `{"username"}` | 2xx: done (the server answers the same for any account); otherwise `PartonRequestError` with the server's `error` (rate limited, no reset configured) |
+| `resetPassword(token, password)` | `POST {host}{authPath}/reset-password`, JSON `{"token", "password"}` | 2xx: done; otherwise `PartonRequestError` with the server's `error` (a password rule, or the invalid / expired link message) |
 
 ### 31.4 Pages
 
@@ -2566,8 +2651,10 @@ same way.
 | `getPage(uri: String!, levels: Int)` with `uri` = the path; site from the host | parton-items (§15.4) | served |
 | `getPage` with a full URL in `uri` (what the TS UI sent: `https://host/path`) | parton-items | not accepted (looked up as a path: `null`); this UI sends the path, so only an old client is affected |
 | JSON POSTs and preflighted multipart at `/graphql.api` | parton-gqlize (§7.3), parton-graphql | served |
-| `classMethods { User { getCurrentUser { id userName firstName lastName email disabled role { id name } } } }` for every signed-in caller, `null` for anonymous | parton-data (the TS `auth` module's class method) | **not served**: without it `useAuth().user` is always `undefined` (the operation is not sent) |
-| `POST /auth.api/login` (JSON `{username, password}` → 200 with `{id, userName, firstName, lastName, disabled, role: {id, name}}` and the session cookie; 401 otherwise, no reason) and `GET /auth.api/logout` (ends the session, redirects to `/`) | `parton-auth-local` | not in this repository yet; `parton-axum-oauth` serves `GET /auth.api/login?return_to=` (OIDC) and `GET`/`POST /auth.api/logout` |
+| `classMethods { User { getCurrentUser { id userName firstName lastName email disabled role { id name } } } }` in every role's schema: the caller, `null` for anonymous | parton-data (§9.5), every role's schema through parton-graphql (§13.3) | served (`CurrentUser`; ids are integers, as login's) |
+| `POST /auth.api/login` (JSON `{username, password}` → 200 with `{id, userName, firstName, lastName, email, disabled, role: {id, name}}` and the session cookie; 401 `Invalid username or password` otherwise) and `GET /auth.api/logout` (flushes the session, redirects to `/`) | `parton-auth-local` (§29); with OIDC login on the same prefix, `parton-axum-oauth` serves `GET /auth.api/login?return_to=` and the logout | served |
+| `POST /auth.api/forgot-password` / `reset-password` (JSON) | `parton-auth-local`, with `.reset_url` and email | served |
+| admins set a password: `setPassword(userId: Int!, password: String!): Boolean` (`setPasswordMutation`) | `parton-auth-local` (admin roles' schemas; a system workflow) | served; the TS `resetPasswordMutation` (a password written into `UserAuth.token`) is gone |
 
 ### 31.6 Tests
 
