@@ -176,7 +176,7 @@ Done (each with tests; stack tests run with `test-support/spicedb-stack.sh`):
   moves (`move_item` / `moveItem`, under RLS) and dynamic web paths.
 
 - Round 6 (gap fixes): every GraphQL and temporalize request under RLS
-  (models marked RLS-enabled whenever an app role is configured; core
+  (an `RlsConfig` is always set; core
   tables gated by the role's model grants through `parton_role_can`);
   schemas and temporalize permissions rebuilt when SpiceDB changes; the
   admin `grant` / `assignRole` limited (allowlist; role membership and site
@@ -190,10 +190,9 @@ Not done / deliberately different:
   workflows is refused rather than handed off (its cross-file references
   can't travel).
 - Upstream: parton-rs pins the `mutation-plugin` branches of ormize-rs
-  (`76664d3`), gqlize-rs (`d6caff4`) and temporalize-rs (`a3c53fa`) until
-  they merge.
-- Upstream: an ormize/temporalize update that RLS filters out answers with
-  the row it meant to write (nothing is written); and gqlize/temporalize
-  open the RLS transaction only when some model has `rls.enabled` (parton
-  marks every model rather than relying on that).
+  (`4e76d85`), gqlize-rs (`af910da`) and temporalize-rs (`b6b3f74`), and
+  graphql-jtd-rs's `spec-gaps` branch (`7c238e7`, 0.3.0), until they merge.
+- Round 7: on those revs upstream opens the RLS transaction from the config
+  alone and reports only the rows the database wrote, so parton no longer
+  marks every model RLS-enabled; graphql-jtd validates each role's SDL.
 - Upstream: ormize has no Postgres schema-name option.

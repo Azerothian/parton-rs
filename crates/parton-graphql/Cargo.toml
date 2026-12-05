@@ -28,6 +28,7 @@ tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
 parton-sea-orm = { workspace = true, features = ["postgres"] }
 parton-temporal = { workspace = true }
+parton-gqljdt = { path = "../parton-gqljdt" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart"] }
 
 [lints]

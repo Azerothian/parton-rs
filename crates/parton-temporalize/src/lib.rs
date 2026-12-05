@@ -12,8 +12,8 @@
 //!   [`TemporalizeSlice::refresh_every`]); rows are row-level security's.
 //!   Every call runs under RLS as `parton_data::APP_ROLE` (the system as the
 //!   connecting role) unless [`TemporalizeSlice::rls`] names another role or
-//!   [`TemporalizeSlice::without_rls`] turns it off; every model is marked
-//!   RLS-enabled so the transaction never hinges on one opting in.
+//!   [`TemporalizeSlice::without_rls`] turns it off (temporalize activates
+//!   RLS from the config alone on Postgres).
 //! - **`TEMPORAL_WORKER`** registers the activities and generic workflows on
 //!   the worker for [`TemporalizeSlice::queue`] (default `parton.models`;
 //!   run `TemporalSlice::worker("parton.models")`).
@@ -286,14 +286,12 @@ impl TemporalizeSlice {
 
     #[on(DB_READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let mut registry = parton_data::models(&loaf)
-            .await?
-            .registry()
-            .map_err(|e| Error::msg(e.0))?;
-        if self.rls.is_some() {
-            parton_data::enforce_all(&mut registry);
-        }
-        let registry = Arc::new(registry);
+        let registry = Arc::new(
+            parton_data::models(&loaf)
+                .await?
+                .registry()
+                .map_err(|e| Error::msg(e.0))?,
+        );
         let pool = gqlize::ormize::adapter::sea_orm::pool(SeaOrmSlice::from_loaf(&loaf)?);
         let queue = self.queue.clone();
         let permissions = self.permissions.clone();

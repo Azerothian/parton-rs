@@ -15,9 +15,10 @@ and the code disagree, the code and its tests (`crates/*/tests`,
   (keys, slices, dependency sorting, chains, crumbs, errors) are in
   sandwich-rs's `docs/specifications.md`; this document only restates what a
   parton crate relies on.
-- **Upstream model layer:** gqlize-rs `rev d6caff49…` (it re-exports
-  ormize-rs, which it pins at `76664d3`), temporalize-rs `rev a3c53faf…`
-  (on the same ormize rev), graphql-jtd-rs `rev 179bdead…` (only
+- **Upstream model layer:** gqlize-rs `rev af910da8…` (it re-exports
+  ormize-rs, which it pins at `4e76d85`), temporalize-rs `rev b6b3f748…`
+  (on the same ormize rev), graphql-jtd-rs `rev 7c238e76…` (0.3.0, branch
+  `spec-gaps`; only
   `parton-gqljdt`). gqlize-rs, ormize-rs and temporalize-rs are on their
   `mutation-plugin` branches until those merge.
 - **Scope:** the 20 crates under `crates/`, the four examples under
@@ -289,7 +290,8 @@ For `examples/parton-server` (§23.4):
 3. `/graphql.api` picks the role's executor (key: the role's hex id);
    gqlize/ormize check the role's `SpiceDbPermission`, run the whole request
    in one transaction as `parton_app` under the ormize `RlsConfig` from
-   `parton_data::rls_config` (every model is RLS-enabled), and hand writes of
+   `parton_data::rls_config` (gqlize opens it from the config alone), and
+   hand writes of
    claimed models to the workflow mutation plugin (§12.6).
 4. The plugin signs the caller (user id, site id, issued-at and expiry;
    never the role) and runs temporalize's `mutateWorkflow` / `csvWorkflow`;
@@ -568,7 +570,7 @@ slices: entity registration, HTTP, uploads, GraphiQL, websocket. Re-exports
 | `.graphiql(bool)` | default off |
 | `.on_scope_miss(ScopeMiss)` | default `Silent` |
 | `.context(|parts| Value)` | the GraphQL context per request (default none) |
-| `.rls(RlsConfig)` | ormize Postgres RLS: every request runs in one transaction with the config's role and settings (Postgres); every model is marked RLS-enabled (its own policies kept), so the transaction never hinges on a model opting in |
+| `.rls(RlsConfig)` | ormize Postgres RLS: every request runs in one transaction with the config's role and settings (Postgres; gqlize activates it from the config alone, whatever the models' `rls` options say) |
 | `.ws_origins([..])` | extra origins allowed to open the websocket |
 | `.rebuild_variants(loaf).await` | build every variant again and swap the map in; requests keep the executor they picked; rebuilds are serialized; no-op without variants |
 | `.rebuilt()` | a `watch::Receiver<u64>` that moves on every variant build |
@@ -745,11 +747,10 @@ There are no role documents: what a role may do comes from SpiceDB.
   bypassing RLS is spelled out where it happens.
 - `enforced()`: ormize `RlsOptions { enabled: true, .. }` to mark a model as
   under RLS.
-- `enforce_all(&mut Registry)`: marks every model enabled (keeping its
-  policies). gqlize and temporalize open the request transaction only when
-  some model is enabled; `TemporalizeSlice` calls this whenever it has an
-  app role, and `GqlizeSlice::rls` does the same, so every request runs as
-  the app role whatever the models declare.
+- gqlize and temporalize open the request transaction whenever an
+  `RlsConfig` is set on Postgres; a model's `options.rls` only feeds
+  ormize's policy DDL, which parton does not use (its policies are
+  `parton-spicedb`'s).
 
 ---
 
@@ -1044,8 +1045,7 @@ caller contexts.
 | `.refresh_every(d)` | re-read every role's permissions at least this often (default 5 min) |
 | `.signer()`, `.sign(ctx, hostname)`, `.engine()`, `.refresh_roles(&loaf)` | |
 
-- `DB_READY`: build the registry from `DATA_MODELS` (with an app role, every
-  model marked RLS-enabled: `parton_data::enforce_all`), an ormize SeaORM
+- `DB_READY`: build the registry from `DATA_MODELS`, an ormize SeaORM
   pool, and `Temporalize::new(registry, pool, options)` with every model on
   the one queue, `resolve_permission` = `SpiceDbPermissions::for_context`,
   `validate` = the hook below, and the RLS config. Every non-system call then
@@ -1179,9 +1179,13 @@ slice's models on `DATA_MODELS`. For a claimed model, any ormize writer
 3. the worker verifies, rebuilds, runs `TEMPORALIZE_REQUEST` and writes
    directly (`ScopeCx::direct`, so the plugin does not re-dispatch), as the
    app role under RLS (the default; `without_rls` turns it off). A write RLS
-   filters out changes nothing (ormize still answers with the row it meant
-   to write: §28);
+   filters out changes nothing and is left out of the answer (ormize reports
+   only the rows the database wrote);
 4. the written rows come back as the mutation's result.
+
+A mutation with no entries (gqlize runs a mutation field's JSON lists before
+its CSV uploads, so a CSV-only request brings an empty one) writes nothing
+and starts no workflow; temporalize refuses empty mutations.
 
 Errors: a caller failure becomes `Not permitted: <message>` (the guard's
 wording is kept); any other failure is logged and becomes `the mutation's
@@ -1235,8 +1239,8 @@ uploads off) }`. The slice is:
 
 - `GqlizeSlice::deferred` over `parton_data::models` (every slice's
   `DATA_MODELS`), path `/graphql.api`, GraphiQL per option, ormize RLS
-  `parton_data::rls_config(app_role)` (so every model is RLS-enabled and
-  every request runs as the app role);
+  `parton_data::rls_config(app_role)` (so every request runs as the app
+  role);
 - context: the request's `PartonContext::to_json()` (anonymous if none);
 - `select`: `role_hex(role.id)` of the request's role (no role → 403);
 - `variants` on `READY`: for every role from `ROLES`, `SpiceDbPermission::
@@ -1290,7 +1294,10 @@ Type Definition (graphql-jtd 4.0), for `@parton/ui`.
 - `PATH` = `"/gqljdt.api"`. `GqljdtSlice::new()` (CBOR, default) or
   `.json()` (compact JSON). Depends on `GqlizeSlice`.
 - `jtd_min(sdl)`: `generate_jtd_min_from_sdl` with a custom scalar resolver
-  mapping `GQLTDate` to `timestamp`.
+  mapping `GQLTDate` to `timestamp`. graphql-jtd 0.3 validates the SDL
+  first (`Error::Invalid` with every diagnostic); every per-role schema
+  gqlize builds, a role that sees nothing included, passes (checked in the
+  gqljdt tests and the `parton-graphql` stack test).
 - `READY`: for each `(key, sdl)` from `GqlizeSlice::sdls()` build and keep
   the document in memory (`application/cbor` via ciborium, or
   `application/json`); then a task rebuilds them each time
@@ -1691,9 +1698,9 @@ and `#mutate` for `role:<admin>#member` and `model:Site#query` for
 
 - **Every request** runs as `parton_app` (`NOLOGIN NOBYPASSRLS`) via `SET
   LOCAL ROLE` with `app.user_id` / `app.site_id` / `app.role_id` set per
-  transaction (`rls_config` for gqlize/temporalize, which mark every model
-  RLS-enabled whenever an app role is configured, so no request depends on
-  a model opting in; `request_txn[_json]` for direct code). The system runs
+  transaction (`rls_config` for gqlize/temporalize, which open the
+  transaction from the config alone; `request_txn[_json]` for direct
+  code). The system runs
   as the connecting owner, outside RLS; code that does this by name takes
   `SystemDb`. Every table the request role touches needs policies (a
   `TablePolicy`, or `.model(..)`); a table with none is a permission error
@@ -1793,8 +1800,8 @@ kept.
 **Authorization**
 
 12. SpiceDB is the source, RLS the enforcement; every GraphQL and
-    temporalize request runs as the request role (models marked
-    RLS-enabled whenever an app role is configured), which has no
+    temporalize request runs as the request role (an `RlsConfig` alone
+    activates it upstream), which has no
     `BYPASSRLS` and cannot read `authz_*` (`parton_can` / `parton_role_can`
     are `SECURITY DEFINER`, executable only by the app role). Rows through
     `/graphql.api` and through temporalize writes follow RLS
@@ -1885,7 +1892,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-axum-oauth` | against an in-process fake provider (ES256, key rotation): bearer checks incl. **HS256 and `alg: none` forgeries**, wrong issuer, expiry; rotated key fetched on use; audience options; bearer-only has no login routes; login sets a session and logout ends it (Basic auth form-encoded, roles from access token, hook's tags); provider logout; **bad callbacks and unsafe redirects** (open redirect, foreign session, forged state, single use, provider error not echoed, tampered id); hook can refuse; sessions live in the store; login needs sessions; discovery problems fail start; 503 without the slice; config validation; PKCE vector (RFC 7636 App. B) |
 | `parton-gqlize` | `tests/http_upload.rs`: multipart CSV uploads, the preflight guard, JSON-only (`text/plain` → 415), byte limits; `tests/ws.rs`: subscriptions over `graphql-transport-ws` and a refused foreign `Origin` |
 | `parton-core` | `role_hex`; context JSON; waterfall; extractor from host and user |
-| `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) and `enforce_all` unit tests |
+| `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) unit test |
 | `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request |
 | `parton-gqljdt` | `GQLTDate` → timestamp; each role gets only its own document (redirects, CBOR); documents follow a schema rebuild |
 | `parton-migrate` | migrations before every other `DB_READY` handler; a failing one fails start first; needs sea-orm |
@@ -1928,7 +1935,7 @@ AGENTS.md requires a run for each of: default (`parton-spicedb`),
 | --- | --- |
 | `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; role per site from `site_role` membership with default fallback; the system is unfiltered |
 | `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
-| `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged, an editable one changes); claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow`; anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
+| `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow`; anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`** |
 | `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
 | `parton-event-log` | as §27.3, on the run's Postgres |
@@ -1946,8 +1953,9 @@ From `docs/porting-plan.md`:
 - A multi-model CSV import (`csvImport`) into a model whose writes run as
   workflows is **refused** rather than handed off: its cross-file
   references cannot travel.
-- parton-rs pins the `mutation-plugin` branches of ormize-rs (`76664d3`),
-  gqlize-rs (`d6caff4`) and temporalize-rs (`a3c53fa`) until they merge.
+- parton-rs pins the `mutation-plugin` branches of ormize-rs (`4e76d85`),
+  gqlize-rs (`af910da`) and temporalize-rs (`b6b3f74`), and graphql-jtd-rs's
+  `spec-gaps` branch (`7c238e7`), until they merge.
 - ormize has no Postgres schema-name option (everything is in `public`; the
   RLS DDL grants on schema `public`).
 - Deliberately not ported: `src/index.ts`, `cache/redis.ts`,
@@ -1964,7 +1972,7 @@ From `docs/porting-plan.md`:
   leaking raw errors; migrator ordering; `data`'s context create overwriting
   an explicit role; `mutationClassMethods` checking `d` instead of `w`.
 
-Current limits (deliberate, or upstream):
+Current limits (deliberate):
 
 - **Core tables are gated per model, not per row.** `roles`, `users`,
   `sites`, `site_roles` and `configs` (and any `DATA_MODELS` model an app
@@ -1972,11 +1980,6 @@ Current limits (deliberate, or upstream):
   whole model, by the caller's role's `model:<Name>#query` / `#mutate`; a
   role that can read `SiteRole` reads every site's. Models that need
   per-row rules need a `TablePolicy` of their own.
-- **Upstream (ormize / temporalize):** an update RLS filters out writes
-  nothing, but the answer is the row it meant to write (seen through
-  `mutateWorkflow` in the `parton-graphql` stack test); gqlize and
-  temporalize open the RLS transaction only when some model has
-  `rls.enabled` (parton marks every model instead of relying on that).
 - **Signed contexts are bearer tokens for their lifetime** (24 h by
   default): a captured context works until it expires, as the reloaded user
   (a disabled user is still refused). There is no nonce or revocation list.

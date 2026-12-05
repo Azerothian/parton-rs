@@ -11,7 +11,7 @@ publish.workspace = true
 parton-core = { workspace = true, features = ["axum"] }
 parton-axum = { workspace = true }
 parton-gqlize = { workspace = true }
-graphql-jtd = { git = "https://github.com/Azerothian/graphql-jtd-rs", rev = "179bdead901e4730f90ae6c1dbad2631aab086f2" }
+graphql-jtd = { git = "https://github.com/Azerothian/graphql-jtd-rs", rev = "7c238e76b958ccedffbbe167bc19f715b293766b" }
 ciborium = "0.2"
 sandwich = { workspace = true }
 axum = { workspace = true }

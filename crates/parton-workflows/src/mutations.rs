@@ -48,6 +48,18 @@ fn id_of(ctx: &Value, key: &str) -> Option<i64> {
 
 impl WorkflowMutations {
     async fn run(loaf: Loaf, call: MutationCall) -> Result<Vec<Row>, OrmError> {
+        // nothing to write (gqlize runs a mutation field's JSON lists before
+        // its CSV uploads, empty when only a CSV came): no workflow, which
+        // temporalize would refuse as an empty mutation
+        let a = &call.args;
+        if a.create.is_empty()
+            && a.update.is_empty()
+            && a.delete.is_empty()
+            && a.restore.is_empty()
+            && a.select.is_empty()
+        {
+            return Ok(Vec::new());
+        }
         let model = call.model.clone();
         Self::dispatch(loaf, Op::Mutate, model, call.context, |r| Request {
             mutation: Some(call.args),
@@ -59,10 +71,7 @@ impl WorkflowMutations {
     async fn run_csv(loaf: Loaf, call: CsvCall) -> Result<Vec<Row>, OrmError> {
         let model = call.model.clone();
         Self::dispatch(loaf, Op::Csv, model, call.context, |r| Request {
-            csv: Some(CsvUpload {
-                op: call.op,
-                rows: call.rows,
-            }),
+            csv: Some(CsvUpload::new(call.op, call.rows).apply(call.apply)),
             ..r
         })
         .await

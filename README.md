@@ -8,7 +8,7 @@ through events.
 | Crate | What it does |
 | --- | --- |
 | [`parton-core`](crates/parton-core) | parton's shared types and events, no database: roles (`RoleRef`), the per-request `PartonContext` (user, role, site, site role, system override) built by the `CONTEXT_CREATE` waterfall, and `ROLES`. `CoreSlice` allows them; the `axum` feature makes `PartonContext` an extractor. |
-| [`parton-data`](crates/parton-data) | parton's data module: roles, users, sites, site roles and configs on the SeaORM slice; the `DATA_MODELS` waterfall of gqlize models; site by hostname and role (from a `RoleResolver`, SpiceDB in `parton-spicedb`, else the site's default) for `CONTEXT_CREATE`; the row-level security helpers (`rls_config`, `request_txn`, `enforce_all`, `SystemDb`). Also `RoleUpsertSlice` and `FieldHashSlice`. What a role may do is SpiceDB's. |
+| [`parton-data`](crates/parton-data) | parton's data module: roles, users, sites, site roles and configs on the SeaORM slice; the `DATA_MODELS` waterfall of gqlize models; site by hostname and role (from a `RoleResolver`, SpiceDB in `parton-spicedb`, else the site's default) for `CONTEXT_CREATE`; the row-level security helpers (`rls_config`, `request_txn`, `SystemDb`). Also `RoleUpsertSlice` and `FieldHashSlice`. What a role may do is SpiceDB's. |
 | [`parton-temporalize`](crates/parton-temporalize) | [temporalize](https://github.com/Azerothian/temporalize-rs) (Temporal activities and generic workflows over ormize) as a slice: every gqlize model's operations on one queue (`parton.models`). Every call runs under row-level security as `parton_app` (the system as the owner). Caller contexts travel **signed** and expire (24 h by default; `TemporalizeSlice::sign`); the worker verifies them, reloads the user and rebuilds role and site through `CONTEXT_CREATE`, then runs the `TEMPORALIZE_REQUEST` waterfall so slices can validate or refuse each request. |
 | [`parton-spicedb`](crates/parton-spicedb) | SpiceDB as the source of authorization, Postgres row-level security as the enforcement. `SpiceDbSlice` (client generated from the official protos, schema declared by slices through `SPICEDB_SCHEMA` as a typed model), `MaterializerSlice` (follows SpiceDB's change stream into `authz_grant` / `authz_member`, which the policies read; provisional rows for read-your-writes), `RlsPolicies` (the policy DDL: item-style row grants, and model tables gated by the role's model grants), `ChangeWatcher` (refresh what you derived from SpiceDB when it changes), `structure::sync` (copy a row's structural relationship to SpiceDB), `SpiceDbRoles` (a user's one role per site from `site_role#member`), and `SpiceDbPermission(s)`: SpiceDB as ormize's permission plugin (which models a role reaches: `model:<Name>#query` / `#mutate`; fields hidden or read-only per role: `model_field:<Model>/<field>#hide` / `#readonly`). There are no role documents. |
 | [`parton-workflows`](crates/parton-workflows) | Core mutations as Temporal workflows, system-only (a signed system context): grants (provisional rows, then SpiceDB), per-site role assignment, user provisioning at OIDC login (`OAUTH_LOGIN`), and `syncStructureWorkflow` (a row's structure, such as an item's parent, copied to SpiceDB with retries). `WorkflowMutationsSlice`: workflow injection as an ormize mutation plugin (claimed models' writes and CSV uploads, from GraphQL or any writer, run as temporalize's `mutateWorkflow` / `csvWorkflow` with the caller's context signed). |
@@ -30,9 +30,11 @@ through events.
 
 sandwich is pinned to commit `c715ca4` (tokio-based handlers) in the workspace `Cargo.toml`.
 temporalize-rs is pinned by `rev` there too, on the same ormize rev as gqlize.
-gqlize-rs, ormize-rs and temporalize-rs are pinned to their `mutation-plugin`
-branches (the mutation plugin, `ScopeCx::direct`, temporalize's `mutate` /
-`csv` operations) until those merge.
+gqlize-rs (`af910da`), ormize-rs (`4e76d85`, through gqlize) and
+temporalize-rs (`b6b3f74`) are pinned to their `mutation-plugin` branches
+(the mutation plugin, `ScopeCx::direct`, temporalize's `mutate` / `csv`
+operations), and graphql-jtd-rs (`7c238e7`, 0.3.0, used by `parton-gqljdt`)
+to its `spec-gaps` branch, until those merge.
 gqlize-rs is pinned by `rev` there too. The schema, the executor, the CLI and
 the gqlize conformance tests live in gqlize-rs; the GraphQL-free model layer
 (filters, reads, writes, permissions, scopes, RLS, hooks, CSV, the read cache)

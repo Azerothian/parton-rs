@@ -122,22 +122,6 @@ pub struct GqlizeSlice {
     generation: tokio::sync::watch::Sender<u64>,
 }
 
-/// Mark every model as under row-level security (keeping its policies), so
-/// a configured RLS transaction does not hinge on one model opting in.
-fn enforce_rls(registry: &mut Registry) {
-    for m in registry.models.values_mut() {
-        match &mut m.definition.options.rls {
-            Some(r) => r.enabled = true,
-            None => {
-                m.definition.options.rls = Some(gqlize::ormize::rls::RlsOptions {
-                    enabled: true,
-                    ..Default::default()
-                })
-            }
-        }
-    }
-}
-
 impl GqlizeSlice {
     /// gqlize over `models` (their registry is derived here, so a definition
     /// problem is an error now rather than at request time).
@@ -262,7 +246,7 @@ impl GqlizeSlice {
     ) -> Result<Arc<Executor>, Error> {
         let registry = self.registry()?;
         let schema = gqlize::try_build(&registry, options).map_err(Error::msg)?;
-        let mut engine = Engine::new(registry, conn).with_options(options);
+        let mut engine = Engine::new(registry, conn);
         engine.on_scope_miss = self.on_scope_miss;
         engine.rls = self.rls.clone();
         Ok(Arc::new(Executor::new(schema, Arc::new(engine))))
@@ -302,27 +286,12 @@ impl GqlizeSlice {
         self
     }
 
-    /// Postgres row-level security: every request runs in a transaction with
-    /// the role and settings this finds in its context (Postgres only). Every
-    /// model is marked RLS-enabled, so the transaction is opened whenever a
-    /// config is set, not only when some model opts in.
+    /// Postgres row-level security: every request runs in one transaction
+    /// with the role and settings this finds in its context (Postgres only;
+    /// gqlize activates it from the config alone, whatever the models'
+    /// `rls` options say).
     pub fn rls(mut self, config: gqlize::ormize::rls::runtime::RlsConfig) -> Self {
         self.rls = Some(config);
-        if let Some(r) = self
-            .registry
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            match Arc::get_mut(r) {
-                Some(r) => enforce_rls(r),
-                None => {
-                    let mut owned = (**r).clone();
-                    enforce_rls(&mut owned);
-                    *r = Arc::new(owned);
-                }
-            }
-        }
         self
     }
 
@@ -388,10 +357,7 @@ impl GqlizeSlice {
     ) -> Result<SchemaBuilder, Error> {
         if let Some(f) = &self.deferred {
             let models = f(loaf).await?;
-            let mut registry = models.registry().map_err(|e| Error::msg(e.0))?;
-            if self.rls.is_some() {
-                enforce_rls(&mut registry);
-            }
+            let registry = models.registry().map_err(|e| Error::msg(e.0))?;
             *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
         }
         let registry = self.registry()?;

@@ -294,8 +294,8 @@ async fn field_hash_keeps_doc_hash_in_step_on_gqlize_writes() {
     );
     let options = SchemaOptions::default();
     let schema = gqlize::try_build(&registry, &options).unwrap();
-    let engine =
-        Engine::new(registry, SeaOrmSlice::from_loaf(&loaf).unwrap()).with_options(&options);
+    // the executor runs the engine under the schema's own options
+    let engine = Engine::new(registry, SeaOrmSlice::from_loaf(&loaf).unwrap());
     let ex = Executor::new(schema, Arc::new(engine));
     let doc = json!({"hostnames": ["new.example"]});
     let vars: Map<String, Value> = json!({"doc": doc}).as_object().cloned().unwrap();

@@ -189,42 +189,10 @@ pub fn enforced() -> gqlize::ormize::rls::RlsOptions {
     }
 }
 
-/// Mark every model of `registry` as under row-level security (keeping any
-/// policies a model declares). gqlize and temporalize open the request's
-/// RLS transaction only when some model is enabled; parton calls this
-/// whenever an app role is configured, so every request runs as that role
-/// and none depends on a model opting in.
-pub fn enforce_all(registry: &mut gqlize::Registry) {
-    for m in registry.models.values_mut() {
-        match &mut m.definition.options.rls {
-            Some(r) => r.enabled = true,
-            None => m.definition.options.rls = Some(enforced()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn every_model_is_marked_under_rls() {
-        let mut r = crate::data_models(gqlize::Models::new())
-            .registry()
-            .unwrap();
-        assert!(r
-            .models
-            .values()
-            .all(|m| m.definition.options.rls.is_none()));
-        enforce_all(&mut r);
-        assert!(r.models.values().all(|m| m
-            .definition
-            .options
-            .rls
-            .as_ref()
-            .is_some_and(|o| o.enabled)));
-    }
 
     #[test]
     fn requests_get_the_role_and_settings_the_system_does_not() {

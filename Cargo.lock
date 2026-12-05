@@ -1828,7 +1828,7 @@ dependencies = [
 [[package]]
 name = "gqlize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/gqlize-rs?rev=d6caff49fdb15c9762951a57cc6b0c38dd59a1c7#d6caff49fdb15c9762951a57cc6b0c38dd59a1c7"
+source = "git+https://github.com/Azerothian/gqlize-rs?rev=af910da86133dcf7ebb01248a88da25af27d3f0e#af910da86133dcf7ebb01248a88da25af27d3f0e"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1847,8 +1847,8 @@ dependencies = [
 
 [[package]]
 name = "graphql-jtd"
-version = "0.2.0"
-source = "git+https://github.com/Azerothian/graphql-jtd-rs?rev=179bdead901e4730f90ae6c1dbad2631aab086f2#179bdead901e4730f90ae6c1dbad2631aab086f2"
+version = "0.3.0"
+source = "git+https://github.com/Azerothian/graphql-jtd-rs?rev=7c238e76b958ccedffbbe167bc19f715b293766b#7c238e76b958ccedffbbe167bc19f715b293766b"
 dependencies = [
  "apollo-compiler",
  "indexmap",
@@ -2949,7 +2949,7 @@ dependencies = [
 [[package]]
 name = "ormize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/ormize-rs?rev=76664d3e31a59b6d753aaf8b32458b2c55ea2254#76664d3e31a59b6d753aaf8b32458b2c55ea2254"
+source = "git+https://github.com/Azerothian/ormize-rs?rev=4e76d8529d57ddaaf9965486a28be80e06d72e51#4e76d8529d57ddaaf9965486a28be80e06d72e51"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3201,6 +3201,7 @@ dependencies = [
  "parton-core",
  "parton-data",
  "parton-gqlize",
+ "parton-gqljdt",
  "parton-sea-orm",
  "parton-spicedb",
  "parton-temporal",
@@ -5515,11 +5516,12 @@ dependencies = [
 [[package]]
 name = "temporalize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/temporalize-rs?rev=a3c53fafa9a6f561d66d67d1cee1247315fefa73#a3c53fafa9a6f561d66d67d1cee1247315fefa73"
+source = "git+https://github.com/Azerothian/temporalize-rs?rev=b6b3f748ab72d98a82e01f7dce42850b5be00ec9#b6b3f748ab72d98a82e01f7dce42850b5be00ec9"
 dependencies = [
  "anyhow",
  "futures",
  "ormize",
+ "sea-query",
  "serde",
  "serde_json",
  "temporalio-client",

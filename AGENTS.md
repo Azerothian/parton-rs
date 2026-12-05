@@ -55,8 +55,8 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   (`parton-spicedb`). Every request (GraphQL, temporalize, direct
   `request_txn`) runs as `parton_app` with `app.user_id` / `app.site_id` /
   `app.role_id`; the system connects as the owner. gqlize and temporalize
-  mark every model RLS-enabled whenever an app role is configured, so this
-  never hinges on a model opting in; every table the request role touches
+  open the RLS transaction whenever an `RlsConfig` is set on Postgres (no
+  per-model flag), and parton always sets one; every table the request role touches
   needs policies (row grants, or `RlsPolicies::model` for the role's model
   grants). Keep the stack test that checks every user's RLS view against
   SpiceDB's own answer, the `parton-graphql` stack test's row checks through

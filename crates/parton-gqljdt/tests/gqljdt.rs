@@ -171,6 +171,11 @@ async fn documents_follow_schema_rebuilds() {
             .unwrap()
     };
     assert!(!doc().await.contains("Note"));
+    // graphql-jtd validates the SDL: the schema of a role that sees nothing
+    // must still be a valid one
+    for (key, sdl) in loaf.get::<GqlizeSlice>().unwrap().sdls() {
+        jtd_min(&sdl).unwrap_or_else(|e| panic!("{key}: {e}\n{sdl}"));
+    }
     // the role's permissions change: gqlize rebuilds, the document follows
     hidden.store(false, Ordering::SeqCst);
     loaf.get::<GqlizeSlice>()

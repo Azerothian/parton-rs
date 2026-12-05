@@ -283,6 +283,13 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         .await
         .expect("the materializer never rebuilt")
         .unwrap();
+    // every role's schema is one graphql-jtd accepts (it validates the SDL),
+    // the reader's (no mutations, few models) included
+    let sdls = loaf.get::<parton_gqlize::GqlizeSlice>().unwrap().sdls();
+    assert_eq!(sdls.len(), 2);
+    for (key, sdl) in sdls {
+        parton_gqljdt::jtd_min(&sdl).unwrap_or_else(|e| panic!("{key}: {e}\n{sdl}"));
+    }
     let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
     let base = format!("http://{addr}");
 
@@ -330,10 +337,12 @@ async fn each_role_gets_its_schema_at_graphql_api() {
             r["errors"].is_array() || r["data"]["models"]["Note"].as_array().is_some_and(|a| a.is_empty()),
             "{r}"
         );
-        // (ormize answers with the row it meant to write; the database is
-        // what counts)
+        // a write the database refuses is not in the answer either
         let r = update(2, "hacked").await;
-        eprintln!("update of a view-only note answered: {r}");
+        assert!(
+            r["errors"].is_array() || r["data"]["models"]["Note"].as_array().is_some_and(|a| a.is_empty()),
+            "{r}"
+        );
         assert_eq!(
             scalar(&db2, "SELECT to_jsonb(array_agg(body ORDER BY id)) AS v FROM notes").await,
             json!(["mine", "public", "hidden"])
