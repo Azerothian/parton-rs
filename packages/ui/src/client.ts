@@ -15,7 +15,7 @@
  */
 import type { DocumentNode } from "graphql";
 import { print } from "graphql";
-import { CborDecoder } from "@jsonjoy.com/json-pack/lib/cbor/CborDecoder";
+import { CborDecoder } from "@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js";
 import {
   cleanDocument,
   cleanVariables,

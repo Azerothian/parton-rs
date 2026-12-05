@@ -27,8 +27,9 @@
   },
   "packageManager": "pnpm@9.15.9",
   "scripts": {
-    "build": "rm -rf dist && vite build && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && vite build && tsc -p tsconfig.build.json && npm run check:dist",
     "prepare": "npm run build",
+    "check:dist": "node --input-type=module -e \"await import('./dist/index.es.js'); await import('./dist/tools/build.es.js')\"",
     "type-check": "tsc -p tsconfig.json --noEmit",
     "lint": "oxlint --deny-warnings src __tests__",
     "format": "prettier . --write --ignore-unknown",

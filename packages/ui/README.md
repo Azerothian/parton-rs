@@ -121,7 +121,7 @@ runs inside this directory.
 
 ```sh
 pnpm install
-pnpm build        # dist/: ES and CJS bundles, declarations
+pnpm build        # dist/: ES and CJS bundles, declarations; node must load them
 pnpm type-check
 pnpm lint         # oxlint
 pnpm format:check # prettier
