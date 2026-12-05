@@ -3286,6 +3286,7 @@ dependencies = [
 name = "parton-server"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "parton-axum",
  "parton-axum-oauth",
  "parton-core",
@@ -3303,8 +3304,10 @@ dependencies = [
  "parton-temporal",
  "parton-temporalize",
  "parton-workflows",
+ "reqwest",
  "sandwich",
  "sea-orm",
+ "serde_json",
  "tokio",
 ]
 

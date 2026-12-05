@@ -27,6 +27,7 @@ through events.
 | [`greetings`](examples/greetings) | Example: `POST /greetings` runs a Temporal workflow whose activity writes to the database. Uses all three slices. |
 | [`parton-server`](examples/parton-server) | Example: the TS parton `apps/server` on these slices (admin and public roles, RLS, SpiceDB, Temporal, OIDC). |
 | [`library-graphql`](examples/library-graphql) | Example: a gqlize GraphQL API (authors and books) with GraphiQL and a row scope from a request header. |
+| [`@parton/ui`](packages/ui) | The React client (TypeScript): the caller's role's JTD from `/gqljdt.api`, pages from `getPage` rendered with the app's layouts and sublayouts, GraphQL at `/graphql.api`, login / logout at `/auth.api`. Both sides of the wire live in this repository. |
 
 sandwich is pinned to commit `c715ca4` (tokio-based handlers) in the workspace `Cargo.toml`.
 temporalize-rs is pinned by `rev` there too, on the same ormize rev as gqlize.
@@ -207,4 +208,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p todo-api      # ADDR=127.0.0.1:3000, DATABASE_URL=sqlite::memory:
 cargo run -p greetings     # also needs Temporal (TEMPORAL_ADDRESS, default localhost:7233)
 cargo run -p library-graphql  # GraphiQL on http://127.0.0.1:3000/graphql
+```
+
+The UI (`packages/ui`, node >= 24, pnpm 9; run inside that directory):
+
+```sh
+pnpm install && pnpm build && pnpm type-check && pnpm lint && pnpm test
+# the UI's data layer against a real server, on the stack:
+PARTON_DOCKER_EXTRA="-v $(command -v node):/usr/local/bin/node:ro" \
+  test-support/spicedb-stack.sh -p parton-server --test ui_live
 ```

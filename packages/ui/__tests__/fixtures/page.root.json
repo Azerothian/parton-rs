@@ -1,0 +1,106 @@
+{
+  "getPage": {
+    "id": 1,
+    "path": "/",
+    "name": "root",
+    "type": "folder",
+    "values": {
+      "layout": {
+        "path": "/layouts/main",
+        "props": {
+          "theme": "light"
+        }
+      },
+      "sublayouts": [
+        {
+          "path": "/sublayouts/text",
+          "index": 1,
+          "props": {
+            "text": "Home body"
+          },
+          "placeholder": "main"
+        },
+        {
+          "path": "/sublayouts/title",
+          "index": 0,
+          "props": {},
+          "placeholder": "main"
+        }
+      ],
+      "displayName": "Home"
+    },
+    "children": [
+      {
+        "id": 2,
+        "path": "/news",
+        "name": "news",
+        "type": "folder",
+        "values": {
+          "layout": {
+            "path": "/layouts/main",
+            "props": {
+              "theme": "light"
+            }
+          },
+          "sublayouts": [
+            {
+              "path": "/sublayouts/text",
+              "index": 1,
+              "props": {
+                "text": "News body"
+              },
+              "placeholder": "main"
+            },
+            {
+              "path": "/sublayouts/title",
+              "index": 0,
+              "props": {},
+              "placeholder": "main"
+            }
+          ],
+          "displayName": "News"
+        },
+        "children": []
+      },
+      {
+        "id": 4,
+        "path": "/shop",
+        "name": "shop",
+        "type": "folder",
+        "values": {
+          "layout": "/layouts/shop",
+          "dynamic": true,
+          "sublayouts": [
+            {
+              "path": "/sublayouts/text",
+              "index": 1,
+              "props": {
+                "text": "Shop body"
+              },
+              "placeholder": "main"
+            },
+            {
+              "path": "/sublayouts/title",
+              "index": 0,
+              "props": {},
+              "placeholder": "main"
+            }
+          ],
+          "displayName": "Shop"
+        },
+        "children": []
+      },
+      {
+        "id": 5,
+        "path": "/admin",
+        "name": "admin",
+        "type": "folder",
+        "values": {
+          "layout": "/layouts/main",
+          "displayName": "Admin"
+        },
+        "children": []
+      }
+    ]
+  }
+}
