@@ -246,7 +246,8 @@ describe("AuthManager", () => {
         </MemoryRouter>
       </PartonUIConfigManager>,
     );
-    // anonymous: the public schema has no getCurrentUser, nothing is asked
+    // a schema without getCurrentUser (a server that does not serve it):
+    // nothing is asked, the caller is anonymous
     await waitFor(() =>
       expect(screen.getByTestId("who")).toHaveTextContent("anonymous"),
     );
