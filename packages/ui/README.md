@@ -141,6 +141,21 @@ PARTON_DOCKER_EXTRA="-v $(command -v node):/usr/local/bin/node:ro -e PARTON_UI_F
   test-support/spicedb-stack.sh -p parton-server --test ui_live
 ```
 
+### From another repository
+
+The package is not published. An app depends on it by git, pinned to the
+same parton-rs commit as its Cargo `rev`, with the package's folder as the
+`path`:
+
+```json
+"@parton/ui": "git+https://github.com/Azerothian/parton-rs.git#<rev>&path:/packages/ui"
+```
+
+`dist/` is not committed: the package's `prepare` script (`npm run build`)
+builds it when pnpm (or npm) installs it from git. For a commit that is not
+pushed yet, point the dependency at a local checkout instead (a `link:` to
+`packages/ui`, after `pnpm build` there) without committing that.
+
 ## Changes from the TS package
 
 - graphql-jtd 4.0 documents (`md` / `def` / `p` roots, one `el` per list

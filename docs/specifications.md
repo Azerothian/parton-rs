@@ -2593,6 +2593,9 @@ in one repository. TypeScript, built with Vite (ES and CJS bundles, `tsc`
 declarations), tested with vitest; node >= 24, pnpm 9. Peer dependencies:
 `react` / `react-dom` 18, `react-router-dom` 6, `graphql` 16; dependencies:
 `@tanstack/react-query` 5, `@jsonjoy.com/json-pack` (CBOR).
+Not published: an app depends on it by git at the parton-rs commit its
+Cargo `rev` names (`git+https://github.com/Azerothian/parton-rs.git#<rev>&path:/packages/ui`);
+the `prepare` script (`npm run build`) builds `dist/` on that install.
 
 ### 31.1 Pieces
 
