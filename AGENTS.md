@@ -8,7 +8,7 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
 `crates/parton-files`, `crates/parton-authz`,
 `crates/parton-auth-local`, `crates/parton-email`,
 `crates/parton-sea-orm`, `crates/parton-axum`,
-`crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, and the `examples/todo-api`, `examples/greetings` and `examples/library-graphql` apps. See README.md for the design.
+`crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, the `examples/todo-api`, `examples/greetings`, `examples/library-graphql` and `examples/parton-server` apps, and `packages/ui` (`@parton/ui`, the React client). See README.md for the design.
 
 - sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`.
   Bump it on purpose and re-run every test.
@@ -124,6 +124,21 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   never exposed as fields and are cleared once the email is sent or failed.
   MailHog tests (`MAILHOG_SMTP`, `MAILHOG_API`) use a MailHog of your own,
   bound to 127.0.0.1 and removed afterwards; never the foundation's.
+- `packages/ui` is the client side of the wire parton promises
+  (`/graphql.api`, `/auth.api/*`, `/gqljdt.api/<roleHex>`, the `getPage`
+  shape, graphql-jtd 4.0): both sides are in this repo, so a change to one
+  changes the other in the same commit. Fix a mismatch on the side that
+  breaks the promise (docs/specifications.md §31 lists the wire). The UI
+  sends JSON POSTs as `application/json` and multipart with
+  `GraphQL-Require-Preflight`; never loosen the server's guards for it.
+  Build and test it inside `packages/ui` (node >= 24, pnpm 9: `pnpm install`,
+  `pnpm build`, `pnpm type-check`, `pnpm lint`, `pnpm format:check`,
+  `pnpm test`); don't commit `node_modules` or `dist`. After a change to
+  parton-gqljdt, gqlize's schema or parton-items' page, run the live test
+  (`test-support/spicedb-stack.sh -p parton-server --test ui_live` with
+  `PARTON_DOCKER_EXTRA="-v $(command -v node):/usr/local/bin/node:ro"`, and
+  `-e PARTON_UI_FIXTURES=$PWD/packages/ui/__tests__/fixtures` in it to
+  refresh the fixtures the UI's contract tests use).
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),
@@ -131,7 +146,9 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `test-support/spicedb-stack.sh` for each of `parton-spicedb` (default),
   `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
   `-p parton-event-log`, `-p parton-authz`, `-p parton-files` (a run of its own on the
-  foundation with its own Postgres, SpiceDB and RustFS, torn down on exit).
+  foundation with its own Postgres, SpiceDB and RustFS, torn down on exit),
+  and `-p parton-server --test ui_live` when `packages/ui` or its wire
+  changed; plus `packages/ui`'s checks above.
   If you patch in sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
   cargo with a wrapper that mounts them (`CARGO_WRAPPER=...` for the stack
   script), and remove the patches before committing.

@@ -3,7 +3,9 @@
 Source: [Azerothian/parton](https://github.com/Azerothian/parton),
 `packages/core/src/modules`. Every TS module is already a sandwich slice; each
 becomes a slice crate here (or a slice struct inside one, for the tiny ones).
-`packages/ui` is a client and is not ported; the server keeps its wire format.
+`packages/ui` is a client: it is not ported to Rust but moved here as
+`packages/ui` (TypeScript, `@parton/ui`), and the server keeps its wire
+format (docs/specifications.md §31).
 
 ## Decisions
 
@@ -12,7 +14,7 @@ becomes a slice crate here (or a slice struct inside one, for the tiny ones).
   `/gqljdt.api` → `/gqljdt.api/<roleHex>` (`roleHex` = hex of the role id's
   decimal string).
 - **JTD 4.0** output (graphql-jtd-rs as is); `@parton/ui` moves to
-  graphql-jtd 4.
+  graphql-jtd 4 (done: `packages/ui` reads 4.0 documents only).
 - **New databases only.** Table names, token storage and the event log are
   designed fresh; no compatibility with existing parton Postgres data.
 - **Tiny modules are slices inside `parton-data`:** `RoleUpsertSlice`,
@@ -73,7 +75,9 @@ Supersedes the role documents of phase 1 (removed in round 4).
 - **Grants are managed through system-only GraphQL mutations.**
 - **Postgres only** for anything under authz.
 - **Auth is `parton-axum-oauth` only** (prefix `/auth.api`); no local,
-  bearer or JWT-signing crates. `@parton/ui` makes no auth calls.
+  bearer or JWT-signing crates. (Superseded: `@parton/ui` now calls
+  `POST /auth.api/login` and `GET /auth.api/logout` for local login, which
+  `parton-auth-local` serves, and sends the browser to the OIDC login.)
 - **Cron is Temporal schedules** through `parton-temporal`; no `parton-cron`.
 - **Port temporalize** (gqlize's `packages/temporalize`: Temporal
   activities, workflows and per-model queues generated from ormize).

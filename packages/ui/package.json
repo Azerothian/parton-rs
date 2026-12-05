@@ -1,0 +1,71 @@
+{
+  "name": "@parton/ui",
+  "private": true,
+  "version": "0.2.0",
+  "description": "React client for parton-rs: pages from parton-items, the role's JTD from parton-gqljdt, GraphQL at /graphql.api, login at /auth.api.",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.cjs.js",
+  "module": "dist/index.es.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.es.js",
+      "require": "./dist/index.cjs.js"
+    },
+    "./tools/build": {
+      "types": "./dist/tools/build.d.ts",
+      "import": "./dist/tools/build.es.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@9.15.9",
+  "scripts": {
+    "build": "rm -rf dist && vite build && tsc -p tsconfig.build.json",
+    "type-check": "tsc -p tsconfig.json --noEmit",
+    "lint": "oxlint --deny-warnings src __tests__",
+    "format": "prettier . --write --ignore-unknown",
+    "format:check": "prettier . --check --ignore-unknown",
+    "test": "vitest --run",
+    "test:live": "vitest --run --config vitest.live.config.ts",
+    "watch": "vitest"
+  },
+  "dependencies": {
+    "@jsonjoy.com/json-pack": "^1.1.1",
+    "@tanstack/react-query": "^5.62.16",
+    "globby": "^14.0.2"
+  },
+  "peerDependencies": {
+    "graphql": "^16.9.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.24.1"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.4.6",
+    "@testing-library/react": "^16.0.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "graphql": "^16.9.0",
+    "jsdom": "^24.1.0",
+    "memfs": "^4.9.3",
+    "oxlint": "^1.74.0",
+    "prettier": "^3.5.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.24.1",
+    "rollup-plugin-node-externals": "^7.1.2",
+    "typescript": "^7.0.2",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8",
+    "vitest-fetch-mock": "^0.4.3"
+  }
+}

@@ -1,0 +1,114 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+} from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { useQuery } from "../data";
+import {
+  getCurrentUserQuery,
+  getCurrentUserResult,
+  type CurrentUser,
+} from "../logic/user";
+import { usePartonUIConfig } from "./config";
+import type { LoginUser } from "../client";
+
+export interface AuthContextValue {
+  /** the signed-in user, from `classMethods.User.getCurrentUser` */
+  user: CurrentUser | undefined;
+  /** the current-user query is still loading */
+  loading: boolean;
+  /**
+   * Local login (`POST /auth.api/login`). Then the schema is reloaded (the
+   * role decides it) and every query refetched.
+   */
+  login: (username: string, password: string) => Promise<LoginUser>;
+  /** `GET /auth.api/logout`, then the schema is reloaded. */
+  logout: () => Promise<void>;
+  /** Sends the browser to the OIDC login, back to `returnTo` (default: here). */
+  loginWithRedirect: (returnTo?: string) => void;
+  /** Sends the browser to the logout route (ends the provider session too). */
+  logoutWithRedirect: () => void;
+}
+
+const AuthContext = createContext<AuthContextValue>({
+  user: undefined,
+  loading: false,
+  login: () => Promise.reject(new Error("AuthManager is missing")),
+  logout: () => Promise.reject(new Error("AuthManager is missing")),
+  loginWithRedirect: () => {},
+  logoutWithRedirect: () => {},
+});
+
+export interface AuthManagerProps {
+  /** where to send a caller who is not signed in (omit: anonymous allowed) */
+  to?: string;
+  children?: React.ReactNode;
+}
+
+/**
+ * The signed-in user and login / logout for its children. With `to`, a
+ * caller who is not signed in is sent there (inside the router).
+ */
+export function AuthManager(props: AuthManagerProps) {
+  const { to } = props;
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { client, reloadSchema } = usePartonUIConfig();
+  const result = useQuery(getCurrentUserQuery);
+  const user = getCurrentUserResult(result);
+  const loading = result.isLoading;
+
+  useEffect(() => {
+    if (to && !loading && !user && location.pathname !== to) {
+      navigate(to, { replace: true });
+    }
+  }, [to, loading, user, location.pathname, navigate]);
+
+  const login = useCallback(
+    async (username: string, password: string) => {
+      const u = await client.login(username, password);
+      await reloadSchema();
+      return u;
+    },
+    [client, reloadSchema],
+  );
+  const logout = useCallback(async () => {
+    await client.logout();
+    await reloadSchema();
+  }, [client, reloadSchema]);
+  const loginWithRedirect = useCallback(
+    (returnTo?: string) => {
+      window.location.assign(
+        client.loginUrl(returnTo ?? `${location.pathname}${location.search}`),
+      );
+    },
+    [client, location.pathname, location.search],
+  );
+  const logoutWithRedirect = useCallback(() => {
+    window.location.assign(client.logoutUrl());
+  }, [client]);
+
+  if (loading && !user) {
+    return <React.Fragment />;
+  }
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        loading,
+        login,
+        logout,
+        loginWithRedirect,
+        logoutWithRedirect,
+      }}
+    >
+      {props.children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  return useContext(AuthContext);
+}

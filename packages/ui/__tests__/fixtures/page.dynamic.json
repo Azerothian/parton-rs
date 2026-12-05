@@ -1,0 +1,31 @@
+{
+  "getPage": {
+    "id": 4,
+    "path": "/shop",
+    "name": "shop",
+    "type": "folder",
+    "values": {
+      "layout": "/layouts/shop",
+      "dynamic": true,
+      "sublayouts": [
+        {
+          "path": "/sublayouts/text",
+          "index": 1,
+          "props": {
+            "text": "Shop body"
+          },
+          "placeholder": "main"
+        },
+        {
+          "path": "/sublayouts/title",
+          "index": 0,
+          "props": {},
+          "placeholder": "main"
+        }
+      ],
+      "displayName": "Shop"
+    },
+    "children": [],
+    "rest": "p/42"
+  }
+}

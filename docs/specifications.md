@@ -22,7 +22,8 @@ and the code disagree, the code and its tests (`crates/*/tests`,
   `parton-gqljdt`). gqlize-rs, ormize-rs and temporalize-rs are on their
   `mutation-plugin` branches until those merge.
 - **Scope:** the 23 crates under `crates/`, the four examples under
-  `examples/`, and `test-support/spicedb-stack.sh`. The behaviour of gqlize,
+  `examples/`, the `@parton/ui` client in `packages/ui` (§31), and
+  `test-support/spicedb-stack.sh`. The behaviour of gqlize,
   ormize and temporalize themselves (schema generation, filters, guards,
   CSV parsing, the generic workflows) is specified in those repositories and
   is only described here where a parton crate depends on it.
@@ -62,6 +63,7 @@ and the code disagree, the code and its tests (`crates/*/tests`,
 28. [Known gaps and deliberate differences](#28-known-gaps-and-deliberate-differences)
 29. [parton-auth-local](#29-parton-auth-local)
 30. [parton-email](#30-parton-email)
+31. [packages/ui (`@parton/ui`)](#31-packagesui-partonui)
 
 ---
 
@@ -2205,6 +2207,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-spicedb` (unit) | zed rendering, decomposition, dependencies, merging, bad schemas; RLS DDL for hierarchies, model tables, OR-ed checks with conditions, foreign keys, other types and fixed objects, identifier and condition checks; permission plugin fields and roles; relationship parsing; structure specs; copies (checks, ownership, diff order) |
 | `parton-items` (unit) | subtree globs; dynamic prefixes; schema valid |
 | examples | `todo-api` CRUD; `library-graphql` over HTTP; `greetings` (needs Temporal) |
+| `packages/ui` (vitest, `pnpm test`) | the JTD cleaner on graphql-jtd 4.0 shapes (lists, unions, interfaces, enums, fragments, unused variables); the client's wire (JSON POST, multipart with `GraphQL-Require-Preflight`, login / logout, CBOR and JSON schemas, errors); the managers (schema then page, layouts and placeholders, 404, schema reload on login / logout, redirect to `to`); contract tests on fixtures parton-rs served (§31.6) |
 
 ### 27.3 Tests that skip without services
 
@@ -2241,7 +2244,8 @@ parton-spicedb --test stack`.
 
 AGENTS.md requires a run for each of: default (`parton-spicedb`),
 `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
-`-p parton-event-log`, `-p parton-files`, `-p parton-authz`.
+`-p parton-event-log`, `-p parton-files`, `-p parton-authz`; and `-p
+parton-server --test ui_live` when `packages/ui` or its wire changes.
 
 | Stack test | Covers |
 | --- | --- |
@@ -2253,6 +2257,7 @@ AGENTS.md requires a run for each of: default (`parton-spicedb`),
 | `parton-files` `presigns_lists_streams_and_deletes_by_prefix` | list by prefix (pages, sizes); a 3 MiB object streams in several chunks; a missing object is `None`; presigned GET with content-disposition / content-type overrides, a tampered URL and an expired one are 403; presigned PUT refuses another content type and stores the signed one; expiry bounds and header injection refused; delete by prefix removes only under it and refuses the empty prefix |
 | `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants, static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; copies follow their rows (provisional at once, removal fails closed, confirmed by the materializer); **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
 | `parton-event-log` | as §27.3, on the run's Postgres |
+| `parton-server` `ui_live` | `@parton/ui`'s live tests (`packages/ui/__tests__/live`) against these slices: each role's graphql-jtd 4.0 document through the `/gqljdt.api` redirect; pages through `getPage` (layout and sublayouts from values, children, dynamic `rest`, invisible and missing pages `null`); operations the role cannot run are not sent; roles for the admin; multipart upload with the preflight header; `text/plain` → 415 and multipart without preflight → 400. Needs `node` in the cargo container (`PARTON_DOCKER_EXTRA`) and `packages/ui/node_modules`; skipped otherwise |
 
 When patching sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
 cargo through a wrapper that mounts them (`CARGO_WRAPPER=...`) and remove the
@@ -2286,6 +2291,9 @@ From `docs/porting-plan.md`:
   shutdown key; auth-jwt JWKS handling (`kid`, refetch, URL); auth-local
   leaking raw errors; migrator ordering; `data`'s context create overwriting
   an explicit role; `mutationClassMethods` checking `d` instead of `w`.
+
+`packages/ui` against the server: see §31.5 (no `getCurrentUser` yet; local
+login is `parton-auth-local`'s).
 
 Current limits (deliberate):
 
@@ -2474,3 +2482,99 @@ render; any error names the file and fails `DB_READY`.
 
 Delivery is at least once: an SMTP success followed by a failed update is
 sent again on retry.
+
+---
+
+## 31. packages/ui (`@parton/ui`)
+
+**Purpose.** The React client for a parton-rs server, moved from the TS
+parton repository (`packages/ui` at `20ba6bc`) so both sides of the wire are
+in one repository. TypeScript, built with Vite (ES and CJS bundles, `tsc`
+declarations), tested with vitest; node >= 24, pnpm 9. Peer dependencies:
+`react` / `react-dom` 18, `react-router-dom` 6, `graphql` 16; dependencies:
+`@tanstack/react-query` 5, `@jsonjoy.com/json-pack` (CBOR).
+
+### 31.1 Pieces
+
+| Export | Behaviour |
+| --- | --- |
+| `PartonUIConfigManager` | resolves the config (`endpoint`, `layouts`, `sublayouts`, `controls`, `graphql.jtdSchema`) over the defaults, fetches the role's schema (`controls.Loader` until then, `controls.Error` if it fails), provides `{...config, client, schemaVersion, reloadSchema}` and one `QueryClient` |
+| `Page` | `getPage(uri: <router pathname>, levels: 1)`; renders `layouts[page.layout.path]` with the layout's props in a `Suspense` (`controls.Loader`); no page, or no component for its layout → `controls.F404`; sets `document.title` to the display name |
+| `Placeholder name=` | the page's sublayouts whose `placeholder` is `name`, by `index`; each gets `sublayout.props`, then `page.values`, then the placeholder's `props`, then its other props, and `page`; a sublayout path with no component throws |
+| `AuthManager to?` | `useAuth()` → `{user, loading, login, logout, loginWithRedirect, logoutWithRedirect}`; `login` / `logout` call `/auth.api`, then `reloadSchema()`; with `to`, an anonymous caller is navigated there |
+| `BaseManager` | `PartonUIConfigManager` + `BrowserRouter` + optional `AuthManager` + `Page` |
+| `useQuery(doc, vars)`, `useMutation(doc)`, `useUpload(doc)` | React Query over the client; query key `["parton", schemaVersion, print(doc), vars]` |
+| `createPartonClient(endpoint, fetch?)` | the data layer (§31.3) |
+| `@parton/ui/tools/build` | `buildComponentsFile(cwd, input, output, base)`: a `React.lazy` map of a components folder |
+
+An app plugs in by naming components: `layouts` maps an item's
+`values.layout` path to a component, `sublayouts` maps each
+`values.sublayouts[].path`; both may be `React.lazy`.
+
+### 31.2 Schema and cleaning (graphql-jtd 4.0)
+
+The schema is the minified root parton-gqljdt serves: `{md: {query,
+mutation?, subscription?}, def, p}`; a document without `md` and `p` objects
+(graphql-jtd 3) is refused. `cleanDocument(doc, schema)` walks each
+operation from `p[md[operation]]`, resolving `ref` through `def` (or `p`) and
+unwrapping every `el` level: fields not in the type, arguments not in
+`args`, input-object fields not in the input's `p`, and enum literals not in
+`em` are dropped; inline fragments and fragment spreads follow their type
+condition (unknown types dropped, unions through `mp` / their members);
+a selection on a scalar (`t`, e.g. `getPage`'s `u`) loses its selection
+set; a selection set left with nothing but `__*` fields is dropped, and so on
+upwards; variables nothing uses are dropped from the operation. An operation
+left empty is marked `empty` and **not sent** (its data is `{}`).
+`cleanVariables` fits values to the kept variables' declared types the same
+way (unknown input fields and enum values go; scalars and `null` stay).
+
+### 31.3 Wire
+
+`endpoint = {host: "/", path: "graphql.api", jdtPath: "gqljdt.api",
+authPath: "auth.api", options?}`; `options` (`credentials`, `headers`, ...) is
+merged into every request.
+
+| Call | Request | Answer |
+| --- | --- | --- |
+| `fetchSchema()` | `GET {host}{jdtPath}`, `accept: application/cbor, application/json`; redirects followed (→ `/gqljdt.api/<roleHex>`) | `application/cbor` or `application/json` decoded; any other type (an anonymous caller without a role is redirected to `/`) or a non-2xx → `PartonRequestError` |
+| `request(doc, schema, vars, op?)` | `POST {host}{path}`, `content-type: application/json`, body `{query, variables, operationName?}` | `data`; any `errors` → `PartonRequestError(message, status, errors, data)` |
+| `upload(doc, schema, vars, files, op?)` | `POST {host}{path}`, `multipart/form-data`: `operations` (variables with `null` at each file path), `map` (`{"0": ["variables.<path>"]}`), files `0..n`; header `GraphQL-Require-Preflight: 1` | as `request` |
+| `login(username, password)` | `POST {host}{authPath}/login`, JSON `{"username", "password"}` | 2xx: the JSON body (`LoginUser`); otherwise `PartonLoginError` (`"Invalid username or password"` for 401, `"Login failed"` else; the server's body is not shown) |
+| `logout()` | `GET {host}{authPath}/logout`, `redirect: "manual"` | a redirect is success; ≥ 400 → error |
+| `loginUrl(returnTo?)` / `logoutUrl()` | `{host}{authPath}/login?return_to=<encoded>` / `{host}{authPath}/logout` | for a browser navigation (OIDC) |
+
+### 31.4 Pages
+
+`getPageQuery` declares `$uri: String!, $levels: Int` and selects the TS
+`Page` fields (so the document also fits the TS server); against parton-rs
+the cleaner reduces it to `getPage(uri: $uri, levels: $levels)` (JSON).
+`normalizePage(raw, webPath?)` reads parton-items' node `{id, path, name,
+type, values, children, rest?}`: `layout` from `values.layout` (a path, or
+`{path, props}`), `sublayouts` from `values.sublayouts` (`[{path,
+placeholder, index?, props?}]`, sorted by `index`, default the position),
+`displayName` from `values.displayName` (else the name), `props` from
+`values.props`, `webPath` = the requested path (else the item's `path`);
+top-level `layout` / `sublayouts` / `displayName` / `webPath` / `props` (the
+TS server's resolved page) win when present. Children are normalized the
+same way.
+
+### 31.5 What the UI needs from the server
+
+| Need | Server | Status |
+| --- | --- | --- |
+| the caller's role's JTD at `/gqljdt.api` (redirect to `/gqljdt.api/<roleHex>`), CBOR | parton-gqljdt (§14) | served |
+| `getPage(uri: String!, levels: Int)` with `uri` = the path; site from the host | parton-items (§15.4) | served |
+| `getPage` with a full URL in `uri` (what the TS UI sent: `https://host/path`) | parton-items | not accepted (looked up as a path: `null`); this UI sends the path, so only an old client is affected |
+| JSON POSTs and preflighted multipart at `/graphql.api` | parton-gqlize (§7.3), parton-graphql | served |
+| `classMethods { User { getCurrentUser { id userName firstName lastName email disabled role { id name } } } }` for every signed-in caller, `null` for anonymous | parton-data (the TS `auth` module's class method) | **not served**: without it `useAuth().user` is always `undefined` (the operation is not sent) |
+| `POST /auth.api/login` (JSON `{username, password}` → 200 with `{id, userName, firstName, lastName, disabled, role: {id, name}}` and the session cookie; 401 otherwise, no reason) and `GET /auth.api/logout` (ends the session, redirects to `/`) | `parton-auth-local` | not in this repository yet; `parton-axum-oauth` serves `GET /auth.api/login?return_to=` (OIDC) and `GET`/`POST /auth.api/logout` |
+
+### 31.6 Tests
+
+- `pnpm test` (jsdom): `__tests__/jtd.test.ts`, `client.test.ts`,
+  `managers.test.tsx`, `tools/build.test.ts`, and `fixtures.test.tsx` on
+  `__tests__/fixtures`: the `public` (anonymous) and `admin` roles' CBOR
+  documents and `getPage` answers, written by the live test.
+- `pnpm test:live` (`__tests__/live`, node): against `PARTON_URL`; run by
+  `examples/parton-server`'s `ui_live` stack test (§27.4), which writes the
+  fixtures again when `PARTON_UI_FIXTURES` names a directory.

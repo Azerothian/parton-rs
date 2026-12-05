@@ -11,6 +11,8 @@
 # FOUNDATION: the foundation scripts (default ~/dev/billing/test-support/foundation).
 # CARGO_WRAPPER: how to run cargo (default /var/tmp/parton-cargo.sh; /var/tmp/dev-cargo.sh
 # when Cargo.toml patches in sibling checkouts).
+# PARTON_DOCKER_EXTRA: more `docker run` arguments for the cargo container, e.g.
+# `-v $(command -v node):/usr/local/bin/node:ro` for examples/parton-server's ui_live test.
 # In CI, give `cargo test` the same variables (DATABASE_URL, SPICEDB_ENDPOINT,
 # SPICEDB_PRESHARED_KEY) from throwaway services instead.
 set -euo pipefail
@@ -44,5 +46,5 @@ PARTON_DOCKER_ARGS="--network $FOUNDATION_NET --label $RUN_LABEL -e DATABASE_URL
 -e SPICEDB_ENDPOINT=http://$RUN_ID-spicedb:50051 -e SPICEDB_PRESHARED_KEY=$KEY \
 -e TEMPORAL_ADDRESS=$TEMPORAL_ADDRESS -e TEMPORAL_NAMESPACE=$TEMPORAL_NAMESPACE \
 -e S3_ENDPOINT=http://$RUN_ID-rustfs:9000 -e S3_BUCKET=parton-files -e S3_REGION=us-east-1 \
--e S3_ACCESS_KEY_ID=$S3_KEY -e S3_SECRET_ACCESS_KEY=$S3_SECRET" \
+-e S3_ACCESS_KEY_ID=$S3_KEY -e S3_SECRET_ACCESS_KEY=$S3_SECRET ${PARTON_DOCKER_EXTRA:-}" \
   "${CARGO_WRAPPER:-/var/tmp/parton-cargo.sh}" cargo test "${ARGS[@]}" -- --nocapture
