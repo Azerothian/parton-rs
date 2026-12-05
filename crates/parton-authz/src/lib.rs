@@ -55,6 +55,11 @@
 //!   `grant` mutation, workflows) are never touched. A copy owns its whole
 //!   relation (`client#member@user`): SpiceDB is made to match the rows.
 //!   Database rows are only created or updated, never deleted.
+//! - **The default role's pages are everyone's.** Item grants go to the
+//!   role's site role (`site_role:<id>#member`), except for a site's
+//!   default role (anonymous visitors, and users with no role there): no
+//!   one is a member of it and anonymous callers only match `*`, so its
+//!   item grants go to `user:*`.
 //! - [`AuthzFileSlice`]: adds the file's definitions to `SPICEDB_SCHEMA`,
 //!   applies the file on `INITIALIZE` (after `DataSlice` and
 //!   `SpiceDbSlice`, so before any `READY` reads a grant), and adds the
@@ -83,8 +88,8 @@ use parton_spicedb::copy::{CopyFollower, RelationCopy, SubjectSource};
 use parton_spicedb::model::{SubjectType, Term};
 use parton_spicedb::{
     Authz, AuthzSchema, Check, Command as Cmd, Consistency, Definition, Filter, MaterializerSlice,
-    Object, Rel, RlsPolicies, SpiceDbSlice, Subject, TablePolicy, Update, MODEL_PERMISSIONS,
-    SPICEDB_SCHEMA,
+    Object, Rel, RlsPolicies, SpiceDbSlice, Subject, TablePolicy, Update, EVERYONE,
+    MODEL_PERMISSIONS, SPICEDB_SCHEMA,
 };
 use sandwich::{events, slice, Error, Loaf};
 use sea_orm::{
@@ -1259,11 +1264,23 @@ impl AuthzFile {
                     p.add(&at, format!("no item `{path}` on site `{site}`"));
                     continue;
                 };
-                let sr = Subject::set(
-                    "site_role",
-                    or_new(ids.site_role(&site, name), &format!("{site}/{name}")),
-                    "member",
-                );
+                // the site's default role is anonymous visitors' (and the
+                // role of users with none there): nobody is a member of its
+                // site role, and anonymous callers only match `*` sets, so
+                // its pages go to everyone
+                let default = spec
+                    .site_roles
+                    .iter()
+                    .any(|x| x.site == site && &x.role == name && x.default);
+                let sr = if default {
+                    Subject::user(EVERYONE)
+                } else {
+                    Subject::set(
+                        "site_role",
+                        or_new(ids.site_role(&site, name), &format!("{site}/{name}")),
+                        "member",
+                    )
+                };
                 for g in &item.grant {
                     out.insert(Rel::new(Object::new("item", item_id), g, sr.clone()));
                 }

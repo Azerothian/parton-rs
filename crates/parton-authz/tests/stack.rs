@@ -127,6 +127,7 @@ roles:
     items: [{ path: /portal/**, grant: [viewer] }]
   public:
     models: { Site: [query] }
+    items: [{ path: /login, grant: [viewer] }]
 site_roles:
   - { site: main, role: public, default: true }
   - { site: main, role: client }
@@ -148,7 +149,7 @@ definitions:
       view_published: ["client->view_published"]
       edit: ["client->edit"]
   item:
-    relations: { viewer: ["site_role#member", "user"] }
+    relations: { viewer: ["site_role#member", "user", "user:*"] }
     permissions: { view: [viewer] }
 relationships:
   - platform:main#staff@role:admin#member
@@ -401,7 +402,7 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     )
     .await;
     let main = id_of(&db, "SELECT id FROM sites WHERE name = 'main'").await;
-    sql(&db, &format!("INSERT INTO items VALUES (1, {main}, '/'), (2, {main}, '/portal'), (3, {main}, '/private')")).await;
+    sql(&db, &format!("INSERT INTO items VALUES (1, {main}, '/'), (2, {main}, '/portal'), (3, {main}, '/private'), (4, {main}, '/login')")).await;
     sql(&db, "INSERT INTO clients VALUES (1, 'acme'), (2, 'globex')").await;
     sql(
         &db,
@@ -463,6 +464,8 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         format!("model:UserClient#mutate@role:{admin}#member"),
         format!("model_field:User/email#hide@role:{client}#member"),
         format!("item:2#viewer@site_role:{sr_client}#member"),
+        // the default (anonymous) role's pages are everyone's
+        "item:4#viewer@user:*".into(),
         format!("platform:main#staff@role:{admin}#member"),
         "client:1#member@user:7".into(),
         "client:2#platform@platform:main".into(),
@@ -496,6 +499,10 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     .await;
     eventually("members see their client's", || async {
         visible(&db, "locations", "7").await == [10]
+    })
+    .await;
+    eventually("anonymous callers see the default role's pages", || async {
+        visible(&db, "items", "").await == [4]
     })
     .await;
     // a member: published and processed documents of their visible client's
