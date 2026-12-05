@@ -24,6 +24,7 @@ members = [
     "crates/parton-temporal",
     "crates/parton-email",
     "crates/parton-auth-local",
+    "crates/parton-static",
     "examples/todo-api",
     "examples/greetings",
     "examples/library-graphql",

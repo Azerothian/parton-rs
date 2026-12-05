@@ -6,7 +6,7 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
 `crates/parton-event-log`, `crates/parton-cors`, `crates/parton-healthz`,
 `crates/parton-metrics`, `crates/parton-migrate`, `crates/parton-cli`,
 `crates/parton-files`, `crates/parton-authz`,
-`crates/parton-auth-local`, `crates/parton-email`,
+`crates/parton-auth-local`, `crates/parton-email`, `crates/parton-static`,
 `crates/parton-sea-orm`, `crates/parton-axum`,
 `crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, the `examples/todo-api`, `examples/greetings`, `examples/library-graphql` and `examples/parton-server` apps, and `packages/ui` (`@parton/ui`, the React client). See README.md for the design.
 

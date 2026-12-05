@@ -64,6 +64,7 @@ and the code disagree, the code and its tests (`crates/*/tests`,
 29. [parton-auth-local](#29-parton-auth-local)
 30. [parton-email](#30-parton-email)
 31. [packages/ui (`@parton/ui`)](#31-packagesui-partonui)
+32. [parton-static](#32-parton-static)
 
 ---
 
@@ -134,7 +135,7 @@ From AGENTS.md, and as the `[dependencies]` sections stand:
 - `parton-axum-oauth` → `parton-axum` (it extends the axum slice:
   `depends(AxumSlice)`, `HTTP_ROUTES`, `HttpError`, `Session`).
 - `parton-gqlize` → `parton-sea-orm`, `parton-axum` (and gqlize-rs).
-- `parton-cors`, `parton-metrics` → `parton-axum`. `parton-event-log`,
+- `parton-cors`, `parton-metrics`, `parton-static` → `parton-axum`. `parton-event-log`,
   `parton-migrate` → `parton-sea-orm` (`parton-migrate` also uses ormize's
   adapter interface through gqlize).
 - Ported modules may depend on `parton-core` and `parton-data`; the rest
@@ -2681,3 +2682,36 @@ same way.
 - `pnpm test:live` (`__tests__/live`, node): against `PARTON_URL`; run by
   `examples/parton-server`'s `ui_live` stack test (§27.4), which writes the
   fixtures again when `PARTON_UI_FIXTURES` names a directory.
+
+---
+
+## 32. parton-static
+
+**Purpose.** Serve a built web app (a folder, e.g. `@parton/ui` app's Vite
+`dist/`) from the axum slice, behind every route other slices add, with a
+single-page-app fallback for page paths (pages are items, so any path may
+be one).
+
+- `StaticSlice::new(dir)` (name `static`, `depends(AxumSlice)`): on
+  `HTTP_ROUTES` it sets the router's **fallback**, so it only sees requests
+  no route matched. Building the router fails with an `Error` (and so does
+  `start()`) when `dir/<index>` is not a file.
+- Files: tower-http `ServeDir` (content type, conditional requests, ranges,
+  no escape from the folder; directory paths are not listed or indexed).
+  `Cache-Control`: `IMMUTABLE` (`public, max-age=31536000, immutable`) under
+  the immutable prefixes (`/assets` by default; `.immutable(prefix)` adds
+  one), `NO_CACHE` (`no-cache`) otherwise.
+- Pages: a `GET` / `HEAD` with no file at the path, whose last segment has
+  no `.`, is answered with the index file (`no-cache`); so is `/` and any
+  path ending in `/` that is a page. `.spa(false)` turns this off.
+- API paths: a first segment ending in the API suffix (`.api` by default,
+  parton's `/graphql.api`, `/auth.api`, `/file.api`, `/gqljdt.api`;
+  `.api_suffix(None)` turns it off) or a path under an excluded prefix
+  (`/healthz`, `/metrics`, `.exclude(prefix)`) is a plain `404`, never the
+  index. A missing file with an extension, and any other method, are `404`.
+- Tests (`tests/static.rs`, a real server and a folder of its own): routes
+  win; hashed and plain files with their cache headers; `/`, nested and
+  trailing-slash page paths get the index; missing files, `.api` paths,
+  excluded prefixes and other methods are `404`s; a `GET` on a `POST` route
+  keeps the route's `405`; `HEAD` has no body; `spa(false)`; a folder
+  without its index fails the start.
