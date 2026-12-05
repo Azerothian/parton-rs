@@ -3,6 +3,7 @@ export {
   getRolesResult,
   getCurrentUserQuery,
   getCurrentUserResult,
+  setPasswordMutation,
   type CurrentUser,
   type RoleSummary,
 } from "./logic/user";

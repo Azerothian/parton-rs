@@ -99,7 +99,11 @@ async fn an_app_adds_a_column_to_a_core_model() {
     let model = registry.model("User").unwrap();
     assert!(model.fields.contains_key("isBookingTarget"));
     assert!(model.associations.contains_key("role"));
-    let schema = gqlize::try_build(&registry, &SchemaOptions::default()).unwrap();
+    let schema = gqlize::try_build(
+        &registry,
+        &parton_data::with_current_user(SchemaOptions::default()),
+    )
+    .unwrap();
     let ex = Executor::new(
         schema,
         Arc::new(Engine::new(

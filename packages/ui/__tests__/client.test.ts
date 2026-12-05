@@ -217,6 +217,7 @@ describe("login and logout (/auth.api)", () => {
       userName: "root",
       firstName: "Root",
       lastName: null,
+      email: "root@example",
       disabled: false,
       role: { id: 1, name: "admin" },
     };
@@ -250,6 +251,39 @@ describe("login and logout (/auth.api)", () => {
     expect(calls[0].url).toBe("/auth.api/logout");
     expect(calls[0].init.method).toBe("GET");
     expect(calls[0].init.redirect).toBe("manual");
+  });
+
+  it("POSTs forgot-password and reset-password as JSON", async () => {
+    const { f, calls } = mock(() => json({ ok: true }));
+    const c = createPartonClient({}, f);
+    await c.forgotPassword("root");
+    await c.resetPassword("tok", "a long new password");
+    expect(calls.map((x) => x.url)).toEqual([
+      "/auth.api/forgot-password",
+      "/auth.api/reset-password",
+    ]);
+    expect(calls.every((x) => x.init.method === "POST")).toBe(true);
+    expect(header(calls[1], "content-type")).toBe("application/json");
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({
+      username: "root",
+    });
+    expect(JSON.parse(String(calls[1].init.body))).toEqual({
+      token: "tok",
+      password: "a long new password",
+    });
+  });
+
+  it("passes on the reset route's own message", async () => {
+    const { f } = mock(() =>
+      json({ error: "The reset link is invalid or has expired" }, 400),
+    );
+    const err = await createPartonClient({}, f)
+      .resetPassword("old", "a long new password")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PartonRequestError);
+    expect((err as Error).message).toBe(
+      "The reset link is invalid or has expired",
+    );
   });
 
   it("builds the OIDC login URL with an on-site return_to", () => {

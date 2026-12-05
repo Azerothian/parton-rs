@@ -8,6 +8,8 @@
  *
  * - `PARTON_URL`: the server (`http://127.0.0.1:<port>`)
  * - `PARTON_ADMIN_USER`: a user id in the `admin` role
+ * - `PARTON_LOCAL_USER`, `PARTON_LOCAL_PASSWORD` (optional): a user with a
+ *   local password (parton-auth-local), in the `admin` role
  * - `PARTON_UI_FIXTURES` (optional): a directory to write what the server
  *   answered to (the fixtures the contract tests use)
  *
@@ -16,7 +18,7 @@
 import { describe, expect, it } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createPartonClient } from "../../src/client";
+import { createPartonClient, PartonLoginError } from "../../src/client";
 import { getPageQuery, getPageQueryResult } from "../../src/logic/page";
 import {
   getCurrentUserQuery,
@@ -30,6 +32,8 @@ import { named, type JtdMinRoot } from "../../src/jtd";
 const url = process.env.PARTON_URL;
 const admin = process.env.PARTON_ADMIN_USER ?? "9";
 const fixtures = process.env.PARTON_UI_FIXTURES;
+const localUser = process.env.PARTON_LOCAL_USER;
+const localPassword = process.env.PARTON_LOCAL_PASSWORD;
 
 function save(name: string, body: Uint8Array | string) {
   if (!fixtures) return;
@@ -48,6 +52,35 @@ function recorder(headers: Record<string, string> = {}) {
     return fetch(u, { ...init, headers: h });
   };
   return { fetch: f, sent };
+}
+
+/**
+ * A fetch that keeps the session cookie, as a browser would (node's fetch
+ * has no cookie jar).
+ */
+function cookieJar() {
+  const jar = new Map<string, string>();
+  const sent: { url: string; init: RequestInit }[] = [];
+  const f: typeof fetch = async (input, init) => {
+    const u = String(input);
+    const h = new Headers(init?.headers);
+    if (jar.size) {
+      h.set("cookie", [...jar].map(([k, v]) => `${k}=${v}`).join("; "));
+    }
+    sent.push({ url: u, init: { ...init, headers: h } });
+    const res = await fetch(u, { ...init, headers: h });
+    for (const c of res.headers.getSetCookie()) {
+      const [pair, ...attrs] = c.split(";");
+      const eq = pair.indexOf("=");
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      const gone = attrs.some((a) => /^\s*max-age=0\s*$/i.test(a));
+      if (gone || !value) jar.delete(name);
+      else jar.set(name, value);
+    }
+    return res;
+  };
+  return { fetch: f, sent, jar };
 }
 
 function client(user?: string) {
@@ -169,19 +202,21 @@ describe.skipIf(!url)("against parton-rs", () => {
   });
 
   it("asks only for what the caller's role has", async () => {
-    // anonymous: no Role model, no classMethods: nothing is sent
+    // anonymous: no Role model, so nothing is sent for the roles; every
+    // role has classMethods.User.getCurrentUser, null for anonymous
     const { c, sent } = client();
     const schema = await c.fetchSchema();
     const before = sent.length;
     expect(
       getRolesResult({ data: await c.request(getRolesQuery, schema) }),
     ).toEqual([]);
-    expect(
-      getCurrentUserResult({
-        data: await c.request(getCurrentUserQuery, schema),
-      }),
-    ).toBeUndefined();
     expect(sent.length).toBe(before);
+    const anonUser = await c.request<{
+      classMethods?: { User?: { getCurrentUser?: unknown } };
+    }>(getCurrentUserQuery, schema);
+    expect(sent.length).toBe(before + 1);
+    expect(anonUser.classMethods?.User?.getCurrentUser).toBeNull();
+    expect(getCurrentUserResult({ data: anonUser })).toBeUndefined();
 
     // the admin reads roles
     const a = client(admin).c;
@@ -189,19 +224,85 @@ describe.skipIf(!url)("against parton-rs", () => {
     const roles = getRolesResult({ data: await a.request(getRolesQuery, as) });
     expect(roles.map((r) => r.name).sort()).toEqual(["admin", "public"]);
 
-    // classMethods.User.getCurrentUser: when the server has it, it is the
-    // caller (parton-rs does not serve it yet; see docs/specifications.md)
-    const root = as.md.query as string;
-    const cm = as.p[root]?.p?.classMethods;
+    // classMethods.User.getCurrentUser: the caller, with its role here
     const user = getCurrentUserResult({
       data: await a.request(getCurrentUserQuery, as),
     });
-    if (cm) {
-      expect(String(user?.id)).toBe(admin);
-    } else {
-      expect(user).toBeUndefined();
-    }
+    expect(String(user?.id)).toBe(admin);
+    expect(user?.userName).toBe("root");
+    expect(user?.role?.name).toBe("admin");
   });
+
+  it.skipIf(!localUser || !localPassword)(
+    "logs in locally, then sees the user and the user's role's schema",
+    async () => {
+      const jar = cookieJar();
+      const c = createPartonClient({ host: `${url}/` }, jar.fetch);
+      const anon = await c.fetchSchema();
+      const root = anon.md.query as string;
+      const modelsOf = (s: typeof anon) =>
+        s.def[named(s.p[s.md.query as string]!.p!.models!).ref as string];
+      expect(modelsOf(anon)?.p?.User).toBeUndefined();
+      expect(anon.p[root]?.p?.classMethods).toBeTruthy();
+      expect(
+        getCurrentUserResult({
+          data: await c.request(getCurrentUserQuery, anon),
+        }),
+      ).toBeUndefined();
+
+      // a wrong password: the same answer as any failure, no session
+      const bad = await c
+        .login(localUser!, "not the password")
+        .catch((e: unknown) => e);
+      expect(bad).toBeInstanceOf(PartonLoginError);
+      expect((bad as Error).message).toBe("Invalid username or password");
+
+      const who = await c.login(localUser!, localPassword!);
+      expect(who).toMatchObject({
+        userName: localUser,
+        firstName: "Lo",
+        lastName: "Cal",
+        email: "local@example.test",
+        disabled: false,
+        role: { name: "admin" },
+      });
+      expect(jar.jar.size).toBe(1);
+
+      // the schema reloads to the user's role (AuthManager's reloadSchema)
+      const mine = await c.fetchSchema();
+      expect(modelsOf(mine)?.p?.User).toBeTruthy();
+      const me = getCurrentUserResult({
+        data: await c.request(getCurrentUserQuery, mine),
+      });
+      expect(me).toMatchObject({
+        id: who.id,
+        userName: localUser,
+        email: "local@example.test",
+        role: { name: "admin" },
+      });
+
+      // logout ends the session: anonymous again
+      const kept = [...jar.jar];
+      await c.logout();
+      const after = await c.fetchSchema();
+      expect(modelsOf(after)?.p?.User).toBeUndefined();
+      expect(
+        getCurrentUserResult({
+          data: await c.request(getCurrentUserQuery, after),
+        }),
+      ).toBeUndefined();
+      // and the old cookie no longer works (flushed from the store)
+      const replay = await fetch(`${url}/gqljdt.api`, {
+        redirect: "manual",
+        headers: { cookie: kept.map(([k, v]) => `${k}=${v}`).join("; ") },
+      });
+      expect(replay.headers.get("location")).toBe(
+        (await fetch(`${url}/gqljdt.api`, { redirect: "manual" })).headers.get(
+          "location",
+        ),
+      );
+    },
+  );
 
   it("uploads as multipart with the preflight header", async () => {
     const { c, sent } = client(admin);

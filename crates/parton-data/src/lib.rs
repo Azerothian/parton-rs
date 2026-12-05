@@ -48,8 +48,11 @@ use sea_orm::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub mod current_user;
 pub mod entities;
 pub mod rls;
+
+pub use current_user::{with_current_user, CurrentUserGate};
 
 pub use entities::{config, role, site, site_role, user};
 pub use rls::{enforced, request_txn, request_txn_json, rls_config, SystemDb, APP_ROLE};
@@ -67,11 +70,12 @@ pub async fn models(loaf: &Loaf) -> Result<Models, Error> {
     loaf.execute(DATA_MODELS, Models::new(), ()).await
 }
 
-/// The gqlize models of the [`entities`].
+/// The gqlize models of the [`entities`] (without `getCurrentUser`, which
+/// needs [`DataSlice`]'s connection).
 pub fn data_models(models: Models) -> Models {
     CORE_MODELS
         .iter()
-        .fold(models, |m, (name, _)| core_model_default(name, m))
+        .fold(models, |m, (name, _)| core_model_default(name, m, None))
 }
 
 /// parton's core models and their tables, in registration order.
@@ -84,7 +88,7 @@ pub const CORE_MODELS: [(&str, &str); 5] = [
 ];
 
 /// One core model's default description.
-fn core_model_default(name: &str, models: Models) -> Models {
+fn core_model_default(name: &str, models: Models, db: Option<&current_user::DbCell>) -> Models {
     match name {
         "Role" => models.model(
             describe::<role::Entity>("Role")
@@ -92,7 +96,11 @@ fn core_model_default(name: &str, models: Models) -> Models {
                 .has_many("siteRoles", role::Relation::SiteRole),
         ),
         "User" => {
-            models.model(describe::<user::Entity>("User").belongs_to("role", user::Relation::Role))
+            let b = describe::<user::Entity>("User").belongs_to("role", user::Relation::Role);
+            models.model(match db {
+                Some(db) => current_user::add_method(b, db.clone()),
+                None => b,
+            })
         }
         "Site" => models.model(
             describe::<site::Entity>("Site").has_many("siteRoles", site::Relation::SiteRole),
@@ -201,6 +209,8 @@ pub struct DataSlice {
     /// Problems with [`DataSlice::core_model`] calls, reported by
     /// `DB_SCHEMA` (so `start()` fails instead of a panic).
     override_errors: Vec<String>,
+    /// The owner connection `getCurrentUser` reads with.
+    db: current_user::DbCell,
 }
 
 /// Which of a site's roles a user holds there (one role per user per site).
@@ -291,6 +301,7 @@ impl DataSlice {
             resolver: None,
             overrides: HashMap::new(),
             override_errors: Vec::new(),
+            db: Arc::default(),
         }
     }
 
@@ -341,10 +352,15 @@ impl DataSlice {
             return self;
         }
         let describe = Arc::new(describe);
+        // the app's `User` gets `getCurrentUser` too
+        let db = (name == "User").then(|| self.db.clone());
         self.overrides.insert(
             name.to_string(),
             CoreOverride {
-                models: Arc::new(move |m: Models| m.model(describe())),
+                models: Arc::new(move |m: Models| match &db {
+                    Some(db) => m.model(current_user::add_method(describe(), db.clone())),
+                    None => m.model(describe()),
+                }),
                 schema: Arc::new(|b: SchemaBuilder| b.register(E::default())),
             },
         );
@@ -420,8 +436,15 @@ impl DataSlice {
             .iter()
             .fold(models, |m, (name, _)| match self.overrides.get(*name) {
                 Some(o) => (o.models)(m),
-                None => core_model_default(name, m),
+                None => core_model_default(name, m, Some(&self.db)),
             }))
+    }
+
+    /// Keeps the owner connection for `getCurrentUser`.
+    #[on(DB_READY)]
+    async fn db_ready(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        *self.db.write().unwrap_or_else(|e| e.into_inner()) = Some((*db).clone());
+        Ok(())
     }
 
     #[on(ROLES)]

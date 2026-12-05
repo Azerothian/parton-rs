@@ -1,9 +1,11 @@
 //! `@parton/ui`'s data layer against a real parton-rs server
 //! (`test-support/spicedb-stack.sh -p parton-server --test ui_live`).
 //!
-//! Starts the `parton-server` slices on Postgres, SpiceDB and Temporal
-//! (with a test login: `x-test-user: <id>`, as the `parton-graphql` stack
-//! test does), imports a site whose items carry a layout and sublayouts,
+//! Starts the `parton-server` slices on Postgres, SpiceDB and Temporal,
+//! with parton-server's local login (`parton-auth-local` on memory
+//! sessions: `POST /auth.api/login`) and a test login (`x-test-user: <id>`,
+//! as the `parton-graphql` stack test does), imports a site whose items
+//! carry a layout and sublayouts,
 //! then runs `packages/ui`'s live tests (`vitest.live.config.ts`) with
 //! `PARTON_URL` pointing at it. Skipped without the services, without
 //! `node` on the `PATH` (the stack script mounts it with
@@ -17,7 +19,8 @@ use std::time::Duration;
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::Router;
-use parton_axum::{AxumSlice, HTTP_LAYERS};
+use parton_auth_local::{set_password, AuthLocalSlice, Hasher};
+use parton_axum::{AxumSlice, MemoryStore, HTTP_LAYERS};
 use parton_core::UserRef;
 use parton_data::{DataSlice, APP_ROLE};
 use parton_gqljdt::GqljdtSlice;
@@ -99,6 +102,9 @@ impl TestAuth {
     }
 }
 
+/// `local`'s password (user 10, in the `admin` role on the site).
+const LOCAL_PASSWORD: &str = "correct horse battery staple";
+
 fn item(name: &str, values: Value, children: Vec<ImportItem>) -> ImportItem {
     ImportItem {
         name: name.into(),
@@ -143,7 +149,9 @@ async fn ui_data_layer_against_parton_rs() {
                 .worker(CORE_QUEUE)
                 .worker(parton_temporalize::DEFAULT_QUEUE),
         )
-        .slice(AxumSlice::bind("127.0.0.1:0"))
+        // as parton-server: sessions, and local login for the admin role
+        .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))
+        .slice(AuthLocalSlice::new().admin_roles(["admin"]))
         .slice(ContextSlice::new())
         .slice(TestAuth)
         .slice(graphql(GraphqlOptions {
@@ -163,9 +171,14 @@ async fn ui_data_layer_against_parton_rs() {
         "INSERT INTO sites (id, name, is_default, doc) VALUES (1, 'main', true, '{}')",
         "INSERT INTO site_roles (id, site_id, role_id, is_default, doc) VALUES (1, 1, 1, false, '{}'), (2, 1, 2, true, '{}')",
         "INSERT INTO users (id, user_name, first_name, disabled) VALUES (9, 'root', 'Root', false)",
+        "INSERT INTO users (id, user_name, first_name, last_name, email, disabled) VALUES (10, 'local', 'Lo', 'Cal', 'local@example.test', false)",
     ] {
         db.execute_unprepared(q).await.unwrap();
     }
+    // `local` signs in with a password (POST /auth.api/login)
+    set_password(&db, &Hasher::default(), 10, LOCAL_PASSWORD)
+        .await
+        .unwrap();
     // every table the request role touches has policies (as parton-server)
     let mut policies = parton_items::policies(RlsPolicies::new(APP_ROLE));
     let registry = parton_data::models(&loaf)
@@ -183,6 +196,7 @@ async fn ui_data_layer_against_parton_rs() {
     let touch = |s: &str| Update::Touch(s.parse::<Rel>().unwrap());
     let mut grants = vec![
         touch("site_role:1#member@user:9"),
+        touch("site_role:1#member@user:10"),
         touch("model:Site#query@role:2#member"),
     ];
     for model in registry.models.keys() {
@@ -299,6 +313,8 @@ async fn ui_data_layer_against_parton_rs() {
         .arg("vitest.live.config.ts")
         .env("PARTON_URL", &base)
         .env("PARTON_ADMIN_USER", "9")
+        .env("PARTON_LOCAL_USER", "local")
+        .env("PARTON_LOCAL_PASSWORD", LOCAL_PASSWORD)
         .kill_on_drop(true);
     if let Ok(dir) = std::env::var("PARTON_UI_FIXTURES") {
         cmd.env("PARTON_UI_FIXTURES", dir);

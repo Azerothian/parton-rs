@@ -57,14 +57,15 @@ describe("the roles' documents", () => {
     );
   });
 
-  it("have no classMethods.User.getCurrentUser yet (a server gap)", () => {
-    // parton-rs does not serve the TS auth module's getCurrentUser; the
-    // UI asks nothing and treats the caller as signed out
-    expect(cleanDocument(getCurrentUserQuery, pub).operations[0].empty).toBe(
-      true,
+  it("keep classMethods.User.getCurrentUser for every role", () => {
+    // every role's schema has it (null for anonymous), whole
+    const whole =
+      "query getCurrentUserQuery { classMethods { User { getCurrentUser { id userName firstName lastName email disabled role { id name } } } } }";
+    expect(compact(print(cleanDocument(getCurrentUserQuery, pub).doc))).toBe(
+      whole,
     );
-    expect(cleanDocument(getCurrentUserQuery, admin).operations[0].empty).toBe(
-      true,
+    expect(compact(print(cleanDocument(getCurrentUserQuery, admin).doc))).toBe(
+      whole,
     );
   });
 

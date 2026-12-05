@@ -292,7 +292,7 @@ async fn field_hash_keeps_doc_hash_in_step_on_gqlize_writes() {
             .registry()
             .unwrap(),
     );
-    let options = SchemaOptions::default();
+    let options = parton_data::with_current_user(SchemaOptions::default());
     let schema = gqlize::try_build(&registry, &options).unwrap();
     // the executor runs the engine under the schema's own options
     let engine = Engine::new(registry, SeaOrmSlice::from_loaf(&loaf).unwrap());
@@ -312,5 +312,114 @@ async fn field_hash_keeps_doc_hash_in_step_on_gqlize_writes() {
         json!(doc_hash(&doc)),
         "{created}"
     );
+    loaf.shutdown().await.unwrap();
+}
+
+/// A role that reads sites only.
+struct SitesOnly;
+
+impl gqlize::ormize::permission::Permission for SitesOnly {
+    fn model(&self, m: &str) -> bool {
+        m == "Site"
+    }
+    fn query(&self, m: &str) -> bool {
+        m == "Site"
+    }
+    fn mutation(&self, _m: &str) -> bool {
+        false
+    }
+    fn field(&self, m: &str, _f: &str) -> bool {
+        m == "Site"
+    }
+    fn relationship(&self, m: &str, _r: &str, t: &str) -> bool {
+        m == "Site" && t == "Site"
+    }
+    fn query_class_methods(&self, m: &str, _method: &str) -> bool {
+        m == "Site"
+    }
+    fn mutation_class_methods(&self, _m: &str, _method: &str) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn get_current_user_answers_the_callers_own_user_for_any_role() {
+    let loaf = app().await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let me = user::ActiveModel {
+        user_name: Set("me".into()),
+        first_name: Set(Some("Me".into())),
+        email: Set(Some("me@example".into())),
+        disabled: Set(false),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let registry = Arc::new(
+        parton_data::models(&loaf)
+            .await
+            .unwrap()
+            .registry()
+            .unwrap(),
+    );
+    // a role that may not read users at all
+    let options = parton_data::with_current_user(SchemaOptions {
+        permission: Some(Arc::new(SitesOnly)),
+        ..Default::default()
+    });
+    let schema = gqlize::try_build(&registry, &options).unwrap();
+    let sdl = schema.sdl();
+    assert!(sdl.contains("getCurrentUser: CurrentUser"), "{sdl}");
+    // the User type itself is not reachable (nothing names it)
+    assert!(!sdl.contains("\ntype User "), "{sdl}");
+    let engine = Engine::new(registry, db);
+    let ex = Executor::new(schema, Arc::new(engine));
+    let q = "{ classMethods { User { getCurrentUser { id userName firstName lastName email disabled role { id name } } } } }";
+    let run = |ctx: Value| {
+        let ex = &ex;
+        async move { ex.execute(Request::new(q).context(ctx)).await.to_json() }
+    };
+    let anon = run(PartonContext::anonymous().to_json()).await;
+    assert_eq!(
+        anon["data"]["classMethods"]["User"]["getCurrentUser"],
+        Value::Null,
+        "{anon}"
+    );
+    let ctx = PartonContext::user(UserRef {
+        id: me.id.into(),
+        user_name: "me".into(),
+        email: None,
+        role_id: None,
+    })
+    .create(&loaf, ContextRequest::host("www.example"))
+    .await
+    .unwrap();
+    let role = ctx.role.clone().unwrap();
+    let got = run(ctx.to_json()).await;
+    assert_eq!(
+        got["data"]["classMethods"]["User"]["getCurrentUser"],
+        json!({
+            "id": me.id, "userName": "me", "firstName": "Me", "lastName": null,
+            "email": "me@example", "disabled": false,
+            "role": {"id": role.id, "name": role.name},
+        }),
+        "{got}"
+    );
+    // no other part of User: no list, no fields beyond the id
+    let list = ex
+        .execute(
+            Request::new("{ models { User { edges { node { id } } } } }").context(ctx.to_json()),
+        )
+        .await
+        .to_json();
+    assert!(list["errors"].is_array(), "{list}");
+    let field = ex
+        .execute(
+            Request::new("{ node(id: \"x\") { ... on User { userName } } }").context(ctx.to_json()),
+        )
+        .await
+        .to_json();
+    assert!(field["errors"].is_array(), "{field}");
     loaf.shutdown().await.unwrap();
 }

@@ -46,19 +46,19 @@ Query), a router, `AuthManager`, `Page`.
 
 ### What it exposes
 
-| Export                                                                       | What                                                                                                                                                                                                             |
-| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `BaseManager`                                                                | config manager + `BrowserRouter` + (optional) `AuthManager` + `Page`                                                                                                                                             |
-| `PartonUIConfigManager`, `usePartonUIConfig`                                 | fetches the role's JTD (shows `controls.Loader`, or `controls.Error`), provides the config, the client (`client`), `schemaVersion` and `reloadSchema()`                                                          |
-| `Page`, `usePage`                                                            | `getPage(uri: <router path>, levels)` → `layouts[page.layout.path]` (with the layout's props); no page or no layout → `controls.F404`                                                                            |
-| `Placeholder`                                                                | the page's sublayouts for one placeholder name, in `index` order, each with its props, the page's values and `page`                                                                                              |
-| `AuthManager`, `useAuth`                                                     | `user` (from `classMethods.User.getCurrentUser`), `login(username, password)`, `logout()`, `loginWithRedirect(returnTo?)` (OIDC), `logoutWithRedirect()`; with `to`, a caller who is not signed in is sent there |
-| `useQuery`, `useMutation`, `useUpload`                                       | React Query hooks over the client; documents are fitted to the role's schema first                                                                                                                               |
-| `createPartonClient`                                                         | the data layer without React (`fetchSchema`, `request`, `upload`, `login`, `logout`, `loginUrl`, `logoutUrl`)                                                                                                    |
-| `cleanDocument`, `cleanVariables`, `JtdMinRoot`, ...                         | the graphql-jtd 4.0 document types and the cleaner                                                                                                                                                               |
-| `getPageQuery`, `normalizePage`, `getCurrentUserQuery`, `getRolesQuery`, ... | the documents and result readers the managers use                                                                                                                                                                |
-| `FileNotFound`, `Loader`                                                     | the configured controls                                                                                                                                                                                          |
-| `@parton/ui/tools/build`                                                     | `buildComponentsFile()`: writes a `React.lazy` map of a components folder (node, at build time)                                                                                                                  |
+| Export                                                                                              | What                                                                                                                                                                                                             |
+| --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BaseManager`                                                                                       | config manager + `BrowserRouter` + (optional) `AuthManager` + `Page`                                                                                                                                             |
+| `PartonUIConfigManager`, `usePartonUIConfig`                                                        | fetches the role's JTD (shows `controls.Loader`, or `controls.Error`), provides the config, the client (`client`), `schemaVersion` and `reloadSchema()`                                                          |
+| `Page`, `usePage`                                                                                   | `getPage(uri: <router path>, levels)` → `layouts[page.layout.path]` (with the layout's props); no page or no layout → `controls.F404`                                                                            |
+| `Placeholder`                                                                                       | the page's sublayouts for one placeholder name, in `index` order, each with its props, the page's values and `page`                                                                                              |
+| `AuthManager`, `useAuth`                                                                            | `user` (from `classMethods.User.getCurrentUser`), `login(username, password)`, `logout()`, `loginWithRedirect(returnTo?)` (OIDC), `logoutWithRedirect()`; with `to`, a caller who is not signed in is sent there |
+| `useQuery`, `useMutation`, `useUpload`                                                              | React Query hooks over the client; documents are fitted to the role's schema first                                                                                                                               |
+| `createPartonClient`                                                                                | the data layer without React (`fetchSchema`, `request`, `upload`, `login`, `logout`, `loginUrl`, `logoutUrl`, `forgotPassword`, `resetPassword`)                                                                 |
+| `cleanDocument`, `cleanVariables`, `JtdMinRoot`, ...                                                | the graphql-jtd 4.0 document types and the cleaner                                                                                                                                                               |
+| `getPageQuery`, `normalizePage`, `getCurrentUserQuery`, `getRolesQuery`, `setPasswordMutation`, ... | the documents and result readers the managers use (and the admins' `setPassword`)                                                                                                                                |
+| `FileNotFound`, `Loader`                                                                            | the configured controls                                                                                                                                                                                          |
+| `@parton/ui/tools/build`                                                                            | `buildComponentsFile()`: writes a `React.lazy` map of a components folder (node, at build time)                                                                                                                  |
 
 ### Pages
 
@@ -107,6 +107,8 @@ queries are dropped.
 | uploads            | `POST {host}graphql.api`, `multipart/form-data` (the GraphQL multipart request spec) with `GraphQL-Require-Preflight: 1` |
 | local login        | `POST {host}auth.api/login`, `{"username", "password"}` as JSON                                                          |
 | logout             | `GET {host}auth.api/logout` (redirect not followed)                                                                      |
+| forgot password    | `POST {host}auth.api/forgot-password`, `{"username"}` as JSON (always `200` for any account)                             |
+| reset password     | `POST {host}auth.api/reset-password`, `{"token", "password"}` as JSON (the mailed token)                                 |
 | OIDC login         | the browser goes to `{host}auth.api/login?return_to=<path>`                                                              |
 
 `endpoint.options` is added to every request (`credentials: "include"` for a
@@ -158,6 +160,8 @@ PARTON_DOCKER_EXTRA="-v $(command -v node):/usr/local/bin/node:ro -e PARTON_UI_F
 - `AuthManager` navigates with the router (react-router's `redirect()` does
   nothing outside a loader), and has `login` / `logout`.
 - `resetPasswordMutation` (it wrote a password into `UserAuth.token`) is
-  gone; password changes belong to the server's local-login slice.
+  gone: admins use `setPasswordMutation` (parton-auth-local's `setPassword`,
+  a system workflow that stores an argon2id hash), users the mailed
+  forgot / reset flow (`client.forgotPassword`, `client.resetPassword`).
 - `graphql-request`, `graphql-tag`, `@vostro/clean-gql` and
   `@azerothian/jtd-types` are no longer dependencies.

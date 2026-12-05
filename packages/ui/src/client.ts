@@ -9,6 +9,8 @@
  * | uploads | `POST {host}{path}`, `multipart/form-data` with `GraphQL-Require-Preflight: 1` |
  * | local login | `POST {host}{authPath}/login`, JSON `{username, password}` |
  * | logout | `GET {host}{authPath}/logout` |
+ * | forgot password | `POST {host}{authPath}/forgot-password`, JSON `{username}` |
+ * | reset password | `POST {host}{authPath}/reset-password`, JSON `{token, password}` |
  * | OIDC login | the browser goes to `{host}{authPath}/login?return_to=<path>` |
  */
 import type { DocumentNode } from "graphql";
@@ -80,6 +82,7 @@ export interface LoginUser {
   userName: string;
   firstName?: string | null;
   lastName?: string | null;
+  email?: string | null;
   disabled?: boolean;
   role?: { id: string | number; name: string } | null;
   [key: string]: unknown;
@@ -157,6 +160,18 @@ export interface PartonClient {
   loginUrl(returnTo?: string): string;
   /** Where the browser goes to log out (ends the provider's session too). */
   logoutUrl(): string;
+  /**
+   * Asks for a reset mail (`POST /auth.api/forgot-password`, a user name or
+   * email). The server answers the same whether or not the account exists;
+   * only a refused request (rate limit, no reset configured) throws.
+   */
+  forgotPassword(username: string): Promise<void>;
+  /**
+   * Sets a new password with the mailed token (`POST
+   * /auth.api/reset-password`). Throws a `PartonRequestError` with the
+   * server's message (a password rule, or an invalid / expired link).
+   */
+  resetPassword(token: string, password: string): Promise<void>;
 }
 
 const prepared = new WeakMap<
@@ -227,6 +242,27 @@ export function createPartonClient(
       );
     }
     return (body.data ?? {}) as T;
+  }
+
+  /** A JSON POST to an `/auth.api` route; a non-2xx throws its `error`. */
+  async function authPost(route: string, body: Record<string, string>) {
+    const res = await doFetch(join(ep.host, `${ep.authPath}/${route}`), {
+      ...base({
+        "content-type": "application/json",
+        accept: "application/json",
+      }),
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (res.ok) return;
+    let message = `Request failed: ${res.status}`;
+    try {
+      const err = ((await res.json()) as { error?: unknown }).error;
+      if (typeof err === "string" && err) message = err;
+    } catch {
+      // not JSON: keep the status
+    }
+    throw new PartonRequestError(message, res.status);
   }
 
   return {
@@ -355,6 +391,12 @@ export function createPartonClient(
     },
     logoutUrl() {
       return join(ep.host, `${ep.authPath}/logout`);
+    },
+    async forgotPassword(username: string) {
+      await authPost("forgot-password", { username });
+    },
+    async resetPassword(token: string, password: string) {
+      await authPost("reset-password", { token, password });
     },
   };
 }

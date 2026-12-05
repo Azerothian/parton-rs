@@ -22,6 +22,10 @@
 //!   whenever SpiceDB's `model` / `model_field` relationships change
 //!   ([`ContextSlice`] follows them), and every
 //!   [`ContextSlice::refresh_every`].
+//! - **Every role** (the anonymous site default included) gets
+//!   `classMethods { User { getCurrentUser { .. } } }`, the caller's own
+//!   user ([`parton_data::with_current_user`]), whether or not it may read
+//!   the `User` model.
 //! - **Admin roles** also get the mutations `grant` and `assignRole`, which
 //!   run `parton-workflows` as the system, within limits ([`check_grant`]):
 //!   `grant` only touches the relations [`GraphqlOptions::grantable`] lists
@@ -477,11 +481,12 @@ pub fn graphql(options: GraphqlOptions) -> GqlizeSlice {
                     let visibility = SpiceDbPermission::load(&authz, role.id)
                         .await
                         .map_err(Error::handler)?;
-                    let mut opts = SchemaOptions {
+                    // every role gets `classMethods.User.getCurrentUser`
+                    let mut opts = parton_data::with_current_user(SchemaOptions {
                         permission: Some(Arc::new(visibility)),
                         csv,
                         ..Default::default()
-                    };
+                    });
                     if admins.contains(&role.name) {
                         opts.extend_mutation
                             .extend(admin_mutations(&loaf, grantable.clone()));

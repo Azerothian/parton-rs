@@ -73,3 +73,14 @@ export function getCurrentUserResult(
     | undefined;
   return data?.classMethods?.User?.getCurrentUser ?? undefined;
 }
+
+/**
+ * An admin sets a user's local password (parton-auth-local's `setPassword`,
+ * in the admin roles' schemas only; it runs as a system workflow). Users
+ * change their own through forgot / reset password.
+ */
+export const setPasswordMutation = gql`
+  mutation setPassword($userId: Int!, $password: String!) {
+    setPassword(userId: $userId, password: $password)
+  }
+`;
