@@ -1641,6 +1641,7 @@ dependencies = [
 [[package]]
 name = "gqlize"
 version = "0.1.0"
+source = "git+https://github.com/Azerothian/gqlize-rs?rev=8f6f5f1a7d9b0aea3d0477b892d2883c56be0260#8f6f5f1a7d9b0aea3d0477b892d2883c56be0260"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2655,6 +2656,7 @@ dependencies = [
 [[package]]
 name = "ormize"
 version = "0.1.0"
+source = "git+https://github.com/Azerothian/ormize-rs?rev=14c1d58e169fa6368076ba3fdb4b9ffc25332bee#14c1d58e169fa6368076ba3fdb4b9ffc25332bee"
 dependencies = [
  "base64 0.22.1",
  "chrono",

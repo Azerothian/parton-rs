@@ -26,7 +26,7 @@ parton-axum = { path = "crates/parton-axum" }
 parton-temporal = { path = "crates/parton-temporal" }
 parton-gqlize = { path = "crates/parton-gqlize" }
 # the GraphQL projection (it re-exports its model layer, ormize)
-gqlize = { git = "https://github.com/Azerothian/gqlize-rs", rev = "af125e2a8c3def8b4aeedae0fb29642ff5b14469" }
+gqlize = { git = "https://github.com/Azerothian/gqlize-rs", rev = "8f6f5f1a7d9b0aea3d0477b892d2883c56be0260" }
 
 axum = "0.8"
 sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros"] }
@@ -49,10 +49,3 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
-
-# local development against ../gqlize-rs and ../ormize-rs (removed before a
-# release, once those commits are pushed)
-[patch."https://github.com/Azerothian/gqlize-rs"]
-gqlize = { path = "../gqlize-rs" }
-[patch."https://github.com/Azerothian/ormize-rs"]
-ormize = { path = "../ormize-rs" }
