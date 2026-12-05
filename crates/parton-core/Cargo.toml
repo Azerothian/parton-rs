@@ -1,6 +1,6 @@
 [package]
 name = "parton-core"
-description = "parton's core types and events: role documents, the per-request PartonContext and the CONTEXT_CREATE / ROLES waterfalls. No database, no HTTP server."
+description = "parton's core types and events: roles, the per-request PartonContext and the CONTEXT_CREATE / ROLES waterfalls. No database, no HTTP server."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -7,8 +7,13 @@
 //!   ([`parton_data::DATA_MODELS`]) and the SeaORM connection. Its
 //!   permission gate is SpiceDB's ormize plugin
 //!   ([`parton_spicedb::SpiceDbPermissions`], refreshed on `READY` from
-//!   SpiceDB for every role); rows are row-level security's. With
-//!   [`TemporalizeSlice::rls`], each call runs under RLS.
+//!   SpiceDB for every role, and again whenever SpiceDB's `model` /
+//!   `model_field` relationships change, plus every
+//!   [`TemporalizeSlice::refresh_every`]); rows are row-level security's.
+//!   Every call runs under RLS as `parton_data::APP_ROLE` (the system as the
+//!   connecting role) unless [`TemporalizeSlice::rls`] names another role or
+//!   [`TemporalizeSlice::without_rls`] turns it off; every model is marked
+//!   RLS-enabled so the transaction never hinges on one opting in.
 //! - **`TEMPORAL_WORKER`** registers the activities and generic workflows on
 //!   the worker for [`TemporalizeSlice::queue`] (default `parton.models`;
 //!   run `TemporalSlice::worker("parton.models")`).
@@ -24,7 +29,7 @@
 //!
 //! On the worker, before any request runs, this slice's hook:
 //!
-//! 1. verifies the signature (anything else is refused, as
+//! 1. verifies the signature and its expiry (anything else is refused, as
 //!    `TemporalizeForbidden`, without saying why);
 //! 2. reloads the user (missing or disabled: refused) and rebuilds the
 //!    context through [`parton_core::CONTEXT_CREATE`], so role, site and
@@ -49,7 +54,7 @@ use std::sync::{Arc, Mutex};
 use parton_core::{ContextRequest, PartonContext, UserRef};
 use parton_data::{user, DataSlice};
 use parton_sea_orm::{SeaOrmSlice, DB_READY};
-use parton_spicedb::{SpiceDbPermissions, SpiceDbSlice};
+use parton_spicedb::{ChangeWatcher, SpiceDbPermissions, SpiceDbSlice};
 use parton_temporal::{WorkerOptions, TEMPORAL_WORKER};
 use sandwich::{events, slice, Error, Event, Loaf, ResultExt};
 use sea_orm::EntityTrait;
@@ -60,7 +65,7 @@ pub use temporalize::{ErrorType, Failure, Op, Origin, Request, Temporalize, Vali
 
 mod signer;
 
-pub use signer::{Caller, ContextSigner, Untrusted};
+pub use signer::{Caller, ContextSigner, Untrusted, DEFAULT_MAX_AGE};
 
 /// The slice name.
 pub const NAME: &str = "temporalize";
@@ -94,8 +99,13 @@ pub struct TemporalizeSlice {
     permissions: SpiceDbPermissions,
     from_spicedb: bool,
     rls: Option<String>,
+    refresh_every: std::time::Duration,
     engine: Mutex<Option<Arc<Temporalize>>>,
+    watcher: Mutex<Option<Arc<ChangeWatcher>>>,
 }
+
+/// The SpiceDB types whose changes alter what a role reaches.
+pub const PERMISSION_TYPES: [&str; 2] = ["model", "model_field"];
 
 fn forbidden(message: impl Into<String>) -> Failure {
     Failure::caller(ErrorType::Forbidden, message)
@@ -171,9 +181,26 @@ impl TemporalizeSlice {
             configure: None,
             permissions: SpiceDbPermissions::new(),
             from_spicedb: true,
-            rls: None,
+            rls: Some(parton_data::APP_ROLE.into()),
+            refresh_every: std::time::Duration::from_secs(300),
             engine: Mutex::new(None),
+            watcher: Mutex::new(None),
         }
+    }
+
+    /// How long a signed context is valid (default [`DEFAULT_MAX_AGE`],
+    /// 24 hours): longer than any workflow's retries.
+    pub fn max_age(mut self, d: std::time::Duration) -> Self {
+        self.signer = self.signer.max_age(d);
+        self
+    }
+
+    /// Re-read every role's permissions at least this often (default 5
+    /// minutes), besides after each SpiceDB change to `model` /
+    /// `model_field`.
+    pub fn refresh_every(mut self, d: std::time::Duration) -> Self {
+        self.refresh_every = d;
+        self
     }
 
     /// The task queue every model is served on (default
@@ -222,9 +249,17 @@ impl TemporalizeSlice {
     }
 
     /// Run every call under Postgres row-level security as `app_role`
-    /// (`parton_data::APP_ROLE`).
+    /// (the default: `parton_data::APP_ROLE`).
     pub fn rls(mut self, app_role: impl Into<String>) -> Self {
         self.rls = Some(app_role.into());
+        self
+    }
+
+    /// Run calls as the connecting role, outside row-level security (tools
+    /// and apps without RLS policies; on Postgres every caller then sees
+    /// every row its permission plugin lets it reach).
+    pub fn without_rls(mut self) -> Self {
+        self.rls = None;
         self
     }
 
@@ -251,12 +286,14 @@ impl TemporalizeSlice {
 
     #[on(DB_READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let registry = Arc::new(
-            parton_data::models(&loaf)
-                .await?
-                .registry()
-                .map_err(|e| Error::msg(e.0))?,
-        );
+        let mut registry = parton_data::models(&loaf)
+            .await?
+            .registry()
+            .map_err(|e| Error::msg(e.0))?;
+        if self.rls.is_some() {
+            parton_data::enforce_all(&mut registry);
+        }
+        let registry = Arc::new(registry);
         let pool = gqlize::ormize::adapter::sea_orm::pool(SeaOrmSlice::from_loaf(&loaf)?);
         let queue = self.queue.clone();
         let permissions = self.permissions.clone();
@@ -290,10 +327,38 @@ impl TemporalizeSlice {
         Ok(parton_spicedb::model_schema(s))
     }
 
-    /// Roles seeded by other slices' `DB_READY` exist by now.
+    /// Roles seeded by other slices' `DB_READY` exist by now. Then follow
+    /// SpiceDB: a change to `model` / `model_field` re-reads every role.
     #[on(events::READY)]
     async fn roles_ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        self.refresh_roles(&loaf).await
+        self.refresh_roles(&loaf).await?;
+        if !self.from_spicedb {
+            return Ok(());
+        }
+        let authz = loaf
+            .get::<SpiceDbSlice>()
+            .ok_or_else(|| Error::missing(parton_spicedb::slice::NAME))?
+            .authz()?;
+        let me = Arc::downgrade(&self);
+        let watcher =
+            ChangeWatcher::spawn(authz, &PERMISSION_TYPES, self.refresh_every, move || {
+                let (me, loaf) = (me.clone(), loaf.clone());
+                async move {
+                    match me.upgrade() {
+                        Some(me) => me.refresh_roles(&loaf).await.map_err(|e| e.to_string()),
+                        None => Ok(()),
+                    }
+                }
+            });
+        let old = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(watcher);
+        if let Some(old) = old {
+            old.stop().await;
+        }
+        Ok(())
     }
 
     #[on(TEMPORAL_WORKER)]
@@ -306,9 +371,18 @@ impl TemporalizeSlice {
         Ok(opts)
     }
 
-    /// Drops the engine (its hook holds the loaf).
+    /// Stops following SpiceDB and drops the engine (its hook holds the
+    /// loaf).
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
+        let watcher = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(w) = watcher {
+            w.stop().await;
+        }
         self.engine.lock().unwrap_or_else(|e| e.into_inner()).take();
         Ok(())
     }

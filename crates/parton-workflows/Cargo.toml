@@ -1,6 +1,6 @@
 [package]
 name = "parton-workflows"
-description = "parton's core mutations as Temporal workflows: grants and per-site role assignment (provisional rows, then SpiceDB, as durable steps) and user provisioning at OIDC login. System-only: every workflow carries a signed system context."
+description = "parton's core mutations as Temporal workflows: grants and per-site role assignment (provisional rows, then SpiceDB, as durable steps) user provisioning at OIDC login, and copying a row's structure (an item's parent) to SpiceDB. System-only: every workflow carries a signed system context."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

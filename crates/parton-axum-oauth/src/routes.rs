@@ -133,10 +133,10 @@ async fn callback(
             HttpError::bad_request("the login expired or was started in another browser; try again")
         })?;
     if let Some(error) = q.error {
-        return Err(HttpError::new(
-            StatusCode::UNAUTHORIZED,
-            format!("login failed: {error}"),
-        ));
+        // the provider's reason is logged, never echoed: it is the
+        // provider's (or a forged callback's) text, not ours to show
+        tracing::info!(error = %error, "oauth: the provider refused the login");
+        return Err(HttpError::new(StatusCode::UNAUTHORIZED, "login failed"));
     }
     if q.state.as_deref() != Some(flow.state.as_str()) {
         return Err(HttpError::bad_request(

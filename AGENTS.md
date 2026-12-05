@@ -45,18 +45,27 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   databases only. Fix the TS bugs listed in `docs/porting-plan.md` rather
   than copying them.
 - `parton-temporalize` never trusts a context it did not sign: it verifies
-  the HMAC, reloads the user (missing or disabled: refused) and rebuilds
-  role and site through `CONTEXT_CREATE`; a refusal never says why. Keep the
-  forged / tampered / disabled cases in its tests. temporalize
+  the HMAC and the signed expiry (`iat` / `exp`, 24 h by default), reloads
+  the user (missing or disabled: refused) and rebuilds role and site through
+  `CONTEXT_CREATE`; a refusal never says why. Keep the forged / tampered /
+  expired / disabled cases in its tests. temporalize
   (github.com/Azerothian/temporalize-rs) is pinned by `rev`; keep it on the
   same ormize rev as gqlize. Fix temporalize behaviour upstream, then bump.
 - Authorization: SpiceDB is the source, Postgres RLS the enforcement
-  (`parton-spicedb`). Requests run as `parton_app` with `app.user_id` /
-  `app.site_id`; the system connects as the owner. Keep the stack test that
-  checks every user's RLS view against SpiceDB's own answer, and the
-  provisional cases (visible at once; dropped when SpiceDB never confirms;
-  removals fail closed and apply before additions). Core mutations
-  (`parton-workflows`) are system-only. There are no role documents: what a
+  (`parton-spicedb`). Every request (GraphQL, temporalize, direct
+  `request_txn`) runs as `parton_app` with `app.user_id` / `app.site_id` /
+  `app.role_id`; the system connects as the owner. gqlize and temporalize
+  mark every model RLS-enabled whenever an app role is configured, so this
+  never hinges on a model opting in; every table the request role touches
+  needs policies (row grants, or `RlsPolicies::model` for the role's model
+  grants). Keep the stack test that checks every user's RLS view against
+  SpiceDB's own answer, the `parton-graphql` stack test's row checks through
+  `/graphql.api` and temporalize, and the provisional cases (visible at
+  once; dropped when SpiceDB never confirms; removals fail closed and apply
+  before additions). Core mutations (`parton-workflows`) are system-only;
+  the admin `grant` / `assignRole` mutations only reach the relations
+  `GraphqlOptions::grantable` lists, and role membership / site admins on
+  sites the caller can `manage` (keep the refused cases in the stack test). There are no role documents: what a
   role reaches comes from SpiceDB through its ormize permission plugin
   (`SpiceDbPermission`), and workflow injection is an ormize mutation plugin
   (`WorkflowMutationsSlice`); temporalize writes directly (`ScopeCx::direct`)
@@ -71,12 +80,16 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   uploads, GraphiQL, the websocket. Fix gqlize behaviour upstream, then bump
   the `rev`; nothing in `parton-sea-orm` depends on them.
 - `GqlizeSlice` takes a `POST` only as `application/json`, or as
-  `multipart/form-data` (uploads) with a non-empty `GraphQL-Require-Preflight`
-  header: either other form is a cross-site request a page can forge. Its
-  websocket refuses a browser `Origin` that is not the server's own or in
-  `ws_origins`. Keep `tests/http_upload.rs` and `tests/ws.rs`.
+  `multipart/form-data` (uploads) with a non-empty preflight header
+  (`GraphQL-Require-Preflight`, `Apollo-Require-Preflight` or
+  `X-Apollo-Operation-Name`): any other form is a cross-site request a page
+  can forge. `POST /file.api` likewise needs a non-empty
+  `GraphQL-Require-Preflight` or `X-Requested-With`. Its websocket refuses a
+  browser `Origin` that is not the server's own or in `ws_origins`. Keep
+  `tests/http_upload.rs` and `tests/ws.rs`.
 - `parton-axum-oauth` never accepts `HS*` or `none` tokens, never leaks why
-  a token failed to the client, and only redirects to on-site paths after
+  a token or a login failed to the client (not even the provider's `error`
+  value on the callback; it is logged), and only redirects to on-site paths after
   login. Its tests run against the in-process fake provider in
   `tests/oauth.rs`; keep the forgery and bad-callback cases.
 - Checks before handing back: `cargo fmt --all --check`,

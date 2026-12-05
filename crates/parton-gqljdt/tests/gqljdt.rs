@@ -116,3 +116,78 @@ async fn each_role_gets_its_own_document() {
     assert!(value.to_string().contains("Note"), "{value}");
     loaf.shutdown().await.unwrap();
 }
+
+/// A permission that hides every model: what a role with no grants gets.
+struct Nothing;
+
+impl gqlize::ormize::permission::Permission for Nothing {
+    fn model(&self, _: &str) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn documents_follow_schema_rebuilds() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut opts = ConnectOptions::new("sqlite::memory:");
+    opts.max_connections(1).sqlx_logging(false);
+    let hidden = Arc::new(AtomicBool::new(true));
+    let h = hidden.clone();
+    let gqlize = GqlizeSlice::new(Models::new().model(describe::<note::Entity>("Note")))
+        .unwrap()
+        .variants(move |_| {
+            let hide = h.load(Ordering::SeqCst);
+            async move {
+                let mut o = SchemaOptions::default();
+                if hide {
+                    o.permission = Some(Arc::new(Nothing));
+                }
+                Ok(vec![(parton_core::role_hex(12), o)])
+            }
+        });
+    let (loaf, _) = Jam::new("gqljdt-rebuild")
+        .slice(SeaOrmSlice::new(opts))
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(gqlize)
+        .slice(GqljdtSlice::new().json())
+        .slice(Ctx)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let base = format!(
+        "http://{}",
+        loaf.get::<AxumSlice>().unwrap().local_addr().unwrap()
+    );
+    let doc = || async {
+        reqwest::Client::new()
+            .get(format!("{base}/gqljdt.api/3132"))
+            .header("x-role", "12")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    };
+    assert!(!doc().await.contains("Note"));
+    // the role's permissions change: gqlize rebuilds, the document follows
+    hidden.store(false, Ordering::SeqCst);
+    loaf.get::<GqlizeSlice>()
+        .unwrap()
+        .rebuild_variants(loaf.clone())
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if doc().await.contains("Note") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the document never followed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    loaf.shutdown().await.unwrap();
+}

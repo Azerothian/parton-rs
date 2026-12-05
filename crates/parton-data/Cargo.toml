@@ -1,6 +1,6 @@
 [package]
 name = "parton-data"
-description = "parton's data slice: sites, roles, users and site roles on the SeaORM slice, role-document permissions for gqlize, and the per-request site / role context. Also RoleUpsertSlice and FieldHashSlice."
+description = "parton's data slice: sites, roles, users and site roles on the SeaORM slice, the DATA_MODELS waterfall of gqlize models, the per-request site / role context, and the row-level security helpers. Also RoleUpsertSlice and FieldHashSlice."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

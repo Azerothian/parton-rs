@@ -9,9 +9,12 @@
 //! ```
 //!
 //! - Roles `admin` and `public` (the site's default). `admin` sees and writes
-//!   every model and gets the system-only `grant` / `assignRole` mutations;
-//!   `public` reads sites and items. Model visibility is written to SpiceDB
-//!   at start; rows are row-level security's job.
+//!   every model and gets the `grant` / `assignRole` mutations (model, field
+//!   and item grants; role membership and site admins only on sites it
+//!   manages); `public` reads sites and items. Model visibility is written to
+//!   SpiceDB at start, before anything reads it; rows are row-level
+//!   security's job: items and files by their item grants, every model's
+//!   table by its role's `model:<Name>#query` / `#mutate`.
 //! - `/graphql.api` (by the caller's role), `/gqljdt.api/<roleHex>`, OIDC
 //!   login at `/auth.api/login` when `OIDC_ISSUER` is set (users are
 //!   provisioned by a workflow at login).
@@ -40,7 +43,7 @@ use parton_metrics::MetricsSlice;
 use parton_sea_orm::{ConnectOptions, Db, SeaOrmSlice, DB_READY};
 use parton_spicedb::{
     MaterializerSlice, Object, PartonAuthzSlice, Rel, RlsPolicies, SpiceDbRoles, SpiceDbSlice,
-    Subject, Update,
+    Subject, Update, MODEL_PERMISSIONS,
 };
 use parton_temporal::TemporalSlice;
 use parton_temporalize::TemporalizeSlice;
@@ -52,24 +55,40 @@ fn env(k: &str) -> Result<String, Error> {
     std::env::var(k).map_err(|_| Error::msg(format!("{k} is not set")))
 }
 
-/// Applies the RLS policies (after the tables exist) and, once everything is
-/// up, writes the roles' model visibility to SpiceDB.
-struct Setup;
+/// Applies the RLS policies (after the tables exist) and writes the roles'
+/// model visibility to SpiceDB before anything reads it.
+struct Setup {
+    /// `FilesSlice` is loaded (the `files` table exists).
+    files: bool,
+}
 
 #[slice(name = "server-setup", depends(DataSlice, SpiceDbSlice))]
 impl Setup {
+    /// Every table the request role touches gets policies: items and files
+    /// by their item grants, every model's table by the model grants.
     #[on(DB_READY)]
-    async fn policies(self: Arc<Self>, db: Db) -> Result<(), Error> {
-        let sql = parton_files::policies(parton_items::policies(RlsPolicies::new(APP_ROLE)))
-            .lock("users")
-            .lock("configs")
-            .sql()
-            .map_err(Error::handler)?;
+    async fn policies(self: Arc<Self>, loaf: Loaf, db: Db) -> Result<(), Error> {
+        let mut policies = parton_items::policies(RlsPolicies::new(APP_ROLE));
+        if self.files {
+            policies = parton_files::policies(policies);
+        }
+        let registry = parton_data::models(&loaf)
+            .await?
+            .registry()
+            .map_err(|e| Error::msg(e.0))?;
+        for m in registry.models.values() {
+            policies = policies.model(&m.table, &m.name);
+        }
+        let sql = policies.sql().map_err(Error::handler)?;
         db.execute_unprepared(&sql).await.handler_err()?;
         Ok(())
     }
 
-    #[on(events::READY)]
+    /// On `INITIALIZE`, after SpiceDB connected (this slice depends on it)
+    /// and the roles were seeded (`DB_READY`), so before any slice's
+    /// `READY` (the materializer, temporalize, the GraphQL schemas) reads
+    /// the grants.
+    #[on(events::INITIALIZE)]
     async fn visibility(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         let roles = parton_core::roles(&loaf).await?;
         let id = |name: &str| roles.iter().find(|r| r.name == name).map(|r| r.id);
@@ -123,23 +142,32 @@ async fn main() -> Result<(), Error> {
         .slice(SpiceDbSlice::from_env()?)
         .slice(PartonAuthzSlice)
         .slice(ModelSchemaSlice)
-        .slice(MaterializerSlice::new().materialize("item", &MATERIALIZE))
+        .slice(
+            MaterializerSlice::new()
+                .materialize("item", &MATERIALIZE)
+                .materialize("model", &MODEL_PERMISSIONS),
+        )
         .slice(ItemsSlice::new())
         .slice(EventLogSlice::new().table("items"))
-        .slice(Setup)
+        .slice(Setup {
+            files: std::env::var("S3_ENDPOINT").is_ok(),
+        })
         .slice(
             TemporalSlice::connect(&env("TEMPORAL_ADDRESS")?, env("TEMPORAL_NAMESPACE")?)?
                 .worker(CORE_QUEUE)
                 .worker(parton_temporalize::DEFAULT_QUEUE),
         )
-        .slice(TemporalizeSlice::new(env("PARTON_SIGNING_KEY")?.into_bytes()).rls(APP_ROLE))
+        // every call under RLS as parton_app (the default)
+        .slice(TemporalizeSlice::new(
+            env("PARTON_SIGNING_KEY")?.into_bytes(),
+        ))
         .slice(WorkflowsSlice)
         // core models' writes run as workflows (an ormize plugin)
         .slice(WorkflowMutationsSlice::new([
             "Site", "SiteRole", "User", "Role", "Config",
         ]))
         .slice(axum)
-        .slice(ContextSlice)
+        .slice(ContextSlice::new())
         .slice(graphql(GraphqlOptions {
             admin_roles: vec!["admin".into()],
             ..Default::default()

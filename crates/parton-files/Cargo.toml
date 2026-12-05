@@ -1,6 +1,6 @@
 [package]
 name = "parton-files"
-description = "parton's files: /file.api over S3-compatible storage (RustFS), each file attached to an item and visible under row-level security as its item is."
+description = "parton's files: /file.api over S3-compatible storage (RustFS), each file attached to an item: read, added and removed under row-level security as its item allows."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

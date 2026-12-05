@@ -266,6 +266,29 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         Some("b@example")
     );
 
+    // a new subject with a user name another user has fails at once (not
+    // retried for ever), and creates nothing
+    let taken = ProvisionInput {
+        subject: "kc-789".into(),
+        ..provision("c@example")
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(20), wf.provision_user(taken))
+        .await
+        .expect("a taken user name must fail, not retry")
+        .unwrap_err();
+    eprintln!("taken user name refused: {refused}");
+    let n = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT count(*)::int AS n FROM users WHERE subject = 'kc-789'",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i32>("", "n")
+        .unwrap();
+    assert_eq!(n, 0);
+
     // OAUTH_LOGIN provisions and records the parton user id
     let login = AuthUser {
         subject: "kc-456".into(),

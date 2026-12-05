@@ -1,4 +1,4 @@
-//! Items against Postgres and SpiceDB (`test-support/spicedb-stack.sh -p
+//! Items against Postgres, SpiceDB and Temporal (`test-support/spicedb-stack.sh -p
 //! parton-items`); skipped without them.
 
 use std::sync::Arc;
@@ -9,25 +9,48 @@ use parton_data::DataSlice;
 use parton_items::{import_site, ImportItem, ImportSet, ImportSite, ItemsSlice, MATERIALIZE};
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
 use parton_spicedb::{
-    MaterializerSlice, PartonAuthzSlice, Rel, RlsPolicies, SpiceDbRoles, SpiceDbSlice, Update,
+    Consistency, Filter, MaterializerSlice, Object, PartonAuthzSlice, Rel, RlsPolicies,
+    SpiceDbRoles, SpiceDbSlice, StructureSpec, Update,
 };
+use parton_temporal::TemporalSlice;
+use parton_temporalize::TemporalizeSlice;
+use parton_workflows::{WorkflowsSlice, CORE_QUEUE};
 use sandwich::{Jam, Loaf};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use serde_json::{json, Map, Value};
 
-fn env() -> Option<[String; 3]> {
+fn env() -> Option<[String; 5]> {
     let get = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
     match (
         get("DATABASE_URL"),
         get("SPICEDB_ENDPOINT"),
         get("SPICEDB_PRESHARED_KEY"),
+        get("TEMPORAL_ADDRESS"),
+        get("TEMPORAL_NAMESPACE"),
     ) {
-        (Some(d), Some(e), Some(k)) if d.starts_with("postgres") => Some([d, e, k]),
+        (Some(d), Some(e), Some(k), Some(a), Some(n)) if d.starts_with("postgres") => {
+            Some([d, e, k, a, n])
+        }
         _ => {
-            eprintln!("skipped: needs DATABASE_URL (Postgres) and SPICEDB_*");
+            eprintln!("skipped: needs DATABASE_URL (Postgres), SPICEDB_* and TEMPORAL_*");
             None
         }
     }
+}
+
+/// The subjects of `item:<id>#parent` in SpiceDB.
+async fn parents(authz: &parton_spicedb::Authz, id: i32) -> Vec<String> {
+    authz
+        .read(
+            &Filter::resource(&Object::new("item", id)).relation("parent"),
+            Consistency::Full,
+        )
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|r| r.subject.object.id)
+        .collect()
 }
 
 fn item(name: &str, values: Value, children: Vec<ImportItem>) -> ImportItem {
@@ -70,7 +93,7 @@ fn names(page: &Value) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pages_follow_folder_grants() {
-    let Some([url, endpoint, key]) = env() else {
+    let Some([url, endpoint, key, address, namespace]) = env() else {
         return;
     };
     let mut opts = ConnectOptions::new(url);
@@ -85,7 +108,17 @@ async fn pages_follow_folder_grants() {
                 .materialize("item", &MATERIALIZE)
                 .lease(Duration::from_secs(3)),
         )
-        .slice(ItemsSlice::new())
+        // pages live long here: only the grants' version may refresh them
+        .slice(ItemsSlice::new().cache_ttl(Duration::from_secs(600)))
+        .slice(TemporalizeSlice::new(
+            b"0123456789abcdef0123456789abcdef".to_vec(),
+        ))
+        .slice(WorkflowsSlice)
+        .slice(
+            TemporalSlice::connect(&address, namespace)
+                .unwrap()
+                .worker(CORE_QUEUE),
+        )
         .load()
         .await
         .unwrap();
@@ -288,20 +321,20 @@ async fn pages_follow_folder_grants() {
     );
     use parton_items::{move_item, MoveError};
     assert_eq!(
-        move_item(&db, &authz, &reader, "parton_app", a_id, private_id).await,
+        move_item(&loaf, &reader, "parton_app", a_id, private_id).await,
         Err(MoveError::NotFound),
         "the reader cannot even see /private"
     );
     assert_eq!(
-        move_item(&db, &authz, &reader, "parton_app", a_id, b_id).await,
+        move_item(&loaf, &reader, "parton_app", a_id, b_id).await,
         Err(MoveError::Forbidden),
         "the reader sees /news/b but may not edit"
     );
     assert_eq!(
-        move_item(&db, &authz, &editor, "parton_app", news_id, b_id).await,
+        move_item(&loaf, &editor, "parton_app", news_id, b_id).await,
         Err(MoveError::Cycle)
     );
-    move_item(&db, &authz, &editor, "parton_app", a_id, private_id)
+    move_item(&loaf, &editor, "parton_app", a_id, private_id)
         .await
         .unwrap();
     items.invalidate();
@@ -316,17 +349,81 @@ async fn pages_follow_folder_grants() {
         moved["values"]["secret"], "s",
         "private values followed: {moved}"
     );
-    let parent = authz
-        .read(
-            &parton_spicedb::Filter::resource(&parton_spicedb::Object::new("item", a_id))
-                .relation("parent"),
-            parton_spicedb::Consistency::Full,
-        )
+    // SpiceDB's parent follows the row (syncStructureWorkflow, retried by
+    // Temporal until it lands)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if parents(&authz, a_id).await == [private_id.to_string()] {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "item#parent never followed the move: {:?}",
+            parents(&authz, a_id).await
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // a refused move starts nothing and changes nothing
+    assert_eq!(parents(&authz, b_id).await, [news_id.to_string()]);
+    // the copy is the row's: a stray parent in SpiceDB is put right
+    authz
+        .write(&[Update::Touch(
+            format!("item:{b_id}#parent@item:{private_id}")
+                .parse::<Rel>()
+                .unwrap(),
+        )])
         .await
-        .unwrap()
-        .0;
-    assert_eq!(parent.len(), 1);
-    assert_eq!(parent[0].subject.object.id, private_id.to_string());
+        .unwrap();
+    let materializer = loaf.get::<MaterializerSlice>();
+    let fixed = parton_spicedb::structure::sync(
+        &db,
+        &authz,
+        materializer.as_deref(),
+        &StructureSpec::item_parent(),
+        b_id.into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixed.len(), 1, "{fixed:?}");
+    assert_eq!(parents(&authz, b_id).await, [news_id.to_string()]);
+    // and syncing again changes nothing
+    assert!(parton_spicedb::structure::sync(
+        &db,
+        &authz,
+        materializer.as_deref(),
+        &StructureSpec::item_parent(),
+        b_id.into(),
+    )
+    .await
+    .unwrap()
+    .is_empty());
+
+    // a grant change reaches cached pages without `invalidate()`: the
+    // materialized grants' version is part of the key
+    assert_eq!(
+        names(&items.page(&loaf, &reader, "/news", 1).await.unwrap()),
+        ["b", "shop"]
+    );
+    authz
+        .write(&[Update::Delete(
+            format!("item:{news_id}#viewer@site_role:2#member")
+                .parse::<Rel>()
+                .unwrap(),
+        )])
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let p = items.page(&loaf, &reader, "/news", 1).await.unwrap();
+        if p.is_null() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the cached page outlived the revoked grant: {p}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     loaf.shutdown().await.unwrap();
 }

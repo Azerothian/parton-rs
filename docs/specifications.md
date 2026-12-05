@@ -1,0 +1,1988 @@
+# parton-rs specification
+
+This document describes how parton-rs **behaves today**: the slice crates
+built on [sandwich-rs](https://github.com/Azerothian/sandwich-rs), the ported
+TypeScript [parton](https://github.com/Azerothian/parton) modules, how they
+compose, their events, HTTP routes and wire formats, the authorization model,
+and the security rules the code enforces. The overview is in the
+[README](../README.md), the working rules in [AGENTS.md](../AGENTS.md) and the
+porting decisions in [`porting-plan.md`](porting-plan.md). If this document
+and the code disagree, the code and its tests (`crates/*/tests`,
+`examples/*/tests`, and the `#[cfg(test)]` modules) decide.
+
+- **Engine:** sandwich-rs, pinned in the workspace `Cargo.toml` to `rev
+  c715ca46695cd9a37925c629be2f373257a4adba`. The engine's own rules
+  (keys, slices, dependency sorting, chains, crumbs, errors) are in
+  sandwich-rs's `docs/specifications.md`; this document only restates what a
+  parton crate relies on.
+- **Upstream model layer:** gqlize-rs `rev d6caff49…` (it re-exports
+  ormize-rs, which it pins at `76664d3`), temporalize-rs `rev a3c53faf…`
+  (on the same ormize rev), graphql-jtd-rs `rev 179bdead…` (only
+  `parton-gqljdt`). gqlize-rs, ormize-rs and temporalize-rs are on their
+  `mutation-plugin` branches until those merge.
+- **Scope:** the 20 crates under `crates/`, the four examples under
+  `examples/`, and `test-support/spicedb-stack.sh`. The behaviour of gqlize,
+  ormize and temporalize themselves (schema generation, filters, guards,
+  CSV parsing, the generic workflows) is specified in those repositories and
+  is only described here where a parton crate depends on it.
+- **Toolchain:** Rust 2021, `rust-version = 1.85` for the workspace;
+  `parton-temporal` declares `1.92` (the Temporal Rust SDK needs it).
+  `clippy::await_holding_lock` is denied workspace-wide.
+
+## Contents
+
+1. [Conventions](#1-conventions)
+2. [Architecture](#2-architecture)
+3. [parton-sea-orm](#3-parton-sea-orm)
+4. [parton-axum](#4-parton-axum)
+5. [parton-axum-oauth](#5-parton-axum-oauth)
+6. [parton-temporal](#6-parton-temporal)
+7. [parton-gqlize](#7-parton-gqlize)
+8. [parton-core](#8-parton-core)
+9. [parton-data](#9-parton-data)
+10. [parton-spicedb](#10-parton-spicedb)
+11. [parton-temporalize](#11-parton-temporalize)
+12. [parton-workflows](#12-parton-workflows)
+13. [parton-graphql](#13-parton-graphql)
+14. [parton-gqljdt](#14-parton-gqljdt)
+15. [parton-items](#15-parton-items)
+16. [parton-files](#16-parton-files)
+17. [parton-event-log](#17-parton-event-log)
+18. [parton-migrate](#18-parton-migrate)
+19. [parton-cors](#19-parton-cors)
+20. [parton-healthz](#20-parton-healthz)
+21. [parton-metrics](#21-parton-metrics)
+22. [parton-cli](#22-parton-cli)
+23. [Examples](#23-examples)
+24. [Authorization model, end to end](#24-authorization-model-end-to-end)
+25. [Security invariants](#25-security-invariants)
+26. [Configuration and environment variables](#26-configuration-and-environment-variables)
+27. [Tests and stack tests](#27-tests-and-stack-tests)
+28. [Known gaps and deliberate differences](#28-known-gaps-and-deliberate-differences)
+
+---
+
+## 1. Conventions
+
+- **Slice:** a type with a `#[slice(name = ..., depends(...), allow(...))]`
+  impl. Handlers take `self: Arc<Self>` plus any sandwich handler parameter
+  (`Loaf`, `Dep<S>`, `Context<T>`, a `FromCall` type such as `Db`,
+  `TemporalClient`, `Authz`, `SystemDb`, `Metrics`), and for an
+  `Event<T, A>` the shared args `Arc<A>` and the previous value `T`.
+- **Event:** `Event<T, A>` is a waterfall (each handler returns the next
+  `T`); `Signal<A>` is a notification. A custom key only runs once some
+  loaded slice lists it in `allow(...)`. Each key below is given as
+  `CONST` = `"name"`: type.
+- **Lifecycle:** `INITIALIZE` and `READY` run handlers in dependency order;
+  `SHUTDOWN` runs them in **reverse** dependency order. A runtime handler
+  added with `loaf.unshift_signal` runs before every slice's handler of that
+  key.
+- **Errors:** a bad slice fails into `LoadReport::failures` or returns a
+  `sandwich::Error`; no crate panics on bad input. HTTP handlers answer with
+  `parton_axum::HttpError` (§4.4) or their own JSON bodies.
+- **Locks:** every `std::sync::Mutex` / `RwLock` guard is taken and dropped
+  without an `.await` in between; poisoned locks are recovered with
+  `into_inner`.
+- "The system" means `PartonContext::system()` (`override_ = true`, user and
+  role id `-1`), which skips permission checks and runs on the connecting
+  database role, outside row-level security.
+
+---
+
+## 2. Architecture
+
+### 2.1 How the slices compose
+
+An application is one `Jam` listing slice values. The infrastructure slices
+own a resource and expose events that other slices extend:
+
+| Slice (crate) | Owns | Extended through |
+| --- | --- | --- |
+| `SeaOrmSlice` (`parton-sea-orm`) | the SeaORM connection | `DB_SCHEMA`, `DB_READY` |
+| `AxumSlice` (`parton-axum`) | the HTTP listener, router, sessions | `HTTP_ROUTES`, `HTTP_LAYERS`, `HTTP_SERVING` |
+| `OAuthSlice` (`parton-axum-oauth`) | the OpenID provider metadata and JWKS | `OAUTH_LOGIN` |
+| `TemporalSlice` (`parton-temporal`) | the Temporal client and workers | `TEMPORAL_WORKER`, `TEMPORAL_SCHEDULES`, … |
+| `GqlizeSlice` (`parton-gqlize`) | gqlize executors | builder closures |
+| `SpiceDbSlice` (`parton-spicedb`) | the SpiceDB connection and schema | `SPICEDB_SCHEMA`, `SPICEDB_READY` |
+
+The ported parton modules sit on top: `parton-core` (types and the
+`CONTEXT_CREATE` / `ROLES` events, no slice of substance), `parton-data`
+(`DataSlice`: core tables, `DATA_MODELS`, the context waterfall),
+`parton-spicedb` (authorization), `parton-temporalize` (model operations as
+Temporal activities), `parton-workflows` (system-only core mutations and the
+workflow mutation plugin), `parton-graphql` (`/graphql.api`),
+`parton-gqljdt` (`/gqljdt.api`), `parton-items`, `parton-files`, and the
+small modules (`parton-event-log`, `parton-migrate`, `parton-cors`,
+`parton-healthz`, `parton-metrics`, `parton-cli`).
+
+HTTP handlers reach slices through `parton_axum::Inject<T: FromCall<()>>`
+(any sandwich handler parameter as an axum extractor). Cross-slice access
+over HTTP goes through `Inject`; there is no other service locator.
+
+### 2.2 Crate dependency rules
+
+From AGENTS.md, and as the `[dependencies]` sections stand:
+
+- The infrastructure crates (`parton-sea-orm`, `parton-axum`,
+  `parton-temporal`, `parton-cli`, `parton-healthz`, `parton-core`) depend on
+  no other parton crate.
+- `parton-axum-oauth` → `parton-axum` (it extends the axum slice:
+  `depends(AxumSlice)`, `HTTP_ROUTES`, `HttpError`, `Session`).
+- `parton-gqlize` → `parton-sea-orm`, `parton-axum` (and gqlize-rs).
+- `parton-cors`, `parton-metrics` → `parton-axum`. `parton-event-log`,
+  `parton-migrate` → `parton-sea-orm` (`parton-migrate` also uses ormize's
+  adapter interface through gqlize).
+- Ported modules may depend on `parton-core` and `parton-data`; the rest
+  build on the slices they extend and on each other in the order
+  temporalize → workflows → graphql → gqljdt → items:
+
+| Crate | parton dependencies |
+| --- | --- |
+| `parton-data` | core, sea-orm (+ gqlize) |
+| `parton-spicedb` | core, data, sea-orm (+ gqlize) |
+| `parton-temporalize` | core, data, spicedb, sea-orm, temporal (+ temporalize, gqlize) |
+| `parton-workflows` | core, data, sea-orm, spicedb, temporal, temporalize, axum-oauth (+ gqlize) |
+| `parton-graphql` | core (`axum` feature), data, sea-orm, axum, axum-oauth, gqlize, spicedb, temporalize, workflows |
+| `parton-gqljdt` | core (`axum`), axum, gqlize (+ graphql-jtd) |
+| `parton-items` | core, data, sea-orm (`postgres`), spicedb, graphql, temporalize, workflows (+ gqlize) |
+| `parton-files` | core (`axum`), data, sea-orm (`postgres`), axum, spicedb |
+
+- gqlize/ormize/temporalize behaviour is fixed upstream and the `rev`
+  bumped; `parton-sea-orm` depends on none of them.
+
+### 2.3 Slice names and `depends`
+
+| Slice | Name | `depends` | `allow` |
+| --- | --- | --- | --- |
+| `SeaOrmSlice` | `sea-orm` | — | `DB_SCHEMA`, `DB_READY` |
+| `AxumSlice` | `axum` | — | `HTTP_ROUTES`, `HTTP_LAYERS`, `HTTP_SERVING` |
+| `OAuthSlice` | `axum-oauth` | `AxumSlice` | `OAUTH_LOGIN` |
+| `TemporalSlice` | `temporal` | — | `TEMPORAL_CONNECTED`, `TEMPORAL_WORKER`, `TEMPORAL_WORKERS_STARTED`, `TEMPORAL_SCHEDULES` |
+| `GqlizeSlice` | `gqlize` | `SeaOrmSlice`, `AxumSlice` | — |
+| `CoreSlice` | `core` | — | `CONTEXT_CREATE`, `ROLES` |
+| `DataSlice` | `data` | `SeaOrmSlice` | `DATA_MODELS`, `CONTEXT_CREATE`, `ROLES` |
+| `RoleUpsertSlice` | `core-role-upsert` | `DataSlice` | — |
+| `FieldHashSlice` | `core-field-hash` | `DataSlice` | — |
+| `SpiceDbSlice` | `spicedb` | — | `SPICEDB_SCHEMA`, `SPICEDB_READY` |
+| `MaterializerSlice` | `spicedb-materializer` | `SeaOrmSlice`, `SpiceDbSlice` | — |
+| `PartonAuthzSlice` | `parton-authz` | — | — |
+| `TemporalizeSlice` | `temporalize` | `SeaOrmSlice`, `DataSlice` | `TEMPORALIZE_REQUEST` |
+| `WorkflowsSlice` | `parton-workflows` | `TemporalizeSlice` | `OAUTH_LOGIN` |
+| `WorkflowMutationsSlice` | `workflow-mutations` | `TemporalizeSlice` | — |
+| `ModelSchemaSlice` | `parton-graphql-schema` | — | — |
+| `ContextSlice` (`ContextSlice::new()`) | `parton-context` | `DataSlice` | `GRAPHQL_OPTIONS` |
+| `GqljdtSlice` | `gqljdt` | `GqlizeSlice` | — |
+| `ItemsSlice` | `items` | `DataSlice` | `ITEM_PROCESS` |
+| `Setup` (`parton-server`) | `server-setup` | `DataSlice`, `SpiceDbSlice` | — |
+| `FilesSlice` | `files` | `SeaOrmSlice` | — |
+| `EventLogSlice` | `event-log` | `SeaOrmSlice` | — |
+| `MigrateSlice` | `migrate` | `SeaOrmSlice` | — |
+| `CorsSlice` | `cors` | `AxumSlice` | `CORS_CONFIGURE` |
+| `HealthzSlice` | `healthz` | — | `HEALTHZ_CHECK` |
+| `MetricsSlice` | `metrics` | `AxumSlice` | `METRICS_REGISTRY` |
+| `CliSlice` | `cli` | — | `CLI_CONFIGURE`, `CLI_RUN` |
+
+A slice whose handlers use another slice it does not `depends` on finds it
+at call time (`loaf.get::<S>()`) and fails with `Error::missing` /
+`NotReady` (never a panic) when it is absent. Examples:
+`TemporalizeSlice::refresh_roles` needs `SpiceDbSlice` unless
+`.permissions(..)` was given; `WorkflowsSlice` needs `TemporalSlice` and
+`SpiceDbSlice` for its activities.
+
+### 2.4 Lifecycle ordering
+
+**`LOAD`.** `MigrateSlice` unshifts a `DB_READY` handler labelled
+`migrate:up`, so migrations run before any other `DB_READY` handler (§18).
+
+**`INITIALIZE`** (dependency order):
+
+1. `SeaOrmSlice` connects, runs the `DB_SCHEMA` waterfall, applies the
+   schema per its `SchemaMode`, stores the connection, **then emits
+   `DB_READY` from inside its own `INITIALIZE`**. So every `DB_READY`
+   handler runs during `SeaOrmSlice`'s initialize: `migrate:up` first, then
+   slice handlers in dependency order (`DataSlice`-dependent seeding such as
+   `RoleUpsertSlice`, `TemporalizeSlice` building its engine, a non-variant
+   `GqlizeSlice` building its executor, `EventLogSlice` writing triggers).
+   The schema is collected **before** migrations run; with migrations, use
+   `SchemaMode::None`.
+2. `AxumSlice` binds its listener (a busy port fails `start()`), connects
+   Redis sessions when configured, and unshifts `axum:drain` on `SHUTDOWN`.
+3. `TemporalSlice` connects its client, unshifts `temporal:drain`, emits
+   `TEMPORAL_CONNECTED`.
+4. `SpiceDbSlice` connects, runs `SPICEDB_SCHEMA`, validates it, writes it
+   (unless `write_schema(false)` or empty), emits `SPICEDB_READY`.
+5. `OAuthSlice` fetches discovery and JWKS; `FilesSlice` ensures its bucket
+   (up to 20 tries, 500 ms apart); `HealthzSlice` binds and unshifts
+   `healthz:stopping`; `MetricsSlice` builds its registry and emits
+   `METRICS_REGISTRY`; `parton-server`'s `Setup` (which depends on
+   `DataSlice` and `SpiceDbSlice`, so it runs after both, and after the
+   `DB_READY` seeding) writes the roles' model grants to SpiceDB, so they
+   exist before any `READY` handler reads them (§23.4).
+
+**`READY`** (dependency order): `AxumSlice` builds the router
+(`HTTP_ROUTES`, then `HTTP_LAYERS`, then the session layer) and serves, then
+emits `HTTP_SERVING`; `TemporalSlice` runs `TEMPORAL_WORKER` once per task
+queue, starts each worker, emits `TEMPORAL_WORKERS_STARTED`, then applies
+`TEMPORAL_SCHEDULES`; `MaterializerSlice` creates its index and the
+`authz_version` sequence and triggers, compiles its plan and starts its
+follower task; `TemporalizeSlice` refreshes every role's permissions from
+SpiceDB and starts following SpiceDB's `model` / `model_field` changes;
+`ContextSlice` starts following the same changes to rebuild the GraphQL
+schemas; a variant `GqlizeSlice` builds one executor per variant (so after
+all `DB_READY` seeding); `GqljdtSlice` (which depends on `GqlizeSlice`)
+builds its documents and follows gqlize's rebuilds; `HealthzSlice` starts
+serving.
+
+**`SHUTDOWN`**: the unshifted runtime handlers run first (the last one
+unshifted runs first): `axum:drain` (stop accepting, wait for in-flight
+requests up to `shutdown_timeout`, default 30 s, then abort), `temporal:drain`
+(stop polling, wait for in-flight tasks up to 30 s per worker, then leave
+them), `healthz:stopping` (`/healthz` answers `Not OK`). Then slice handlers
+run in reverse dependency order, so dependents shut down while the database,
+Temporal client and SpiceDB connection still exist; `SeaOrmSlice` closes the
+pool last among its dependents. AGENTS.md requires that axum and temporal
+stop taking work before any other slice's `SHUTDOWN`; the tests
+`shutdown_drains_the_server_before_dependents_shut_down` and
+`shutdown_finishes_activities_before_dependents_shut_down` prove it.
+
+### 2.5 Event index
+
+| Constant | Key | Type | Owner |
+| --- | --- | --- | --- |
+| `DB_SCHEMA` | `sea-orm:schema` | `Event<SchemaBuilder>` | sea-orm |
+| `DB_READY` | `sea-orm:ready` | `Signal` | sea-orm |
+| `HTTP_ROUTES` | `axum:routes` | `Event<Router<Loaf>>` | axum |
+| `HTTP_LAYERS` | `axum:layers` | `Event<Router>` | axum |
+| `HTTP_SERVING` | `axum:serving` | `Signal<SocketAddr>` | axum |
+| `OAUTH_LOGIN` | `axum-oauth:login` | `Event<AuthUser>` | axum-oauth |
+| `TEMPORAL_CONNECTED` | `temporal:connected` | `Signal` | temporal |
+| `TEMPORAL_WORKER` | `temporal:worker` | `Event<WorkerOptions>` | temporal |
+| `TEMPORAL_WORKERS_STARTED` | `temporal:workers-started` | `Signal<Vec<String>>` | temporal |
+| `TEMPORAL_SCHEDULES` | `temporal:schedules` | `Event<Vec<ScheduleSpec>>` | temporal |
+| `CONTEXT_CREATE` | `core:context:create` | `Event<PartonContext, ContextRequest>` | core |
+| `ROLES` | `core:roles` | `Event<Vec<RoleRef>>` | core |
+| `DATA_MODELS` | `data:models` | `Event<Models>` | data |
+| `SPICEDB_SCHEMA` | `spicedb:schema` | `Event<AuthzSchema>` | spicedb |
+| `SPICEDB_READY` | `spicedb:ready` | `Signal` | spicedb |
+| `TEMPORALIZE_REQUEST` | `temporalize:request` | `Event<Request, RequestInfo>` | temporalize |
+| `GRAPHQL_OPTIONS` | `graphql:options` | `Event<SchemaOptions, RoleRef>` | graphql |
+| `ITEM_PROCESS` | `item:process` | `Event<Value, Value>` | items |
+| `CORS_CONFIGURE` | `cors:configure` | `Event<CorsOptions>` | cors |
+| `HEALTHZ_CHECK` | `healthz:check` | `Event<bool>` (run with `condition`) | healthz |
+| `METRICS_REGISTRY` | `metrics:registry` | `Signal<Registry>` | metrics |
+| `CLI_CONFIGURE` | `cli:configure` | `Event<Command>` | cli |
+| `CLI_RUN` | `cli:run` | `Event<CliOutcome, ArgMatches>` (run with `condition`) | cli |
+
+Runtime handler labels: `axum:drain`, `temporal:drain`, `healthz:stopping`
+(all on `SHUTDOWN`) and `migrate:up` (on `DB_READY`).
+
+### 2.6 A request's path through a full parton app
+
+For `examples/parton-server` (§23.4):
+
+1. axum receives the request. Layers, outermost first, are those added
+   last to `HTTP_LAYERS`; the session layer wraps everything.
+2. `ContextSlice`'s layer (§13.2) determines the caller (an outer layer's
+   `UserRef`, else the OIDC login, else anonymous), runs `CONTEXT_CREATE`
+   for the `Host`, and stores the `PartonContext` in the request
+   extensions.
+3. `/graphql.api` picks the role's executor (key: the role's hex id);
+   gqlize/ormize check the role's `SpiceDbPermission`, run the whole request
+   in one transaction as `parton_app` under the ormize `RlsConfig` from
+   `parton_data::rls_config` (every model is RLS-enabled), and hand writes of
+   claimed models to the workflow mutation plugin (§12.6).
+4. The plugin signs the caller (user id, site id, issued-at and expiry;
+   never the role) and runs temporalize's `mutateWorkflow` / `csvWorkflow`;
+   the worker verifies, reloads and rebuilds the caller (§11.3) and writes
+   as `parton_app` under RLS.
+5. Grants go through `parton-workflows` (provisional `authz_*` rows, then
+   SpiceDB); the materializer follows SpiceDB's change stream and confirms
+   them (§10.6).
+
+---
+
+## 3. parton-sea-orm
+
+**Purpose.** Owns one SeaORM `DatabaseConnection`; other slices register
+entities and seed data.
+
+**Events.** `DB_SCHEMA` = `"sea-orm:schema"`: `Event<SchemaBuilder>`
+(contributors call `.register(Entity)`; SeaORM orders tables by foreign key,
+so contribution order does not matter). `DB_READY` = `"sea-orm:ready"`:
+`Signal`, emitted right after the schema is applied, inside `INITIALIZE`.
+
+**Builder.**
+
+| Method | Effect |
+| --- | --- |
+| `SeaOrmSlice::new(opts: impl Into<ConnectOptions>)` | connect with these options |
+| `SeaOrmSlice::from_url(url)` | default pool options, SQL logging off |
+| `.schema_mode(SchemaMode)` | `Apply` (default: create every table; fails if one exists), `Sync` (feature `schema-sync`: diff and add), `None` (leave the schema; `DB_SCHEMA` still runs) |
+| `.db()` | the connection; `Error::NotReady` before `INITIALIZE` or after `SHUTDOWN` |
+| `SeaOrmSlice::from_loaf(&loaf)` | `loaf.get::<SeaOrmSlice>()?.db()`; `Error::missing("sea-orm")` without the slice |
+
+**Handler parameter.** `Db` (`FromCall<A>` for every `A`), derefs to
+`DatabaseConnection`. With no connection the call fails and the handler does
+not run.
+
+**Behaviour.** `INITIALIZE`: connect → `DB_SCHEMA` → apply per mode → store
+→ emit `DB_READY`. `SHUTDOWN`: take and close the connection. A restart
+after shutdown reconnects.
+
+**Features.** `sqlite` (default), `postgres`, `mysql` (both with
+`runtime-tokio-rustls`), `schema-sync`.
+
+---
+
+## 4. parton-axum
+
+**Purpose.** Runs an axum HTTP server for the jam.
+
+### 4.1 Events
+
+- `HTTP_ROUTES` = `"axum:routes"`: `Event<Router<Loaf>>`. Router state is
+  the `Loaf`.
+- `HTTP_LAYERS` = `"axum:layers"`: `Event<Router>`, after the `Loaf` is
+  attached as state; layers apply to every route. **The first slice in the
+  chain is the innermost layer.**
+- `HTTP_SERVING` = `"axum:serving"`: `Signal<SocketAddr>`.
+
+### 4.2 Builder
+
+| Method | Effect |
+| --- | --- |
+| `AxumSlice::bind(addr)` | bound during each `INITIALIZE` (port `0` picks one; see `local_addr()`) |
+| `AxumSlice::from_listener(std::net::TcpListener)` | used once; a restart fails `NotReady` |
+| `.sessions(store)` / `.sessions_with(store, configure)` | tower-sessions with any `SessionStore + Clone` |
+| `.redis_sessions(url)` / `.redis_sessions_with(url, configure)` | feature `redis`: a `fred` pool (4 connections, exponential reconnect), connected in `INITIALIZE` with a 10 s timeout (unreachable Redis fails `start()`), closed on `SHUTDOWN` |
+| `.shutdown_timeout(Duration)` | default `DEFAULT_SHUTDOWN_TIMEOUT` = 30 s |
+| `.local_addr()`, `.is_serving()`, `.sessions_enabled()`, `.stop()` | inspection; `stop()` is idempotent |
+| `build_router(&loaf)` | the app as `READY` builds it, without serving (for `oneshot` tests) |
+
+### 4.3 Sessions
+
+`default_session_layer(store)` (also `DEFAULT_SESSION_COOKIE` =
+`"parton.sid"`): cookie `parton.sid`, `HttpOnly` and `Secure`
+(tower-sessions defaults), **`SameSite=Lax`**, expiry
+`OnInactivity(24 h)`. `Strict` is avoided because it drops the cookie on the
+identity provider's redirect back to the login callback. Over plain `http`,
+apps use `sessions_with(store, |l| l.with_secure(false))`. The session layer
+wraps every route and every `HTTP_LAYERS` middleware; a Redis store is only
+applied once connected.
+
+### 4.4 `HttpError` and `Inject`
+
+- `HttpError::{new, bad_request, not_found, internal}`; `From<sandwich::Error>`
+  maps `SliceNotFound` / `NotReady` to `503`, anything else to `500`.
+- `IntoResponse`: a 5xx is logged (`tracing::error!`) and answered with only
+  the canonical status text; a 4xx carries its message.
+- `Inject<T>` (`T: FromCall<()>`, state with `Loaf: FromRef<S>`): rejection
+  `InjectRejection`, answered like `HttpError` for the same error (503 / 500).
+
+### 4.5 Shutdown
+
+`INITIALIZE` unshifts `axum:drain` on `SHUTDOWN` once (guarded by an
+`AtomicBool`; it holds a `Weak` to the slice). It sends the graceful-stop
+signal and waits up to `shutdown_timeout`, then aborts the task with a
+warning. The slice's own `SHUTDOWN` handler calls `stop()` again (in case the
+drain was removed) and closes the session store.
+
+---
+
+## 5. parton-axum-oauth
+
+**Purpose.** OpenID Connect for the axum slice: bearer-token validation for
+APIs and a browser login (authorization code + PKCE) kept in the axum
+slice's server-side session. Depends on `AxumSlice`.
+
+### 5.1 Event
+
+`OAUTH_LOGIN` = `"axum-oauth:login"`: `Event<AuthUser>`, after a browser
+login is verified and before the session is created. A handler can record
+or adjust the user; an error refuses the login with `403 login refused`
+(the error is logged at `info`, not returned).
+
+### 5.2 Builder
+
+| Method | Default | Notes |
+| --- | --- | --- |
+| `OAuthSlice::new(issuer, client_id)` | — | discovery at `{issuer}/.well-known/openid-configuration` |
+| `.client_secret(s)` | none | sent as HTTP Basic (`client_secret_basic`), both parts form-encoded first (RFC 6749 §2.3.1) |
+| `.audiences([..])` | `[client_id]` | bearer `aud` must contain one |
+| `.any_audience()` | — | do not check `aud` on bearer tokens |
+| `.leeway(d)` | 30 s | `exp` / `nbf` skew |
+| `.jwks_refresh_interval(d)` | 60 s | minimum time between JWKS refetches |
+| `.http_client(c)` | reqwest, 10 s timeout | proxies, CAs |
+| `.login(redirect_url)` | off | must be `http(s)`; its path is served as the callback; requires axum sessions or `INITIALIZE` fails |
+| `.scopes([..])` | `openid profile email` | `openid` always added |
+| `.route_prefix(p)` | `/auth` | trailing `/` trimmed (parton uses `/auth.api`) |
+| `.after_login(path)` | `/` | where a login without `return_to` lands |
+| `.after_logout(url)` | none | with an `end_session_endpoint`, logout also ends the provider session |
+| `.session_ttl(d)` | 8 h | login lifetime; not refreshed |
+
+`verify_token(token)` and `authenticate(headers, session)` are public, for
+middleware.
+
+### 5.3 Token validation
+
+- `INITIALIZE`: discovery must succeed and its `issuer` (trailing `/`
+  ignored) must equal the configured issuer; the JWKS must contain at least
+  one usable signing key (keys that fail to parse, and `use: enc` keys, are
+  skipped). With login on, the provider must have authorization and token
+  endpoints. Any failure fails `start()`.
+- Allowed algorithms: `RS256/384/512`, `PS256/384/512`, `ES256`, `ES384`,
+  `EdDSA`. **`HS*` and `none` are never accepted** (`UnsupportedAlgorithm`).
+- Key choice: keys whose `kid` matches (all keys when the token has no
+  `kid`) and whose type and `alg` fit the token's algorithm. An unknown key
+  triggers one JWKS refresh (single-flight, at most once per
+  `jwks_refresh_interval`), then a retry.
+- Checks: signature, `iss` = the discovered issuer, required `exp`, `iss`,
+  `sub`, `aud` per the audiences option, leeway.
+- `TokenError`: `Malformed`, `UnsupportedAlgorithm`, `UnknownKey`,
+  `Expired`, `Invalid(reason)`.
+
+### 5.4 `AuthUser`, extractors and rejections
+
+`AuthUser { subject, name, email, username (preferred_username), roles,
+expires_at, source: Bearer | Session, claims }`; roles from `roles`,
+`realm_access.roles` and `resource_access.<client_id>.roles`, deduplicated;
+`has_role`, `require_role` (403 `requires the \`role\` role`),
+`display_name` (name → username → email → sub).
+
+Extractors `AuthUser` and `MaybeAuthUser` read, in order, an
+`Authorization` header (must be `Bearer <token>`), else the session user
+(only with login enabled and an unexpired `expires`). The result is cached
+in the request extensions. `AuthRejection`:
+
+| Variant | Status | Body / header |
+| --- | --- | --- |
+| `Missing` | 401 | `authentication required`, `WWW-Authenticate: Bearer` |
+| `Invalid(_)` | 401 | **`invalid token`** only (reason logged at `debug`), `WWW-Authenticate: Bearer error="invalid_token"` |
+| `BadHeader` | 400 | header format message |
+| `Unavailable` | 503 | no `OAuthSlice`, provider not connected, or session store error |
+
+`MaybeAuthUser` is `None` without credentials but still rejects an invalid
+bearer token.
+
+### 5.5 Routes (`{prefix}` = `route_prefix`)
+
+| Route | When | Behaviour |
+| --- | --- | --- |
+| `GET {prefix}/me` | always | the caller as JSON (`AuthUser`) |
+| `GET {prefix}/login?return_to=` | login on | stores a `Flow {state, nonce, verifier, return_to, created}` under session key `parton.oauth.flow` (state/nonce 24 random bytes, verifier 32, base64url) and redirects to the authorization endpoint with `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge` (S256), `code_challenge_method=S256` |
+| `GET <redirect path>` | login on | the callback (below) |
+| `GET` / `POST {prefix}/logout` | login on | `session.flush()` (deletes it from the store), then redirects to the provider's end-session URL with `client_id` and `post_logout_redirect_uri` (if `after_logout` and the endpoint exist), else `after_logout`, else `/` |
+
+`return_to` is accepted only if it starts with `/`, not `//`, and has no
+`\`; otherwise `after_login` is used (no open redirect).
+
+Callback steps: the flow is **removed** from the session first (single use);
+missing flow → 400; provider `error` → 401 `login failed` (the provider's
+value is logged at `info`, never echoed); state
+mismatch → 400; flow older than 10 minutes → 400; no code → 400; code
+exchange (form POST with `code_verifier`, Basic auth when confidential;
+unreachable → 502, refused → 401 `login failed`, bad body → 502); no ID
+token → 502; ID token verified with `aud = client_id`, `nonce` must match,
+`azp` if present must be the client id (each failure → 401 `login failed`,
+reason logged at `warn`); roles also taken from the access token when it
+verifies against the same provider; `expires_at = now + session_ttl`;
+`OAUTH_LOGIN` waterfall; **`session.cycle_id()`** (new session id at login,
+against fixation); store `SessionUser {user, expires}` under
+`parton.oauth.user`; session expiry `AtDateTime(expires)`; redirect to
+`return_to`. Session store failures answer 503 `sessions are unavailable`.
+
+---
+
+## 6. parton-temporal
+
+**Purpose.** Owns a Temporal client and runs workers.
+
+### 6.1 Events
+
+- `TEMPORAL_CONNECTED` = `"temporal:connected"`: `Signal`, inside
+  `INITIALIZE`.
+- `TEMPORAL_WORKER` = `"temporal:worker"`: `Event<WorkerOptions>`, once per
+  task queue; handlers check `opts.task_queue` and register workflows and
+  activities.
+- `TEMPORAL_WORKERS_STARTED` = `"temporal:workers-started"`:
+  `Signal<Vec<String>>`.
+- `TEMPORAL_SCHEDULES` = `"temporal:schedules"`: `Event<Vec<ScheduleSpec>>`
+  on `READY` after the workers start.
+
+### 6.2 Builder
+
+| Method | Effect |
+| --- | --- |
+| `TemporalSlice::new(ConnectionOptions, ClientOptions)` | explicit |
+| `TemporalSlice::connect(address, namespace)` | `http://` added when no scheme; only URL errors fail here |
+| `TemporalSlice::from_env()` | Temporal's config loading: `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE`, `temporal.toml`; default `localhost:7233` / `default` |
+| `.worker(queue)` | one worker per distinct queue; none → client only |
+| `.shutdown_timeout(d)` | per worker, default 30 s |
+| `.client()`, `client_from_loaf`, `.task_queues()`, `.running_workers()`, `.stop_workers()` | |
+
+Handler parameter `TemporalClient` (`FromCall`), derefs to `Client`.
+
+### 6.3 Workers
+
+Temporal workers are `!Send`. Each runs on `tokio::task::spawn_blocking`,
+driven by `Handle::current().block_on`, against one SDK `Runtime` per slice
+(created from the current tokio runtime on first use). `spawn_worker` waits
+until the worker is created, so bad options fail `READY`; later errors end
+that worker's task and are logged. The runtime must be multi-threaded.
+
+`INITIALIZE` unshifts `temporal:drain` once; it calls `stop_workers()`:
+signal each worker to stop polling, wait up to `shutdown_timeout`, leave a
+slow worker to finish (warning), return the first worker error after
+stopping all. The slice's own `SHUTDOWN` stops workers again and drops the
+client.
+
+### 6.4 Schedules (cron)
+
+`ScheduleSpec { id, cron, workflow_type, task_queue, input: Value }`;
+`ScheduleSpec::new(..)`, `.input(v)`, `.validate()` (no empty field),
+`.trigger()`, `.action()` (no input when `Null`), `.create_options()`
+(overlap policy **skip**). `apply_schedules(client, specs)` first checks all
+specs (valid, no duplicate id; otherwise nothing is applied), then creates
+each, updating spec/action/overlap on `AlreadyExists`, tries all and
+returns the first error. There is no `parton-cron` crate: cron is Temporal
+schedules.
+
+---
+
+## 7. parton-gqlize
+
+**Purpose.** Serves gqlize-rs (over ormize-rs) through the SeaORM and axum
+slices: entity registration, HTTP, uploads, GraphiQL, websocket. Re-exports
+`gqlize` (and through it `gqlize::ormize`).
+
+### 7.1 Builder
+
+| Method | Effect |
+| --- | --- |
+| `GqlizeSlice::new(models) -> Result<_, DefinitionError>` | registry derived now |
+| `GqlizeSlice::deferred(|loaf| async { Models })` | models computed on `DB_SCHEMA` |
+| `.variants(|loaf| async { Vec<(key, SchemaOptions)> })` | one schema + executor per key, built on `READY`; the slice's own `options` are then unused |
+| `.select(|parts| Option<key>)` | picks a request's variant |
+| `.options(SchemaOptions)` | permission, extensions, CSV limits |
+| `.path(p)` | default `/graphql` |
+| `.graphiql(bool)` | default off |
+| `.on_scope_miss(ScopeMiss)` | default `Silent` |
+| `.context(|parts| Value)` | the GraphQL context per request (default none) |
+| `.rls(RlsConfig)` | ormize Postgres RLS: every request runs in one transaction with the config's role and settings (Postgres); every model is marked RLS-enabled (its own policies kept), so the transaction never hinges on a model opting in |
+| `.ws_origins([..])` | extra origins allowed to open the websocket |
+| `.rebuild_variants(loaf).await` | build every variant again and swap the map in; requests keep the executor they picked; rebuilds are serialized; no-op without variants |
+| `.rebuilt()` | a `watch::Receiver<u64>` that moves on every variant build |
+| `.registry()`, `.executor()`, `.executor_for(parts)`, `.sdls()`, `.execute(req)` | |
+
+### 7.2 Lifecycle
+
+`DB_SCHEMA`: (deferred) build the registry, then register every model's
+entity and each `belongsToMany` join entity (deduplicated by table).
+`DB_READY`: without variants, build the single executor. `READY`: with
+variants, build each (`rebuild_variants`), and again whenever
+`rebuild_variants` is called (parton-graphql does after a grant and on
+SpiceDB changes). Without a match (`select` → `None`, or unknown key),
+requests are refused with **403** `No GraphQL schema for this caller.`; not
+yet built → 503.
+
+### 7.3 HTTP wire format (on `path`, `GET` and `POST`)
+
+- `GET` with `Upgrade: websocket` → the websocket (§7.4).
+- `GET` without `query` and `Accept: text/html` and `graphiql(true)` → the
+  GraphiQL page (graphiql 3.8.3, react 18.3.1 from unpkg).
+- `GET ?query=&variables=&operationName=`: queries only; a mutation
+  (respecting `operationName`) → **405** `Can only perform a mutation
+  operation from a POST request.`
+- `POST application/json` (or `application/graphql-response+json`): body
+  ≤ 16 MiB (`413` otherwise); a JSON object, or an array (a **batch** of 1 to
+  `MAX_BATCH` = 20 operations, answered as an array in order, sharing one
+  context); anything else 400.
+- `POST multipart/form-data` (GraphQL multipart request spec):
+  `operations` (object; batched operations refused), `map`, files. Requires
+  a non-empty `GraphQL-Require-Preflight`, `Apollo-Require-Preflight` or
+  `X-Apollo-Operation-Name` header, else **400**. At most 100 files;
+  `operations` + `map` ≤ 16 MiB together; each file is read up to the
+  largest CSV `max_bytes` of the request's executor plus one byte (so
+  ormize reports `CSV_TOO_LARGE`), the rest drained. A file's text replaces
+  each mapped `null` (non-UTF-8 as `{"$base64": …}`); a map path that names
+  no `null` is 400.
+- Any other `POST` content type → **415** `Send the request as
+  application/json, or as multipart/form-data for uploads.` (a `text/plain`
+  or form body is what a cross-site page can send without a preflight).
+- Errors are `{"errors": [{"message": …}]}`; successful bodies are the
+  executor's `to_json()`.
+
+### 7.4 Websocket (`graphql-transport-ws`)
+
+- A request with an `Origin` header is accepted only if the origin is in
+  `ws_origins` or its host part equals the `Host` header
+  (case-insensitive); otherwise **403** before the upgrade. Requests without
+  `Origin` (non-browsers) are accepted.
+- The subprotocol must be offered, else close `4406`. `connection_init`
+  must arrive within 3 s (`4408`), only once (`4429`); `subscribe` before
+  ack → `4401`; duplicate id → `4409`; bad message → `4400`; `ping` →
+  `pong`; client `complete` aborts that operation. Each subscription sends
+  `next` messages then `complete`, or one `error`. The context is computed
+  once at upgrade.
+
+---
+
+## 8. parton-core
+
+**Purpose.** Shared types and events; no database, no server. Feature
+`axum` makes `PartonContext` an extractor.
+
+### 8.1 Types
+
+- `SYSTEM_ID: i64 = -1`.
+- `UserRef { id: i64, user_name ("userName"), email?, role_id? ("roleId") }`.
+- `RoleRef { id, name }`; `RoleRef::hex()` = `role_hex(id)`.
+- `role_hex(id)`: the hex of the id's **decimal string** (`12` → `"3132"`),
+  the TS `createHexString`; used in `/gqljdt.api/<hex>` and as the GraphQL
+  variant key.
+- `SiteRef { id, name, doc }`, `SiteRoleRef { site_id ("siteId"), role_id
+  ("roleId"), default, doc }`.
+- `PartonContext { user, role, site, site_role, override_ }` with
+  `anonymous()`, `user(UserRef)` (an explicit role set later is kept by the
+  waterfall), `system()` (user and role `system` / `-1`, `override_ = true`),
+  `create(&loaf, ContextRequest)` (runs `CONTEXT_CREATE`), and `to_json()`:
+  `{"user", "role": {id, name}, "site": {id, name}, "siteRole", "override"}`
+  (the GraphQL / ormize context).
+- `ContextRequest { hostname, site_id }` (`site_id` wins over hostname);
+  `ContextRequest::host(h)`.
+- `is_override(&Value)`, `user_id(&Value)`.
+
+### 8.2 Events and slice
+
+- `CONTEXT_CREATE` = `"core:context:create"`:
+  `Event<PartonContext, ContextRequest>`.
+- `ROLES` = `"core:roles"`: `Event<Vec<RoleRef>>`; `roles(&loaf)` runs it
+  from an empty list.
+- `CoreSlice` (`core`) only allows both events, for apps without
+  `DataSlice` (which allows them too).
+
+### 8.3 Extractor (feature `axum`)
+
+`hostname(parts)`: `Host` header (else the URI host), port stripped
+(`[::1]:3000` → `::1`), lowercased. `PartonContext: FromRequestParts`
+returns a context already in the extensions, else builds one from a
+`UserRef` in the extensions (or anonymous) and the hostname, caches it, and
+answers **500** without detail if the waterfall fails (logged).
+
+---
+
+## 9. parton-data
+
+**Purpose.** The TS `data` module: core tables, the gqlize model waterfall,
+roles and the context waterfall, plus `RoleUpsertSlice`, `FieldHashSlice`
+and the RLS helpers.
+
+### 9.1 Tables (`entities`)
+
+| Table | Columns |
+| --- | --- |
+| `roles` | `id` (pk), `name` (unique), `enabled` |
+| `users` | `id`, `user_name` (unique), `subject` (unique, nullable: OIDC `sub`), `email`, `first_name`, `last_name`, `disabled`, `role_id` → roles (`SET NULL`) |
+| `sites` | `id`, `name` (unique), `display_name`, `is_default`, `doc` (JSON; `doc.hostnames` array picks the site), `doc_hash` |
+| `site_roles` | `id`, `site_id` → sites (cascade), `role_id` → roles (cascade), `is_default`, `doc`, `doc_hash` |
+| `configs` | `id`, `kind` (unique), `config` (JSON) |
+
+There are no role documents: what a role may do comes from SpiceDB.
+
+### 9.2 `DataSlice`
+
+- `DATA_MODELS` = `"data:models"`: `Event<Models>`; `models(&loaf)` runs it
+  from `Models::new()`. `DataSlice` adds `Role` (hasMany `users`,
+  `siteRoles`), `User` (belongsTo `role`), `Site` (hasMany `siteRoles`),
+  `SiteRole` (belongsTo `site`, `role`) and `Config` (`data_models`).
+- `DB_SCHEMA`: registers the five entities.
+- `ROLES`: appends enabled roles from the database, sorted by id.
+- `CONTEXT_CREATE` (the handler takes `Db`, `Loaf` and the request):
+  1. the system override passes through unchanged;
+  2. site: by `request.site_id`, else the site whose `doc.hostnames`
+     contains the host (case-insensitive), else the `is_default` site;
+  3. if no role is set: with a `RoleResolver` and a user and a site, the
+     resolver's answer among the site's site roles (`(site role id, role
+     id)`, sorted), discarded unless it is one of them; with a resolver but
+     no user or site, none; without a resolver, `user.role_id`. A role id
+     resolves only to an **enabled** role;
+  4. site role: the site role pairing the site and the role, else the
+     site's `is_default` site role, whose role becomes the context's role if
+     none was set. An explicit role is never overwritten (a TS bug fixed).
+- Builder: `DataSlice::new()`, `.role_resolver(Arc<dyn RoleResolver>)`,
+  `.cache_ttl(d)` (sites, site roles and roles cached together; default
+  5 min; zero: always read), `.invalidate()`.
+- `RoleResolver::role_for(loaf, user, site_id, candidates) ->
+  BoxFuture<Result<Option<i64>>>`. `parton-spicedb`'s `SpiceDbRoles`
+  implements it (§10.8).
+- `doc_hash(&Value)`: SHA-256 hex of canonical JSON (sorted keys, no
+  whitespace).
+
+### 9.3 `RoleUpsertSlice` and `FieldHashSlice`
+
+- `RoleUpsertSlice::new().role(name)…` (`core-role-upsert`, depends on
+  `DataSlice`): on `DB_READY` inserts each missing role by name
+  (`enabled = true`), then invalidates `DataSlice`'s cache.
+- `FieldHashSlice` (`core-field-hash`): on `DATA_MODELS` adds a global
+  `beforeValidate` hook setting `hash = doc_hash(source)` for each
+  configured `(model, source, hash)`; `new()` configures `Site.doc →
+  docHash` and `SiteRole.doc → docHash`; `empty()`, `.field(..)`.
+
+### 9.4 RLS helpers (`rls`)
+
+- `APP_ROLE` = `"parton_app"`.
+- `rls_config(app_role) -> ormize RlsConfig`: role = `app_role` unless the
+  context is the override (then none: the connecting role); settings
+  `app.user_id`, `app.site_id` and `app.role_id` as text from `user.id` /
+  `site.id` / `role.id` (empty when absent); `soft_delete_flag: None`.
+- `request_txn(db, &PartonContext, app_role)` and
+  `request_txn_json(db, &Value, app_role)`: begin; the system gets a plain
+  transaction; a non-Postgres backend is refused (`DbErr::Custom`); the role
+  name must be plain (`[a-z_][a-z0-9_]*`); then `SET LOCAL ROLE "<role>"`
+  and `set_config('app.user_id', $1, true), set_config('app.site_id', $2,
+  true), set_config('app.role_id', $3, true)` as bound parameters.
+- `SystemDb`: a handler parameter for the connection as the system, so that
+  bypassing RLS is spelled out where it happens.
+- `enforced()`: ormize `RlsOptions { enabled: true, .. }` to mark a model as
+  under RLS.
+- `enforce_all(&mut Registry)`: marks every model enabled (keeping its
+  policies). gqlize and temporalize open the request transaction only when
+  some model is enabled; `TemporalizeSlice` calls this whenever it has an
+  app role, and `GqlizeSlice::rls` does the same, so every request runs as
+  the app role whatever the models declare.
+
+---
+
+## 10. parton-spicedb
+
+**Purpose.** SpiceDB as the source of authorization; Postgres row-level
+security as the enforcement.
+
+### 10.1 Client (`client`)
+
+A tonic client generated by `build.rs` from vendored SpiceDB v1 protos
+(`permission_service`, `schema_service`, `watch_service`; client only).
+`Authz::connect(endpoint, preshared_key)` adds `authorization: Bearer <key>`
+to every call. Calls: `write_schema`, `read_schema` (empty on `NotFound`),
+`write(&[Update]) -> revision`, `delete(&Filter)`, `check`,
+`read(&Filter, Consistency) -> (Vec<Rel>, revision)`, `lookup_subjects`
+(wildcards included; sorted, deduplicated), `lookup_resources`,
+`watch(types, from) -> Stream<Changes {updates, through}>`.
+
+Values: `Object` (`type:id`), `Subject` (`type:id`, `type:id#rel`,
+`user(id)`, `set(ty, id, rel)`), `Rel` (`resource#relation@subject`,
+`FromStr` / `Display`), `Update::{Touch, Delete}` (a watched `Create` is a
+`Touch`), `Consistency::{MinimizeLatency, AtLeast, AtExact, Full}`,
+`Filter`. `AuthzError { message, code }`.
+
+### 10.2 The schema model (`model`)
+
+`AuthzSchema` is a list of `Definition { name, relations, permissions,
+hierarchy }`. `Definition::new(..).relation(name, &[subjects]).permission(
+name, &[terms]).hierarchy(relation)`. Only what RLS can enforce from
+materialized sets is expressible:
+
+- subjects: a type (`user`), a wildcard (`user:*`), a subject set
+  (`role#member`);
+- a permission is a **union** of relations, permissions of the same type
+  and arrows (`parent->view`). No intersections, exclusions or caveats.
+
+Identifiers are `[a-z][a-z0-9_]*`. Adding a definition with an existing name
+merges it (identical relations or permissions are kept once; a different
+declaration under the same name is reported by `validate`). `validate`
+checks names, duplicates, relation/permission clashes, the hierarchy
+relation, and that every referenced type, set and arrow target exists.
+`to_zed()` renders SpiceDB's schema language. `decompose(ty, perm)`
+expands a permission into `direct` relations, `arrows` and `hierarchical`
+arrows (those through the hierarchy relation). `depends_on(ty, name)`
+returns every `(type, relation)` whose changes can move members of
+`ty#name`.
+
+### 10.3 `SpiceDbSlice`
+
+- `SPICEDB_SCHEMA` = `"spicedb:schema"`: `Event<AuthzSchema>`.
+- `SPICEDB_READY` = `"spicedb:ready"`: `Signal`.
+- `SpiceDbSlice::new(endpoint, preshared_key)`, `::from_env()`
+  (`SPICEDB_ENDPOINT`, `SPICEDB_PRESHARED_KEY`), `.write_schema(bool)`
+  (default on; off when applied with `zed`), `.authz()`, `.schema()`.
+- `INITIALIZE`: connect, run `SPICEDB_SCHEMA`, validate, write the zed
+  schema when enabled and non-empty, emit `SPICEDB_READY`. `SHUTDOWN` drops
+  the connection.
+- `Authz` is a `FromCall` handler parameter.
+
+### 10.4 Base, model and field definitions
+
+- `base_schema` / `PartonAuthzSlice`: `definition user {}`,
+  `definition role { relation member: user }`,
+  `definition site_role { relation member: user }`.
+- `model_schema` (added by `TemporalizeSlice` and `ModelSchemaSlice`):
+  `definition model { relation query: role#member; relation mutate:
+  role#member }` and `definition model_field { relation hide: role#member;
+  relation readonly: role#member }`.
+- `parton-items` adds `site` and `item` (§15.2).
+
+### 10.5 Materialized tables (`store`)
+
+| Table | Key | Other columns | Meaning |
+| --- | --- | --- | --- |
+| `authz_member` | `(set_id, user_id)` | `provisional_at: Option<i64>` | members of each subject set: `role:3#member` → user ids; `user:7` → `7`; `*` → `*` |
+| `authz_grant` | `(resource_type, resource_id, permission, set_id)` | `provisional_at` | which sets hold a permission on an object |
+| `authz_checkpoint` | `id` (always 1) | `revision`, `owner`, `heartbeat_at` | the stream position and the lease |
+
+On Postgres, `READY` also (in one transaction under
+`pg_advisory_xact_lock(hashtext('parton.authz.ddl'))`, so instances do not
+collide) creates index `authz_member_user ON authz_member (user_id)`, the
+sequence `authz_version`, and deferred constraint triggers
+`authz_grant_version` / `authz_member_version` (`AFTER INSERT OR UPDATE OR
+DELETE … DEFERRABLE INITIALLY DEFERRED FOR EACH ROW`) that call
+`nextval('authz_version')` at the commit of any transaction writing those
+tables: the materializer's batches and provisional rows, in any process.
+`authz_version(db) -> Option<i64>` reads it (`None` without the sequence or
+off Postgres); caches of what RLS shows a caller key on it (§15.4).
+
+### 10.6 `MaterializerSlice`
+
+Builder: `MaterializerSlice::new()`, `.materialize(ty, &[perms])` (the
+permissions RLS policies check), `.user_type(ty)` (default `user`),
+`.lease(d)` (default 30 s), `.provisional_ttl(d)` (default 10 min),
+`.applied()` (a `watch::Receiver<u64>` counting applied batches),
+`.rebuild(db, authz)`, `.provisional(conn, &updates)`.
+
+**What a grant is.** For each target `(type, permission)` the decomposition
+gives the relations whose subjects grant it directly (subject set:
+`user:<id>`, `*` for `user:*`, `<type>:<id>#<rel>` for a set) and the
+arrows, which become the related object's set (`site->view` on `item:1`
+with `item:1#site@site:2` → set `site:2#view`). Arrows through the
+hierarchy relation are **not** materialized: the policy checks the row's
+`ancestor_ids`. Members of a set come from `LookupSubjects` (SpiceDB
+flattens nested sets); `user:<id>` and `*` need no lookup. A site-wide
+change therefore rewrites one set's members, not a row per object.
+
+**Leadership.** One instance applies changes. `lead()` takes or renews the
+lease in `authz_checkpoint` row 1 when it is unowned, its own, or its
+heartbeat is older than `lease`; others wait `lease / 3` and retry. The
+instance id is `<pid>-<nanos hex>`.
+
+**Follower loop** (spawned on `READY`): lead → if no revision, `rebuild`
+(read every target type's relationships at one revision — the first read's
+token, else a full read of the user type — compute grants and members, then
+in one transaction delete non-provisional and stale-provisional rows, insert,
+move the checkpoint) → `watch` from the revision over all schema types →
+for each non-empty batch, `apply`: recompute the touched target objects'
+grants and the members of every set kind whose `depends_on` includes a
+changed `(type, relation)`, plus new sets with no confirmed members, read
+`AtExact(through)`; delete and reinsert in one transaction (keeping fresh
+provisional rows), delete members of sets no grant references, move the
+checkpoint. Every `lease / 3` it renews the lease (losing it restarts the
+loop) and **sweeps**: rows still provisional after `provisional_ttl` are
+recomputed at `Full` consistency. A stream error with code
+`FailedPrecondition`, `InvalidArgument` or `OutOfRange` (a garbage-collected
+cursor) resets the checkpoint so the next loop rebuilds. `SHUTDOWN` stops the
+task (waits up to 10 s); it runs before the database closes because the
+slice depends on `SeaOrmSlice`.
+
+**Provisional rows.** `provisional(conn, updates)` writes, in the caller's
+transaction, the rows the updates imply, ahead of SpiceDB:
+
+- **deletes first, then touches**, so an addition in the same batch
+  survives an over-revocation;
+- a touch inserts its grants and, for a user subject, the memberships
+  `user:<id>` and `<resource>:<id>#<relation>` for that user, with
+  `provisional_at = now` (`ON CONFLICT DO NOTHING`: a provisional insert
+  never overrides a confirmed row);
+- a delete removes its grants and, for a user subject, removes the user from
+  that set and from every set of a kind the changed relation feeds (an
+  **over-revoke**: fail closed); the materializer restores whatever SpiceDB
+  still grants;
+- confirmed inserts (`provisional_at = NULL`) update `provisional_at`, so the
+  truth confirms a provisional row;
+- recomputes keep provisional rows younger than `provisional_ttl` (they may
+  be newer than the revision read); the sweep drops older ones unless
+  SpiceDB grants them.
+
+`EVERYONE` = `"*"`; `subject_set(subject, user_type)` maps a subject to its
+set id.
+
+### 10.7 RLS policies (`rls`)
+
+`RlsPolicies::new(app_role).table(TablePolicy).lock(table).sql()` produces
+idempotent DDL (run as the tables' owner):
+
+- `CREATE ROLE "<app_role>" NOLOGIN NOBYPASSRLS` if missing; `GRANT
+  "<app_role>" TO CURRENT_USER`; `GRANT USAGE ON SCHEMA public`; `GRANT
+  USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public`.
+- `parton_can(rtype text, rids text[], perm text) RETURNS boolean`,
+  `LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog,
+  public`: exists a grant on any of `rids` for `perm` whose set has member
+  `COALESCE(NULLIF(current_setting('app.user_id', true), ''), '*')` or `'*'`.
+  Anonymous callers therefore only match `*` sets. `REVOKE ALL … FROM
+  PUBLIC`, `GRANT EXECUTE` to the app role only: the request role never
+  reads `authz_*`.
+- `parton_role_can(rtype text, rid text, perm text) RETURNS boolean`, same
+  attributes and grants as `parton_can`: exists a grant on `(rtype, rid,
+  perm)` whose set is `'role:' || app.role_id || '#member'` (no role: no
+  match). That is the caller's role on the site, as the rebuilt context
+  names it, holding the permission.
+- Per `TablePolicy::new(table, resource_type)` (`.id_column(c)` default
+  `id`, `.ancestors(col)`, `.rule(Command, perm)`, `.insert_check(sql)`):
+  `GRANT SELECT, INSERT, UPDATE, DELETE` to the app role, `ENABLE` and
+  `FORCE ROW LEVEL SECURITY`, and per rule a policy
+  `<table>_parton_<cmd>` (dropped and recreated):
+  - `SELECT` / `DELETE`: `USING (parton_can(type, rows, perm))`;
+  - `UPDATE`: the same in `USING` and `WITH CHECK`;
+  - `INSERT`: `WITH CHECK` the `insert_check` SQL if given, else (with
+    ancestors) `parton_can(type, ancestors, perm)`, else `false` (inserts
+    only through the system);
+  - `rows` = `ARRAY[id::text]`, or with ancestors
+    `COALESCE(ancestors::text[], '{}') || id::text`.
+- `.model(table, model)`: a table with no row grants of its own (parton's
+  core tables, an app's plain models) gated by the model-level grants the
+  permission plugin reads: `GRANT SELECT, INSERT, UPDATE, DELETE`, `ENABLE`
+  / `FORCE ROW LEVEL SECURITY`, `SELECT USING (parton_role_can('model',
+  '<Model>', 'query'))`, `INSERT WITH CHECK` / `UPDATE USING … WITH CHECK`
+  / `DELETE USING` `parton_role_can('model', '<Model>', 'mutate')`. The
+  model name is a string literal and must be `[A-Za-z_][A-Za-z0-9_]*`.
+  Materialize `model` with `MODEL_PERMISSIONS` (`["query", "mutate"]`) for
+  these to see grants.
+- `.lock(table)`: RLS enabled and forced with no policy: the request role
+  sees and writes nothing.
+- Every identifier is checked (`[a-z_][a-z0-9_]*`, ≤ 63 chars); a bad one is
+  an `RlsError`. `insert_check` is trusted SQL and never built from input.
+
+The system does not `SET ROLE`; it connects as the owner, which must have
+`BYPASSRLS` or be a superuser.
+
+### 10.8 Roles per site (`SpiceDbRoles`)
+
+A user's role on a site is membership of a site role:
+`site_role:<site role id>#member@user:<id>`. `SpiceDbRoles` (a
+`RoleResolver`) runs `LookupResources(site_role, member, user:<id>)` and
+returns the role of the first candidate (lowest site role id) the user is in;
+`None` falls back to the site's default. Consistency `MinimizeLatency` by
+default (a change applies within SpiceDB's quantization window);
+`.fully_consistent()` reads `Full`. Granting by role across sites uses
+`role:<id>#member`.
+
+### 10.9 SpiceDB as ormize's permission plugin (`permission`)
+
+`SpiceDbPermission` (one role) implements ormize's `Permission`:
+
+| Relationship | Effect for `role:<id>#member` |
+| --- | --- |
+| `model:<Name>#query` | read the model (`query`, `query_csv`, query class methods) |
+| `model:<Name>#mutate` | write it (`mutation*`, `mutation_csv`, `query_deleted`, mutation class methods) |
+| `model_field:<Model>/<field>#hide` | the field, relationship or instance method is absent from the role's schema |
+| `model_field:<Model>/<field>#readonly` | readable but not in create / update inputs |
+
+`model(m)` = query or mutate. `field` = model visible and not hidden;
+`relationship(m, rel, target)` also needs the target model; inputs and
+mutation instance methods need mutate, visible and not read-only. `scope`
+is unscoped: rows are RLS's job. `SpiceDbPermission::load(authz, role_id)`
+does four `LookupResources` at `Full`; `none()`, `from_models(q, m)`,
+`.hide(..)`, `.readonly(..)` build one by hand.
+
+`SpiceDbPermissions` holds one per role: `refresh(authz, roles)` replaces
+the map; `set(role, p)`; `role(id)` (nothing for an unknown role);
+`for_context(&Value)` → `None` (not gated) for the system, else the role's,
+or nothing without a role.
+
+### 10.10 Following SpiceDB (`watch::ChangeWatcher`)
+
+`ChangeWatcher::spawn(authz, types, period, refresh)` follows SpiceDB's
+`Watch` stream for `types` from now (each process its own stream, so every
+instance refreshes, not only the materializer's leader) and runs `refresh`
+after changes, collecting a burst for 150 ms into one run; after a
+reconnect (it may have missed changes); and every `period` (at least 1 s:
+for what no relationship announces, such as a new role row). `.refresh()`
+runs one now and waits; `.poke()` asks for one soon; refreshes never
+overlap; `.stop()` ends the task (waits up to 10 s; also on drop).
+`TemporalizeSlice` and `ContextSlice` use it with `PERMISSION_TYPES` =
+`["model", "model_field"]`.
+
+### 10.11 Structure from the row (`structure`)
+
+`StructureSpec { table, id_column, column, resource_type, relation,
+subject_type }` (all plain identifiers; `StructureSpec::item_parent()` is
+`items.parent_id` → `item:<id>#parent@item:<parent_id>`).
+`structure::sync(db, authz, materializer, spec, id)` (Postgres): in one
+transaction, `SELECT column::text … WHERE id_column = $1 FOR UPDATE` (so it
+waits for a transaction still changing the row, and syncs of one row are
+serialized), reads the relation at `Full`, deletes every other subject and
+touches the row's value (a missing row or `NULL`: none), writes the
+provisional rows for those updates (with a materializer), writes SpiceDB,
+then commits. Idempotent; returns the updates written. `SyncError::Invalid`
+(bad spec, not Postgres) is never worth retrying; `Failed` is.
+
+---
+
+## 11. parton-temporalize
+
+**Purpose.** temporalize-rs (Temporal activities and generic workflows over
+ormize) as a slice: every `DATA_MODELS` model on one queue, with signed
+caller contexts.
+
+### 11.1 Event and constants
+
+- `TEMPORALIZE_REQUEST` = `"temporalize:request"`:
+  `Event<Request, RequestInfo>`. `RequestInfo { op: Op, origin: Origin
+  (queue and workflow type), context: PartonContext }`. A handler can
+  inspect, rewrite or refuse (return an error) every request.
+- `DEFAULT_QUEUE` = `"parton.models"`. Re-exports `temporalize`, `ErrorType`,
+  `Failure`, `Op`, `Origin`, `Request`, `Temporalize`, `Validation`.
+
+### 11.2 Builder and lifecycle
+
+| Method | Effect |
+| --- | --- |
+| `TemporalizeSlice::new(key)` | HMAC key (≥ 32 random bytes, shared by every process that starts workflows or runs workers) |
+| `.queue(q)` | default `parton.models` |
+| `.options(|o| o)` | adjust temporalize options after the slice's own (queue naming, permission resolver, validation hook) |
+| `.permissions(SpiceDbPermissions)` | use these instead of reading SpiceDB (no refreshes) |
+| `.rls(app_role)` | every call under `parton_data::rls_config(app_role)`; **the default is `parton_data::APP_ROLE`** |
+| `.without_rls()` | calls run as the connecting role (tools; apps without policies) |
+| `.max_age(d)` | how long signed contexts are valid (default `DEFAULT_MAX_AGE`, 24 h) |
+| `.refresh_every(d)` | re-read every role's permissions at least this often (default 5 min) |
+| `.signer()`, `.sign(ctx, hostname)`, `.engine()`, `.refresh_roles(&loaf)` | |
+
+- `DB_READY`: build the registry from `DATA_MODELS` (with an app role, every
+  model marked RLS-enabled: `parton_data::enforce_all`), an ormize SeaORM
+  pool, and `Temporalize::new(registry, pool, options)` with every model on
+  the one queue, `resolve_permission` = `SpiceDbPermissions::for_context`,
+  `validate` = the hook below, and the RLS config. Every non-system call then
+  runs in one transaction as the app role; on a backend other than Postgres
+  temporalize opens none.
+- `SPICEDB_SCHEMA`: adds `model_schema`.
+- `READY`: `refresh_roles` (every role from `ROLES`, from SpiceDB), unless
+  `.permissions(..)` was given; then a `ChangeWatcher` (§10.10) on
+  `model` / `model_field` runs `refresh_roles` after each change and every
+  `refresh_every`. `parton-graphql`'s `grant` also calls it.
+- `TEMPORAL_WORKER`: on a queue the engine serves,
+  `temporalize::temporal::register(opts, engine, queue, false)`.
+- `SHUTDOWN`: stop the watcher, drop the engine (its hook holds the loaf).
+
+### 11.3 Signed contexts
+
+`ContextSigner::sign(ctx, hostname)` / `sign_for_site(ctx, hostname,
+site_id)` produce:
+
+```json
+{ "parton": 1, "userId": 7, "hostname": "www.example", "siteId": 1, "override": false,
+  "iat": 1767225600, "exp": 1767312000, "sig": "…" }
+```
+
+`userId` is `null` for anonymous and for the system; `siteId` only with
+`sign_for_site`. `iat` is when it was signed and `exp` = `iat + max_age`
+(Unix seconds; `ContextSigner::max_age`, default `DEFAULT_MAX_AGE` = 24 h,
+long enough for a workflow's retries). `sig` is the hex HMAC-SHA256 of the
+canonical JSON (sorted keys, no whitespace) of every other field, so the
+expiry cannot be moved. **Only who is calling is signed**: never a role,
+site role or permission.
+
+The validation hook, before every request runs:
+
+1. `verify`: not an object or no `sig` → `NotSigned`; bad hex or MAC →
+   `BadSignature` (constant-time check); `parton != 1`, wrongly typed
+   fields, no `iat` / `exp`, or an `iat` more than 5 minutes ahead →
+   `Malformed`; `now >= exp`, or `now - iat >= max_age` of the verifier →
+   `Expired`. Any failure is refused as `Forbidden` with the message
+   `temporalize: the caller's context is not trusted`; the reason is only
+   logged (`warn`).
+2. Rebuild: the system → `PartonContext::system()`; a user id → reload the
+   `users` row (out of `i32` range, missing or `disabled` → the same
+   refusal); no user → anonymous. Then `CONTEXT_CREATE` with the signed
+   hostname and site id, so role, site and site role come from the database
+   (a role change applies on the next call). Database errors are transient
+   failures.
+3. The request's `context` becomes the rebuilt `to_json()`, then
+   `TEMPORALIZE_REQUEST` runs; an error there refuses the request as a
+   non-retryable `Forbidden` carrying the error's message.
+
+---
+
+## 12. parton-workflows
+
+**Purpose.** parton's core mutations as Temporal workflows on
+`CORE_QUEUE` = `"parton.core"`, system-only; and the workflow mutation
+plugin.
+
+### 12.1 Inputs
+
+- `Changes { touch: Vec<String>, delete: Vec<String> }` (relationships as
+  `type:id#relation@type:id[#relation]`; unparsable → non-retryable
+  `Parton.Validation`).
+- `GrantInput { context, changes }`, `AssignRoleInput { context, user_id,
+  site_id, role_id: Option<i64> }`, `ProvisionInput { context, subject,
+  user_name, email, first_name, last_name }`, `SyncInput { context, spec:
+  StructureSpec, id }`.
+
+### 12.2 Activities (`CoreActivities`)
+
+| Activity name | Does |
+| --- | --- |
+| `parton.authorize` | verify the context with `TemporalizeSlice`'s signer; only a **system** context passes; a user's → `Parton.Forbidden` `core mutations are system-only`; untrusted → `Parton.Forbidden` `the caller's context is not trusted` (reason logged). Both non-retryable. |
+| `parton.provisional` | `MaterializerSlice::provisional` in its own transaction (no-op without a materializer) |
+| `parton.spicedbWrite` | `Authz::write(updates)`, returns the revision |
+| `parton.planRole` | the site's site roles: touch `site_role:<target>#member@user:<id>`, delete the user from every other site role of the site; a role not mapped to the site → `Parton.Validation` |
+| `parton.provisionUser` | find a user by `subject`; update email / first / last name, or insert (`disabled = false`); empty subject or user name → `Parton.Validation`; an insert that hits a unique constraint re-reads by subject (a concurrent provisioning won: its id) and otherwise fails non-retryably with `Parton.Conflict` `the user name is already taken` |
+| `parton.syncStructure` | `parton_spicedb::structure::sync` (§10.11) with the materializer if loaded; returns how many relationships changed; a bad spec → `Parton.Validation` |
+
+Caller errors are non-retryable `ApplicationFailure`s; everything else is a
+retryable failure. Each activity has a 30 s start-to-close timeout.
+
+### 12.3 Workflows
+
+| Workflow (`#[run(name)]`) | Steps | Result |
+| --- | --- | --- |
+| `GrantWorkflow` (`grantWorkflow`) | authorize → provisional → spicedbWrite | SpiceDB revision |
+| `AssignRoleWorkflow` (`assignRoleWorkflow`) | authorize → planRole → provisional → spicedbWrite | revision |
+| `ProvisionUserWorkflow` (`provisionUserWorkflow`) | authorize → provisionUser | user id |
+| `SyncStructureWorkflow` (`syncStructureWorkflow`) | authorize → syncStructure | relationships changed |
+
+The provisional rows are written before SpiceDB, so the change is visible
+to RLS once the workflow returns; Temporal retries the SpiceDB step until it
+succeeds. There is no outbox table.
+
+### 12.4 Client
+
+`Workflows::new(client)`, `::from_loaf(&loaf)`, `.queue(q)`;
+`grant(context, changes)`, `assign_role(context, user, site, role)` (ids
+`parton-grant-<nanos>` / `parton-assign-role-<nanos>`), `provision_user(input)`
+(id `parton-provision-<subject>`, so concurrent logins of one user run it
+once). Each starts the workflow and waits for its result.
+`start_sync_structure(context, spec, id)` (id `parton-sync-<type>-<id>-<nanos>`)
+only starts it: started inside the transaction that changes the row, its
+activity waits for that transaction's row lock and copies what committed
+(or the unchanged value after a rollback).
+
+### 12.5 `WorkflowsSlice`
+
+`TEMPORAL_WORKER` on `CORE_QUEUE`: registers `CoreActivities` and the four
+workflows. `OAUTH_LOGIN`: signs a system context, runs
+`provision_user` (user name = `preferred_username`, else email, else
+subject; first/last name from `given_name` / `family_name`), and records the
+parton user id in the login's claims under `PARTON_USER_ID_CLAIM` =
+`"parton:user_id"`. A failure refuses the login (403); a new subject whose
+user name another user has fails at once (`Parton.Conflict`).
+
+### 12.6 `WorkflowMutationsSlice` (ormize mutation plugin)
+
+`WorkflowMutationsSlice::new(["Site", …])` adds a `MutationPlugin` to every
+slice's models on `DATA_MODELS`. For a claimed model, any ormize writer
+(gqlize's GraphQL or a slice's own) hands the write to the plugin:
+
+1. the caller is signed: the system as the system; otherwise the user id
+   (if any) and the site id from the context, via `sign_for_site`. **The
+   role is never signed**; the worker looks it up;
+2. `TemporalizeClient::run(Op::Mutate, …)` runs temporalize's
+   `mutateWorkflow` on the models' queue (CSV uploads: `Op::Csv`,
+   `csvWorkflow`, the upload's rows in one transaction);
+3. the worker verifies, rebuilds, runs `TEMPORALIZE_REQUEST` and writes
+   directly (`ScopeCx::direct`, so the plugin does not re-dispatch), as the
+   app role under RLS (the default; `without_rls` turns it off). A write RLS
+   filters out changes nothing (ormize still answers with the row it meant
+   to write: §28);
+4. the written rows come back as the mutation's result.
+
+Errors: a caller failure becomes `Not permitted: <message>` (the guard's
+wording is kept); any other failure is logged and becomes `the mutation's
+workflow failed`. Missing temporalize, engine or Temporal client →
+`workflow mutations: … is not available`.
+
+---
+
+## 13. parton-graphql
+
+**Purpose.** The TS `yoga` module: `/graphql.api` over `parton-gqlize`, one
+schema per role.
+
+### 13.1 Constants, events, slices
+
+- `PATH` = `"/graphql.api"`.
+- `GRAPHQL_OPTIONS` = `"graphql:options"`: `Event<SchemaOptions, RoleRef>`,
+  once per role while the schemas are built; slices add query or mutation
+  extensions (`parton-items` adds `getPage` and `moveItem`). Allowed by
+  `ContextSlice`.
+- `ModelSchemaSlice` (`parton-graphql-schema`): adds `model_schema` on
+  `SPICEDB_SCHEMA`.
+
+### 13.2 `ContextSlice` (request context)
+
+`ContextSlice::new()`, `.refresh_every(d)` (default 5 min). On `READY`, when
+`GqlizeSlice` and `SpiceDbSlice` are loaded, it starts a `ChangeWatcher`
+(§10.10) on `model` / `model_field` that calls
+`GqlizeSlice::rebuild_variants` after each change and every
+`refresh_every`; `SHUTDOWN` stops it. `refresh_permissions(&loaf)` rebuilds
+the schemas and temporalize's permissions now.
+
+On `HTTP_LAYERS` it adds a middleware that computes each request's caller
+and inserts the `PartonContext` into the request extensions:
+
+1. a `UserRef` an outer layer put in the extensions (such a layer must be
+   added to `HTTP_LAYERS` after `ContextSlice`, i.e. outside it) →
+   `PartonContext::user(u)`;
+2. else `MaybeAuthUser` (an invalid token or no `OAuthSlice` is treated as
+   no login): the user by `parton:user_id` claim (browser login) or by
+   `subject` (bearer token); a missing or **disabled** user stays anonymous;
+3. `CONTEXT_CREATE` with the request's hostname. A failure is logged and
+   the request continues as **anonymous** (unlike the core extractor's 500).
+
+### 13.3 `graphql(GraphqlOptions) -> GqlizeSlice`
+
+`GraphqlOptions { admin_roles: Vec<String> (default empty), grantable:
+Vec<(type, relation)> (default DEFAULT_GRANTABLE), app_role (default
+parton_app), graphiql (default true), csv: Option<CsvLimits> (default None:
+uploads off) }`. The slice is:
+
+- `GqlizeSlice::deferred` over `parton_data::models` (every slice's
+  `DATA_MODELS`), path `/graphql.api`, GraphiQL per option, ormize RLS
+  `parton_data::rls_config(app_role)` (so every model is RLS-enabled and
+  every request runs as the app role);
+- context: the request's `PartonContext::to_json()` (anonymous if none);
+- `select`: `role_hex(role.id)` of the request's role (no role → 403);
+- `variants` on `READY`: for every role from `ROLES`, `SpiceDbPermission::
+  load` from SpiceDB as the schema's `permission`, the CSV limits, the admin
+  mutations if the role's name is in `admin_roles`, then the
+  `GRAPHQL_OPTIONS` waterfall; key `role_hex(role.id)`. Rebuilt (and swapped
+  in without holding up requests) after each `grant`, on SpiceDB changes and
+  every `refresh_every` (§13.2); a new role gets its schema on the next
+  rebuild.
+
+### 13.4 Admin mutations
+
+Added to the schema of each role named in `admin_roles`:
+
+- `grant(touch: [String!], delete: [String!]): String`: every relationship
+  is checked first (`check_grant`), then `GrantWorkflow` runs with a
+  **system** context signed by `TemporalizeSlice`; returns the SpiceDB
+  revision; then `refresh_permissions` runs, so the caller's next request
+  sees the change. A relationship that does not parse → `not a relationship:
+  …`; a refused one → `not allowed: <rel>` (nothing is written); a workflow
+  failure → `the grant failed`.
+- `assignRole(userId: Int!, siteId: Int!, roleId: Int): String`: only on a
+  site the caller can `manage` (else `not allowed: you do not manage site
+  <id>`); runs `AssignRoleWorkflow` as the system; failure → `the role
+  assignment failed`.
+
+**What an admin may grant** (`check_grant(loaf, ctx, grantable, rel)`):
+
+1. `(resource type, relation)` in `GraphqlOptions::grantable`, on any
+   object. `DEFAULT_GRANTABLE`: `model#query`, `model#mutate`,
+   `model_field#hide`, `model_field#readonly`, `item#viewer`,
+   `item#editor`, `item#private_viewer`.
+2. `site_role:<id>#member` (role membership) only if the caller can `manage`
+   the site role's site, and `site:<id>#admin` only if the caller can
+   `manage` that site: `check(site:<id>, manage, user:<caller>)` at `Full`
+   (the `site` definition is `parton-items`'; without it nothing passes).
+3. Everything else is refused: structure (`item#parent`, `item#site`),
+   global `role#member`, unknown types.
+
+Reaching the mutations is decided by the schema the caller's role gets; the
+workflows themselves only accept a system context. Workflow errors are not
+passed to the caller.
+
+---
+
+## 14. parton-gqljdt
+
+**Purpose.** The TS `gqljdt` module: each role's schema as minified JSON
+Type Definition (graphql-jtd 4.0), for `@parton/ui`.
+
+- `PATH` = `"/gqljdt.api"`. `GqljdtSlice::new()` (CBOR, default) or
+  `.json()` (compact JSON). Depends on `GqlizeSlice`.
+- `jtd_min(sdl)`: `generate_jtd_min_from_sdl` with a custom scalar resolver
+  mapping `GQLTDate` to `timestamp`.
+- `READY`: for each `(key, sdl)` from `GqlizeSlice::sdls()` build and keep
+  the document in memory (`application/cbor` via ciborium, or
+  `application/json`); then a task rebuilds them each time
+  `GqlizeSlice::rebuilt()` moves (aborted on `SHUTDOWN`).
+- `GET /gqljdt.api` → redirect to `/gqljdt.api/<roleHex>` for the caller's
+  role (from the `PartonContext` extension), or to `/` without one.
+- `GET /gqljdt.api/{hex}` → only the caller's own document: no role → `/`;
+  another hex → redirect to the caller's; unknown → 404.
+
+---
+
+## 15. parton-items
+
+**Purpose.** The TS `items` module as rows under RLS, with folder grants in
+SpiceDB.
+
+### 15.1 Tables
+
+| Table | Columns |
+| --- | --- |
+| `items` | `id`, `site_id`, `parent_id`, `ancestor_ids int[]` (root first), `path` (`/news/a`; unique per site by design), `name`, `item_type`, `template_id`, `index`, `values` (JSON) |
+| `item_private_values` | `item_id` (pk), `ancestor_ids`, `values` |
+
+### 15.2 SpiceDB definitions and policies
+
+`schema(s)`:
+
+```
+definition site { relation admin: user | site_role#member | role#member
+                  permission manage = admin }
+definition item { relation site: site
+                  relation parent: item
+                  relation viewer: user | user:* | role#member | site_role#member
+                  relation editor: user | role#member | site_role#member
+                  relation private_viewer: user | role#member | site_role#member
+                  permission edit = editor + parent->edit + site->manage
+                  permission view = viewer + edit + parent->view
+                  permission view_private = private_viewer + edit + parent->view_private }
+  hierarchy: parent
+```
+
+`policies(p)`: `items` (type `item`, ancestors `ancestor_ids`; SELECT `view`,
+INSERT/UPDATE/DELETE `edit`) and `item_private_values` (id `item_id`,
+ancestors; SELECT `view_private`, writes `edit`). `MATERIALIZE` =
+`["view", "edit", "view_private"]`. Structure (`parent`, `site`) belongs to
+the row and is copied to SpiceDB; grants belong to SpiceDB.
+
+### 15.3 Import
+
+`import_site(db, authz, &ImportSite)` runs as the system:
+`ImportSite { site_id, root: ImportItem, roles: {role name: [ImportSet]} }`,
+`ImportItem { name, type (default "folder"), templatePath, values,
+privateValues, children }`, `ImportSet { r, w, p, paths }`.
+
+1. Every glob is checked first with `subtree(glob)`: `/x/**` and `/x` → `/x`,
+   `/**` → `/`; any other wildcard (`*`, `?`, `[`, `{`) or a relative path is
+   refused before anything is written.
+2. In one transaction: insert rows depth-first (root path `/`), private
+   values, then `template_id` from `templatePath` (must be in the import).
+3. Role names map to the site's site roles; each set grants `viewer` (`r`),
+   `editor` (`w`), `private_viewer` (`p`) on the folder to
+   `site_role:<id>#member`. An unmapped role or a non-imported folder fails.
+4. Commit, then write `item:<id>#site@site:<site>`, `#parent@item:<p>` and
+   the grants to SpiceDB in chunks of 500. Returns path → id.
+
+### 15.4 `getPage(uri: String!, levels: Int): GQLTJson`
+
+Added to every role's schema (`GRAPHQL_OPTIONS`). `ItemsSlice::page(loaf,
+ctx, uri, levels)`:
+
+- no site in the context → `null`; `levels` clamped to 0–10 (default 1);
+- cache key: site, uri, levels, the SHA-256 of the caller's set ids from
+  `authz_member` (`user_id IN (<user>, '*')`), so callers with the same
+  sets share pages, and `authz_version` (§10.5), so any committed change to
+  the materialized grants or members (materializer or provisional, any
+  process) starts a new generation; entries live `cache_ttl` (default 30 s;
+  zero disables), expired ones are dropped on insert;
+- under `request_txn_json`: the item at `(site, uri)`, else the nearest
+  ancestor path whose `values.dynamic` is `true` (the page gets `rest`, the
+  remaining path), else `null`; then the root and descendants to `depth +
+  levels`, joined with private values (visible only with `view_private`);
+- templates named by visible rows are read **as the system**, and their
+  values are the defaults under the item's own values and private values;
+- each node `{id, path, name, type, values, children}` runs `ITEM_PROCESS`
+  = `"item:process"` (`Event<Value, Value>`, args: the context JSON); nodes
+  are assembled into a tree;
+- errors are logged and answered `getPage failed`.
+
+### 15.5 `moveItem(id: Int!, parentId: Int!): Boolean`
+
+`move_item(loaf, ctx, app_role, id, new_parent)`, under the caller's
+RLS transaction: both rows must be visible, the item must not be the root,
+both on the same site (`NotFound` otherwise); the new parent must not be the
+item or under it (`Cycle`). One `UPDATE` rewrites `parent_id`,
+`ancestor_ids` and `path` for the subtree; if the rows updated differ from
+the system's count of the subtree (some not editable) or a policy refuses,
+the move is rolled back as `Forbidden`. Then, after `RESET ROLE`, the
+`ancestor_ids` copies in `item_private_values` and `files` (if those tables
+exist) follow. Then SpiceDB's `parent` follows the row: with `TemporalSlice`
+and `TemporalizeSlice` loaded, `syncStructureWorkflow` for
+`StructureSpec::item_parent()` is **started before the commit** (if it
+cannot be started the move is rolled back, `Failed`); its activity waits
+for the row lock, copies the committed parent and is retried by Temporal
+until SpiceDB takes it (the materializer then follows SpiceDB's stream as
+for any change). Without Temporal, `structure::sync` runs after the commit
+(3 tries); if all fail the rows have moved and the error says so.
+`NotFound`, `Cycle` and `Forbidden` messages are returned to the caller;
+`Failed` is logged and answered `the move failed`. A successful move
+invalidates the page cache. Row visibility never waits for SpiceDB: the
+policies use `ancestor_ids`.
+
+### 15.6 Builder
+
+`ItemsSlice::new()`, `.cache_ttl(d)`, `.invalidate()`. Handlers:
+`SPICEDB_SCHEMA` (definitions), `DB_SCHEMA` (both tables), `GRAPHQL_OPTIONS`
+(the two extensions). The RLS policies are applied by the app (§23.4).
+
+---
+
+## 16. parton-files
+
+**Purpose.** The TS items' file fields at `/file.api`, on S3-compatible
+storage (RustFS; path-style URLs).
+
+- Table `files { id, item_id, ancestor_ids (the item's ancestors then the
+  item), key, name, content_type, size }`.
+- `policies(p)`: `files` as resource type `item`, id `item_id`, ancestors
+  `ancestor_ids`; SELECT `view`, INSERT `edit`, DELETE `edit`. A file is
+  its item's (apply them only when the `files` table exists, i.e. with
+  `FilesSlice`).
+- `S3Config { endpoint, bucket, access_key, secret_key, region }`,
+  `from_env()` (`S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
+  `S3_SECRET_ACCESS_KEY`, `S3_REGION` default `us-east-1`); `Debug` hides
+  the keys. `Store` uses presigned requests (60 s) over reqwest.
+- `FilesSlice::new(config)`, `.max_bytes(n)` (default 64 MiB), `.store()`.
+  `INITIALIZE` ensures the bucket (HEAD, else create; 20 tries); `DB_SCHEMA`
+  registers `files`.
+
+Routes:
+
+- `GET /file.api/{id}`: reads the row under `request_txn` for the request's
+  `PartonContext` (anonymous if none), then streams the private object with
+  `Content-Type`, `Content-Length`, `Content-Disposition: inline;
+  filename="<safe name>"` (ASCII alphanumerics, `.-_ `, ≤ 120 chars) and
+  `X-Content-Type-Options: nosniff`. Not visible or missing → **404** `no
+  such file` (indistinguishable); DB error → 500; store error → 502.
+- `POST /file.api` (`multipart/form-data`: `itemId`, `file`): requires a
+  non-empty `GraphQL-Require-Preflight` or `X-Requested-With` header (else
+  400); file larger than `max_bytes` → 413; missing fields → 400. Under the
+  caller's RLS transaction it inserts `files` from the item row (so the item
+  must be visible, and the INSERT passes only with `edit`); otherwise
+  **403** `You may not add files to this item.` It then puts the object
+  (key `files/<nanos>-<pid>`) and commits; if the commit fails the object
+  is deleted again (best effort, logged). Answers **201** `{"id", "uri":
+  "/file.api/<id>"}`. Errors are `{"error": "…"}` without internal detail.
+- `DELETE /file.api/{id}`: under the caller's RLS transaction, a file the
+  caller cannot see → **404** `no such file`; `DELETE … RETURNING key`
+  filtered or refused by the `edit` policy → **403** `You may not remove
+  files from this item.`; else commit, then delete the object (a failure is
+  logged: the row is gone, so the object is unreachable) and answer
+  **204**. No preflight header is needed: a `DELETE` is never a CORS simple
+  request. `Store::delete(key)` treats a missing object as done.
+
+---
+
+## 17. parton-event-log
+
+**Purpose.** The TS `event-logs` module: an append-only `<table>_log` per
+listed table.
+
+`EventLogSlice::new().table(name)…`; on `DB_READY` (Postgres only; a no-op
+elsewhere) runs `ddl(table)` for each:
+
+- `CREATE TABLE IF NOT EXISTS "<t>_log" (id bigserial PRIMARY KEY, at
+  timestamptz DEFAULT now(), operation text, row_data jsonb, user_id text)`;
+  `REVOKE ALL … FROM PUBLIC` (the request role cannot read it);
+- `"<t>_log_write"()`: `SECURITY DEFINER`, `search_path = pg_catalog,
+  public`, inserts `TG_OP`, `to_jsonb(NEW or OLD)` and
+  `NULLIF(current_setting('app.user_id', true), '')` (NULL for the system);
+  trigger `AFTER INSERT OR UPDATE OR DELETE … FOR EACH ROW`;
+- `"<t>_log_append_only"()` raises on `UPDATE` / `DELETE` of the log,
+  even for the owner.
+
+Table names must be plain identifiers of at most 59 characters (`_log`
+suffix fits 63). The logged table must exist by then: list slices that
+create tables in `DB_READY` before this one. TS bugs fixed: every
+non-system save rejected, boot-mode-dependent shape, interpolated names.
+
+---
+
+## 18. parton-migrate
+
+**Purpose.** The TS `migrator`, over ormize's adapter interface.
+
+- `trait Migration { fn name(&self) -> &str; fn up(&self, db: &dyn
+  Connection) -> BoxFut<Result<(), OrmError>>; }`.
+- `Sql::new(name, statements)`, `.on(Backend)` (run only on that backend;
+  recorded as applied everywhere); `Tables::new(name, &registry, &[models])`
+  (ormize's `create_table` for each model's entity and join entities,
+  deduplicated).
+- `run(pool, migrations)`: `CREATE TABLE IF NOT EXISTS parton_migrations
+  (name VARCHAR(255) PRIMARY KEY, applied_at BIGINT NOT NULL)`; a name listed
+  twice is an error; each pending migration runs in its own transaction in
+  list order and is recorded there; the first failure rolls back and stops
+  (`migrate: \`name\` failed: …`).
+- `MigrateSlice::new().migration(m)….pool(|loaf| Pool)` (default: ormize's
+  SeaORM adapter over `SeaOrmSlice`). On `LOAD` it unshifts `migrate:up`
+  (`HANDLER`) on `DB_READY` once, so migrations run right after the
+  connection, **before any other `DB_READY` handler**, and a failure fails
+  `start()`. `DB_SCHEMA` still runs first: use `SchemaMode::None` with
+  migrations. Constants: `NAME` = `migrate`, `TABLE` = `parton_migrations`.
+
+---
+
+## 19. parton-cors
+
+**Purpose.** The TS `cors` module: a tower-http `CorsLayer` over the whole
+app through `HTTP_LAYERS`.
+
+- `CORS_CONFIGURE` = `"cors:configure"`: `Event<CorsOptions>`, run inside
+  the slice's `HTTP_LAYERS` handler (on `READY`), before the layer is built.
+- `CorsOptions { origins, methods (default GET, HEAD, PUT, PATCH, POST,
+  DELETE), headers (empty: mirror the preflight's request headers),
+  expose_headers, credentials, max_age }`; `WILDCARD` = `"*"`.
+- `layer()`: origins compared exactly (`scheme://host[:port]`, no path;
+  otherwise an error); default **no origin** (no CORS headers);
+  **credentials with any wildcard (origin, method, header, exposed header)
+  is an error**, which fails `start()`; invalid header values or methods are
+  errors.
+- Builder: `CorsSlice::new()`, `with_options`, `.origin`, `.methods`,
+  `.headers`, `.expose_headers`, `.credentials`, `.max_age`, `.options()`.
+  The first slice in `HTTP_LAYERS` is innermost: add `CorsSlice` after
+  slices whose layers refuse requests, so preflights are answered first.
+
+---
+
+## 20. parton-healthz
+
+**Purpose.** The TS `healthz` module: `GET /healthz` on its own listener.
+
+- `DEFAULT_ADDR` = `127.0.0.1:9876`, `PATH` = `/healthz`.
+- `HEALTHZ_CHECK` = `"healthz:check"`: `Event<bool>`, run with `condition`
+  from `true`; the chain stops at the first `false`; an error counts as
+  unhealthy (logged, never answered).
+- `GET /healthz` → `200 OK` when every check said `true` (or there are
+  none) and the app is not stopping; else `500 Not OK`.
+- `INITIALIZE` binds (busy port fails `start()`) and unshifts
+  `healthz:stopping` on `SHUTDOWN`, so the answer is `Not OK` from the start
+  of shutdown. `READY` serves; the slice's `SHUTDOWN` stops the server. TS
+  bugs fixed: inverted cron check, shutdown handler never registered.
+- `HealthzSlice::new()`, `::bind(addr)`, `.local_addr()`, `.is_serving()`,
+  `.stop()`; `check(&loaf)`.
+
+---
+
+## 21. parton-metrics
+
+**Purpose.** The TS `metrics` module: a Prometheus registry at
+`GET /metrics` (text format), through `HTTP_ROUTES`.
+
+- `METRICS_REGISTRY` = `"metrics:registry"`: `Signal<Registry>`, emitted in
+  `INITIALIZE` with a fresh registry (so restarts can re-register).
+- Every metric carries `app=<jam name>` plus `.label(k, v)` labels (`app`
+  can be overridden); label names must match `[a-zA-Z_][a-zA-Z0-9_]*` and
+  not start with `__` (otherwise `start()` fails). On Linux the process
+  collector is registered unless `.process_metrics(false)`.
+- `.path(p)` (default `/metrics`), `.registry()`, `.render()`; `Metrics`
+  handler parameter / `Inject<Metrics>`.
+- The endpoint is unauthenticated (like the TS one): restrict it by network
+  policy or a layer.
+
+---
+
+## 22. parton-cli
+
+**Purpose.** The TS `cli` module: an app command line built with clap from
+slice subcommands.
+
+- `CLI_CONFIGURE` = `"cli:configure"`: `Event<Command>`.
+- `CLI_RUN` = `"cli:run"`: `Event<CliOutcome, ArgMatches>`, run with
+  `condition` until a handler returns `CliOutcome::Exit(code)`.
+- `CliSlice::new()` (root command named after the jam) or
+  `with_command(cmd)`; `.command(&loaf)`; `dispatch(&loaf, matches)`.
+- `run(jam, args)`: load (any load failure is an error), build the command,
+  parse (help and usage errors return before `initialize`), `initialize`
+  (not `READY`; a serving subcommand calls `loaf.ready()` itself), dispatch,
+  and `shutdown` even if the subcommand failed.
+- `main(jam) -> ExitCode`: help to stdout (0), usage errors with clap's code
+  (2), unhandled or no subcommand → message and 2, other errors → 1.
+  `clap_error(&e)` recovers the `clap::Error`.
+
+---
+
+## 23. Examples
+
+### 23.1 `todo-api`
+
+A `todo` entity on `SeaOrmSlice` and a REST API on `AxumSlice`: `GET/POST
+/todos`, `GET/PATCH/DELETE /todos/{id}`. `ADDR` (default `127.0.0.1:3000`),
+`DATABASE_URL` (default `sqlite::memory:`).
+
+### 23.2 `greetings`
+
+`POST /greetings` (`{"name"}`) starts `GreetWorkflow` through
+`Inject<TemporalClient>` and waits; its activity writes to the database;
+`GET /greetings` lists them. Uses all three infrastructure slices
+(`TemporalSlice::from_env()`).
+
+### 23.3 `library-graphql`
+
+A gqlize API (authors, books) with GraphiQL; the `x-user-id` header becomes
+the context's `user`, and a role-based scope lets users read every book but
+write their own. `src/bin/gqlize.rs` runs gqlize's CLI (`build`, `print`,
+`check`, `rls:sql`) over the models.
+
+### 23.4 `parton-server`
+
+The TS `apps/server` on these slices. Slices: `SeaOrmSlice`, `DataSlice`
+(with `SpiceDbRoles`), `FieldHashSlice`, `RoleUpsertSlice` (`admin`,
+`public`), `SpiceDbSlice::from_env`, `PartonAuthzSlice`, `ModelSchemaSlice`,
+`MaterializerSlice::materialize("item", MATERIALIZE).materialize("model",
+MODEL_PERMISSIONS)`, `ItemsSlice`,
+`EventLogSlice` (`items`), `Setup`, `TemporalSlice` (workers on
+`parton.core` and `parton.models`), `TemporalizeSlice` (key
+`PARTON_SIGNING_KEY`; RLS as `parton_app`, the default), `WorkflowsSlice`,
+`WorkflowMutationsSlice` for `Site`, `SiteRole`, `User`, `Role`, `Config`,
+`AxumSlice` (memory sessions when OIDC is configured), `ContextSlice`,
+`graphql` (admin role `admin`), `GqljdtSlice`, `HealthzSlice`,
+`MetricsSlice`; optionally `CorsSlice` (`CORS_ORIGINS`, credentials on),
+`FilesSlice` (`S3_ENDPOINT` set) and `OAuthSlice` (`OIDC_ISSUER`; prefix
+`/auth.api`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` enables the browser
+login).
+
+`Setup { files }` (depends on `DataSlice`, `SpiceDbSlice`; `files` is true
+when `S3_ENDPOINT` is set, i.e. `FilesSlice` is loaded): on `DB_READY`
+applies `RlsPolicies::new(parton_app)` with the items policies, the files
+policies only with `files`, and `.model(table, name)` for every
+`DATA_MODELS` model (so every table the request role touches has
+policies); on **`INITIALIZE`** (after SpiceDB connected and the roles were
+seeded, before any `READY` reads grants) writes `model:<every model>#query`
+and `#mutate` for `role:<admin>#member` and `model:Site#query` for
+`role:<public>#member`.
+
+---
+
+## 24. Authorization model, end to end
+
+### 24.1 Principles
+
+- **SpiceDB is the source.** Who may do what (model access, field
+  visibility, item grants, site admin, role membership per site) is SpiceDB
+  relationships. There are no role documents.
+- **Postgres RLS is the enforcement** for rows. Policies cannot call
+  SpiceDB, so the materializer copies the needed permissions into
+  `authz_grant` / `authz_member`, and `parton_can` reads them.
+- **Structure is owned by the row, grants by SpiceDB**: `parent` / `site`
+  relationships are written from the row (import; `moveItem` through
+  `syncStructureWorkflow`, which copies the committed row); grants are
+  written to SpiceDB and copied back by the materializer.
+- RLS-enforced permissions use unions, arrows, wildcards and nested sets
+  only; the schema model refuses anything else.
+- Postgres only for anything under authz (`request_txn` refuses other
+  backends; items and files enable sea-orm's `postgres` feature).
+
+### 24.2 The caller: `PartonContext` and `CONTEXT_CREATE`
+
+1. The principal: an outer layer's `UserRef`, else the OIDC login (the
+   provisioned user by `parton:user_id` or `subject`; disabled → anonymous),
+   else anonymous (`ContextSlice`, §13.2). In Temporal, the signed context's
+   user, reloaded (§11.3).
+2. `CONTEXT_CREATE` (`DataSlice`): site by id or hostname (default site
+   otherwise); role from SpiceDB (`SpiceDbRoles`: the user's
+   `site_role:<id>#member` among the site's site roles), else the site's
+   default site role; only enabled roles; explicit roles kept; the system
+   passes through.
+3. The context travels as `to_json()` into gqlize / ormize / temporalize:
+   `user` (the principal for RLS settings and scopes), `role` (picks the
+   schema and the permission), `site` (RLS `app.site_id`), `override`.
+
+### 24.3 What a role reaches: the permission plugin
+
+- Model level: `model:<Name>#query` / `#mutate` for `role:<id>#member`.
+- Field level: `model_field:<Model>/<field>#hide` / `#readonly`.
+- GraphQL loads each role's `SpiceDbPermission` into that role's schema
+  (`/graphql.api` variant `role_hex(id)`); `/gqljdt.api/<roleHex>` is that
+  schema's JTD. temporalize loads the same per role into
+  `SpiceDbPermissions`. Both load on `READY` and again after a `grant`,
+  after any change to SpiceDB's `model` / `model_field` relationships (each
+  process follows SpiceDB's stream) and every 5 minutes; the new schemas
+  are swapped in while requests keep the ones they picked. The system is
+  not gated; an unknown role or no role gets nothing.
+- RLS enforces the same model-level rule on tables without row grants of
+  their own (`RlsPolicies::model`): the caller's role (`app.role_id`) reads
+  rows with `model:<Name>#query` and writes them with `#mutate`, from the
+  materialized grants.
+
+### 24.4 Which rows: materializer, policies and request roles
+
+- **Every request** runs as `parton_app` (`NOLOGIN NOBYPASSRLS`) via `SET
+  LOCAL ROLE` with `app.user_id` / `app.site_id` / `app.role_id` set per
+  transaction (`rls_config` for gqlize/temporalize, which mark every model
+  RLS-enabled whenever an app role is configured, so no request depends on
+  a model opting in; `request_txn[_json]` for direct code). The system runs
+  as the connecting owner, outside RLS; code that does this by name takes
+  `SystemDb`. Every table the request role touches needs policies (a
+  `TablePolicy`, or `.model(..)`); a table with none is a permission error
+  (fail closed).
+- Tables with a `TablePolicy` are `FORCE ROW LEVEL SECURITY`; policies call
+  `parton_can(type, ids, perm)`; hierarchy tables pass `ancestor_ids || id`
+  (a folder grant covers its subtree, a new child is visible at once, an
+  insert is checked against its ancestors). Locked tables give the request
+  role nothing.
+- The materializer keeps `authz_*` in step with SpiceDB's `Watch` stream
+  under a lease; only the materializer (and provisional writes in an
+  application transaction) write `authz_*`.
+
+### 24.5 Read-your-writes: provisional rows
+
+A grant or role change runs as a workflow (a structure change through
+`parton.syncStructure` writes its provisional rows in the row-locking
+transaction): `parton.provisional` writes the
+implied rows (`provisional_at = now`) so RLS sees the change when the
+workflow returns, then `parton.spicedbWrite` writes SpiceDB (retried by
+Temporal). The rules:
+
+- additions are visible at once;
+- a provisional row SpiceDB never confirms is dropped by the sweep after
+  `provisional_ttl`;
+- **removals fail closed and apply before additions**: a removed member
+  leaves every set the changed relation feeds, and the materializer restores
+  what SpiceDB still grants;
+- confirmed rows are never downgraded to provisional.
+
+### 24.6 Signed contexts in Temporal
+
+Workflow input is writable by anyone who can start workflows on the
+namespace, so contexts are HMAC-signed and name only the user, host, site id
+and the system flag, with a signed issue time and expiry (24 h by default),
+so a captured context stops working. The worker verifies the signature and
+the expiry, reloads the user
+(missing or disabled: refused), and rebuilds role, site and site role
+through `CONTEXT_CREATE`. A refusal never says why. Then
+`TEMPORALIZE_REQUEST` lets slices refuse or rewrite each request.
+
+### 24.7 Workflow injection and system-only core mutations
+
+- Writes (and CSV uploads) to models claimed by `WorkflowMutationsSlice`
+  run as temporalize's `mutateWorkflow` / `csvWorkflow` with the caller
+  signed; temporalize writes directly (`ScopeCx::direct`) so it never
+  re-dispatches; under RLS when `TemporalizeSlice::rls` is set. A
+  multi-model `csvImport` touching a claimed model is refused (§28).
+- Core mutations (`grantWorkflow`, `assignRoleWorkflow`,
+  `provisionUserWorkflow`) accept only a context signed for the system; a
+  user's signed context fails non-retryably with `Parton.Forbidden`. They
+  are reached from the admin roles' `grant` / `assignRole` GraphQL
+  mutations (limited as §13.4 says) and from `OAUTH_LOGIN`;
+  `syncStructureWorkflow` from `moveItem`.
+
+---
+
+## 25. Security invariants
+
+Each is enforced in code and, where noted, covered by tests that must be
+kept.
+
+**HTTP and sessions**
+
+1. The session cookie defaults to `SameSite=Lax`, `HttpOnly`, `Secure`
+   (§4.3); `Strict` would break the provider's redirect back.
+2. 5xx responses carry only the status text; details are logged (§4.4).
+3. `GqlizeSlice` accepts a `POST` only as JSON, or as multipart with a
+   non-empty preflight header; anything else is 415 / 400. Its websocket
+   refuses a browser `Origin` that is neither the server's own host nor in
+   `ws_origins` (`tests/http_upload.rs`, `tests/ws.rs`).
+4. `POST /file.api` needs a preflight header (`GraphQL-Require-Preflight` or
+   `X-Requested-With`); a file the caller may not see is a 404 like a
+   missing one (on `GET` and `DELETE`); adding and removing need `edit` on
+   the item; objects stay in a private bucket and are streamed with
+   `nosniff` and a sanitised file name.
+5. CORS defaults to no origin and refuses credentials with any wildcard.
+6. `/metrics` is unauthenticated by design; `/healthz` is on its own
+   loopback listener by default and never says why a check failed.
+
+**Authentication** (`parton-axum-oauth`, `tests/oauth.rs`)
+
+7. `HS*` and `none` tokens are never accepted (tested with an HS256 token
+   keyed by the public JWK and an `alg: none` token).
+8. A failed bearer token answers only `invalid token`; login failures answer
+   `login failed` / `login refused`, never the provider's `error` value;
+   reasons are logged (`tests/oauth.rs` checks the callback body).
+9. After login only on-site paths are redirect targets (`return_to`
+   checks; `//evil`, absolute URLs and `\` are refused).
+10. The login flow is single-use, bound to state, nonce and PKCE S256, and
+    expires after 10 minutes; the session id is cycled at login; logout
+    flushes the session from the store; logins last `session_ttl` and are
+    not refreshed.
+11. The discovery issuer must equal the configured issuer; the ID token's
+    `aud` must be the client id and `azp`, if present, the client.
+
+**Authorization**
+
+12. SpiceDB is the source, RLS the enforcement; every GraphQL and
+    temporalize request runs as the request role (models marked
+    RLS-enabled whenever an app role is configured), which has no
+    `BYPASSRLS` and cannot read `authz_*` (`parton_can` / `parton_role_can`
+    are `SECURITY DEFINER`, executable only by the app role). Rows through
+    `/graphql.api` and through temporalize writes follow RLS
+    (`parton-graphql` stack test).
+13. Every identifier interpolated into DDL (`RlsPolicies`, event-log tables,
+    the app role in `request_txn`) is checked against a plain-identifier
+    pattern; values go through bind parameters.
+14. Provisional rows: additions visible at once, unconfirmed ones dropped,
+    removals fail closed and apply before additions
+    (`parton-spicedb` stack test).
+15. Core mutations are system-only; a user's signed context is refused
+    without retries (`parton-workflows` stack test). The admin `grant` only
+    reaches `GraphqlOptions::grantable` relations, and role membership /
+    site admin (and `assignRole`) only on sites the caller can `manage`;
+    refused cases write nothing (`parton-graphql` stack test).
+16. `parton-temporalize` never trusts a context it did not sign: unsigned,
+    tampered, foreign-key-signed, expired (or expiry-extended),
+    missing-user and disabled-user contexts are all refused with one
+    message (`tests/temporalize.rs`).
+17. Signed contexts never carry a role; the workflow mutation plugin signs
+    only user and site id.
+18. A disabled user is anonymous over HTTP (`ContextSlice`) and refused in
+    Temporal.
+19. Event logs are append-only (even for the owner) and unreadable by the
+    request role.
+
+**Runtime**
+
+20. Handlers take `self: Arc<Self>`; no `std::sync::Mutex` guard is held
+    across `.await` (denied by clippy); bad slices fail into
+    `LoadReport::failures` or an `Error`, never a panic.
+21. Temporal workers run on `spawn_blocking` threads via
+    `Handle::block_on`, never `tokio::spawn`.
+22. axum and Temporal drain before any other slice's `SHUTDOWN`.
+
+---
+
+## 26. Configuration and environment variables
+
+The crates read environment variables only in the `from_env` constructors
+listed; everything else is builder configuration.
+
+| Variable | Read by | Meaning |
+| --- | --- | --- |
+| `SPICEDB_ENDPOINT`, `SPICEDB_PRESHARED_KEY` | `SpiceDbSlice::from_env` | gRPC endpoint (`http://host:50051`) and key; both required |
+| `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE` | `TemporalSlice::from_env` (Temporal's config loader; also `temporal.toml`) | default `localhost:7233`, `default` |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` | `S3Config::from_env` | region defaults to `us-east-1` |
+| `ADDR`, `DATABASE_URL` | examples | listen address; database (`todo-api`, `greetings`, `library-graphql` default to `sqlite::memory:`; `parton-server` requires it) |
+| `PARTON_SIGNING_KEY` | `parton-server` | the `TemporalizeSlice` HMAC key (≥ 32 random bytes) |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` | `parton-server` | OIDC; the redirect enables browser login (`/auth.api/...`) |
+| `CORS_ORIGINS` | `parton-server` | comma-separated origins (credentials on) |
+| `REDIS_URL` | session tests | Redis session tests (feature `redis`) |
+| `FOUNDATION`, `CARGO_WRAPPER`, `SPICEDB_IMAGE`, `RUSTFS_IMAGE` | `test-support/spicedb-stack.sh` | foundation scripts (default `~/dev/billing/test-support/foundation`), cargo runner (default `/var/tmp/parton-cargo.sh`), images |
+
+Notable defaults: app role `parton_app`; temporalize queue `parton.models`;
+core queue `parton.core`; session cookie `parton.sid` (24 h inactivity);
+login TTL 8 h; JWKS refresh 60 s; leeway 30 s; shutdown timeouts 30 s;
+materializer lease 30 s, provisional TTL 10 min; data cache 5 min; items
+page cache 30 s (and a new generation per `authz_version`); permission
+refresh 5 min (plus on every SpiceDB change); signed contexts 24 h; files
+64 MiB; gqlize body 16 MiB, batch 20, files 100;
+healthz `127.0.0.1:9876`.
+
+Cargo features: `parton-sea-orm` `sqlite` (default) / `postgres` / `mysql`
+/ `schema-sync`; `parton-axum` `redis`; `parton-axum-oauth` `redis`
+(→ `parton-axum/redis`); `parton-core` `axum`; `parton-data`, `parton-gqlize`
+`postgres` (`parton-gqlize` also `mysql`); `parton-spicedb` `postgres`.
+`parton-axum-oauth` enables jsonwebtoken's `rust_crypto` backend; an app
+that also enables `aws_lc_rs` must install a `CryptoProvider`.
+
+---
+
+## 27. Tests and stack tests
+
+### 27.1 Checks before handing back (AGENTS.md)
+
+`cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D
+warnings`, again with `--features parton-axum/redis,parton-axum-oauth/redis`;
+`cargo test --workspace`; and the stack runs below. Locally cargo runs
+through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
+
+### 27.2 Tests that need no services
+
+| Crate | Tests |
+| --- | --- |
+| `parton-sea-orm` | schema collected, applied and seeded; FK order irrelevant; `SchemaMode::None`; not ready before start / after shutdown; missing slice fails dependents without panic; connect failure fails start; restart reconnects |
+| `parton-axum` | routes with injection and layers; **drain before dependents shut down**; restart; port in use; `from_listener`; status mapping; `build_router`; memory sessions, `sessions_with`, extractor without sessions |
+| `parton-axum-oauth` | against an in-process fake provider (ES256, key rotation): bearer checks incl. **HS256 and `alg: none` forgeries**, wrong issuer, expiry; rotated key fetched on use; audience options; bearer-only has no login routes; login sets a session and logout ends it (Basic auth form-encoded, roles from access token, hook's tags); provider logout; **bad callbacks and unsafe redirects** (open redirect, foreign session, forged state, single use, provider error not echoed, tampered id); hook can refuse; sessions live in the store; login needs sessions; discovery problems fail start; 503 without the slice; config validation; PKCE vector (RFC 7636 App. B) |
+| `parton-gqlize` | `tests/http_upload.rs`: multipart CSV uploads, the preflight guard, JSON-only (`text/plain` → 415), byte limits; `tests/ws.rs`: subscriptions over `graphql-transport-ws` and a refused foreign `Origin` |
+| `parton-core` | `role_hex`; context JSON; waterfall; extractor from host and user |
+| `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) and `enforce_all` unit tests |
+| `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request |
+| `parton-gqljdt` | `GQLTDate` → timestamp; each role gets only its own document (redirects, CBOR); documents follow a schema rebuild |
+| `parton-migrate` | migrations before every other `DB_READY` handler; a failing one fails start first; needs sea-orm |
+| `parton-cors`, `parton-healthz`, `parton-metrics`, `parton-cli` | preflight allowed / not; no origin by default; credentials + wildcard fails start; OK → Not OK → stopped; OK without checks; busy port; counter at `/metrics`, custom path, bad label; subcommand dispatch, unhandled, help/parse errors before initialize, shutdown after failure, load failure is an error |
+| `parton-spicedb` (unit) | zed rendering, decomposition, dependencies, merging, bad schemas; RLS DDL for hierarchies, model tables and identifier checks; permission plugin fields and roles; relationship parsing; structure specs |
+| `parton-items` (unit) | subtree globs; dynamic prefixes; schema valid |
+| examples | `todo-api` CRUD; `library-graphql` over HTTP; `greetings` (needs Temporal) |
+
+### 27.3 Tests that skip without services
+
+- `parton-temporal` and `greetings`: `TEMPORAL_ADDRESS` /
+  `TEMPORAL_NAMESPACE` (workflow with a slice-using activity; **shutdown
+  finishes activities before dependents**; restart; client only;
+  unreachable server; schedules created then updated). On a shared server
+  use a namespace of your own and delete it afterwards.
+- Redis sessions (`parton-axum`, `parton-axum-oauth`): feature `redis` and
+  `REDIS_URL` (survive restart, reconnect, unreachable fails start). Use a
+  throwaway Redis and remove it afterwards.
+- `parton-event-log`: `DATABASE_URL` (Postgres): writes logged with the user,
+  request role cannot read the log, append-only for the owner.
+
+### 27.4 Stack tests (`test-support/spicedb-stack.sh`)
+
+The script brings up the machine's test foundation (`$FOUNDATION/up.sh`),
+allocates a run (`run-env.sh --task parton-spicedb --own-pg --no-realm`: an
+own PostgreSQL, since roles are cluster-wide, and a Temporal namespace),
+starts an in-memory SpiceDB (random preshared key) and a RustFS container
+(random keys, tmpfs) labelled with the run, waits for SpiceDB, and runs
+`cargo test <args> -- --nocapture` through `$CARGO_WRAPPER` with
+`DATABASE_URL`, `SPICEDB_*`, `TEMPORAL_*` and `S3_*` (bucket
+`parton-files`) passed in `PARTON_DOCKER_ARGS`. On exit it tears down only
+the run; the foundation stays up. With no arguments it runs `-p
+parton-spicedb --test stack`.
+
+AGENTS.md requires a run for each of: default (`parton-spicedb`),
+`-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
+`-p parton-event-log`, `-p parton-files`.
+
+| Stack test | Covers |
+| --- | --- |
+| `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; role per site from `site_role` membership with default fallback; the system is unfiltered |
+| `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
+| `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged, an editable one changes); claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow`; anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
+| `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`** |
+| `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
+| `parton-event-log` | as §27.3, on the run's Postgres |
+
+When patching sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
+cargo through a wrapper that mounts them (`CARGO_WRAPPER=...`) and remove the
+patches before committing.
+
+---
+
+## 28. Known gaps and deliberate differences
+
+From `docs/porting-plan.md`:
+
+- A multi-model CSV import (`csvImport`) into a model whose writes run as
+  workflows is **refused** rather than handed off: its cross-file
+  references cannot travel.
+- parton-rs pins the `mutation-plugin` branches of ormize-rs (`76664d3`),
+  gqlize-rs (`d6caff4`) and temporalize-rs (`a3c53fa`) until they merge.
+- ormize has no Postgres schema-name option (everything is in `public`; the
+  RLS DDL grants on schema `public`).
+- Deliberately not ported: `src/index.ts`, `cache/redis.ts`,
+  `utils/cache.ts`, `items/logic/role.ts`, `layout-gen.ts`,
+  `generate-types`, the `EventLog` model, `HookDefinitions`,
+  `@graphql-tools/stitch`, `express-data-transaction`, the `?jwt=` query
+  token; auth is OIDC only (no local, bearer-issuing or JWT-signing auth);
+  new databases only (no compatibility with existing parton data); JTD 4.0
+  output (`@parton/ui` moves to graphql-jtd 4); all item glob sets must be
+  subtrees.
+- TS bugs fixed rather than copied: event-logs rejecting non-system saves
+  and boot-mode-dependent shape; inverted cron healthz; undefined healthz
+  shutdown key; auth-jwt JWKS handling (`kid`, refetch, URL); auth-local
+  leaking raw errors; migrator ordering; `data`'s context create overwriting
+  an explicit role; `mutationClassMethods` checking `d` instead of `w`.
+
+Current limits (deliberate, or upstream):
+
+- **Core tables are gated per model, not per row.** `roles`, `users`,
+  `sites`, `site_roles` and `configs` (and any `DATA_MODELS` model an app
+  maps with `RlsPolicies::model`) are readable / writable by the rows of a
+  whole model, by the caller's role's `model:<Name>#query` / `#mutate`; a
+  role that can read `SiteRole` reads every site's. Models that need
+  per-row rules need a `TablePolicy` of their own.
+- **Upstream (ormize / temporalize):** an update RLS filters out writes
+  nothing, but the answer is the row it meant to write (seen through
+  `mutateWorkflow` in the `parton-graphql` stack test); gqlize and
+  temporalize open the RLS transaction only when some model has
+  `rls.enabled` (parton marks every model instead of relying on that).
+- **Signed contexts are bearer tokens for their lifetime** (24 h by
+  default): a captured context works until it expires, as the reloaded user
+  (a disabled user is still refused). There is no nonce or revocation list.
+- **Permission refreshes are eventually consistent across processes**: the
+  process that ran a `grant` rebuilds before answering; others follow
+  SpiceDB's stream (or the 5-minute refresh if their stream is down).
+- **`moveItem` without Temporal** copies the parent to SpiceDB in-process
+  after the commit (3 tries); if they fail, the rows have moved and
+  SpiceDB's parent has not until `structure::sync` runs again.

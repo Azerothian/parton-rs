@@ -116,6 +116,26 @@ pub struct GqlizeSlice {
     rls: Option<gqlize::ormize::rls::runtime::RlsConfig>,
     ws_origins: Vec<String>,
     executor: Mutex<Option<Arc<Executor>>>,
+    /// Serializes variant rebuilds.
+    rebuilding: tokio::sync::Mutex<()>,
+    /// Counts the variant builds (see [`GqlizeSlice::rebuilt`]).
+    generation: tokio::sync::watch::Sender<u64>,
+}
+
+/// Mark every model as under row-level security (keeping its policies), so
+/// a configured RLS transaction does not hinge on one model opting in.
+fn enforce_rls(registry: &mut Registry) {
+    for m in registry.models.values_mut() {
+        match &mut m.definition.options.rls {
+            Some(r) => r.enabled = true,
+            None => {
+                m.definition.options.rls = Some(gqlize::ormize::rls::RlsOptions {
+                    enabled: true,
+                    ..Default::default()
+                })
+            }
+        }
+    }
 }
 
 impl GqlizeSlice {
@@ -136,6 +156,8 @@ impl GqlizeSlice {
             rls: None,
             ws_origins: Vec::new(),
             executor: Mutex::new(None),
+            rebuilding: tokio::sync::Mutex::new(()),
+            generation: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -160,6 +182,8 @@ impl GqlizeSlice {
             rls: None,
             ws_origins: Vec::new(),
             executor: Mutex::new(None),
+            rebuilding: tokio::sync::Mutex::new(()),
+            generation: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -278,12 +302,53 @@ impl GqlizeSlice {
         self
     }
 
-    /// Postgres row-level security: each request runs in a transaction with
-    /// the role and settings this finds in its context (models whose `rls`
-    /// is enabled; Postgres only).
+    /// Postgres row-level security: every request runs in a transaction with
+    /// the role and settings this finds in its context (Postgres only). Every
+    /// model is marked RLS-enabled, so the transaction is opened whenever a
+    /// config is set, not only when some model opts in.
     pub fn rls(mut self, config: gqlize::ormize::rls::runtime::RlsConfig) -> Self {
         self.rls = Some(config);
+        if let Some(r) = self
+            .registry
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            match Arc::get_mut(r) {
+                Some(r) => enforce_rls(r),
+                None => {
+                    let mut owned = (**r).clone();
+                    enforce_rls(&mut owned);
+                    *r = Arc::new(owned);
+                }
+            }
+        }
         self
+    }
+
+    /// Rebuild every variant's schema and executor now (say, after the
+    /// permissions they were built from changed), then swap them in. Requests
+    /// keep the executors they already picked; rebuilds run one at a time.
+    /// Without variants this does nothing.
+    pub async fn rebuild_variants(&self, loaf: Loaf) -> Result<(), Error> {
+        let Some(f) = &self.variants else {
+            return Ok(());
+        };
+        let _one = self.rebuilding.lock().await;
+        let conn = SeaOrmSlice::from_loaf(&loaf)?;
+        let mut built = std::collections::HashMap::new();
+        for (key, options) in f(loaf).await? {
+            built.insert(key, self.build(conn.clone(), &options)?);
+        }
+        *self.executors.lock().unwrap_or_else(|e| e.into_inner()) = built;
+        self.generation.send_modify(|g| *g += 1);
+        Ok(())
+    }
+
+    /// Moves each time the variants are (re)built: something derived from
+    /// [`Self::sdls`] (the JTD documents) rebuilds on it.
+    pub fn rebuilt(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation.subscribe()
     }
 
     /// Origins (`https://app.example`) besides the server's own that may
@@ -323,7 +388,10 @@ impl GqlizeSlice {
     ) -> Result<SchemaBuilder, Error> {
         if let Some(f) = &self.deferred {
             let models = f(loaf).await?;
-            let registry = models.registry().map_err(|e| Error::msg(e.0))?;
+            let mut registry = models.registry().map_err(|e| Error::msg(e.0))?;
+            if self.rls.is_some() {
+                enforce_rls(&mut registry);
+            }
             *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
         }
         let registry = self.registry()?;
@@ -356,16 +424,7 @@ impl GqlizeSlice {
 
     #[on(sandwich::events::READY)]
     async fn variants_ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let Some(f) = &self.variants else {
-            return Ok(());
-        };
-        let conn = SeaOrmSlice::from_loaf(&loaf)?;
-        let mut built = std::collections::HashMap::new();
-        for (key, options) in f(loaf).await? {
-            built.insert(key, self.build(conn.clone(), &options)?);
-        }
-        *self.executors.lock().unwrap_or_else(|e| e.into_inner()) = built;
-        Ok(())
+        self.rebuild_variants(loaf).await
     }
 
     #[on(HTTP_ROUTES)]

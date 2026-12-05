@@ -807,11 +807,10 @@ impl MaterializerSlice {
         *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(plan));
         let db = SeaOrmSlice::from_loaf(&loaf)?;
         if db.get_database_backend() == sea_orm::DbBackend::Postgres {
-            db.execute_unprepared(
-                "CREATE INDEX IF NOT EXISTS authz_member_user ON authz_member (user_id)",
-            )
-            .await
-            .map_err(db_err)?;
+            // one instance at a time: concurrent `CREATE OR REPLACE` collide
+            let txn = db.begin().await.map_err(db_err)?;
+            txn.execute_unprepared(VERSION_DDL).await.map_err(db_err)?;
+            txn.commit().await.map_err(db_err)?;
         }
         let authz = spicedb.authz()?;
         let (tx, rx) = oneshot::channel();
@@ -841,6 +840,41 @@ impl Default for MaterializerSlice {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Postgres DDL (run on `READY`): the member index, and `authz_version`, a
+/// sequence moved at the commit of every transaction that writes
+/// `authz_grant` or `authz_member` (the materializer's batches and
+/// provisional rows alike), so caches of what RLS lets a caller see can key
+/// on it ([`authz_version`]) in every process.
+const VERSION_DDL: &str = "SELECT pg_advisory_xact_lock(hashtext('parton.authz.ddl'));
+CREATE INDEX IF NOT EXISTS authz_member_user ON authz_member (user_id);
+CREATE SEQUENCE IF NOT EXISTS authz_version;
+CREATE OR REPLACE FUNCTION authz_version_bump() RETURNS trigger LANGUAGE plpgsql
+  SET search_path = pg_catalog, public AS $$ BEGIN PERFORM nextval('authz_version'); RETURN NULL; END $$;
+DROP TRIGGER IF EXISTS authz_grant_version ON authz_grant;
+CREATE CONSTRAINT TRIGGER authz_grant_version AFTER INSERT OR UPDATE OR DELETE ON authz_grant
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();
+DROP TRIGGER IF EXISTS authz_member_version ON authz_member;
+CREATE CONSTRAINT TRIGGER authz_member_version AFTER INSERT OR UPDATE OR DELETE ON authz_member
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();";
+
+/// The materialized tables' version: it moves when a transaction that
+/// changed `authz_grant` or `authz_member` commits (in any process). `None`
+/// when there is no such sequence (no materializer, or not Postgres). A page
+/// cached under one version is stale under another.
+pub async fn authz_version<C: ConnectionTrait>(db: &C) -> Option<i64> {
+    if db.get_database_backend() != sea_orm::DbBackend::Postgres {
+        return None;
+    }
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS v FROM authz_version",
+        ))
+        .await
+        .ok()??;
+    row.try_get::<i64>("", "v").ok()
 }
 
 /// Insert grants; a confirmed insert (`provisional_at: None`) confirms an

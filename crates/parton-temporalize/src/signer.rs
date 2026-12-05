@@ -8,12 +8,21 @@
 //! (role, site, site role) from parton's own data, so a role claimed in the
 //! payload is never trusted and a role change takes effect on the next call.
 //!
+//! A signed context also carries when it was issued and when it expires
+//! (`iat`, `exp`: Unix seconds, signed with the rest), so a captured one
+//! stops working: [`ContextSigner::max_age`] (default 24 hours, long enough
+//! for a workflow's retries) sets `exp`, and the verifier refuses a context
+//! past its `exp`, older than its own `max_age`, or issued in the future
+//! (beyond a few minutes of clock skew).
+//!
 //! ```json
-//! { "parton": 1, "userId": 7, "hostname": "www.example", "siteId": 1, "override": false, "sig": "…" }
+//! { "parton": 1, "userId": 7, "hostname": "www.example", "siteId": 1, "override": false,
+//!   "iat": 1767225600, "exp": 1767312000, "sig": "…" }
 //! ```
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use parton_core::PartonContext;
@@ -40,6 +49,8 @@ pub enum Untrusted {
     NotSigned,
     BadSignature,
     Malformed(&'static str),
+    /// Past its `exp`, or older than the verifier's `max_age`.
+    Expired,
 }
 
 impl std::fmt::Display for Untrusted {
@@ -48,6 +59,7 @@ impl std::fmt::Display for Untrusted {
             Untrusted::NotSigned => f.write_str("the context is not signed"),
             Untrusted::BadSignature => f.write_str("the context's signature does not match"),
             Untrusted::Malformed(what) => write!(f, "the context is malformed: {what}"),
+            Untrusted::Expired => f.write_str("the context has expired"),
         }
     }
 }
@@ -56,6 +68,20 @@ impl std::fmt::Display for Untrusted {
 #[derive(Clone)]
 pub struct ContextSigner {
     key: Arc<Vec<u8>>,
+    max_age: Duration,
+}
+
+/// The default [`ContextSigner::max_age`]: 24 hours.
+pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How far in the future an `iat` may be (clock skew between processes).
+const SKEW: u64 = 300;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
 }
 
 impl std::fmt::Debug for ContextSigner {
@@ -114,7 +140,17 @@ impl ContextSigner {
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
         ContextSigner {
             key: Arc::new(key.into()),
+            max_age: DEFAULT_MAX_AGE,
         }
+    }
+
+    /// How long a signed context is valid (default [`DEFAULT_MAX_AGE`]):
+    /// contexts this signs expire after it, and contexts older than it are
+    /// refused whatever their `exp` says. Make it longer than the longest
+    /// time a workflow may keep retrying an activity.
+    pub fn max_age(mut self, d: Duration) -> Self {
+        self.max_age = d;
+        self
     }
 
     fn mac(&self, body: &Map<String, Value>) -> HmacSha256 {
@@ -153,6 +189,12 @@ impl ContextSigner {
         if let Some(id) = site_id {
             body.insert("siteId".into(), json!(id));
         }
+        let iat = now_secs();
+        body.insert("iat".into(), json!(iat));
+        body.insert(
+            "exp".into(),
+            json!(iat.saturating_add(self.max_age.as_secs())),
+        );
         let sig = hex(&self.mac(&body).finalize().into_bytes());
         body.insert("sig".into(), json!(sig));
         Value::Object(body)
@@ -192,6 +234,21 @@ impl ContextSigner {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(Untrusted::Malformed("override")),
         };
+        let iat = body
+            .get("iat")
+            .and_then(Value::as_u64)
+            .ok_or(Untrusted::Malformed("iat"))?;
+        let exp = body
+            .get("exp")
+            .and_then(Value::as_u64)
+            .ok_or(Untrusted::Malformed("exp"))?;
+        let now = now_secs();
+        if iat > now + SKEW {
+            return Err(Untrusted::Malformed("issued in the future"));
+        }
+        if now >= exp || now.saturating_sub(iat) >= self.max_age.as_secs() {
+            return Err(Untrusted::Expired);
+        }
         Ok(Caller {
             user_id,
             hostname,

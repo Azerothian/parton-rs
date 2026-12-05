@@ -1,6 +1,6 @@
 [package]
 name = "parton-migrate"
-description = "parton's migrator: a sandwich slice that runs sea-orm-migration migrations on the SeaOrmSlice connection before any other `sea-orm:ready` handler."
+description = "parton's migrator: a sandwich slice that runs migrations over ormize's adapter interface (SQL, or tables from ormize's DDL), recorded in parton_migrations, before any other `sea-orm:ready` handler."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

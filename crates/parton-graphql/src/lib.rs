@@ -11,14 +11,23 @@
 //! - [`graphql`] builds the `GqlizeSlice`: `/graphql.api` (the caller's role
 //!   picks the schema, as `@parton/ui` expects), every slice's models from
 //!   `DATA_MODELS`, one schema per role, Postgres row-level security
-//!   (`parton_data::rls_config`), batching and GraphiQL.
+//!   (`parton_data::rls_config`: every request runs as the app role, the
+//!   system as the connecting role), batching and GraphiQL.
 //! - **Visibility**: which models a role's schema has comes from SpiceDB,
 //!   through its ormize permission plugin
 //!   ([`parton_spicedb::SpiceDbPermission`]: `model:<Name>#query` /
 //!   `#mutate` granted to `role:<id>#member`). Rows are RLS's job.
-//!   [`ModelSchemaSlice`] adds the `model` definition.
-//! - **Admin roles** also get the system-only mutations `grant` and
-//!   `assignRole`, which run `parton-workflows` as the system.
+//!   [`ModelSchemaSlice`] adds the `model` definition. The schemas are
+//!   rebuilt (and swapped in without holding up requests) after a `grant`,
+//!   whenever SpiceDB's `model` / `model_field` relationships change
+//!   ([`ContextSlice`] follows them), and every
+//!   [`ContextSlice::refresh_every`].
+//! - **Admin roles** also get the mutations `grant` and `assignRole`, which
+//!   run `parton-workflows` as the system, within limits ([`check_grant`]):
+//!   `grant` only touches the relations [`GraphqlOptions::grantable`] lists
+//!   (model, field and item grants by default), plus role membership
+//!   (`site_role:<id>#member`) and site admins (`site:<id>#admin`) of sites
+//!   the caller can `manage` in SpiceDB; `assignRole` only on such a site.
 
 use std::sync::Arc;
 
@@ -33,7 +42,10 @@ use parton_core::{role_hex, ContextRequest, PartonContext, UserRef};
 use parton_data::{user, DataSlice};
 use parton_gqlize::GqlizeSlice;
 use parton_sea_orm::SeaOrmSlice;
-use parton_spicedb::{AuthzSchema, SpiceDbPermission, SpiceDbSlice, SPICEDB_SCHEMA};
+use parton_spicedb::{
+    AuthzSchema, ChangeWatcher, Consistency, Object, Rel, SpiceDbPermission, SpiceDbSlice, Subject,
+    SPICEDB_SCHEMA,
+};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{Changes, Workflows, PARTON_USER_ID_CLAIM};
 use sandwich::{slice, Error, Loaf};
@@ -124,12 +136,102 @@ async fn caller(loaf: &Loaf, parts: &mut axum::http::request::Parts) -> PartonCo
     }
 }
 
-/// Puts each request's [`PartonContext`] in its extensions.
-#[derive(Debug, Default)]
-pub struct ContextSlice;
+/// Puts each request's [`PartonContext`] in its extensions, and keeps the
+/// per-role schemas in step with SpiceDB (see the [crate docs](crate)).
+pub struct ContextSlice {
+    refresh_every: std::time::Duration,
+    watcher: std::sync::Mutex<Option<Arc<ChangeWatcher>>>,
+}
+
+impl Default for ContextSlice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Rebuild what a role reaches from SpiceDB, now: every role's GraphQL
+/// schema (and so its JTD document) and temporalize's permissions. Requests
+/// keep the schema they picked until the new ones are swapped in.
+pub async fn refresh_permissions(loaf: &Loaf) -> Result<(), Error> {
+    if let Some(g) = loaf.get::<GqlizeSlice>() {
+        g.rebuild_variants(loaf.clone()).await?;
+    }
+    if let Some(t) = loaf.get::<TemporalizeSlice>() {
+        t.refresh_roles(loaf).await?;
+    }
+    Ok(())
+}
 
 #[slice(name = "parton-context", depends(DataSlice), allow(GRAPHQL_OPTIONS))]
 impl ContextSlice {
+    pub fn new() -> Self {
+        ContextSlice {
+            refresh_every: std::time::Duration::from_secs(300),
+            watcher: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Rebuild the schemas at least this often (default 5 minutes; new roles
+    /// show up then), besides after each SpiceDB change to `model` /
+    /// `model_field`.
+    pub fn refresh_every(mut self, d: std::time::Duration) -> Self {
+        self.refresh_every = d;
+        self
+    }
+
+    /// Follow SpiceDB's `model` / `model_field` changes and rebuild the
+    /// schemas after them (when gqlize and SpiceDB are loaded).
+    #[on(sandwich::events::READY)]
+    async fn follow(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        let (Some(spicedb), true) = (
+            loaf.get::<SpiceDbSlice>(),
+            loaf.get::<GqlizeSlice>().is_some(),
+        ) else {
+            return Ok(());
+        };
+        let authz = spicedb.authz()?;
+        let weak = loaf.clone();
+        let watcher = ChangeWatcher::spawn(
+            authz,
+            &parton_temporalize::PERMISSION_TYPES,
+            self.refresh_every,
+            move || {
+                let loaf = weak.clone();
+                async move {
+                    match loaf.get::<GqlizeSlice>() {
+                        Some(g) => g
+                            .rebuild_variants(loaf.clone())
+                            .await
+                            .map_err(|e| e.to_string()),
+                        None => Ok(()),
+                    }
+                }
+            },
+        );
+        let old = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(watcher);
+        if let Some(old) = old {
+            old.stop().await;
+        }
+        Ok(())
+    }
+
+    #[on(sandwich::events::SHUTDOWN)]
+    async fn stop_following(self: Arc<Self>) -> Result<(), Error> {
+        let watcher = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(w) = watcher {
+            w.stop().await;
+        }
+        Ok(())
+    }
+
     #[on(HTTP_LAYERS)]
     async fn layer(self: Arc<Self>, loaf: Loaf, app: Router) -> Result<Router, Error> {
         Ok(app.layer(axum::middleware::from_fn(
@@ -151,6 +253,12 @@ impl ContextSlice {
 pub struct GraphqlOptions {
     /// Role names whose schema has the system-only mutations.
     pub admin_roles: Vec<String>,
+    /// `(resource type, relation)` pairs the `grant` mutation may touch or
+    /// delete on any object (default [`DEFAULT_GRANTABLE`]). Role membership
+    /// (`site_role#member`) and site admins (`site#admin`) are allowed only on
+    /// sites the caller can `manage`; everything else (structure such as
+    /// `item#parent`, global `role#member`, ...) is refused.
+    pub grantable: Vec<(String, String)>,
     /// The role requests run as under RLS.
     pub app_role: String,
     pub graphiql: bool,
@@ -163,10 +271,93 @@ impl Default for GraphqlOptions {
     fn default() -> Self {
         GraphqlOptions {
             admin_roles: Vec::new(),
+            grantable: DEFAULT_GRANTABLE
+                .iter()
+                .map(|(t, r)| (t.to_string(), r.to_string()))
+                .collect(),
             app_role: parton_data::APP_ROLE.into(),
             graphiql: true,
             csv: None,
         }
+    }
+}
+
+/// What the `grant` mutation may change on any object: model visibility,
+/// field visibility, and item grants.
+pub const DEFAULT_GRANTABLE: [(&str, &str); 7] = [
+    ("model", "query"),
+    ("model", "mutate"),
+    ("model_field", "hide"),
+    ("model_field", "readonly"),
+    ("item", "viewer"),
+    ("item", "editor"),
+    ("item", "private_viewer"),
+];
+
+/// Whether the caller (a request context) can `manage` site `site_id` in
+/// SpiceDB (`site:<id>#manage`, which `parton-items` defines).
+async fn manages(loaf: &Loaf, ctx: &Value, site_id: &str) -> bool {
+    let Some(user) = ctx
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_i64)
+    else {
+        return false;
+    };
+    let Some(authz) = loaf.get::<SpiceDbSlice>().and_then(|s| s.authz().ok()) else {
+        return false;
+    };
+    match authz
+        .check(
+            &Object::new("site", site_id),
+            "manage",
+            &Subject::user(user),
+            Consistency::Full,
+        )
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "parton-graphql: checking site manage failed");
+            false
+        }
+    }
+}
+
+/// The site a site role belongs to.
+async fn site_of_site_role(loaf: &Loaf, id: &str) -> Option<String> {
+    let id: i32 = id.parse().ok()?;
+    let db = SeaOrmSlice::from_loaf(loaf).ok()?;
+    parton_data::site_role::Entity::find_by_id(id)
+        .one(&db)
+        .await
+        .ok()
+        .flatten()
+        .map(|sr| sr.site_id.to_string())
+}
+
+/// Whether the caller `ctx` (an admin role's request) may make the change
+/// `rel` through the `grant` mutation: an allowlisted `(type, relation)`
+/// ([`GraphqlOptions::grantable`]), or role membership / site admin on a site
+/// the caller can `manage`. Returns the refusal otherwise.
+pub async fn check_grant(
+    loaf: &Loaf,
+    ctx: &Value,
+    grantable: &[(String, String)],
+    rel: &Rel,
+) -> Result<(), String> {
+    let (ty, relation) = (rel.resource.ty.as_str(), rel.relation.as_str());
+    if grantable.iter().any(|(t, r)| t == ty && r == relation) {
+        return Ok(());
+    }
+    let site = match (ty, relation) {
+        ("site_role", "member") => site_of_site_role(loaf, &rel.resource.id).await,
+        ("site", "admin") => Some(rel.resource.id.clone()),
+        _ => None,
+    };
+    match site {
+        Some(site) if manages(loaf, ctx, &site).await => Ok(()),
+        _ => Err(format!("not allowed: {rel}")),
     }
 }
 
@@ -188,20 +379,38 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 
 /// `grant(touch: [String!], delete: [String!]): String` and
 /// `assignRole(userId: Int!, siteId: Int!, roleId: Int): String`.
-fn admin_mutations(loaf: &Loaf) -> Vec<(String, ExtendField)> {
+fn admin_mutations(
+    loaf: &Loaf,
+    grantable: Arc<Vec<(String, String)>>,
+) -> Vec<(String, ExtendField)> {
     let l1 = loaf.clone();
     let grant = ExtendField::new("String", move |call| {
         let loaf = l1.clone();
+        let grantable = grantable.clone();
         async move {
             let changes = Changes {
                 touch: strings(call.args.get("touch")),
                 delete: strings(call.args.get("delete")),
             };
+            for s in changes.touch.iter().chain(&changes.delete) {
+                let rel = s
+                    .parse::<Rel>()
+                    .map_err(|_| format!("not a relationship: {s}"))?;
+                check_grant(&loaf, &call.context, &grantable, &rel).await?;
+            }
             let wf = Workflows::from_loaf(&loaf).map_err(|e| e.to_string())?;
-            wf.grant(system_context(&loaf)?, changes)
+            let revision = wf
+                .grant(system_context(&loaf)?, changes)
                 .await
-                .map(Value::String)
-                .map_err(|_| "the grant failed".to_string())
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "parton-graphql: grant");
+                    "the grant failed".to_string()
+                })?;
+            // the caller's next request sees the new permissions
+            if let Err(e) = refresh_permissions(&loaf).await {
+                tracing::warn!(error = %e, "parton-graphql: refreshing permissions after a grant");
+            }
+            Ok(Value::String(revision))
         }
     })
     .arg("touch", "[String!]")
@@ -215,6 +424,9 @@ fn admin_mutations(loaf: &Loaf) -> Vec<(String, ExtendField)> {
             let (Some(user), Some(site)) = (int("userId"), int("siteId")) else {
                 return Err("userId and siteId are required".to_string());
             };
+            if !manages(&loaf, &call.context, &site.to_string()).await {
+                return Err(format!("not allowed: you do not manage site {site}"));
+            }
             let wf = Workflows::from_loaf(&loaf).map_err(|e| e.to_string())?;
             wf.assign_role(system_context(&loaf)?, user, site, int("roleId"))
                 .await
@@ -235,6 +447,7 @@ fn admin_mutations(loaf: &Loaf) -> Vec<(String, ExtendField)> {
 /// `parton-workflows`.
 pub fn graphql(options: GraphqlOptions) -> GqlizeSlice {
     let admins = Arc::new(options.admin_roles.clone());
+    let grantable = Arc::new(options.grantable.clone());
     let csv = options.csv;
     GqlizeSlice::deferred(|loaf: Loaf| async move { parton_data::models(&loaf).await })
         .path(PATH)
@@ -253,6 +466,7 @@ pub fn graphql(options: GraphqlOptions) -> GqlizeSlice {
         })
         .variants(move |loaf: Loaf| {
             let admins = admins.clone();
+            let grantable = grantable.clone();
             async move {
                 let mut out = Vec::new();
                 for role in parton_core::roles(&loaf).await? {
@@ -269,7 +483,8 @@ pub fn graphql(options: GraphqlOptions) -> GqlizeSlice {
                         ..Default::default()
                     };
                     if admins.contains(&role.name) {
-                        opts.extend_mutation.extend(admin_mutations(&loaf));
+                        opts.extend_mutation
+                            .extend(admin_mutations(&loaf, grantable.clone()));
                     }
                     let key = role_hex(role.id);
                     let opts = loaf.execute(GRAPHQL_OPTIONS, opts, role).await?;

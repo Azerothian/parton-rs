@@ -1,6 +1,6 @@
 [package]
 name = "parton-graphql"
-description = "parton's GraphQL (the TS yoga module): /graphql.api over gqlize with one schema per role (model visibility from SpiceDB), each request's PartonContext from its OIDC login and host, row-level security, and the system-only grant / assignRole mutations."
+description = "parton's GraphQL (the TS yoga module): /graphql.api over gqlize with one schema per role (model visibility from SpiceDB), each request's PartonContext from its OIDC login and host, row-level security for every request, schemas rebuilt when SpiceDB changes, and the admin grant / assignRole mutations (limited to grantable relations and managed sites)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

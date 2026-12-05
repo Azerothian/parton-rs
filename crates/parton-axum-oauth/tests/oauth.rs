@@ -666,11 +666,14 @@ async fn login_rejects_bad_callbacks_and_unsafe_redirects() {
     let (cookie, _) = app.start_login("/").await;
     let res = app
         .callback(
-            &app.url("/auth/callback?error=access_denied&state=s"),
+            &app.url("/auth/callback?error=%3Cscript%3Eleak%3C%2Fscript%3E&state=s"),
             Some(&cookie),
         )
         .await;
     assert_eq!(res.status(), 401);
+    // the provider's error is not echoed
+    let body = res.text().await.unwrap();
+    assert!(!body.contains("leak") && !body.contains("script"), "{body}");
 
     // a tampered session id is just an unknown session
     let (name, value) = session.split_once('=').unwrap();

@@ -11,9 +11,14 @@ use axum::Router;
 use parton_axum::{AxumSlice, HTTP_LAYERS};
 use parton_core::UserRef;
 use parton_data::DataSlice;
+use parton_data::DATA_MODELS;
 use parton_graphql::{graphql, ContextSlice, GraphqlOptions, ModelSchemaSlice};
+use parton_sea_orm::DB_SCHEMA;
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
-use parton_spicedb::{PartonAuthzSlice, Rel, SpiceDbRoles, SpiceDbSlice, Update};
+use parton_spicedb::{
+    AuthzSchema, Command, Definition, MaterializerSlice, PartonAuthzSlice, Rel, RlsPolicies,
+    SpiceDbRoles, SpiceDbSlice, TablePolicy, Update, MODEL_PERMISSIONS, SPICEDB_SCHEMA,
+};
 use parton_temporal::TemporalSlice;
 use parton_temporalize::TemporalizeSlice;
 use parton_temporalize::{Op, Request as TzRequest, RequestInfo, TEMPORALIZE_REQUEST};
@@ -47,8 +52,70 @@ impl Recorder {
     }
 }
 use sandwich::{slice, Error, Jam, Loaf};
-use sea_orm::ConnectionTrait;
+use sea_orm::{ConnectionTrait, SchemaBuilder};
 use serde_json::{json, Value};
+
+/// A model with row-level grants of its own, to see RLS at work through
+/// `/graphql.api` and temporalize.
+mod note {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "notes")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub body: String,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// `Note` (table `notes`; SpiceDB `note { viewer, editor; view, edit }`)
+/// and the `site` definition the grant limits check.
+struct Notes;
+
+#[slice(name = "notes", depends(DataSlice))]
+impl Notes {
+    #[on(DB_SCHEMA)]
+    async fn tables(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
+        Ok(b.register(note::Entity))
+    }
+
+    #[on(DATA_MODELS)]
+    async fn models(self: Arc<Self>, m: gqlize::Models) -> Result<gqlize::Models, Error> {
+        Ok(m.model(gqlize::ormize::describe::<note::Entity>("Note")))
+    }
+
+    #[on(SPICEDB_SCHEMA)]
+    async fn authz(self: Arc<Self>, s: AuthzSchema) -> Result<AuthzSchema, Error> {
+        Ok(s.definition(
+            Definition::new("note")
+                .relation("viewer", &["user", "user:*"])
+                .relation("editor", &["user"])
+                .permission("edit", &["editor"])
+                .permission("view", &["viewer", "edit"]),
+        )
+        .definition(
+            Definition::new("site")
+                .relation("admin", &["user"])
+                .permission("manage", &["admin"]),
+        ))
+    }
+}
+
+async fn scalar(db: &sea_orm::DatabaseConnection, sql: &str) -> Value {
+    db.query_one_raw(sea_orm::Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        sql,
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get::<Value>("", "v")
+    .unwrap()
+}
 
 /// Signs a request in as `x-test-user` (an outer layer, as a real auth
 /// layer would be).
@@ -126,11 +193,18 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         .slice(SpiceDbSlice::new(endpoint, key))
         .slice(PartonAuthzSlice)
         .slice(ModelSchemaSlice)
+        .slice(Notes)
+        .slice(
+            MaterializerSlice::new()
+                .materialize("model", &MODEL_PERMISSIONS)
+                .materialize("note", &["view", "edit"])
+                .lease(Duration::from_secs(3)),
+        )
         .slice(TemporalizeSlice::new(
             b"0123456789abcdef0123456789abcdef".to_vec(),
         ))
         .slice(WorkflowsSlice)
-        .slice(WorkflowMutationsSlice::new(["Config"]))
+        .slice(WorkflowMutationsSlice::new(["Config", "Note"]))
         .slice(Recorder::default())
         .slice(
             TemporalSlice::connect(&address, namespace)
@@ -139,7 +213,7 @@ async fn each_role_gets_its_schema_at_graphql_api() {
                 .worker(parton_temporalize::DEFAULT_QUEUE),
         )
         .slice(AxumSlice::bind("127.0.0.1:0"))
-        .slice(ContextSlice)
+        .slice(ContextSlice::new())
         .slice(TestAuth)
         .slice(graphql(GraphqlOptions {
             admin_roles: vec!["admin".into()],
@@ -156,10 +230,31 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         "INSERT INTO roles (id, name, enabled) VALUES (1, 'admin', true), (2, 'reader', true)",
         "INSERT INTO sites (id, name, is_default, doc) VALUES (1, 'main', true, '{}')",
         "INSERT INTO site_roles (id, site_id, role_id, is_default, doc) VALUES (1, 1, 1, false, '{}'), (2, 1, 2, true, '{}')",
-        "INSERT INTO users (id, user_name, disabled) VALUES (9, 'root', false)",
+        "INSERT INTO users (id, user_name, disabled) VALUES (9, 'root', false), (10, 'other', false)",
+        "INSERT INTO notes (id, body) VALUES (1, 'mine'), (2, 'public'), (3, 'hidden')",
     ] {
         db.execute_unprepared(q).await.unwrap();
     }
+    // every table the request role touches: the core models by their model
+    // grants, notes by their own
+    let mut policies = RlsPolicies::new("parton_app").table(
+        TablePolicy::new("notes", "note")
+            .rule(Command::Select, "view")
+            .rule(Command::Update, "edit")
+            .rule(Command::Delete, "edit"),
+    );
+    for (table, model) in [
+        ("roles", "Role"),
+        ("users", "User"),
+        ("sites", "Site"),
+        ("site_roles", "SiteRole"),
+        ("configs", "Config"),
+    ] {
+        policies = policies.model(table, model);
+    }
+    db.execute_unprepared(&policies.sql().unwrap())
+        .await
+        .unwrap();
     let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
     let touch = |s: &str| Update::Touch(s.parse::<Rel>().unwrap());
     authz
@@ -173,16 +268,83 @@ async fn each_role_gets_its_schema_at_graphql_api() {
             touch("model:Config#mutate@role:1#member"),
             touch("model_field:User/email#hide@role:1#member"),
             touch("model_field:Site/name#readonly@role:1#member"),
+            touch("model:Note#query@role:1#member"),
+            touch("model:Note#mutate@role:1#member"),
+            touch("model:Note#query@role:2#member"),
+            touch("note:1#editor@user:9"),
+            touch("note:2#viewer@user:*"),
         ])
         .await
         .unwrap();
     loaf.ready().await.unwrap();
+    // the materializer's first rebuild (it reads what was written above)
+    let mut applied = loaf.get::<MaterializerSlice>().unwrap().applied();
+    tokio::time::timeout(Duration::from_secs(30), applied.wait_for(|n| *n >= 1))
+        .await
+        .expect("the materializer never rebuilt")
+        .unwrap();
     let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
     let base = format!("http://{addr}");
 
     let db2 = db.clone();
     let recorder = loaf.get::<Recorder>().unwrap();
+    let authz2 = authz.clone();
     let outcome = tokio::spawn(async move {
+        let authz = authz2;
+        // row-level security through /graphql.api: user 9 edits note 1 and
+        // (like everyone) sees note 2; note 3 is nobody's. The schema shows
+        // `Note` to both roles: the rows are RLS's
+        let notes = |user: Option<i64>| {
+            let base = base.clone();
+            async move {
+                let r = gql(
+                    &base,
+                    user,
+                    json!({"query": "{ models { Note { total edges { node { body } } } } }"}),
+                )
+                .await;
+                let mut bodies: Vec<String> = r["data"]["models"]["Note"]["edges"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{r}"))
+                    .iter()
+                    .map(|e| e["node"]["body"].as_str().unwrap().to_string())
+                    .collect();
+                bodies.sort();
+                (r["data"]["models"]["Note"]["total"].clone(), bodies)
+            }
+        };
+        assert_eq!(notes(Some(9)).await, (json!(2), vec!["mine".to_string(), "public".to_string()]));
+        assert_eq!(notes(None).await, (json!(1), vec!["public".to_string()]));
+
+        // temporalize runs the write as the caller under RLS too: a note the
+        // caller cannot see, or only sees, does not change
+        let update = |id: i64, body: &str| {
+            let base = base.clone();
+            let q = format!(
+                "mutation {{ models {{ Note(update: [{{ where: {{ id: {{ eq: {id} }} }}, input: {{ body: \"{body}\" }} }}]) {{ body }} }} }}"
+            );
+            async move { gql(&base, Some(9), json!({ "query": q })).await }
+        };
+        let r = update(3, "hacked").await;
+        assert!(
+            r["errors"].is_array() || r["data"]["models"]["Note"].as_array().is_some_and(|a| a.is_empty()),
+            "{r}"
+        );
+        // (ormize answers with the row it meant to write; the database is
+        // what counts)
+        let r = update(2, "hacked").await;
+        eprintln!("update of a view-only note answered: {r}");
+        assert_eq!(
+            scalar(&db2, "SELECT to_jsonb(array_agg(body ORDER BY id)) AS v FROM notes").await,
+            json!(["mine", "public", "hidden"])
+        );
+        let r = update(1, "edited").await;
+        assert_eq!(r["data"]["models"]["Note"][0]["body"], json!("edited"), "{r}");
+        assert_eq!(
+            scalar(&db2, "SELECT to_jsonb(body) AS v FROM notes WHERE id = 1").await,
+            json!("edited")
+        );
+
         // a write to a claimed model runs as a workflow: the row is there,
         // written by the worker for the caller's role
         let created = gql(
@@ -290,7 +452,7 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         .await;
         assert_eq!(
             users["data"]["models"]["User"]["total"],
-            json!(1),
+            json!(2),
             "{users}"
         );
         let grant = gql(
@@ -300,6 +462,89 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         )
         .await;
         assert!(grant["data"]["grant"].is_string(), "{grant}");
+        // the grant applies without a restart: the reader's schema has
+        // users now, and RLS lets it read them (provisional rows)
+        let users = gql(&base, None, json!({"query": "{ models { User { total } } }"})).await;
+        assert_eq!(users["data"]["models"]["User"]["total"], json!(2), "{users}");
+
+        // so does a change made in SpiceDB directly (followed by its watch)
+        authz
+            .write(&[Update::Touch(
+                "model:Config#query@role:2#member".parse::<Rel>().unwrap(),
+            )])
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let configs = gql(&base, None, json!({"query": "{ models { Config { total } } }"})).await;
+            if configs["data"]["models"]["Config"]["total"] == json!(2) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the reader never got configs: {configs}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        // an admin may not grant anything: structure, global roles, and role
+        // membership or site admin on a site it does not manage are refused
+        let refused = |touch: &'static str| {
+            let base = base.clone();
+            async move {
+                let q = format!("mutation {{ grant(touch: [\"{touch}\"]) }}");
+                let r = gql(&base, Some(9), json!({ "query": q })).await;
+                assert!(r["data"]["grant"].is_null(), "{touch}: {r}");
+                assert!(
+                    r["errors"][0]["message"].as_str().is_some_and(|m| m.contains("not allowed")),
+                    "{touch}: {r}"
+                );
+            }
+        };
+        refused("role:1#member@user:10").await;
+        refused("site_role:1#member@user:10").await;
+        refused("site:1#admin@user:9").await;
+        refused("note:1#editor@user:10").await;
+        let assign = |base: String| async move {
+            gql(
+                &base,
+                Some(9),
+                json!({"query": "mutation { assignRole(userId: 10, siteId: 1, roleId: 2) }"}),
+            )
+            .await
+        };
+        let r = assign(base.clone()).await;
+        assert!(r["data"]["assignRole"].is_null() && r["errors"].is_array(), "{r}");
+        let member = |id: &str| {
+            let authz = authz.clone();
+            let id = id.to_string();
+            async move {
+                authz
+                    .check(
+                        &parton_spicedb::Object::new("site_role", &id),
+                        "member",
+                        &parton_spicedb::Subject::user(10),
+                        parton_spicedb::Consistency::Full,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(!member("1").await && !member("2").await, "nothing was written");
+        // once user 9 manages the site, both are allowed
+        authz
+            .write(&[Update::Touch("site:1#admin@user:9".parse::<Rel>().unwrap())])
+            .await
+            .unwrap();
+        let ok = gql(
+            &base,
+            Some(9),
+            json!({"query": "mutation { grant(touch: [\"site_role:2#member@user:10\"]) }"}),
+        )
+        .await;
+        assert!(ok["data"]["grant"].is_string(), "{ok}");
+        let r = assign(base.clone()).await;
+        assert!(r["data"]["assignRole"].is_string(), "{r}");
         let reader_grant = gql(
             &base,
             None,

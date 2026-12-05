@@ -49,7 +49,9 @@ pub mod entities;
 pub mod rls;
 
 pub use entities::{config, role, site, site_role, user};
-pub use rls::{enforced, request_txn, request_txn_json, rls_config, SystemDb, APP_ROLE};
+pub use rls::{
+    enforce_all, enforced, request_txn, request_txn_json, rls_config, SystemDb, APP_ROLE,
+};
 
 /// The slice name.
 pub const NAME: &str = "data";

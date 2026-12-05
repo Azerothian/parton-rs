@@ -3,7 +3,8 @@
 //! The TS `gqljdt` module: each GraphQL schema variant `parton-gqlize`
 //! serves (one per role, keyed by the role's hex id) as a minified JSON Type
 //! Definition ([graphql-jtd](https://github.com/Azerothian/graphql-jtd-rs)
-//! 4.0), built on `READY` and served from memory:
+//! 4.0), built on `READY` (and again whenever gqlize rebuilds its schemas,
+//! say after a role's permissions changed) and served from memory:
 //!
 //! - `GET /gqljdt.api` redirects to `/gqljdt.api/<roleHex>` for the
 //!   caller's role (its [`PartonContext`], which `parton-graphql`'s
@@ -43,6 +44,7 @@ struct Doc {
 pub struct GqljdtSlice {
     cbor: bool,
     docs: Mutex<HashMap<String, Doc>>,
+    follow: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Default for GqljdtSlice {
@@ -73,6 +75,7 @@ impl GqljdtSlice {
         GqljdtSlice {
             cbor: true,
             docs: Mutex::new(HashMap::new()),
+            follow: Mutex::new(None),
         }
     }
 
@@ -83,9 +86,49 @@ impl GqljdtSlice {
     }
 
     /// Build every variant's document (gqlize built its schemas first: this
-    /// slice depends on it).
+    /// slice depends on it), and again each time gqlize rebuilds them.
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, gqlize: Dep<GqlizeSlice>) -> Result<(), Error> {
+        let mut rebuilt = gqlize.rebuilt();
+        rebuilt.borrow_and_update();
+        self.build(&gqlize)?;
+        let me = Arc::downgrade(&self);
+        let task = tokio::spawn(async move {
+            while rebuilt.changed().await.is_ok() {
+                let Some(me) = me.upgrade() else { return };
+                if let Err(e) = me.build(&gqlize) {
+                    tracing::error!(error = %e, "gqljdt: rebuilding the documents failed");
+                }
+            }
+        });
+        if let Some(old) = self
+            .follow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(task)
+        {
+            old.abort();
+        }
+        Ok(())
+    }
+
+    #[on(events::SHUTDOWN)]
+    async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
+        if let Some(t) = self.follow.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            t.abort();
+        }
+        Ok(())
+    }
+
+    #[on(HTTP_ROUTES)]
+    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
+        Ok(r.route(PATH, get(index))
+            .route(&format!("{PATH}/{{hex}}"), get(document)))
+    }
+}
+
+impl GqljdtSlice {
+    fn build(&self, gqlize: &GqlizeSlice) -> Result<(), Error> {
         let mut docs = HashMap::new();
         for (key, sdl) in gqlize.sdls() {
             let value = jtd_min(&sdl)?;
@@ -106,12 +149,6 @@ impl GqljdtSlice {
         }
         *self.docs.lock().unwrap_or_else(|e| e.into_inner()) = docs;
         Ok(())
-    }
-
-    #[on(HTTP_ROUTES)]
-    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
-        Ok(r.route(PATH, get(index))
-            .route(&format!("{PATH}/{{hex}}"), get(document)))
     }
 }
 

@@ -90,7 +90,7 @@ async fn files_follow_their_items() {
         .slice(ItemsSlice::new())
         .slice(FilesSlice::new(S3Config::from_env().unwrap()))
         .slice(AxumSlice::bind("127.0.0.1:0"))
-        .slice(ContextSlice)
+        .slice(ContextSlice::new())
         .slice(TestAuth)
         .load()
         .await
@@ -157,6 +157,8 @@ async fn files_follow_their_items() {
         loaf.get::<AxumSlice>().unwrap().local_addr().unwrap()
     );
 
+    let store = loaf.get::<FilesSlice>().unwrap().store().unwrap();
+    let db = db.clone();
     let outcome = tokio::spawn(async move {
         let http = reqwest::Client::new();
         let upload = |user: i64, item: i32, body: &'static [u8], preflight: bool| {
@@ -244,6 +246,44 @@ async fn files_follow_their_items() {
         assert_eq!(download(Some(9), sid).await.status(), 200);
         assert_eq!(download(Some(7), sid).await.status(), 404);
         assert_eq!(download(Some(7), 999_999).await.status(), 404);
+
+        // removing: like adding, it takes `edit` on the item; a file the
+        // caller cannot see is a 404
+        let remove = |user: Option<i64>, id: i64| {
+            let http = http.clone();
+            let base = base.clone();
+            async move {
+                let mut r = http.delete(format!("{base}/file.api/{id}"));
+                if let Some(u) = user {
+                    r = r.header("x-test-user", u.to_string());
+                }
+                r.send().await.unwrap()
+            }
+        };
+        assert_eq!(
+            remove(Some(7), id).await.status(),
+            403,
+            "a reader may not remove"
+        );
+        assert_eq!(remove(None, id).await.status(), 404);
+        assert_eq!(remove(Some(7), sid).await.status(), 404);
+        assert_eq!(download(Some(7), id).await.status(), 200, "still there");
+        let key = db
+            .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "SELECT key FROM files WHERE id = $1",
+                [(id as i32).into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<String>("", "key")
+            .unwrap();
+        assert_eq!(remove(Some(9), id).await.status(), 204);
+        assert_eq!(download(Some(9), id).await.status(), 404);
+        assert_eq!(remove(Some(9), id).await.status(), 404);
+        // and the object went with the row
+        assert!(store.get(&key).await.is_err(), "the object is gone");
     })
     .await;
     loaf.shutdown().await.unwrap();

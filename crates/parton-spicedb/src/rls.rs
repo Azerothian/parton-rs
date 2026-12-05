@@ -12,6 +12,15 @@
 //!   policy per command. A hierarchy table passes the row's ancestors with
 //!   its id, so a grant on a folder covers everything under it, and a new
 //!   row is checked against its ancestors (`INSERT ... WITH CHECK`);
+//! - `parton_role_can(type, id, permission)`: whether the caller's role on
+//!   the site (`current_setting('app.role_id')`) holds `permission` on the
+//!   object, i.e. whether `role:<id>#member` is a set with that grant;
+//! - model tables ([`RlsPolicies::model`]): tables with no row-level
+//!   authorization of their own (parton's core tables, an app's plain
+//!   models) are gated by the model-level grants SpiceDB's permission plugin
+//!   reads (`model:<Name>#query` / `#mutate` for `role:<id>#member`): rows
+//!   are readable with `query` and writable with `mutate`, so RLS enforces
+//!   the same rule the schema shows;
 //! - locked tables: RLS forced and no policy, so the request role sees and
 //!   writes nothing (fail closed).
 //!
@@ -115,11 +124,30 @@ fn ident(s: &str) -> Result<&str, RlsError> {
     }
 }
 
+/// A model name in a policy (a SQL string literal): `[A-Za-z_][A-Za-z0-9_]*`.
+fn model_name(s: &str) -> Result<&str, RlsError> {
+    let ok = !s.is_empty()
+        && s.len() <= 63
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !s.starts_with(|c: char| c.is_ascii_digit());
+    if ok {
+        Ok(s)
+    } else {
+        Err(RlsError(format!("`{s}` is not a plain model name")))
+    }
+}
+
+/// The model-level permissions [`RlsPolicies::model`] policies check
+/// (materialize them: `MaterializerSlice::materialize("model", &MODEL_PERMISSIONS)`).
+pub const MODEL_PERMISSIONS: [&str; 2] = ["query", "mutate"];
+
 /// The policies for an app. See the [module docs](self).
 #[derive(Debug, Clone)]
 pub struct RlsPolicies {
     pub app_role: String,
     pub tables: Vec<TablePolicy>,
+    /// `(table, model)`: rows gated by the model-level grants.
+    pub models: Vec<(String, String)>,
     pub locked: Vec<String>,
 }
 
@@ -129,8 +157,17 @@ impl RlsPolicies {
         RlsPolicies {
             app_role: app_role.into(),
             tables: Vec::new(),
+            models: Vec::new(),
             locked: Vec::new(),
         }
+    }
+
+    /// `table` holds the rows of gqlize model `model` and has no row-level
+    /// authorization of its own: the caller's role reads its rows with
+    /// `model:<model>#query` and writes them with `#mutate`.
+    pub fn model(mut self, table: &str, model: &str) -> Self {
+        self.models.push((table.into(), model.into()));
+        self
     }
 
     pub fn table(mut self, t: TablePolicy) -> Self {
@@ -165,6 +202,18 @@ impl RlsPolicies {
         out.push_str("REVOKE ALL ON FUNCTION parton_can(text, text[], text) FROM PUBLIC;\n");
         out.push_str(&format!(
             "GRANT EXECUTE ON FUNCTION parton_can(text, text[], text) TO \"{role}\";\n"
+        ));
+        out.push_str(
+            "CREATE OR REPLACE FUNCTION parton_role_can(rtype text, rid text, perm text) \
+             RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER \
+             SET search_path = pg_catalog, public AS $$ \
+             SELECT EXISTS (SELECT 1 FROM authz_grant g \
+             WHERE g.resource_type = rtype AND g.resource_id = rid AND g.permission = perm \
+             AND g.set_id = 'role:' || NULLIF(current_setting('app.role_id', true), '') || '#member') $$;\n",
+        );
+        out.push_str("REVOKE ALL ON FUNCTION parton_role_can(text, text, text) FROM PUBLIC;\n");
+        out.push_str(&format!(
+            "GRANT EXECUTE ON FUNCTION parton_role_can(text, text, text) TO \"{role}\";\n"
         ));
         out.push_str(&format!(
             "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO \"{role}\";\n"
@@ -214,6 +263,32 @@ impl RlsPolicies {
                 ));
             }
         }
+        for (table, model) in &self.models {
+            let table = ident(table)?;
+            let model = model_name(model)?;
+            out.push_str(&format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{table}\" TO \"{role}\";\n\
+                 ALTER TABLE \"{table}\" ENABLE ROW LEVEL SECURITY;\n\
+                 ALTER TABLE \"{table}\" FORCE ROW LEVEL SECURITY;\n"
+            ));
+            let can = |perm: &str| format!("parton_role_can('model', '{model}', '{perm}')");
+            for (cmd, body) in [
+                (Command::Select, format!("USING ({})", can("query"))),
+                (Command::Insert, format!("WITH CHECK ({})", can("mutate"))),
+                (
+                    Command::Update,
+                    format!("USING ({}) WITH CHECK ({})", can("mutate"), can("mutate")),
+                ),
+                (Command::Delete, format!("USING ({})", can("mutate"))),
+            ] {
+                let name = format!("{table}_parton_{}", cmd.sql().to_ascii_lowercase());
+                out.push_str(&format!(
+                    "DROP POLICY IF EXISTS \"{name}\" ON \"{table}\";\n\
+                     CREATE POLICY \"{name}\" ON \"{table}\" FOR {} TO \"{role}\" {body};\n",
+                    cmd.sql()
+                ));
+            }
+        }
         for t in &self.locked {
             let t = ident(t)?;
             out.push_str(&format!(
@@ -244,6 +319,21 @@ mod tests {
         assert!(sql.contains("CREATE POLICY \"items_parton_select\" ON \"items\" FOR SELECT TO \"parton_app\" USING (parton_can('item', (COALESCE(\"items\".\"ancestor_ids\"::text[], '{}') || \"items\".\"id\"::text), 'view'))"), "{sql}");
         assert!(sql.contains("FOR INSERT TO \"parton_app\" WITH CHECK (parton_can('item', COALESCE(\"items\".\"ancestor_ids\"::text[], '{}'), 'edit'))"), "{sql}");
         assert!(sql.contains("ALTER TABLE \"users\" FORCE ROW LEVEL SECURITY;"));
+    }
+
+    #[test]
+    fn model_tables_follow_the_role_model_grants() {
+        let sql = RlsPolicies::new("parton_app")
+            .model("site_roles", "SiteRole")
+            .sql()
+            .unwrap();
+        assert!(sql.contains("CREATE POLICY \"site_roles_parton_select\" ON \"site_roles\" FOR SELECT TO \"parton_app\" USING (parton_role_can('model', 'SiteRole', 'query'))"), "{sql}");
+        assert!(sql.contains("FOR INSERT TO \"parton_app\" WITH CHECK (parton_role_can('model', 'SiteRole', 'mutate'))"), "{sql}");
+        assert!(sql.contains("ALTER TABLE \"site_roles\" FORCE ROW LEVEL SECURITY;"));
+        assert!(RlsPolicies::new("parton_app")
+            .model("sites", "Site'); --")
+            .sql()
+            .is_err());
     }
 
     #[test]

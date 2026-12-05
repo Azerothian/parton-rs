@@ -1,6 +1,6 @@
 [package]
 name = "parton-axum-oauth"
-description = "OpenID Connect for parton-axum: bearer-token validation for APIs and a browser login (authorization code + PKCE) with an encrypted session cookie, behind one `AuthUser` extractor."
+description = "OpenID Connect for parton-axum: bearer-token validation for APIs and a browser login (authorization code + PKCE) that keeps the user in the axum slice's server-side session, behind one `AuthUser` extractor."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

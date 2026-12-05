@@ -1,0 +1,193 @@
+//! Refresh something derived from SpiceDB when SpiceDB changes.
+//!
+//! [`ChangeWatcher::spawn`] follows SpiceDB's `Watch` stream for some object
+//! types (from now; every process follows its own, so it works on every
+//! instance, not only the materializer's leader) and runs a refresh after
+//! changes, coalescing a burst into one run. It also refreshes after the
+//! stream drops (it may have missed changes) and every `period` (for
+//! anything no relationship announces, such as a new role row).
+//! [`ChangeWatcher::refresh`] runs one now and waits for it (after a write
+//! of your own). Refreshes never overlap; requests keep using what was
+//! there until a refresh swaps the new state in.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use tokio::sync::{oneshot, Notify};
+
+use crate::client::Authz;
+
+/// What a refresh runs.
+pub type RefreshFn =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// A running watch. Stop it with [`ChangeWatcher::stop`] (or drop it).
+pub struct ChangeWatcher {
+    refresh: RefreshFn,
+    poke: Arc<Notify>,
+    running: Arc<tokio::sync::Mutex<()>>,
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// How long a burst of changes is collected before refreshing.
+const SETTLE: Duration = Duration::from_millis(150);
+
+impl ChangeWatcher {
+    /// Follow changes to `types` and run `refresh` after them, and every
+    /// `period`.
+    pub fn spawn<F, Fut>(authz: Authz, types: &[&str], period: Duration, refresh: F) -> Arc<Self>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let refresh: RefreshFn = Arc::new(move || Box::pin(refresh()));
+        let (tx, rx) = oneshot::channel();
+        let me = Arc::new(ChangeWatcher {
+            refresh,
+            poke: Arc::new(Notify::new()),
+            running: Arc::new(tokio::sync::Mutex::new(())),
+            stop: Mutex::new(Some(tx)),
+            task: Mutex::new(None),
+        });
+        let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+        let task = tokio::spawn(Self::run(Arc::downgrade(&me), authz, types, period, rx));
+        *me.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+        me
+    }
+
+    /// Run a refresh now and wait for it (one at a time).
+    pub async fn refresh(&self) -> Result<(), String> {
+        let _one = self.running.lock().await;
+        (self.refresh)().await
+    }
+
+    /// Ask for a refresh soon, without waiting.
+    pub fn poke(&self) {
+        self.poke.notify_one();
+    }
+
+    /// Stop following and wait (up to 10 s) for the task to end.
+    pub async fn stop(&self) {
+        let stop = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(s) = stop {
+            let _ = s.send(());
+        }
+        let task = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = task {
+            let _ = tokio::time::timeout(Duration::from_secs(10), t).await;
+        }
+    }
+
+    async fn run(
+        me: std::sync::Weak<Self>,
+        authz: Authz,
+        types: Vec<String>,
+        period: Duration,
+        mut stop: oneshot::Receiver<()>,
+    ) {
+        let poke = match me.upgrade() {
+            Some(m) => m.poke.clone(),
+            None => return,
+        };
+        let refresh = |me: &std::sync::Weak<Self>| {
+            let me = me.clone();
+            async move {
+                if let Some(m) = me.upgrade() {
+                    if let Err(e) = m.refresh().await {
+                        tracing::warn!(error = %e, "spicedb: refreshing after a change failed");
+                    }
+                }
+            }
+        };
+        let mut tick = tokio::time::interval(period.max(Duration::from_secs(1)));
+        tick.tick().await;
+        let mut stream = None;
+        // the owner refreshed just before spawning: only a reconnect may have
+        // missed changes
+        let mut connected_before = false;
+        loop {
+            if stream.is_none() {
+                match authz.watch(&types, None).await {
+                    Ok(s) => {
+                        stream = Some(Box::pin(s));
+                        if connected_before {
+                            refresh(&me).await;
+                        }
+                        connected_before = true;
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "spicedb: watch for refreshes");
+                        tokio::select! {
+                            _ = &mut stop => return,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        }
+                    }
+                }
+            }
+            let Some(s) = stream.as_mut() else { continue };
+            let event = tokio::select! {
+                _ = &mut stop => return,
+                _ = tick.tick() => Event::Refresh,
+                _ = poke.notified() => Event::Refresh,
+                item = s.next() => match item {
+                    Some(Ok(c)) if c.updates.is_empty() => Event::Nothing,
+                    Some(Ok(_)) => Event::Changed,
+                    Some(Err(e)) => {
+                        tracing::debug!(error = %e, "spicedb: watch for refreshes dropped");
+                        Event::Lost
+                    }
+                    None => Event::Lost,
+                }
+            };
+            match event {
+                Event::Nothing => {}
+                Event::Refresh => refresh(&me).await,
+                Event::Lost => stream = None,
+                Event::Changed => {
+                    // collect the rest of the burst
+                    let mut lost = false;
+                    let deadline = tokio::time::sleep(SETTLE);
+                    tokio::pin!(deadline);
+                    loop {
+                        tokio::select! {
+                            _ = &mut deadline => break,
+                            more = s.next() => if !matches!(more, Some(Ok(_))) {
+                                lost = true;
+                                break;
+                            }
+                        }
+                    }
+                    if lost {
+                        stream = None;
+                    } else {
+                        refresh(&me).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Event {
+    Nothing,
+    Refresh,
+    Changed,
+    Lost,
+}
+
+impl Drop for ChangeWatcher {
+    fn drop(&mut self) {
+        if let Some(s) = self
+            .stop
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = s.send(());
+        }
+    }
+}

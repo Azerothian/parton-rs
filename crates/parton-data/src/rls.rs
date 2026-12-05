@@ -3,8 +3,9 @@
 //! RLS is the enforcement (`parton-spicedb` writes the policies and the
 //! tables they read). A request runs in a transaction that has
 //! `SET LOCAL ROLE <app role>` and the settings the policies read:
-//! `app.user_id` (empty for anonymous) and `app.site_id`. The system
-//! override sets no role: it runs as the connecting role, which bypasses RLS.
+//! `app.user_id` (empty for anonymous), `app.site_id` and `app.role_id` (the
+//! caller's role on the site, empty without one). The system override sets
+//! no role: it runs as the connecting role, which bypasses RLS.
 //!
 //! - [`rls_config`]: the same, for gqlize and temporalize (ormize's
 //!   `RlsConfig`), from the request context JSON;
@@ -45,7 +46,7 @@ fn id_text(v: Option<&Value>) -> String {
 
 /// ormize's `RlsConfig` for parton's request context
 /// ([`PartonContext::to_json`]): `app_role` unless it is the system,
-/// `app.user_id` and `app.site_id`.
+/// `app.user_id`, `app.site_id` and `app.role_id`.
 pub fn rls_config(app_role: &str) -> RlsConfig {
     let role = app_role.to_string();
     RlsConfig {
@@ -59,6 +60,10 @@ pub fn rls_config(app_role: &str) -> RlsConfig {
                 (
                     "app.site_id".to_string(),
                     SettingValue::Text(id_text(ctx.get("site").and_then(|s| s.get("id")))),
+                ),
+                (
+                    "app.role_id".to_string(),
+                    SettingValue::Text(id_text(ctx.get("role").and_then(|r| r.get("id")))),
                 ),
             ]
         }),
@@ -100,12 +105,12 @@ pub async fn request_txn(
         .as_ref()
         .map(|s| s.id.to_string())
         .unwrap_or_default();
-    txn.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT set_config('app.user_id', $1, true), set_config('app.site_id', $2, true)",
-        [user.into(), site.into()],
-    ))
-    .await?;
+    let role = ctx
+        .role
+        .as_ref()
+        .map(|r| r.id.to_string())
+        .unwrap_or_default();
+    settings(&txn, user, site, role).await?;
     Ok(txn)
 }
 
@@ -134,13 +139,27 @@ pub async fn request_txn_json(
         .await?;
     let user = id_text(ctx.get("user").and_then(|u| u.get("id")));
     let site = id_text(ctx.get("site").and_then(|s| s.get("id")));
+    let role = id_text(ctx.get("role").and_then(|r| r.get("id")));
+    settings(&txn, user, site, role).await?;
+    Ok(txn)
+}
+
+/// The settings the policies read, local to the transaction, as bound
+/// parameters.
+async fn settings(
+    txn: &DatabaseTransaction,
+    user: String,
+    site: String,
+    role: String,
+) -> Result<(), DbErr> {
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT set_config('app.user_id', $1, true), set_config('app.site_id', $2, true)",
-        [user.into(), site.into()],
+        "SELECT set_config('app.user_id', $1, true), set_config('app.site_id', $2, true), \
+         set_config('app.role_id', $3, true)",
+        [user.into(), site.into(), role.into()],
     ))
     .await?;
-    Ok(txn)
+    Ok(())
 }
 
 /// The connection as the system (no RLS role): a handler parameter, so that
@@ -161,13 +180,26 @@ impl<A: Send + Sync + 'static> FromCall<A> for SystemDb {
     }
 }
 
-/// ormize RLS options marking a model's table as under row-level security
-/// (gqlize and temporalize open the request transaction only when some
-/// model is). The policies themselves come from `parton-spicedb`.
+/// ormize RLS options marking a model's table as under row-level security.
+/// The policies themselves come from `parton-spicedb`.
 pub fn enforced() -> gqlize::ormize::rls::RlsOptions {
     gqlize::ormize::rls::RlsOptions {
         enabled: true,
         ..Default::default()
+    }
+}
+
+/// Mark every model of `registry` as under row-level security (keeping any
+/// policies a model declares). gqlize and temporalize open the request's
+/// RLS transaction only when some model is enabled; parton calls this
+/// whenever an app role is configured, so every request runs as that role
+/// and none depends on a model opting in.
+pub fn enforce_all(registry: &mut gqlize::Registry) {
+    for m in registry.models.values_mut() {
+        match &mut m.definition.options.rls {
+            Some(r) => r.enabled = true,
+            None => m.definition.options.rls = Some(enforced()),
+        }
     }
 }
 
@@ -177,6 +209,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn every_model_is_marked_under_rls() {
+        let mut r = crate::data_models(gqlize::Models::new())
+            .registry()
+            .unwrap();
+        assert!(r
+            .models
+            .values()
+            .all(|m| m.definition.options.rls.is_none()));
+        enforce_all(&mut r);
+        assert!(r.models.values().all(|m| m
+            .definition
+            .options
+            .rls
+            .as_ref()
+            .is_some_and(|o| o.enabled)));
+    }
+
+    #[test]
     fn requests_get_the_role_and_settings_the_system_does_not() {
         let c = rls_config(APP_ROLE);
         let ctx = json!({"user": {"id": 7}, "site": {"id": 2}, "override": false});
@@ -184,6 +234,15 @@ mod tests {
         let s = (c.settings)(&ctx);
         assert_eq!(s[0], ("app.user_id".into(), SettingValue::Text("7".into())));
         assert_eq!(s[1], ("app.site_id".into(), SettingValue::Text("2".into())));
+        assert_eq!(
+            s[2],
+            ("app.role_id".into(), SettingValue::Text(String::new()))
+        );
+        let with_role = (c.settings)(&json!({"role": {"id": 3}}));
+        assert_eq!(
+            with_role[2],
+            ("app.role_id".into(), SettingValue::Text("3".into()))
+        );
         assert_eq!((c.role)(&json!({"override": true})), None);
         let anon = (c.settings)(&json!({"user": null}));
         assert_eq!(anon[0].1, SettingValue::Text(String::new()));

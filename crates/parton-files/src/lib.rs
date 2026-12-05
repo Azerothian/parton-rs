@@ -16,7 +16,13 @@
 //!   the caller may `edit` the item (the `INSERT` is under RLS), stores the
 //!   object, then commits. Like gqlize's uploads it needs a non-empty
 //!   `GraphQL-Require-Preflight` (or `X-Requested-With`) header, so a
-//!   cross-site form cannot forge one. Answers `{id, uri}`.
+//!   cross-site form cannot forge one. Answers `{id, uri}`. If the commit
+//!   fails after the object was stored, the object is removed again.
+//! - **`DELETE /file.api/<id>`**: removes the row under the caller's RLS
+//!   transaction (so only where they may `edit` the item: `403` when they
+//!   only see it, `404` when they do not), then the object. A `DELETE` is
+//!   never a CORS simple request, so a page on another site cannot send one
+//!   without the server's CORS consent.
 //!
 //! The store is configured from `S3_ENDPOINT`, `S3_BUCKET`,
 //! `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and `S3_REGION`
@@ -30,13 +36,13 @@ use axum::body::Body;
 use axum::extract::{Multipart, Path, Request};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use parton_axum::{Inject, HTTP_ROUTES};
 use parton_core::PartonContext;
 use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
 use parton_spicedb::{Command, RlsPolicies, TablePolicy};
-use rusty_s3::actions::{CreateBucket, GetObject, HeadBucket, PutObject, S3Action};
+use rusty_s3::actions::{CreateBucket, DeleteObject, GetObject, HeadBucket, PutObject, S3Action};
 use rusty_s3::{Bucket, Credentials, UrlStyle};
 use sandwich::{events, slice, Dep, Error, Loaf};
 use sea_orm::{ConnectionTrait, DbBackend, SchemaBuilder, Statement};
@@ -171,6 +177,16 @@ impl Store {
         Self::check(r, "put").map(|_| ())
     }
 
+    /// Remove the object at `key` (a missing one is not an error).
+    pub async fn delete(&self, key: &str) -> Result<(), Error> {
+        let url = DeleteObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
+        let r = self.http.delete(url).send().await.map_err(Error::handler)?;
+        if r.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Self::check(r, "delete").map(|_| ())
+    }
+
     /// The object at `key`, as a streaming response.
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, Error> {
         let url = GetObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
@@ -259,7 +275,7 @@ impl FilesSlice {
     #[on(HTTP_ROUTES)]
     async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
         Ok(r.route("/file.api", post(upload))
-            .route("/file.api/{id}", get(download)))
+            .route("/file.api/{id}", get(download).merge(delete(remove))))
     }
 }
 
@@ -453,7 +469,12 @@ async fn upload(
         tracing::error!(error = %e, "files: storing the object");
         return status(StatusCode::BAD_GATEWAY, "the upload failed");
     }
-    if txn.commit().await.is_err() {
+    if let Err(e) = txn.commit().await {
+        tracing::error!(error = %e, "files: committing the upload");
+        // no row points at the object: remove it again
+        if let Err(e) = store.delete(&key).await {
+            tracing::error!(error = %e, key = %key, "files: removing an orphaned object");
+        }
         return status(StatusCode::INTERNAL_SERVER_ERROR, "the upload failed");
     }
     (
@@ -461,6 +482,74 @@ async fn upload(
         Json(json!({ "id": id, "uri": format!("/file.api/{id}") })),
     )
         .into_response()
+}
+
+/// `DELETE /file.api/<id>`: the row under the caller's RLS transaction
+/// (`edit` on the item), then the object.
+async fn remove(
+    Inject(slice): Inject<Dep<FilesSlice>>,
+    Inject(loaf): Inject<Loaf>,
+    ctx: Option<Extension<PartonContext>>,
+    Path(id): Path<i32>,
+) -> Response {
+    let ctx = caller(ctx);
+    let Ok(db) = SeaOrmSlice::from_loaf(&loaf) else {
+        return status(StatusCode::SERVICE_UNAVAILABLE, "not ready");
+    };
+    let store = match slice.store() {
+        Ok(s) => s,
+        Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, "not ready"),
+    };
+    let outcome = async {
+        let txn = parton_data::request_txn(&db, &ctx, &slice.app_role).await?;
+        let one = |sql: &'static str| {
+            let txn = &txn;
+            async move {
+                txn.query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    sql,
+                    [id.into()],
+                ))
+                .await
+            }
+        };
+        if one("SELECT id FROM files WHERE id = $1").await?.is_none() {
+            txn.rollback().await.ok();
+            return Ok::<_, sea_orm::DbErr>(Err(StatusCode::NOT_FOUND));
+        }
+        let key = match one("DELETE FROM files WHERE id = $1 RETURNING key").await {
+            Ok(Some(r)) => r.try_get::<String>("", "key")?,
+            // visible but not editable: the policy filters it out (or refuses)
+            Ok(None) | Err(_) => {
+                txn.rollback().await.ok();
+                return Ok(Err(StatusCode::FORBIDDEN));
+            }
+        };
+        txn.commit().await?;
+        Ok(Ok(key))
+    }
+    .await;
+    match outcome {
+        Ok(Ok(key)) => {
+            // the row is gone, so the object is unreachable either way
+            if let Err(e) = store.delete(&key).await {
+                tracing::error!(error = %e, key = %key, "files: removing a deleted file's object");
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Err(StatusCode::NOT_FOUND)) => status(StatusCode::NOT_FOUND, "no such file"),
+        Ok(Err(_)) => status(
+            StatusCode::FORBIDDEN,
+            "You may not remove files from this item.",
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, "files: deleting the row");
+            status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the file could not be removed",
+            )
+        }
+    }
 }
 
 #[cfg(test)]

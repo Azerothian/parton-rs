@@ -1,6 +1,6 @@
 [package]
 name = "parton-temporalize"
-description = "A sandwich slice serving temporalize (Temporal activities and workflows over ormize) for parton: signed caller contexts, rebuilt from parton's own data on the worker, and a TEMPORALIZE_REQUEST waterfall for slices to validate every request."
+description = "A sandwich slice serving temporalize (Temporal activities and workflows over ormize) for parton: signed, expiring caller contexts rebuilt from parton's own data on the worker, every call under row-level security, and a TEMPORALIZE_REQUEST waterfall for slices to validate every request."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

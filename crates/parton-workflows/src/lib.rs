@@ -16,7 +16,14 @@
 //! - [`ProvisionUserWorkflow`] (`provisionUserWorkflow`): create or update a
 //!   user from an OIDC login, by subject. [`WorkflowsSlice`] runs it on
 //!   `OAUTH_LOGIN` and records the user id in the login's claims
-//!   ([`PARTON_USER_ID_CLAIM`]).
+//!   ([`PARTON_USER_ID_CLAIM`]). A new subject whose user name another user
+//!   already has fails at once (`Parton.Conflict`, not retried).
+//! - [`SyncStructureWorkflow`] (`syncStructureWorkflow`): copy a row's
+//!   structural relationship (an item's `parent`) to SpiceDB
+//!   ([`parton_spicedb::structure::sync`]): it locks the row, so started
+//!   inside the transaction that changes it, it copies the committed value
+//!   (or the unchanged one if that transaction rolls back); Temporal retries
+//!   it until SpiceDB takes it.
 //!
 //! - [`WorkflowMutationsSlice`]: workflow injection as an ormize plugin: the
 //!   writes of the models it claims (from GraphQL or any writer) run as
@@ -36,11 +43,15 @@ use parton_axum_oauth::{AuthUser, OAUTH_LOGIN};
 use parton_core::PartonContext;
 use parton_data::{site_role, user};
 use parton_sea_orm::SeaOrmSlice;
-use parton_spicedb::{MaterializerSlice, Object, Rel, SpiceDbSlice, Subject, Update};
+use parton_spicedb::{
+    MaterializerSlice, Object, Rel, SpiceDbSlice, StructureSpec, Subject, SyncError, Update,
+};
 use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_WORKER};
 use parton_temporalize::TemporalizeSlice;
 use sandwich::{slice, Error, Loaf, ResultExt};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, SqlErr, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
@@ -111,6 +122,15 @@ pub struct ProvisionInput {
     pub email: Option<String>,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
+}
+
+/// [`SyncStructureWorkflow`]'s input.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncInput {
+    pub context: Value,
+    pub spec: StructureSpec,
+    /// The row's id.
+    pub id: i64,
 }
 
 /// A caller error: never retried.
@@ -273,9 +293,9 @@ impl CoreActivities {
                 id
             }
             None => {
-                user::ActiveModel {
+                let inserted = user::ActiveModel {
                     user_name: Set(input.user_name),
-                    subject: Set(Some(input.subject)),
+                    subject: Set(Some(input.subject.clone())),
                     email: Set(input.email),
                     first_name: Set(input.first_name),
                     last_name: Set(input.last_name),
@@ -283,12 +303,64 @@ impl CoreActivities {
                     ..Default::default()
                 }
                 .insert(&db)
-                .await
-                .map_err(transient)?
-                .id
+                .await;
+                match inserted {
+                    Ok(u) => u.id,
+                    Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
+                        // the subject arrived meanwhile (use it), or the user
+                        // name is another user's: retrying cannot help
+                        let found = user::Entity::find()
+                            .filter(user::Column::Subject.eq(input.subject.as_str()))
+                            .one(&db)
+                            .await
+                            .map_err(transient)?;
+                        match found {
+                            Some(u) => u.id,
+                            None => {
+                                tracing::warn!(subject = %input.subject, "parton-workflows: the user name is taken");
+                                return Err(caller(
+                                    "Parton.Conflict",
+                                    "the user name is already taken",
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => return Err(transient(e)),
+                }
             }
         };
         Ok(id.into())
+    }
+
+    /// Copy a row's structural relationship to SpiceDB; returns how many
+    /// relationships changed.
+    #[activity(name = "parton.syncStructure")]
+    pub async fn sync_structure(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: SyncInput,
+    ) -> Result<usize, ActivityError> {
+        let db = SeaOrmSlice::from_loaf(&self.loaf).map_err(transient)?;
+        let authz = self
+            .loaf
+            .get::<SpiceDbSlice>()
+            .ok_or_else(|| transient("the spicedb slice is not loaded"))?
+            .authz()
+            .map_err(transient)?;
+        let materializer = self.loaf.get::<MaterializerSlice>();
+        match parton_spicedb::structure::sync(
+            &db,
+            &authz,
+            materializer.as_deref(),
+            &input.spec,
+            input.id,
+        )
+        .await
+        {
+            Ok(updates) => Ok(updates.len()),
+            Err(SyncError::Invalid(m)) => Err(caller("Parton.Validation", m)),
+            Err(e) => Err(transient(e)),
+        }
     }
 }
 
@@ -378,6 +450,31 @@ impl ProvisionUserWorkflow {
     }
 }
 
+/// Copy a row's structural relationship to SpiceDB.
+#[workflow]
+pub struct SyncStructureWorkflow {
+    input: SyncInput,
+}
+
+#[workflow_methods]
+impl SyncStructureWorkflow {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: SyncInput) -> Self {
+        Self { input }
+    }
+
+    #[run(name = "syncStructureWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<usize> {
+        let input = ctx.state(|s| s.input.clone());
+        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step())
+            .await?;
+        let n = ctx
+            .execute_activity(CoreActivities::sync_structure, input, step())
+            .await?;
+        Ok(n)
+    }
+}
+
 /// Starts the core workflows and waits for them.
 #[derive(Clone)]
 pub struct Workflows {
@@ -457,6 +554,27 @@ impl Workflows {
             .handler_err()
     }
 
+    /// Start copying row `id`'s structural relationship to SpiceDB, without
+    /// waiting (start it inside the transaction that changes the row: the
+    /// copy waits for it). Returns the workflow id.
+    pub async fn start_sync_structure(
+        &self,
+        context: Value,
+        spec: StructureSpec,
+        id: i64,
+    ) -> Result<String, Error> {
+        let wid = unique(&format!("sync-{}-{id}", spec.resource_type));
+        self.client
+            .start_workflow(
+                SyncStructureWorkflow::run,
+                SyncInput { context, spec, id },
+                self.opts(&wid),
+            )
+            .await
+            .handler_err()?;
+        Ok(wid)
+    }
+
     /// Create or update a user by subject; returns the user id. The workflow
     /// id is the subject's, so concurrent logins of one user run it once.
     pub async fn provision_user(&self, input: ProvisionInput) -> Result<i64, Error> {
@@ -496,6 +614,8 @@ impl WorkflowsSlice {
             opts.register_workflow::<AssignRoleWorkflow>()
                 .handler_err()?;
             opts.register_workflow::<ProvisionUserWorkflow>()
+                .handler_err()?;
+            opts.register_workflow::<SyncStructureWorkflow>()
                 .handler_err()?;
         }
         Ok(opts)

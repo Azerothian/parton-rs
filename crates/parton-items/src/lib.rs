@@ -19,16 +19,23 @@
 //!   the item at `uri` on the request's site and its children to `levels`,
 //!   read under RLS, with private values when visible and its template's
 //!   values under its own (a template is read as the system: it is how a
-//!   visible item renders, not content of its own). Answers are cached per (site, uri, levels, the caller's set
-//!   memberships), so callers who see the same sets share them; the cache
-//!   expires after [`ItemsSlice::cache_ttl`].
+//!   visible item renders, not content of its own). Answers are cached per
+//!   (site, uri, levels, the caller's set memberships, the materialized
+//!   grants' version), so callers who see the same sets share them, and any
+//!   change to `authz_grant` / `authz_member` (the materializer's, or a
+//!   provisional write, in any process: `parton_spicedb::authz_version`)
+//!   starts a fresh cache generation; entries also expire after
+//!   [`ItemsSlice::cache_ttl`].
 //!   When no item is at `uri`, the nearest ancestor item whose values have
 //!   `"dynamic": true` answers (the TS `/**/*` web paths), with the rest of
 //!   the path as `rest`.
 //! - **Moving** ([`move_item`], the `moveItem` mutation): an item and its
 //!   subtree, under RLS (the caller must edit every moved item, where it was
 //!   and where it goes), with the copies of its ancestors (private values,
-//!   files) and SpiceDB's `parent` following.
+//!   files) following in the same transaction. SpiceDB's `parent` follows
+//!   the row through `parton-workflows`' `syncStructureWorkflow`, started
+//!   inside the transaction: it locks the row, so it copies whatever
+//!   committed, and Temporal retries it until SpiceDB takes it.
 //! - [`ITEM_PROCESS`]: a waterfall over each item a page returns.
 
 use std::collections::{BTreeMap, HashMap};
@@ -36,11 +43,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gqlize::schema::ExtendField;
+use parton_core::PartonContext;
 use parton_graphql::GRAPHQL_OPTIONS;
 use parton_spicedb::{
-    Authz, AuthzSchema, Command, Definition, Object, Rel, RlsPolicies, Subject, TablePolicy,
-    Update, SPICEDB_SCHEMA,
+    Authz, AuthzSchema, Command, Definition, MaterializerSlice, Object, Rel, RlsPolicies,
+    SpiceDbSlice, StructureSpec, Subject, TablePolicy, Update, SPICEDB_SCHEMA,
 };
+use parton_temporalize::TemporalizeSlice;
+use parton_workflows::Workflows;
 use sandwich::{slice, Error, Event, Loaf};
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DbBackend, SchemaBuilder, Statement, TransactionTrait,
@@ -459,16 +469,26 @@ impl std::error::Error for MoveError {}
 /// Move item `id` (and its subtree) under `new_parent`, as the caller `ctx`
 /// (a request context), under row-level security: the caller must be able to
 /// edit every item that moves, at the old place and the new one. The rows
-/// that copy an item's ancestors (private values, files) follow; then the
-/// `parent` relationship in SpiceDB.
+/// that copy an item's ancestors (private values, files) follow in the same
+/// transaction.
+///
+/// SpiceDB's `item#parent` follows the row: with Temporal (the jam has
+/// `TemporalSlice` and `TemporalizeSlice`; run `parton-workflows` on the
+/// core queue) a `syncStructureWorkflow` is started before the commit (if it
+/// cannot be started, the move is rolled back); it waits for the row, copies
+/// what committed and is retried until SpiceDB takes it. Without Temporal
+/// the copy runs here after the commit (a few tries; if they all fail the
+/// rows have moved and the error says so: run
+/// `parton_spicedb::structure::sync` again).
 pub async fn move_item(
-    db: &DatabaseConnection,
-    authz: &Authz,
+    loaf: &Loaf,
     ctx: &Value,
     app_role: &str,
     id: i32,
     new_parent: i32,
 ) -> Result<(), MoveError> {
+    let db = &parton_sea_orm::SeaOrmSlice::from_loaf(loaf)
+        .map_err(|e| MoveError::Failed(e.to_string()))?;
     let fail = |e: sea_orm::DbErr| MoveError::Failed(e.to_string());
     let txn = parton_data::request_txn_json(db, ctx, app_role)
         .await
@@ -504,9 +524,9 @@ pub async fn move_item(
     let p_site: i32 = parent.try_get("", "site_id").map_err(fail)?;
     let mut new_anc: Vec<i32> = parent.try_get("", "ancestor_ids").map_err(fail)?;
     let p_path: String = parent.try_get("", "path").map_err(fail)?;
-    let Some(old_parent) = old_parent else {
+    if old_parent.is_none() {
         return Err(MoveError::NotFound);
-    };
+    }
     if site != p_site {
         return Err(MoveError::NotFound);
     }
@@ -581,21 +601,53 @@ pub async fn move_item(
         .await
         .map_err(fail)?;
     }
-    txn.commit().await.map_err(fail)?;
-    // structure is the row's; SpiceDB gets a copy
-    let item = Object::new("item", id);
-    let link = |p: i32| Subject {
-        object: Object::new("item", p),
-        relation: None,
+    // structure is the row's; SpiceDB gets a copy. Started before the
+    // commit, the workflow waits for this transaction's lock on the row
+    let durable = match (Workflows::from_loaf(loaf), loaf.get::<TemporalizeSlice>()) {
+        (Ok(wf), Some(t)) => {
+            let system = t.sign(&PartonContext::system(), None);
+            if let Err(e) = wf
+                .start_sync_structure(system, StructureSpec::item_parent(), id.into())
+                .await
+            {
+                txn.rollback().await.ok();
+                return Err(MoveError::Failed(format!("starting the parent sync: {e}")));
+            }
+            true
+        }
+        _ => false,
     };
-    authz
-        .write(&[
-            Update::Delete(Rel::new(item.clone(), "parent", link(old_parent))),
-            Update::Touch(Rel::new(item, "parent", link(new_parent))),
-        ])
-        .await
+    txn.commit().await.map_err(fail)?;
+    if durable {
+        return Ok(());
+    }
+    let authz = loaf
+        .get::<SpiceDbSlice>()
+        .ok_or_else(|| MoveError::Failed("spicedb is not loaded".into()))?
+        .authz()
         .map_err(|e| MoveError::Failed(e.to_string()))?;
-    Ok(())
+    let materializer = loaf.get::<MaterializerSlice>();
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(200 * attempt)).await;
+        }
+        match parton_spicedb::structure::sync(
+            db,
+            &authz,
+            materializer.as_deref(),
+            &StructureSpec::item_parent(),
+            id.into(),
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(MoveError::Failed(format!(
+        "the rows moved but SpiceDB's parent did not follow ({last}); sync item {id} again"
+    )))
 }
 
 /// A cached page.
@@ -682,8 +734,11 @@ impl ItemsSlice {
             return Ok(Value::Null);
         };
         let levels = levels.clamp(0, 10);
+        // the grants' version: any change to what RLS lets callers see
+        // starts a new cache generation
+        let version = parton_spicedb::authz_version(&db).await;
         let key = format!(
-            "{site}\u{0}{uri}\u{0}{levels}\u{0}{}",
+            "{site}\u{0}{uri}\u{0}{levels}\u{0}{}\u{0}{version:?}",
             Self::membership_key(&db, ctx).await?
         );
         if !self.ttl.is_zero() {
@@ -824,7 +879,11 @@ impl ItemsSlice {
             o.insert("rest".into(), Value::String(rest));
         }
         if !self.ttl.is_zero() {
-            self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            // expired entries (older generations included) go
+            let ttl = self.ttl;
+            cache.retain(|_, c| c.at.elapsed() < ttl);
+            cache.insert(
                 key,
                 Cached {
                     at: Instant::now(),
@@ -894,14 +953,7 @@ impl ItemsSlice {
                 let (Some(id), Some(parent)) = (int("id"), int("parentId")) else {
                     return Err("id and parentId are required".to_string());
                 };
-                let db =
-                    parton_sea_orm::SeaOrmSlice::from_loaf(&loaf).map_err(|e| e.to_string())?;
-                let authz = loaf
-                    .get::<parton_spicedb::SpiceDbSlice>()
-                    .ok_or("spicedb is not loaded")?
-                    .authz()
-                    .map_err(|e| e.to_string())?;
-                match move_item(&db, &authz, &call.context, &me.app_role, id, parent).await {
+                match move_item(&loaf, &call.context, &me.app_role, id, parent).await {
                     Ok(()) => {
                         me.invalidate();
                         Ok(Value::Bool(true))

@@ -212,7 +212,7 @@ async fn a_signed_context_is_rebuilt_from_the_database() {
 }
 
 #[tokio::test]
-async fn unsigned_forged_and_disabled_contexts_are_refused() {
+async fn unsigned_forged_expired_and_disabled_contexts_are_refused() {
     let loaf = app().await;
     let ann = user_id(&loaf, "ann").await;
     let root = user_id(&loaf, "root").await;
@@ -248,6 +248,41 @@ async fn unsigned_forged_and_disabled_contexts_are_refused() {
             .await
         ),
         Some(ErrorType::Forbidden)
+    );
+    // expired: signed with the slice's key by a signer whose contexts last
+    // no time at all; and one older than the verifier's max age
+    let expired = parton_temporalize::ContextSigner::new(KEY.to_vec())
+        .max_age(std::time::Duration::ZERO)
+        .sign(&PartonContext::system(), None);
+    assert_eq!(
+        kind(run(&loaf, Op::Count, Request::new("User", expired.clone())).await),
+        Some(ErrorType::Forbidden)
+    );
+    assert_eq!(
+        loaf.get::<TemporalizeSlice>()
+            .unwrap()
+            .signer()
+            .verify(&expired),
+        Err(parton_temporalize::Untrusted::Expired)
+    );
+    let long_lived = parton_temporalize::ContextSigner::new(KEY.to_vec())
+        .max_age(std::time::Duration::from_secs(10 * 365 * 24 * 3600))
+        .sign(&PartonContext::system(), None);
+    let strict =
+        parton_temporalize::ContextSigner::new(KEY.to_vec()).max_age(std::time::Duration::ZERO);
+    assert_eq!(
+        strict.verify(&long_lived),
+        Err(parton_temporalize::Untrusted::Expired)
+    );
+    // the expiry is signed: pushing it out breaks the signature
+    let mut extended = expired.clone();
+    extended["exp"] = json!(u64::MAX / 2);
+    assert_eq!(
+        loaf.get::<TemporalizeSlice>()
+            .unwrap()
+            .signer()
+            .verify(&extended),
+        Err(parton_temporalize::Untrusted::BadSignature)
     );
     // anonymous gets the site's default role (member): sites, not users
     let anon = run(&loaf, Op::Count, Request::new("User", signed(&loaf, None))).await;
