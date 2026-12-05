@@ -16,7 +16,7 @@ parton-sea-orm = { workspace = true }
 gqlize = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sea-orm = { workspace = true }
+sea-orm = { workspace = true, features = ["postgres-array"] }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen"] }
 tonic-prost = "0.14"
 prost = "0.14"
