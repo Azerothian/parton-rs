@@ -42,5 +42,5 @@ pub mod watch;
 pub use structure::{StructureSpec, SyncError};
 pub mod copy;
 
-pub use copy::{RelationCopy, SubjectSource};
+pub use copy::{CopyFollower, RelationCopy, SubjectSource};
 pub use watch::ChangeWatcher;

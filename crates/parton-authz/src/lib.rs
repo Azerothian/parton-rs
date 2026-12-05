@@ -59,6 +59,14 @@
 //!   applies the file on `INITIALIZE` (after `DataSlice` and
 //!   `SpiceDbSlice`, so before any `READY` reads a grant), and adds the
 //!   `authz apply [--dry-run]` subcommand to `parton-cli`.
+//! - **Copies follow their rows at run time.** Applying installs a row
+//!   trigger on each copy's table that queues every write's old and new
+//!   resource id in the writing transaction (any writer: GraphQL,
+//!   temporalize, workflows, plain SQL); from `READY` the slice drains the
+//!   queue (`parton_spicedb::copy::CopyFollower`): each queued resource is
+//!   synced to SpiceDB, with provisional rows so row-level security follows
+//!   at once, and retried until SpiceDB takes it
+//!   ([`AuthzFileSlice::follow_copies`]).
 //!
 //! Conditions (`when`, `filter`, `insert_check`) are **trusted SQL**: they
 //! come from the deployment's file, never from a request.
@@ -71,7 +79,7 @@ use gqlize::ormize::Registry;
 use parton_cli::{ArgMatches, CliOutcome, Command, CLI_CONFIGURE, CLI_RUN};
 use parton_data::{doc_hash, role, site, site_role, DataSlice};
 use parton_sea_orm::SeaOrmSlice;
-use parton_spicedb::copy::{RelationCopy, SubjectSource};
+use parton_spicedb::copy::{CopyFollower, RelationCopy, SubjectSource};
 use parton_spicedb::model::{SubjectType, Term};
 use parton_spicedb::{
     Authz, AuthzSchema, Check, Command as Cmd, Consistency, Definition, Filter, MaterializerSlice,
@@ -759,7 +767,13 @@ impl AuthzFile {
         self.apply_owned(env, &expected, dry_run, &mut report)
             .await?;
 
-        // 4. copies
+        // 4. copies: the triggers that queue each later write first, so
+        // nothing written after the full sync is missed
+        if !dry_run {
+            parton_spicedb::copy::install_triggers(env.db, env.source, &self.copies())
+                .await
+                .map_err(AuthzFileError::failed)?;
+        }
         for c in self.copies() {
             let updates = if dry_run {
                 c.plan(env.db, env.authz, None).await
@@ -1398,19 +1412,30 @@ pub struct AuthzFileSlice {
     model_policies: bool,
     base: Arc<dyn Fn(RlsPolicies) -> RlsPolicies + Send + Sync>,
     last: Mutex<Option<Report>>,
+    follow: Option<CopyFollower>,
 }
 
 #[slice(name = NAME, depends(DataSlice, SpiceDbSlice))]
 impl AuthzFileSlice {
     pub fn new(file: AuthzFile) -> Self {
         AuthzFileSlice {
-            file,
             on_start: true,
             source: "authz".into(),
             model_policies: true,
             base: Arc::new(|p| p),
             last: Mutex::new(None),
+            follow: Some(CopyFollower::new(file.copies())),
+            file,
         }
+    }
+
+    /// Follow the copies' tables at run time (default on): from `READY`
+    /// until `SHUTDOWN`, every write the copy triggers queued (see
+    /// [`AuthzFile::apply`]) is synced to SpiceDB, with provisional rows
+    /// so row-level security follows at once.
+    pub fn follow_copies(mut self, on: bool) -> Self {
+        self.follow = on.then(|| CopyFollower::new(self.file.copies()));
+        self
     }
 
     /// Apply on `INITIALIZE` (default on). Off for a command-line jam,
@@ -1505,6 +1530,31 @@ impl AuthzFileSlice {
         let report = self.apply(&loaf, false).await?;
         tracing::info!("{}", report.to_string().trim_end());
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        Ok(())
+    }
+
+    /// Starts following the copies (once the app is up).
+    #[on(events::READY)]
+    async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        let Some(f) = &self.follow else {
+            return Ok(());
+        };
+        let db = SeaOrmSlice::from_loaf(&loaf)?;
+        let authz = loaf
+            .get::<SpiceDbSlice>()
+            .ok_or_else(|| Error::missing("spicedb"))?
+            .authz()?;
+        f.start(db, authz, loaf.get::<MaterializerSlice>());
+        Ok(())
+    }
+
+    /// Stops following (before the database closes: this slice depends on
+    /// it, so its `SHUTDOWN` runs first).
+    #[on(events::SHUTDOWN)]
+    async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
+        if let Some(f) = &self.follow {
+            f.stop().await;
+        }
         Ok(())
     }
 

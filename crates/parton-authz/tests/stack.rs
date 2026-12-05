@@ -5,7 +5,8 @@
 //! One test, in steps (the database and SpiceDB are shared): a dry run
 //! changes nothing; apply; re-apply is a no-op; relationships the file does
 //! not own are never touched; a removed grant is revoked; copies follow
-//! their rows; every user's RLS view of `locations` and `documents` (a
+//! their rows at run time (writes through GraphQL and plain SQL, synced by
+//! the slice's follower); every user's RLS view of `locations` and `documents` (a
 //! foreign key, a condition per permission, and a two-hop resource through
 //! a materialized arrow) agrees with SpiceDB plus the condition; and the
 //! checks that need the app name their place in the file.
@@ -13,10 +14,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gqlize::engine::Engine;
+use gqlize::exec::{Executor, Request as GqlRequest};
 use gqlize::ormize::describe;
 use gqlize::Models;
 use parton_authz::{AuthzFile, AuthzFileSlice};
 use parton_cli::{CliOutcome, CliSlice};
+use parton_core::PartonContext;
 use parton_data::{DataSlice, DATA_MODELS};
 use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice, DB_SCHEMA};
 use parton_spicedb::{
@@ -534,7 +538,9 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         "no role in context"
     );
 
-    // copies follow their rows: a new membership, then a removed one
+    // copies follow their rows at run time: a membership added, then one
+    // removed, through GraphQL (the slice's follower syncs what the copy
+    // triggers queued; nobody calls a sync)
     let copy = RelationCopy::new(
         "user_clients",
         "client_id",
@@ -543,33 +549,89 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         "user",
         "user_id",
     );
-    let materializer = loaf.get::<MaterializerSlice>().unwrap();
-    sql(
-        &db,
-        "INSERT INTO user_clients (user_id, client_id) VALUES (10, 2)",
-    )
-    .await;
-    let written = copy
-        .sync_resource(&db, &authz, Some(&materializer), "2")
-        .await
-        .unwrap();
-    assert_eq!(written.len(), 1);
-    // provisional rows: visible at once
-    assert_eq!(visible(&db, "locations", "10").await, [20]);
-    sql(&db, "DELETE FROM user_clients WHERE user_id = 9").await;
-    copy.sync_all(&db, &authz, Some(&materializer))
-        .await
-        .unwrap();
-    assert!(
-        visible(&db, "locations", "9").await.is_empty(),
-        "removal fails closed"
+    let registry = Arc::new(
+        parton_data::models(&loaf)
+            .await
+            .unwrap()
+            .registry()
+            .unwrap(),
     );
-    eventually("the materializer confirms", || async {
-        visible(&db, "locations", "10").await == [20]
-            && visible(&db, "locations", "9").await.is_empty()
+    let schema = gqlize::try_build(
+        &registry,
+        &parton_data::with_current_user(gqlize::SchemaOptions::default()),
+    )
+    .unwrap();
+    let gql = Executor::new(schema, Arc::new(Engine::new(registry, db.clone())));
+    let mutate = |q: &'static str| {
+        let gql = &gql;
+        async move {
+            let out = gql
+                .execute(GqlRequest::new(q).context(PartonContext::system().to_json()))
+                .await
+                .to_json();
+            assert!(out.get("errors").is_none(), "{q}: {out}");
+            out
+        }
+    };
+    mutate("mutation { models { UserClient(create: [{ userId: 10, clientId: 2 }]) { id } } }")
+        .await;
+    eventually("SpiceDB follows the new row", || async {
+        exists(&authz, "client:2#member@user:10").await
     })
     .await;
-    assert!(copy.sync_all(&db, &authz, None).await.unwrap().is_empty());
+    eventually("RLS follows the new row", || async {
+        visible(&db, "locations", "10").await == [20]
+    })
+    .await;
+    mutate("mutation { models { UserClient(delete: [{ userId: { eq: 9 } }]) { id } } }").await;
+    eventually("SpiceDB follows the removed row", || async {
+        !exists(&authz, "client:2#member@user:9").await
+    })
+    .await;
+    eventually("RLS follows the removed row", || async {
+        visible(&db, "locations", "9").await.is_empty()
+    })
+    .await;
+    // an update that moves a membership: the old client and the new one
+    mutate("mutation { models { UserClient(update: [{ where: { userId: { eq: 10 } }, input: { clientId: 1 } }]) { id } } }").await;
+    eventually("SpiceDB follows the moved row", || async {
+        exists(&authz, "client:1#member@user:10").await
+            && !exists(&authz, "client:2#member@user:10").await
+    })
+    .await;
+    eventually("RLS follows the moved row", || async {
+        visible(&db, "locations", "10").await == [10]
+    })
+    .await;
+    // and plain SQL is followed too; a rolled-back write queues nothing
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (9, 2)",
+    )
+    .await;
+    {
+        let txn = db.begin().await.unwrap();
+        txn.execute_unprepared("INSERT INTO user_clients (user_id, client_id) VALUES (10, 2)")
+            .await
+            .unwrap();
+        txn.rollback().await.unwrap();
+    }
+    eventually("the materializer confirms", || async {
+        visible(&db, "locations", "9").await == [20]
+            && visible(&db, "locations", "10").await == [10]
+    })
+    .await;
+    eventually("the queue drains", || async {
+        id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_queue").await == 0
+    })
+    .await;
+    assert!(!exists(&authz, "client:2#member@user:10").await);
+    let materializer = loaf.get::<MaterializerSlice>().unwrap();
+    assert!(copy
+        .sync_all(&db, &authz, Some(&materializer))
+        .await
+        .unwrap()
+        .is_empty());
     agrees(&db, &authz, &users).await;
 
     // a removed grant is revoked; unowned relationships are untouched

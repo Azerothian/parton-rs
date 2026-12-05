@@ -16,6 +16,16 @@
 //! advisory lock, read the committed rows, write the provisional rows the
 //! change implies (with a materializer) and SpiceDB, then commit, so they
 //! can be retried and syncs of one copy never interleave. Postgres only.
+//!
+//! **Following the rows at run time.** [`install_triggers`] puts a row
+//! trigger on each copy's table that queues the old and new resource id of
+//! every write in [`QUEUE_TABLE`], in the writing transaction (so no writer
+//! can skip it and a rolled-back write queues nothing); a [`CopyFollower`]
+//! drains the queue ([`drain`]: sync each queued resource, remove the rows
+//! only once SpiceDB took the change, else retry with backoff). With a
+//! materializer the sync writes provisional rows, so row-level security
+//! follows as soon as the queue is drained. `parton-authz` does both for
+//! a file's `copies`.
 
 use std::collections::BTreeSet;
 
@@ -330,6 +340,285 @@ impl RelationCopy {
     }
 }
 
+/// The queue the copy triggers write to (see [`install_triggers`]).
+pub const QUEUE_TABLE: &str = "authz_copy_queue";
+
+/// The queue and the trigger function (idempotent).
+const QUEUE_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS authz_copy_queue (
+  id bigserial PRIMARY KEY,
+  copy text NOT NULL,
+  resource text NOT NULL,
+  queued_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS authz_copy_queue_copy ON authz_copy_queue (copy, id);
+REVOKE ALL ON authz_copy_queue FROM PUBLIC;
+CREATE OR REPLACE FUNCTION parton_copy_enqueue() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
+DECLARE o text; n text;
+BEGIN
+  IF TG_OP <> 'INSERT' THEN o := to_jsonb(OLD) ->> TG_ARGV[1]; END IF;
+  IF TG_OP <> 'DELETE' THEN n := to_jsonb(NEW) ->> TG_ARGV[1]; END IF;
+  IF o IS NOT NULL THEN
+    INSERT INTO public.authz_copy_queue (copy, resource) VALUES (TG_ARGV[0], o);
+  END IF;
+  IF n IS NOT NULL AND n IS DISTINCT FROM o THEN
+    INSERT INTO public.authz_copy_queue (copy, resource) VALUES (TG_ARGV[0], n);
+  END IF;
+  RETURN NULL;
+END
+$f$;
+REVOKE ALL ON FUNCTION parton_copy_enqueue() FROM PUBLIC;
+"#;
+
+/// FNV-1a: a short stable name for a copy's trigger.
+fn short_hash(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:012x}", h & 0xffff_ffff_ffff)
+}
+
+/// `source` as a trigger name part (`[a-z0-9_]`, at most 20 characters).
+fn source_part(source: &str) -> String {
+    source
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(20)
+        .collect()
+}
+
+/// The trigger a copy gets for `source`.
+pub fn trigger_name(source: &str, copy: &RelationCopy) -> String {
+    format!(
+        "parton_copy_{}_{}",
+        source_part(source),
+        short_hash(&format!("{}:{}", copy.table, copy.owns()))
+    )
+}
+
+/// Make every write to a copy's table queue its resource: a row trigger
+/// (`AFTER INSERT OR UPDATE OR DELETE`, so any writer: GraphQL, temporalize,
+/// a workflow, plain SQL) adds the old and the new resource id to
+/// [`QUEUE_TABLE`] in the writing transaction, and a [`CopyFollower`]
+/// syncs them. Idempotent; the triggers `source` installed earlier for
+/// copies no longer listed are dropped (with their queued rows). Postgres
+/// only (a no-op elsewhere).
+pub async fn install_triggers<C: ConnectionTrait>(
+    db: &C,
+    source: &str,
+    copies: &[RelationCopy],
+) -> Result<(), SyncError> {
+    if db.get_database_backend() != DbBackend::Postgres {
+        return Ok(());
+    }
+    let failed = |e: &dyn std::fmt::Display| SyncError::Failed(e.to_string());
+    for c in copies {
+        c.check()?;
+    }
+    db.execute_unprepared(QUEUE_DDL)
+        .await
+        .map_err(|e| failed(&e))?;
+    let prefix = format!("parton_copy_{}_", source_part(source));
+    let want: BTreeSet<(String, String)> = copies
+        .iter()
+        .map(|c| (c.table.clone(), trigger_name(source, c)))
+        .collect();
+    let have = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT c.relname AS t, g.tgname AS n, encode(g.tgargs, 'escape') AS a \
+             FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid \
+             WHERE NOT g.tgisinternal AND starts_with(g.tgname, $1)",
+            [prefix.into()],
+        ))
+        .await
+        .map_err(|e| failed(&e))?;
+    for row in have {
+        let t: String = row.try_get("", "t").map_err(|e| failed(&e))?;
+        let n: String = row.try_get("", "n").map_err(|e| failed(&e))?;
+        if want.contains(&(t.clone(), n.clone())) {
+            continue;
+        }
+        // the copy key is the trigger's first argument
+        let args: String = row.try_get("", "a").unwrap_or_default();
+        let key = args.split("\\000").next().unwrap_or_default().to_string();
+        db.execute_unprepared(&format!("DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\""))
+            .await
+            .map_err(|e| failed(&e))?;
+        if !key.is_empty() {
+            db.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM authz_copy_queue WHERE copy = $1",
+                [key.into()],
+            ))
+            .await
+            .map_err(|e| failed(&e))?;
+        }
+    }
+    for c in copies {
+        let n = trigger_name(source, c);
+        // identifiers checked by `check`; the copy key and column are plain
+        db.execute_unprepared(&format!(
+            "DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\"; \
+             CREATE TRIGGER \"{n}\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
+             FOR EACH ROW EXECUTE FUNCTION parton_copy_enqueue('{key}', '{col}')",
+            t = c.table,
+            key = c.owns(),
+            col = c.resource_column,
+        ))
+        .await
+        .map_err(|e| failed(&e))?;
+    }
+    Ok(())
+}
+
+/// Sync what the triggers queued for `copies`: up to `limit` queue rows are
+/// taken (`SKIP LOCKED`, so several instances share the work), each
+/// distinct resource is synced ([`RelationCopy::sync_resource`]), and the
+/// rows are removed only if every sync succeeded (else they stay for the
+/// next try). Returns how many resources were synced; `Ok(0)` when the
+/// queue does not exist yet.
+pub async fn drain(
+    db: &DatabaseConnection,
+    authz: &Authz,
+    materializer: Option<&MaterializerSlice>,
+    copies: &[RelationCopy],
+    limit: u64,
+) -> Result<usize, SyncError> {
+    if db.get_database_backend() != DbBackend::Postgres || copies.is_empty() {
+        return Ok(0);
+    }
+    let failed = |e: &dyn std::fmt::Display| SyncError::Failed(e.to_string());
+    let exists = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT to_regclass('public.authz_copy_queue') IS NOT NULL AS e",
+        ))
+        .await
+        .map_err(|e| failed(&e))?
+        .and_then(|r| r.try_get::<bool>("", "e").ok())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(0);
+    }
+    let keys: Vec<String> = copies.iter().map(RelationCopy::owns).collect();
+    let txn = db.begin().await.map_err(|e| failed(&e))?;
+    let rows = txn
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM authz_copy_queue WHERE id IN (\
+               SELECT id FROM authz_copy_queue WHERE copy = ANY($1) \
+               ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED) \
+             RETURNING copy, resource",
+            [keys.into(), (limit as i64).into()],
+        ))
+        .await
+        .map_err(|e| failed(&e))?;
+    let mut todo = BTreeSet::new();
+    for r in rows {
+        let c: String = r.try_get("", "copy").map_err(|e| failed(&e))?;
+        let id: String = r.try_get("", "resource").map_err(|e| failed(&e))?;
+        todo.insert((c, id));
+    }
+    for (key, id) in &todo {
+        let Some(copy) = copies.iter().find(|c| &c.owns() == key) else {
+            continue;
+        };
+        if let Err(e) = copy.sync_resource(db, authz, materializer, id).await {
+            txn.rollback().await.ok();
+            return Err(e);
+        }
+    }
+    txn.commit().await.map_err(|e| failed(&e))?;
+    Ok(todo.len())
+}
+
+/// Follows the copy queue: drains it ([`drain`]) every `every` (default
+/// 250 ms), backing off after a failure (up to 30 s), until stopped. Run
+/// one per app (several instances share the queue safely).
+pub struct CopyFollower {
+    copies: Vec<RelationCopy>,
+    every: std::time::Duration,
+    stop: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl CopyFollower {
+    pub fn new(copies: Vec<RelationCopy>) -> Self {
+        CopyFollower {
+            copies,
+            every: std::time::Duration::from_millis(250),
+            stop: Default::default(),
+            task: Default::default(),
+        }
+    }
+
+    /// How often the queue is polled.
+    pub fn every(mut self, d: std::time::Duration) -> Self {
+        self.every = d;
+        self
+    }
+
+    /// Start following (a no-op without copies or off Postgres).
+    pub fn start(
+        &self,
+        db: DatabaseConnection,
+        authz: Authz,
+        materializer: Option<std::sync::Arc<MaterializerSlice>>,
+    ) {
+        if self.copies.is_empty() || db.get_database_backend() != DbBackend::Postgres {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let copies = self.copies.clone();
+        let every = self.every;
+        let task = tokio::spawn(async move {
+            let mut wait = every;
+            loop {
+                tokio::select! {
+                    _ = &mut rx => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                // before the materializer is ready, its stream picks the
+                // changes up
+                let m = materializer.as_deref().filter(|m| m.is_ready());
+                match drain(&db, &authz, m, &copies, 500).await {
+                    // more may be waiting: go again at once
+                    Ok(n) if n > 0 => wait = std::time::Duration::ZERO,
+                    Ok(_) => wait = every,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "copies: syncing queued rows failed; retrying");
+                        wait = (wait.max(every) * 2).min(std::time::Duration::from_secs(30));
+                    }
+                }
+            }
+        });
+        *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        *self.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+    }
+
+    /// Stop following (waits up to 10 s for a drain in progress).
+    pub async fn stop(&self) {
+        let stop = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(s) = stop {
+            let _ = s.send(());
+        }
+        let task = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = task {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), t).await;
+        }
+    }
+}
+
 /// Updates that turn `have` into `want`: deletes first, then touches.
 pub fn diff(have: &BTreeSet<Rel>, want: &BTreeSet<Rel>) -> Vec<Update> {
     have.difference(want)
@@ -364,6 +653,32 @@ mod tests {
         assert!(bad.check().is_err());
         let bad = c.clone().filter("a; drop table x");
         assert!(bad.check().is_err());
+    }
+
+    #[test]
+    fn trigger_names_are_short_stable_and_per_source() {
+        let c = RelationCopy::new(
+            "user_clients",
+            "client_id",
+            "client",
+            "member",
+            "user",
+            "user_id",
+        );
+        let n = trigger_name("authz", &c);
+        assert!(n.starts_with("parton_copy_authz_") && n.len() <= 63, "{n}");
+        assert_eq!(n, trigger_name("authz", &c.clone()));
+        assert_ne!(n, trigger_name("other file", &c));
+        assert!(trigger_name("other file", &c).starts_with("parton_copy_other_file_"));
+        let f = RelationCopy::fixed(
+            "user_clients",
+            "client_id",
+            "client",
+            "platform",
+            "platform",
+            "main",
+        );
+        assert_ne!(n, trigger_name("authz", &f));
     }
 
     #[test]
