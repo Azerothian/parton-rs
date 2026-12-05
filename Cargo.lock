@@ -1910,7 +1910,7 @@ dependencies = [
 [[package]]
 name = "gqlize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/gqlize-rs?rev=af910da86133dcf7ebb01248a88da25af27d3f0e#af910da86133dcf7ebb01248a88da25af27d3f0e"
+source = "git+https://github.com/Azerothian/gqlize-rs?rev=fa8467b8586fdfa209d9ab5104e477e067cc34fa#fa8467b8586fdfa209d9ab5104e477e067cc34fa"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3107,7 +3107,7 @@ dependencies = [
 [[package]]
 name = "ormize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/ormize-rs?rev=4e76d8529d57ddaaf9965486a28be80e06d72e51#4e76d8529d57ddaaf9965486a28be80e06d72e51"
+source = "git+https://github.com/Azerothian/ormize-rs?rev=bf4c023b0b505d62377ec607103e4e9464631b10#bf4c023b0b505d62377ec607103e4e9464631b10"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4198,7 +4198,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4236,7 +4236,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -5799,7 +5799,7 @@ dependencies = [
 [[package]]
 name = "temporalize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/temporalize-rs?rev=b6b3f748ab72d98a82e01f7dce42850b5be00ec9#b6b3f748ab72d98a82e01f7dce42850b5be00ec9"
+source = "git+https://github.com/Azerothian/temporalize-rs?rev=be537c380507f5c321352fe67f0c941e91bd4f94#be537c380507f5c321352fe67f0c941e91bd4f94"
 dependencies = [
  "anyhow",
  "futures",

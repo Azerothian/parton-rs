@@ -54,9 +54,9 @@ parton-gqlize = { path = "crates/parton-gqlize" }
 parton-email = { path = "crates/parton-email" }
 parton-auth-local = { path = "crates/parton-auth-local" }
 # Temporal activities / workflows over ormize (keep it on gqlize's ormize rev)
-temporalize = { git = "https://github.com/Azerothian/temporalize-rs", rev = "b6b3f748ab72d98a82e01f7dce42850b5be00ec9" }
+temporalize = { git = "https://github.com/Azerothian/temporalize-rs", rev = "be537c380507f5c321352fe67f0c941e91bd4f94" }
 # the GraphQL projection (it re-exports its model layer, ormize)
-gqlize = { git = "https://github.com/Azerothian/gqlize-rs", rev = "af910da86133dcf7ebb01248a88da25af27d3f0e" }
+gqlize = { git = "https://github.com/Azerothian/gqlize-rs", rev = "fa8467b8586fdfa209d9ab5104e477e067cc34fa" }
 
 axum = "0.8"
 sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros"] }
