@@ -109,6 +109,8 @@ loaf.shutdown().await?;
 ```rust
 AxumSlice::bind("0.0.0.0:3000").sessions(MemoryStore::default())   // one process
 AxumSlice::bind("0.0.0.0:3000").redis_sessions("redis://redis:6379/0")  // `redis` feature
+AxumSlice::bind("0.0.0.0:3000").sessions_from_env()   // Redis at REDIS_URL if set, else memory
+    .compression(true)                                  // gzip / br; media and archives untouched
 
 async fn count(session: Session) -> String { /* session.get / insert / flush */ }
 ```
@@ -120,6 +122,11 @@ For plain `http` in development, use `|l| l.with_secure(false)`. The session
 layer wraps every route and `HTTP_LAYERS` middleware. A Redis pool connects
 during `INITIALIZE` (so an unreachable Redis fails `start()`) and closes on
 `SHUTDOWN`. Redis sessions survive restarts and are shared by replicas.
+`sessions_from_env()` picks Redis when `REDIS_URL` is set (a URL without the
+`redis` feature fails `start()`), memory otherwise. `.compression(true)`
+compresses responses the client accepts gzip or brotli for, except
+already-compressed media, archives (`application/zip`), binary streams and
+event streams (`.compression_skip(prefix)` adds more).
 
 ### Authentication
 
@@ -140,7 +147,11 @@ async fn admin(user: AuthUser) -> Result<String, HttpError> {
 ```
 
 Routes: `GET /auth/login?return_to=/path`, the callback (the redirect URL's
-path), `GET|POST /auth/logout`, and `GET /auth/me` (the caller as JSON).
+path), `POST /auth/logout`, and `GET /auth/me` (the caller as JSON). Logout
+takes only a `POST` as JSON (or with `X-Requested-With`), so no other site
+can log a user out; it answers `303` to where to go next, or
+`{"redirect": url}` to `Accept: application/json` (with `.after_logout(..)`,
+the provider's end-session URL: the page navigates there).
 Bearer tokens must name the client id in `aud`; Keycloak access tokens need
 an audience mapper for that, or use `.audiences([..])` / `.any_audience()`.
 Roles come from `roles`, `realm_access.roles` and
@@ -167,8 +178,12 @@ Jam::new("app")
 
 `POST /auth.api/login` takes `{"username", "password"}` as JSON and answers
 the user, or `401 {"error": "Invalid username or password"}` for every kind of
-failure; `/auth.api/forgot-password` always answers `200`. Migrations carry
-the old bcrypt hashes with `parton_auth_local::import_hash`.
+failure; `/auth.api/forgot-password` always answers `200`. Rate limits
+(5 failures per account and 30 per address in 15 minutes) are counted in the
+database, so they hold across replicas and restarts. Migrations carry the
+old bcrypt hashes with `parton_auth_local::import_hash`. `seed_dir` adds
+missing email templates and updates the ones nobody has edited since they
+were seeded; an admin's edit is never overwritten.
 
 ### Temporal workflows and activities
 
@@ -215,6 +230,25 @@ tokio blocking thread: use a multi-thread runtime.
   `parton-sea-orm`.
 - `parton_axum::build_router(&loaf)` builds the app without serving it, for
   `tower::ServiceExt::oneshot` tests.
+- **Role changes apply at once.** `SpiceDbRoles` reads a user's role at
+  least as fresh as their last role-membership write (its ZedToken, kept in
+  Postgres by every parton writer: `parton_spicedb::record_role_writes`), so
+  requests right after `assignRole` never see the old role; an app writing
+  `site_role#member` itself calls `record_role_writes` after the write.
+- **SpiceDB connection.** `SpiceDbSlice::options(AuthzOptions)`: 5 s
+  connect, 10 s per call (not the Watch stream), keepalive while calls are
+  open, 2 retries of `UNAVAILABLE` / `CANCELLED`; it reconnects by itself.
+- **Schedules.** A schedule turned off must still be returned, disabled
+  (`ScheduleSpec::new(..).enabled(false)` or `ScheduleSpec::removed(id)`):
+  the next start deletes it. One a slice simply stops returning keeps
+  running.
+- **Stable file URLs.** `Store::presign_get_stable(key, &options)` gives the
+  same presigned URL for 15 minutes (valid at least 45 more), so a polling
+  page keeps its cached thumbnails (`Store::stable_signing(..)` to tune).
+- **Items re-import.** `parton_items::import_site_with(db, authz, &site,
+  ImportMode::Sync { remove_missing })` brings a deployed site up to a
+  changed file on every start: ids of existing paths kept, grants only
+  added, removal opt-in.
 
 ## Commands
 

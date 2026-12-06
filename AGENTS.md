@@ -16,6 +16,11 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `std::sync::Mutex` guard across `.await` (`clippy::await_holding_lock` is
   denied); a bad slice must fail into `LoadReport::failures` or a returned
   `Error`, never panic.
+- The SpiceDB client (`AuthzOptions`) has connect and per-call timeouts
+  (not on Watch), keepalive while calls are open (never idle pings: gRPC
+  servers drop such connections) and retries of `UNAVAILABLE` /
+  `CANCELLED` within the call's deadline; keep `tests/connection.rs` (hung
+  server, and the stack run's pause / restart of a SpiceDB of its own).
 - `parton-axum` and `parton-temporal` must stop taking work before any other
   slice's `SHUTDOWN` runs (the unshifted `axum:drain` / `temporal:drain`
   handlers). Keep the tests that prove it.
@@ -23,13 +28,19 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   by `Handle::block_on`. Don't `tokio::spawn` them.
 - Temporal server tests need `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` and
   skip without them. Use a namespace of your own on a shared server, and
-  delete it afterwards.
+  delete it afterwards. A schedule turned off is returned disabled
+  (`ScheduleSpec::enabled(false)` / `ScheduleSpec::removed`) and deleted on
+  start; keep the test that deletes it.
 - Redis session tests need the `redis` feature and `REDIS_URL`, and skip
   without them. Use a throwaway Redis of your own, and remove it afterwards.
 - Browser login keeps its state in the axum slice's tower-sessions
   `Session` (`parton.oauth.*` keys). Keep the session cookie `SameSite=Lax`
   by default (`Strict` breaks the provider's redirect back), the id change at
-  login, and logout's `flush`.
+  login, and logout's `flush`. Logout (axum-oauth's and auth-local's, both
+  through `parton_axum_oauth::end_session`) is `POST` only, as JSON or with
+  a preflight header: `SameSite=Lax` sends the cookie with any site's
+  top-level `GET`. Keep the tests that a `GET` (405) and a form (415) leave
+  the session.
 - The slice crates don't depend on each other, except `parton-axum-oauth`,
   which extends the axum slice (`depends(AxumSlice)`, `HTTP_ROUTES`,
   `HttpError`), and `parton-gqlize`, which uses `parton-sea-orm` and serves
@@ -62,8 +73,13 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   open the RLS transaction whenever an `RlsConfig` is set on Postgres (no
   per-model flag), and parton always sets one; every table the request role touches
   needs policies (row grants, or `RlsPolicies::model` for the role's model
-  grants). Keep the stack test that checks every user's RLS view against
-  SpiceDB's own answer, the `parton-graphql` stack test's row checks through
+  grants). A role change applies to the next request: every writer of
+  role membership records the write's ZedToken
+  (`parton_spicedb::record_role_writes`, table `authz_role_token`) and
+  `SpiceDbRoles` reads that user's role at least that fresh; keep the
+  `parton-spicedb` stack step that changes roles under SpiceDB's default
+  quantization and checks every following request. Keep the stack test
+  that checks every user's RLS view against SpiceDB's own answer, the `parton-graphql` stack test's row checks through
   `/graphql.api` and temporalize, and the provisional cases (visible at
   once; dropped when SpiceDB never confirms; removals fail closed and apply
   before additions). Core mutations (`parton-workflows`) are system-only;
@@ -120,7 +136,9 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   flushes. Every failed login answers the same `401` (unknown user, wrong
   password, disabled user, no local password); the reason is only logged.
   Unknown users verify a dummy hash; failures are rate limited per account
-  and per address, unknown names included. Its `POST`s take
+  and per address, unknown names included, in the database
+  (`auth_rate_limits`: shared by replicas, kept across restarts; a limiter
+  error fails closed). Its `POST`s take
   `application/json` only. Forgot-password always answers `200` and works
   after the answer; reset tokens are random, stored as SHA-256, single use
   and expiring. Passwords are argon2id; legacy bcrypt hashes are only
@@ -131,6 +149,8 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
 - `parton-email` renders MJML first and HTML-escapes every value into the
   HTML (no raw form, no logic in templates); `NewEmail::secret` values are
   never exposed as fields and are cleared once the email is sent or failed.
+  Seeding never overwrites an admin's edit (`seeded_hash`): only missing
+  templates and ones unedited since their last seed are written.
   MailHog tests (`MAILHOG_SMTP`, `MAILHOG_API`) use a MailHog of your own,
   bound to 127.0.0.1 and removed afterwards; never the foundation's.
 - `packages/ui` is the client side of the wire parton promises
@@ -152,7 +172,9 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),
   `cargo test --workspace`, and the stack tests:
-  `test-support/spicedb-stack.sh` for each of `parton-spicedb` (default),
+  `test-support/spicedb-stack.sh` for each of `parton-spicedb` (default:
+  `--test stack --test connection`; it gives that run the Docker socket to
+  pause and restart a SpiceDB of its own),
   `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
   `-p parton-event-log`, `-p parton-authz`, `-p parton-files` (a run of its own on the
   foundation with its own Postgres, SpiceDB and RustFS, torn down on exit),
