@@ -14,7 +14,9 @@
 //! - **Import** ([`import_site`]): an `ImportSite` tree becomes rows plus
 //!   structural relationships; each role's glob sets become folder grants.
 //!   Every glob must name a subtree (`/news/**`, `/news`, `/**`); anything
-//!   else is refused.
+//!   else is refused. [`import_site_with`] with [`ImportMode::Sync`] brings
+//!   a deployed site up to date with a changed file (idempotent: ids of
+//!   existing paths kept, grants only added, removals opt-in).
 //! - **`getPage(uri, levels)`** (a query extension in every role's schema):
 //!   the item at `uri` on the request's site and its children to `levels`,
 //!   read under RLS, with private values when visible and its template's
@@ -254,14 +256,110 @@ struct Pending<'a> {
     index: i32,
 }
 
+/// How [`import_site_with`] treats a site's existing items.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ImportMode {
+    /// Into an empty site ([`import_site`]): an item whose path exists is an
+    /// error, and nothing is written.
+    #[default]
+    Create,
+    /// Make the site match the import, idempotently: add new paths, update
+    /// the items whose values, private values, template, type, name or
+    /// position changed (the file wins), keep the ids of existing paths,
+    /// and with `remove_missing`, delete the items no longer in it (rows,
+    /// private values, and their SpiceDB relationships). Grants are only
+    /// added: the import's role grants are written (again), and grants
+    /// given by anything else are kept. An item moved in the file is a
+    /// removal and an addition (a new id).
+    Sync { remove_missing: bool },
+}
+
+/// What [`import_site_with`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Every imported path → its id.
+    pub ids: BTreeMap<String, i32>,
+    /// Paths added.
+    pub added: Vec<String>,
+    /// Paths whose row changed.
+    pub updated: Vec<String>,
+    /// Paths deleted (`Sync { remove_missing: true }`).
+    pub removed: Vec<String>,
+}
+
+/// An item already in the site.
+struct Existing {
+    id: i32,
+    parent_id: Option<i32>,
+    ancestors: Vec<i32>,
+    name: String,
+    item_type: String,
+    template_id: Option<i32>,
+    index: i32,
+    values: Value,
+    private: Option<Value>,
+}
+
+async fn existing_items(
+    txn: &sea_orm::DatabaseTransaction,
+    site_id: i32,
+) -> Result<BTreeMap<String, Existing>, Error> {
+    let rows = txn
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT i.id, i.parent_id, i.ancestor_ids, i.path, i.name, i.item_type, i.template_id, \
+             i.index, i.values, p.values AS private \
+             FROM items i LEFT JOIN item_private_values p ON p.item_id = i.id \
+             WHERE i.site_id = $1 FOR UPDATE OF i",
+            [site_id.into()],
+        ))
+        .await
+        .map_err(Error::handler)?;
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let g = |e: sea_orm::DbErr| Error::handler(e);
+        out.insert(
+            r.try_get::<String>("", "path").map_err(g)?,
+            Existing {
+                id: r.try_get("", "id").map_err(g)?,
+                parent_id: r.try_get("", "parent_id").map_err(g)?,
+                ancestors: r.try_get("", "ancestor_ids").map_err(g)?,
+                name: r.try_get("", "name").map_err(g)?,
+                item_type: r.try_get("", "item_type").map_err(g)?,
+                template_id: r.try_get("", "template_id").map_err(g)?,
+                index: r.try_get("", "index").map_err(g)?,
+                values: r.try_get("", "values").map_err(g)?,
+                private: r.try_get("", "private").map_err(g)?,
+            },
+        );
+    }
+    Ok(out)
+}
+
 /// Import `site` as the system: rows (in one transaction), then the
 /// structural relationships and the role grants in SpiceDB. Role names map
-/// to the site's site roles (`site_role:<id>#member`). Returns path → id.
+/// to the site's site roles (`site_role:<id>#member`). Into an empty site
+/// only ([`ImportMode::Create`]); [`import_site_with`] with
+/// [`ImportMode::Sync`] brings a deployed site up to date. Returns path →
+/// id.
 pub async fn import_site(
     db: &DatabaseConnection,
     authz: &Authz,
     site: &ImportSite,
 ) -> Result<BTreeMap<String, i32>, Error> {
+    Ok(import_site_with(db, authz, site, ImportMode::Create)
+        .await?
+        .ids)
+}
+
+/// [`import_site`] with a [`ImportMode`]: `Sync` runs every start without
+/// harm (an unchanged file changes no row).
+pub async fn import_site_with(
+    db: &DatabaseConnection,
+    authz: &Authz,
+    site: &ImportSite,
+    mode: ImportMode,
+) -> Result<ImportReport, Error> {
     // check the globs before writing anything
     let mut grants = Vec::new();
     for (role, sets) in &site.roles {
@@ -273,10 +371,26 @@ pub async fn import_site(
         }
     }
     let txn = db.begin().await.map_err(Error::handler)?;
-    let mut ids: BTreeMap<String, i32> = BTreeMap::new();
-    let mut templates: Vec<(i32, String)> = Vec::new();
+    // serialize imports of one site (two replicas starting at once)
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        [format!("parton.items.import.{}", site.site_id).into()],
+    ))
+    .await
+    .map_err(Error::handler)?;
+    let (sync, remove_missing) = match mode {
+        ImportMode::Create => (false, false),
+        ImportMode::Sync { remove_missing } => (true, remove_missing),
+    };
+    let mut existing = if sync {
+        existing_items(&txn, site.site_id).await?
+    } else {
+        BTreeMap::new()
+    };
+    let mut report = ImportReport::default();
+    let mut templates: Vec<(i32, Option<String>, Option<i32>)> = Vec::new();
     let mut updates = Vec::new();
-    // (item, parent id, parent path, ancestors)
     let mut stack = vec![Pending {
         item: &site.root,
         parent: None,
@@ -297,58 +411,122 @@ pub async fn import_site(
         } else {
             child_path(&parent_path, &it.name)
         };
-        let row = txn
-            .query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "INSERT INTO items (site_id, parent_id, ancestor_ids, path, name, item_type, index, values) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
-                [
-                    site.site_id.into(),
-                    parent.into(),
-                    ancestors.clone().into(),
-                    path.clone().into(),
-                    it.name.clone().into(),
-                    it.item_type.clone().into(),
-                    index.into(),
-                    Value::Object(it.values.clone()).into(),
-                ],
-            ))
-            .await
-            .map_err(Error::handler)?
-            .ok_or_else(|| Error::msg("insert returned nothing"))?;
-        let id: i32 = row.try_get("", "id").map_err(Error::handler)?;
-        if !it.private_values.is_empty() {
-            txn.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "INSERT INTO item_private_values (item_id, ancestor_ids, values) VALUES ($1, $2, $3)",
-                [id.into(), ancestors.clone().into(), Value::Object(it.private_values.clone()).into()],
-            ))
-            .await
-            .map_err(Error::handler)?;
+        if report.ids.contains_key(&path) {
+            return Err(Error::msg(format!("`{path}` is in the import twice")));
         }
-        if let Some(t) = &it.template_path {
-            templates.push((id, t.clone()));
-        }
-        let obj = Object::new("item", id);
-        updates.push(Update::Touch(Rel::new(
-            obj.clone(),
-            "site",
-            Subject {
-                object: Object::new("site", site.site_id),
-                relation: None,
-            },
-        )));
-        if let Some(p) = parent {
-            updates.push(Update::Touch(Rel::new(
-                obj,
-                "parent",
-                Subject {
-                    object: Object::new("item", p),
-                    relation: None,
-                },
-            )));
-        }
-        ids.insert(path.clone(), id);
+        let values = Value::Object(it.values.clone());
+        let private =
+            (!it.private_values.is_empty()).then(|| Value::Object(it.private_values.clone()));
+        let id = match existing.remove(&path) {
+            Some(e) => {
+                let row_changed = e.parent_id != parent
+                    || e.ancestors != ancestors
+                    || e.name != it.name
+                    || e.item_type != it.item_type
+                    || e.index != index
+                    || e.values != values;
+                if row_changed {
+                    txn.execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Postgres,
+                        "UPDATE items SET parent_id = $2, ancestor_ids = $3, name = $4, \
+                         item_type = $5, index = $6, values = $7 WHERE id = $1",
+                        [
+                            e.id.into(),
+                            parent.into(),
+                            ancestors.clone().into(),
+                            it.name.clone().into(),
+                            it.item_type.clone().into(),
+                            index.into(),
+                            values.clone().into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(Error::handler)?;
+                }
+                let private_changed = e.private != private || (row_changed && private.is_some());
+                if private_changed {
+                    match &private {
+                        Some(p) => txn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DbBackend::Postgres,
+                                "INSERT INTO item_private_values (item_id, ancestor_ids, values) \
+                                 VALUES ($1, $2, $3) ON CONFLICT (item_id) DO UPDATE \
+                                 SET ancestor_ids = excluded.ancestor_ids, values = excluded.values",
+                                [e.id.into(), ancestors.clone().into(), p.clone().into()],
+                            ))
+                            .await
+                            .map_err(Error::handler)?,
+                        None => txn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DbBackend::Postgres,
+                                "DELETE FROM item_private_values WHERE item_id = $1",
+                                [e.id.into()],
+                            ))
+                            .await
+                            .map_err(Error::handler)?,
+                    };
+                }
+                if row_changed || private_changed {
+                    report.updated.push(path.clone());
+                }
+                templates.push((e.id, it.template_path.clone(), e.template_id));
+                e.id
+            }
+            None => {
+                let row = txn
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DbBackend::Postgres,
+                        "INSERT INTO items (site_id, parent_id, ancestor_ids, path, name, item_type, index, values) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+                        [
+                            site.site_id.into(),
+                            parent.into(),
+                            ancestors.clone().into(),
+                            path.clone().into(),
+                            it.name.clone().into(),
+                            it.item_type.clone().into(),
+                            index.into(),
+                            values.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(Error::handler)?
+                    .ok_or_else(|| Error::msg("insert returned nothing"))?;
+                let id: i32 = row.try_get("", "id").map_err(Error::handler)?;
+                if let Some(p) = &private {
+                    txn.execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Postgres,
+                        "INSERT INTO item_private_values (item_id, ancestor_ids, values) VALUES ($1, $2, $3)",
+                        [id.into(), ancestors.clone().into(), p.clone().into()],
+                    ))
+                    .await
+                    .map_err(Error::handler)?;
+                }
+                templates.push((id, it.template_path.clone(), None));
+                let obj = Object::new("item", id);
+                updates.push(Update::Touch(Rel::new(
+                    obj.clone(),
+                    "site",
+                    Subject {
+                        object: Object::new("site", site.site_id),
+                        relation: None,
+                    },
+                )));
+                if let Some(p) = parent {
+                    updates.push(Update::Touch(Rel::new(
+                        obj,
+                        "parent",
+                        Subject {
+                            object: Object::new("item", p),
+                            relation: None,
+                        },
+                    )));
+                }
+                report.added.push(path.clone());
+                id
+            }
+        };
+        report.ids.insert(path.clone(), id);
         let mut child_anc = ancestors.clone();
         child_anc.push(id);
         for (i, c) in it.children.iter().enumerate().rev() {
@@ -361,17 +539,56 @@ pub async fn import_site(
             });
         }
     }
-    for (id, tpath) in templates {
-        let tid = ids
-            .get(&tpath)
-            .ok_or_else(|| Error::msg(format!("template `{tpath}` is not in the import")))?;
+    // what is left of `existing` is no longer in the import
+    let mut removed_ids = Vec::new();
+    if remove_missing && !existing.is_empty() {
+        let ids: Vec<i32> = existing.values().map(|e| e.id).collect();
         txn.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE items SET template_id = $1 WHERE id = $2",
-            [(*tid).into(), id.into()],
+            "DELETE FROM item_private_values WHERE item_id = ANY($1)",
+            [ids.clone().into()],
         ))
         .await
         .map_err(Error::handler)?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM items WHERE id = ANY($1)",
+            [ids.clone().into()],
+        ))
+        .await
+        .map_err(Error::handler)?;
+        report.removed = existing.keys().cloned().collect();
+        removed_ids = ids;
+    }
+    for (id, tpath, had) in templates {
+        let tid = match &tpath {
+            Some(t) => Some(
+                *report
+                    .ids
+                    .get(t)
+                    .ok_or_else(|| Error::msg(format!("template `{t}` is not in the import")))?,
+            ),
+            None => None,
+        };
+        if tid != had {
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE items SET template_id = $1 WHERE id = $2",
+                [tid.into(), id.into()],
+            ))
+            .await
+            .map_err(Error::handler)?;
+            let path = report
+                .ids
+                .iter()
+                .find(|(_, v)| **v == id)
+                .map(|(k, _)| k.clone());
+            if let Some(p) = path {
+                if !report.added.contains(&p) && !report.updated.contains(&p) {
+                    report.updated.push(p);
+                }
+            }
+        }
     }
     // role names → the site's site roles
     let rows = txn
@@ -398,7 +615,8 @@ pub async fn import_site(
                 site.site_id
             ))
         })?;
-        let id = ids
+        let id = report
+            .ids
             .get(&folder)
             .ok_or_else(|| Error::msg(format!("`{folder}` is not an imported item")))?;
         let subject = Subject::set("site_role", sr, "member");
@@ -420,7 +638,16 @@ pub async fn import_site(
     for chunk in updates.chunks(500) {
         authz.write(chunk).await.map_err(Error::handler)?;
     }
-    Ok(ids)
+    // a removed item's relationships (structure and grants) go too
+    for id in removed_ids {
+        authz
+            .delete(&parton_spicedb::Filter::resource(&Object::new("item", id)))
+            .await
+            .map_err(Error::handler)?;
+    }
+    report.added.sort();
+    report.updated.sort();
+    Ok(report)
 }
 
 /// `/a/b/c` → `["/a/b", "/a", "/"]`: the paths a dynamic item above `uri`

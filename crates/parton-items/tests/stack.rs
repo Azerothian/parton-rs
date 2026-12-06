@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use parton_core::{ContextRequest, PartonContext, UserRef};
 use parton_data::DataSlice;
-use parton_items::{import_site, ImportItem, ImportSet, ImportSite, ItemsSlice, MATERIALIZE};
+use parton_items::{
+    import_site, import_site_with, ImportItem, ImportMode, ImportSet, ImportSite, ItemsSlice,
+    MATERIALIZE,
+};
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
 use parton_spicedb::{
     Consistency, Filter, MaterializerSlice, Object, PartonAuthzSlice, Rel, RlsPolicies,
@@ -424,6 +427,147 @@ async fn pages_follow_folder_grants() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+
+    // re-import: the site's file changed after it was deployed. /news/b's
+    // values change and it loses its template, /news/c is new, /news/shop
+    // is gone, /news/a is back where the file has it (the editor moved it)
+    let shop_id = id_of("/news/shop").await;
+    let manual = format!("item:{b_id}#viewer@user:55")
+        .parse::<Rel>()
+        .unwrap();
+    authz.write(&[Update::Touch(manual.clone())]).await.unwrap();
+    let mut a2 = item("a", json!({"title": "A"}), vec![]);
+    a2.private_values = json!({"secret": "s2"}).as_object().cloned().unwrap();
+    let changed = ImportSite {
+        root: item(
+            "root",
+            json!({}),
+            vec![
+                item(
+                    "news",
+                    json!({}),
+                    vec![
+                        a2,
+                        item("b", json!({"title": "B2"}), vec![]),
+                        item("c", json!({"title": "C"}), vec![]),
+                    ],
+                ),
+                item("private", json!({}), vec![]),
+                item(
+                    "templates",
+                    json!({}),
+                    vec![item("t", json!({"color": "red", "title": "T"}), vec![])],
+                ),
+            ],
+        ),
+        ..site(vec![
+            ("reader", set(true, false, false, "/news/**")),
+            ("editor", set(true, true, true, "/**")),
+        ])
+    };
+    let sync = |remove_missing| {
+        import_site_with(&db, &authz, &changed, ImportMode::Sync { remove_missing })
+    };
+    let r = sync(false).await.unwrap();
+    assert_eq!(r.added, ["/news/a", "/news/c"]);
+    assert_eq!(r.updated, ["/news/b"]);
+    assert!(r.removed.is_empty());
+    assert_eq!(r.ids["/news/b"], b_id, "an existing path keeps its id");
+    assert_eq!(r.ids["/news"], news_id);
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT values, template_id FROM items WHERE id = $1",
+            [b_id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.try_get::<Value>("", "values").unwrap(),
+        json!({"title": "B2"})
+    );
+    assert_eq!(row.try_get::<Option<i32>>("", "template_id").unwrap(), None);
+    let c_id = r.ids["/news/c"];
+    assert_eq!(
+        parents(&authz, c_id).await,
+        [news_id.to_string()],
+        "structure of new items"
+    );
+    assert_eq!(
+        id_of("/news/shop").await,
+        shop_id,
+        "kept without remove_missing"
+    );
+    // grants given elsewhere are kept; the file's grants are there
+    let has = |rel: Rel| {
+        let authz = authz.clone();
+        async move {
+            authz
+                .read(
+                    &Filter::resource(&rel.resource).relation(rel.relation.clone()),
+                    Consistency::Full,
+                )
+                .await
+                .unwrap()
+                .0
+                .contains(&rel)
+        }
+    };
+    assert!(
+        has(manual.clone()).await,
+        "a grant not from the file is kept"
+    );
+    assert!(
+        has(format!("item:{news_id}#viewer@site_role:2#member")
+            .parse()
+            .unwrap())
+        .await,
+        "the file's grants are written"
+    );
+    // idempotent: the same file again changes nothing
+    let again = sync(false).await.unwrap();
+    assert!(
+        again.added.is_empty() && again.updated.is_empty() && again.removed.is_empty(),
+        "{again:?}"
+    );
+    assert_eq!(again.ids, r.ids);
+    // removal is opt-in: rows and their relationships go
+    let r = sync(true).await.unwrap();
+    assert_eq!(r.removed, ["/news/shop", "/private/a"]);
+    assert!(r.added.is_empty() && r.updated.is_empty());
+    let left = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT count(*)::int AS n FROM items WHERE id = ANY($1)",
+            [vec![shop_id, a_id].into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i32>("", "n")
+        .unwrap();
+    assert_eq!(left, 0);
+    assert!(parents(&authz, shop_id).await.is_empty());
+    assert!(has(manual).await);
+    items.invalidate();
+    let news = loop {
+        let p = items.page(&loaf, &reader, "/news", 1).await.unwrap();
+        if names(&p) == ["a", "b", "c"] {
+            break p;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline + Duration::from_secs(20),
+            "the reader never saw the synced /news: {p}"
+        );
+        items.invalidate();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(news["children"][1]["values"]["title"], "B2");
+    assert!(
+        news["children"][1]["values"].get("color").is_none(),
+        "no template any more"
+    );
 
     loaf.shutdown().await.unwrap();
 }
