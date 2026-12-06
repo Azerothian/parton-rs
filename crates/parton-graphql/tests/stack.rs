@@ -403,6 +403,48 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         )
         .await;
         assert!(rename["errors"].is_array(), "{rename}");
+        // the system models (Role, Site, SiteRole) are never written by a
+        // role: `model:Site#mutate` granted above is ignored, so the admin's
+        // schema writes Config and Note but none of them (no nested writes
+        // into them either)
+        let t = gql(
+            &base,
+            Some(9),
+            json!({"query": "{ __schema { mutationType { fields { name type { name } } } } }"}),
+        )
+        .await;
+        let models_ty = t["data"]["__schema"]["mutationType"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "models")
+            .unwrap_or_else(|| panic!("{t}"))["type"]["name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let t = gql(
+            &base,
+            Some(9),
+            json!({"query": format!("{{ __type(name: \"{models_ty}\") {{ fields {{ name }} }} }}")}),
+        )
+        .await;
+        let writable: Vec<&str> = t["data"]["__type"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        assert!(writable.contains(&"Config") && writable.contains(&"Note"), "{t}");
+        for m in parton_data::SYSTEM_MODELS {
+            assert!(!writable.contains(&m), "{m} is writable: {t}");
+            let input = gql(
+                &base,
+                Some(9),
+                json!({"query": format!("{{ __type(name: \"{m}RequiredInput\") {{ name }} }}")}),
+            )
+            .await;
+            assert!(input["data"]["__type"].is_null(), "{m}: {input}");
+        }
 
         // a CSV upload to a claimed model runs as a workflow too
         let form = reqwest::multipart::Form::new()
@@ -538,6 +580,18 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         refused("site_role:1#member@user:10").await;
         refused("site:1#admin@user:9").await;
         refused("note:1#editor@user:10").await;
+        // nor mutate on a system model, with the reason
+        for m in parton_data::SYSTEM_MODELS {
+            let q = format!("mutation {{ grant(touch: [\"model:{m}#mutate@role:2#member\"]) }}");
+            let r = gql(&base, Some(9), json!({ "query": q })).await;
+            assert!(r["data"]["grant"].is_null(), "{m}: {r}");
+            assert!(
+                r["errors"][0]["message"]
+                    .as_str()
+                    .is_some_and(|x| x.contains("written only by the system")),
+                "{m}: {r}"
+            );
+        }
         let assign = |base: String| async move {
             gql(
                 &base,

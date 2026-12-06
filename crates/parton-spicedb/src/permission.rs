@@ -17,6 +17,12 @@
 //! and which *rows* is Postgres row-level security's job (so `scope` is
 //! unscoped). Everything else follows the model.
 //!
+//! The [`parton_data::SYSTEM_MODELS`] (`Role`, `Site`, `SiteRole`: the
+//! deployment's configuration) are never writable by a role, whatever its
+//! grants: a `mutate` grant on them is ignored, so no role's schema offers
+//! their mutations (or nested writes into them) and temporalize refuses
+//! them. Only the system (not gated) writes them.
+//!
 //! [`SpiceDbPermissions`] keeps one per role and answers for a request
 //! context: the system is not gated, an unknown role gets nothing.
 //! [`model_schema`] adds the `model` definition.
@@ -123,40 +129,43 @@ impl SpiceDbPermission {
         self.model(m) && !self.hidden.contains(&format!("{m}/{f}"))
     }
 
+    /// `mutate` granted, and not a system model.
+    fn mutable(&self, m: &str) -> bool {
+        self.mutate.contains(m) && !parton_data::is_system_model(m)
+    }
+
     fn writable(&self, m: &str, f: &str) -> bool {
-        self.mutate.contains(m)
-            && self.visible(m, f)
-            && !self.readonly.contains(&format!("{m}/{f}"))
+        self.mutable(m) && self.visible(m, f) && !self.readonly.contains(&format!("{m}/{f}"))
     }
 }
 
 impl Permission for SpiceDbPermission {
     fn model(&self, m: &str) -> bool {
-        self.query.contains(m) || self.mutate.contains(m)
+        self.query.contains(m) || self.mutable(m)
     }
     fn query(&self, m: &str) -> bool {
         self.query.contains(m)
     }
     fn mutation(&self, m: &str) -> bool {
-        self.mutate.contains(m)
+        self.mutable(m)
     }
     fn mutation_create(&self, m: &str) -> bool {
-        self.mutate.contains(m)
+        self.mutable(m)
     }
     fn mutation_update(&self, m: &str) -> bool {
-        self.mutate.contains(m)
+        self.mutable(m)
     }
     fn mutation_delete(&self, m: &str) -> bool {
-        self.mutate.contains(m)
+        self.mutable(m)
     }
     fn mutation_restore(&self, m: &str) -> bool {
-        self.mutate.contains(m)
+        self.mutable(m)
     }
     fn query_deleted(&self, m: &str) -> bool {
-        self.mutate.contains(m)
+        self.mutable(m)
     }
     fn mutation_csv(&self, m: &str) -> bool {
-        self.mutate.contains(m)
+        self.mutable(m)
     }
     fn query_csv(&self, m: &str) -> bool {
         self.query.contains(m)
@@ -171,7 +180,7 @@ impl Permission for SpiceDbPermission {
         self.query.contains(m)
     }
     fn mutation_class_methods(&self, m: &str, _method: &str) -> bool {
-        self.mutate.contains(m)
+        self.mutable(m)
     }
     fn query_instance_methods(&self, m: &str, method: &str) -> bool {
         self.visible(m, method)
@@ -268,9 +277,9 @@ mod tests {
 
     #[test]
     fn models_gate_everything_and_unknown_roles_get_nothing() {
-        let p = SpiceDbPermission::from_models(["Site", "User"], ["Site"]);
-        assert!(p.query("User") && !p.mutation_create("User"));
-        assert!(p.mutation_update("Site") && p.field("Site", "name"));
+        let p = SpiceDbPermission::from_models(["Site", "User"], ["User"]);
+        assert!(p.query("Site") && !p.mutation_create("Site"));
+        assert!(p.mutation_update("User") && p.field("User", "email"));
         assert!(!p.model("Config") && !p.relationship("Site", "config", "Config"));
         let all = SpiceDbPermissions::new();
         all.set(3, p);
@@ -281,5 +290,32 @@ mod tests {
         assert!(!unknown.model("Site"));
         let anonymous = all.for_context(&json!({})).unwrap();
         assert!(!anonymous.model("Site"));
+    }
+
+    #[test]
+    fn system_models_are_never_writable() {
+        let every = ["Role", "Site", "SiteRole", "User", "Config"];
+        let p = SpiceDbPermission::from_models(every, every);
+        for m in parton_data::SYSTEM_MODELS {
+            assert!(p.model(m) && p.query(m) && p.field(m, "name"), "{m} reads");
+            assert!(
+                !p.mutation(m)
+                    && !p.mutation_create(m)
+                    && !p.mutation_update(m)
+                    && !p.mutation_delete(m)
+                    && !p.mutation_restore(m)
+                    && !p.mutation_csv(m)
+                    && !p.query_deleted(m)
+                    && !p.mutation_class_methods(m, "any")
+                    && !p.mutation_instance_methods(m, "any")
+                    && !p.mutation_create_input(m, "name")
+                    && !p.mutation_update_input(m, "name"),
+                "{m} is never written by a role"
+            );
+        }
+        assert!(p.mutation_create("User") && p.mutation_update("Config"));
+        // a mutate-only grant on a system model does not even make it readable
+        let p = SpiceDbPermission::from_models(Vec::<String>::new(), ["Role"]);
+        assert!(!p.model("Role"));
     }
 }

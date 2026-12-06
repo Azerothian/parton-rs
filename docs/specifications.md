@@ -735,6 +735,24 @@ There are no role documents: what a role may do comes from SpiceDB.
   `getCurrentUser`, §9.5), `Site` (hasMany `siteRoles`), `SiteRole`
   (belongsTo `site`, `role`) and `Config` (`data_models` gives the same
   models without `getCurrentUser`).
+- **System models.** `SYSTEM_MODELS` = `Role`, `Site`, `SiteRole`
+  (`is_system_model(name)`): the deployment's configuration, with the
+  SpiceDB relationships that hang off their rows (`site_role:<id>#member`,
+  `site:<id>#admin`, `role:<id>#member`'s model grants). Only the system
+  writes them (`parton-authz`'s file, `RoleUpsertSlice`, a migration, a
+  system-context GraphQL call); no request role ever gets `mutate` on them,
+  whatever SpiceDB says (§10.9), `parton-authz` refuses such a grant
+  (§10.13) and so does the admin `grant` mutation (§13). A role's schema
+  therefore has no create / update / delete for them and no nested writes
+  into them (`User.role`); they stay readable as granted. Users join a
+  site's roles through `assignRole`. Why: a role or site row made through
+  GraphQL has none of the relationships that make it mean anything (no
+  model grants, no `site_role`, no site admins); renaming or deleting one
+  orphans memberships and the file's next apply recreates the name with a
+  new id; and a `SiteRole` cannot even be created from a role's schema
+  (its `siteId` / `roleId` are foreign keys, not in the input; the
+  belongsTo `site` / `role` inputs only `set` after ormize's not-null check,
+  which answers `notNull Violation: SiteRole.siteId cannot be null`).
 - `DB_SCHEMA`: registers the five entities. `DB_READY`: keeps the owner
   connection `getCurrentUser` reads with.
 - `ROLES`: appends enabled roles from the database, sorted by id.
@@ -1170,6 +1188,12 @@ file apply and copies (`RelationCopy` sync). `.fully_consistent()` reads
 | `model_field:<Model>/<field>#hide` | the field, relationship or instance method is absent from the role's schema |
 | `model_field:<Model>/<field>#readonly` | readable but not in create / update inputs |
 
+A **system model** (`parton_data::SYSTEM_MODELS`: `Role`, `Site`,
+`SiteRole`) is never writable: every `mutation*`, `mutation_csv`,
+`query_deleted`, mutation class / instance method and input answers false
+for it whatever `model:<Name>#mutate` says (and such a grant alone does not
+make it visible); the system, not gated, still writes it.
+
 `model(m)` = query or mutate. `field` = model visible and not hidden;
 `relationship(m, rel, target)` also needs the target model; inputs and
 mutation instance methods need mutate, visible and not read-only. `scope`
@@ -1273,7 +1297,8 @@ sites:                                   # created or updated by name
 roles:                                   # every role the file names
   admin:
     enabled: true                        # default true
-    models: { "*": [query, mutate] }     # model (or * = every model) -> query / mutate
+    models: { "*": [query, mutate] }     # model (or * = every model) -> query / mutate;
+                                         # * never grants mutate on Role, Site, SiteRole
   client:
     models: { Client: [query], Location: [query], Document: [query] }
     fields: { Location.state: [readonly], User.email: [hide] }   # Model.field -> hide / readonly
@@ -1334,7 +1359,10 @@ Reference (`format::FileSpec`):
 | `policies.<table>` | `resource`, `id_column?` or `foreign_key?`, `ancestors?`, `select` / `insert` / `update` / `delete`: `[permission \| {permission, on?, column? \| id?, when?}]`, `insert_check?` | a `TablePolicy` |
 
 **Checks.** `AuthzFile::from_yaml` / `load` / `from_spec` check what needs no
-database: names, grants and rules, subtree paths, item sites, duplicate or
+database: names, grants and rules (no `mutate` on a system model by name:
+`roles.admin.models.Role: `Role` is the deployment's configuration …`;
+`"*"` gives the system models `query` only, and a `mutate` grant an
+earlier file wrote is deleted, being the file's own), subtree paths, item sites, duplicate or
 second default site roles, relationship syntax, definition identifiers and
 terms, copies (identifiers, one subject source, one owner per relation, no
 static relationship inside a copy's relation), policies (identifiers,
@@ -1691,6 +1719,10 @@ Added to the schema of each role named in `admin_roles`:
    (the `site` definition is `parton-items`'; without it nothing passes).
 3. Everything else is refused: structure (`item#parent`, `item#site`),
    global `role#member`, unknown types.
+
+`model:<Role|Site|SiteRole>#mutate` is refused before any of these, with
+`not allowed: <rel>: <Model> is written only by the system` (§9.2, system
+models).
 
 Reaching the mutations is decided by the schema the caller's role gets; the
 workflows themselves only accept a system context. Workflow errors are not
@@ -2505,7 +2537,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; **a change batch held after its reads while a rebuild commits is dropped, not committed over the rebuild, and the stream restarts from the rebuild's revision**; **`wait_materialized` returns only once an addition and a removal written straight to SpiceDB are in RLS**, and removes its fence; role per site from `site_role` membership with default fallback; **a role change applies to every following request** (three changes, each followed by 6 s of requests through a fresh `SpiceDbRoles::new()` reading the recorded token, with SpiceDB's default 5 s quantization; `MinimizeLatency` alone is sampled and reported, and does answer the old role); the system is unfiltered |
 | `parton-spicedb` `calls_recover_after_a_restart_and_time_out_while_hung` | the restartable SpiceDB paused: a call ends `DEADLINE_EXCEEDED` within the timeout, then works once unpaused; restarted: once it serves again the same `Authz` works on its first call (reads and writes) |
 | `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
-| `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow` (activity `config.csv`); every temporalize request comes through its model's own activity (`<model-service>.<op>`); anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
+| `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow` (activity `config.csv`); every temporalize request comes through its model's own activity (`<model-service>.<op>`); anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **the system models are never writable** (`model:Site#mutate` granted, yet the admin's schema has no `Role` / `Site` / `SiteRole` mutation or create input); **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation, `mutate` on a system model) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`**; **re-import with `ImportMode::Sync`**: new paths added with their structure, a changed item updated in place (same id, template dropped), missing items kept without `remove_missing`, the file's grants written and another grant kept; the same file again changes nothing; with `remove_missing` the missing rows and their SpiceDB relationships are gone; the reader sees the synced page |
 | `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
 | `parton-files` `presigns_lists_streams_and_deletes_by_prefix` | list by prefix (pages, sizes); a 3 MiB object streams in several chunks; a missing object is `None`; presigned GET with content-disposition / content-type overrides, a tampered URL and an expired one are 403; a stable presigned URL is the same twice, works though signed at its bucket's start (also 14 minutes back) and is 403 once its expiry passed; presigned PUT refuses another content type and stores the signed one; expiry bounds and header injection refused; delete by prefix removes only under it and refuses the empty prefix |

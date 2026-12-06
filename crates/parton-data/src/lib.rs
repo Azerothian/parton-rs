@@ -12,6 +12,9 @@
 //!   default) and site role. Sites, site roles and roles are cached
 //!   ([`DataSlice::cache_ttl`]); [`DataSlice::invalidate`] drops the cache.
 //!   There are no role documents: what a role may do is SpiceDB's.
+//!   `Role`, `Site` and `SiteRole` are [`SYSTEM_MODELS`]: the deployment's
+//!   configuration, written by the system only (`parton-authz`'s file,
+//!   [`RoleUpsertSlice`], a migration), never by a request role.
 //! - [`RoleUpsertSlice`]: creates missing roles by name on `DB_READY`.
 //! - [`FieldHashSlice`]: keeps `docHash` in step with `doc` on gqlize writes.
 //!
@@ -86,6 +89,24 @@ pub const CORE_MODELS: [(&str, &str); 5] = [
     ("SiteRole", "site_roles"),
     ("Config", "configs"),
 ];
+
+/// The core models whose rows are the deployment's configuration: roles,
+/// sites and which roles a site has (with the SpiceDB relationships that
+/// hang off them: `site_role:<id>#member`, `site:<id>#admin`, the model
+/// grants of `role:<id>#member`). Only the system writes them (in a parton
+/// deployment, `parton-authz`'s file); no request role is ever given
+/// `mutate` on them, whatever its grants say (`parton-spicedb`'s permission
+/// never answers it, `parton-authz` refuses it in a file, the admin `grant`
+/// mutation refuses to write it), so a role's GraphQL schema has no
+/// create / update / delete for them, nor nested writes into them. They
+/// stay readable as granted. Users are assigned to a site's roles with
+/// `assignRole`, not by writing these rows.
+pub const SYSTEM_MODELS: [&str; 3] = ["Role", "Site", "SiteRole"];
+
+/// Whether `model` is one of the [`SYSTEM_MODELS`].
+pub fn is_system_model(model: &str) -> bool {
+    SYSTEM_MODELS.contains(&model)
+}
 
 /// One core model's default description.
 fn core_model_default(name: &str, models: Models, db: Option<&current_user::DbCell>) -> Models {

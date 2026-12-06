@@ -48,6 +48,11 @@
 //!   the RLS policies. `dry_run` computes the same [`Report`] and writes
 //!   nothing. Every problem names its place in the file
 //!   (`roles.client.models.Locaton: unknown model`).
+//! - **System models.** `Role`, `Site` and `SiteRole`
+//!   ([`parton_data::SYSTEM_MODELS`]) are this file's own rows: `"*"` grants
+//!   them `query` only, and `mutate` on one by name is a problem
+//!   (`roles.admin.models.Role: ...`). A grant an earlier file wrote is
+//!   deleted on the next apply (it is recorded as the file's).
 //! - **Ownership.** The relationships the file writes (model, field and item
 //!   grants, `relationships`) are recorded in `authz_file_owned`; a
 //!   relationship the file no longer implies is deleted only if it is
@@ -270,6 +275,15 @@ impl AuthzFile {
                         p.add(
                             format!("{at}.models.{model}"),
                             format!("unknown model grant `{g}` (use query, mutate)"),
+                        );
+                    } else if g == "mutate" && parton_data::is_system_model(model) {
+                        p.add(
+                            format!("{at}.models.{model}"),
+                            format!(
+                                "`{model}` is the deployment's configuration (this file's sites, \
+                                 roles and site_roles), written only by the system: no role is \
+                                 granted mutate on it (query only)"
+                            ),
                         );
                     }
                 }
@@ -1225,6 +1239,11 @@ impl AuthzFile {
                 };
                 for m in models {
                     for g in grants {
+                        // `"*": [mutate]` leaves out the system models: no
+                        // role writes them (parton_data::SYSTEM_MODELS)
+                        if g == "mutate" && parton_data::is_system_model(&m) {
+                            continue;
+                        }
                         out.insert(Rel::new(Object::new("model", &m), g, who.clone()));
                     }
                 }

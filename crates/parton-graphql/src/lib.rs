@@ -32,6 +32,9 @@
 //!   (model, field and item grants by default), plus role membership
 //!   (`site_role:<id>#member`) and site admins (`site:<id>#admin`) of sites
 //!   the caller can `manage` in SpiceDB; `assignRole` only on such a site.
+//!   `mutate` on a system model (`Role`, `Site`, `SiteRole`:
+//!   [`parton_data::SYSTEM_MODELS`]) is never granted: no role's schema
+//!   writes them (the permission ignores such a grant anyway).
 
 use std::sync::Arc;
 
@@ -351,6 +354,14 @@ pub async fn check_grant(
     rel: &Rel,
 ) -> Result<(), String> {
     let (ty, relation) = (rel.resource.ty.as_str(), rel.relation.as_str());
+    // the system models are the deployment's configuration: no role writes
+    // them (parton_data::SYSTEM_MODELS), so no one grants that
+    if ty == "model" && relation == "mutate" && parton_data::is_system_model(&rel.resource.id) {
+        return Err(format!(
+            "not allowed: {rel}: {} is written only by the system",
+            rel.resource.id
+        ));
+    }
     if grantable.iter().any(|(t, r)| t == ty && r == relation) {
         return Ok(());
     }

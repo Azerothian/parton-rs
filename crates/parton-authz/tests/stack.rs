@@ -473,6 +473,13 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     ] {
         assert!(exists(&authz, &r).await, "{r} missing");
     }
+    // `"*": [query, mutate]` reads the system models but never writes them
+    for m in parton_data::SYSTEM_MODELS {
+        let q = format!("model:{m}#query@role:{admin}#member");
+        assert!(exists(&authz, &q).await, "{q} missing");
+        let w = format!("model:{m}#mutate@role:{admin}#member");
+        assert!(!exists(&authz, &w).await, "{w} written");
+    }
     // the anonymous default
     assert_eq!(
         id_of(&db, "SELECT role_id AS id FROM site_roles WHERE is_default").await,

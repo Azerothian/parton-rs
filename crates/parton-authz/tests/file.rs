@@ -65,6 +65,29 @@ policies:
 }
 
 #[test]
+fn no_role_is_granted_mutate_on_a_system_model() {
+    let p = problems(
+        r#"
+roles:
+  admin:
+    models: { "*": [query, mutate], Role: [query, mutate], Site: [mutate], SiteRole: [query, mutate], User: [mutate] }
+"#,
+    );
+    for m in ["Role", "Site", "SiteRole"] {
+        let want = format!("roles.admin.models.{m}: `{m}` is the deployment's configuration");
+        assert!(
+            p.iter().any(|x| x.starts_with(&want)),
+            "missing `{want}` in {p:#?}"
+        );
+    }
+    assert_eq!(p.len(), 3, "only the system models: {p:#?}");
+    assert!(
+        problems("roles:\n  admin:\n    models: { Role: [query], \"*\": [query, mutate] }\n")
+            .is_empty()
+    );
+}
+
+#[test]
 fn unknown_keys_and_bad_yaml_are_refused() {
     let p = problems("roles:\n  admin:\n    modles: {}\n");
     assert!(p[0].contains("unknown field `modles`"), "{p:?}");
