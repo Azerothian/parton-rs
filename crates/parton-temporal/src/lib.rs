@@ -65,14 +65,23 @@
 //! creates each schedule, or, when its id exists, updates its cron
 //! expression, action and overlap policy (a pause set by an operator is
 //! kept). The overlap policy is **skip**: a run due while the previous one
-//! is still running is skipped, on every replica, without a lock. Schedules
-//! are never deleted for you: one a slice stops returning stays on the
-//! server (delete it with `client.get_schedule_handle(id).delete(..)`).
+//! is still running is skipped, on every replica, without a lock.
+//!
+//! A schedule a slice simply stops returning stays on the server (and keeps
+//! running). To turn one off, keep returning it, disabled:
+//! `ScheduleSpec::new(..).enabled(false)`, or [`ScheduleSpec::removed`]
+//! with only its id. `READY` deletes a disabled schedule if it exists (and
+//! does nothing if it does not), so the config switch takes effect on the
+//! next start of any replica.
 //!
 //! ```ignore
 //! #[on(TEMPORAL_SCHEDULES)]
 //! async fn schedules(self: Arc<Self>, mut s: Vec<ScheduleSpec>) -> Result<Vec<ScheduleSpec>, Error> {
 //!     s.push(ScheduleSpec::new("nightly-report", "0 2 * * *", "ReportWorkflow", "reports"));
+//!     // off in this deployment: deleted if an earlier start created it
+//!     s.push(ScheduleSpec::new("sweep", "*/5 * * * *", "SweepWorkflow", "jobs").enabled(false));
+//!     // retired for good
+//!     s.push(ScheduleSpec::removed("old-report"));
 //!     Ok(s)
 //! }
 //! ```
@@ -117,7 +126,9 @@ pub const TEMPORAL_WORKER: Event<WorkerOptions> = Event::new("temporal:worker");
 pub const TEMPORAL_WORKERS_STARTED: Signal<Vec<String>> = Signal::new("temporal:workers-started");
 
 /// Waterfall on `READY`, after the workers start: add the schedules (cron
-/// jobs) your slice needs and return the list. Each is created or updated.
+/// jobs) your slice needs and return the list. Each is created or updated;
+/// a disabled one ([`ScheduleSpec::enabled`], [`ScheduleSpec::removed`]) is
+/// deleted.
 pub const TEMPORAL_SCHEDULES: Event<Vec<ScheduleSpec>> = Event::new("temporal:schedules");
 
 /// A cron job: start `workflow_type` on `task_queue` with `input` at every
@@ -135,6 +146,9 @@ pub struct ScheduleSpec {
     pub task_queue: String,
     /// The workflow's argument; `Null` starts it with no argument.
     pub input: serde_json::Value,
+    /// `false`: the schedule must not run: [`apply_schedules`] deletes it
+    /// if it exists. Default `true`.
+    pub enabled: bool,
 }
 
 /// A workflow known only by its name, taking and returning JSON.
@@ -166,7 +180,28 @@ impl ScheduleSpec {
             workflow_type: workflow_type.into(),
             task_queue: task_queue.into(),
             input: serde_json::Value::Null,
+            enabled: true,
         }
+    }
+
+    /// A schedule that must not exist any more (only its id matters):
+    /// deleted on start if it does.
+    pub fn removed(id: impl Into<String>) -> Self {
+        ScheduleSpec {
+            id: id.into(),
+            cron: String::new(),
+            workflow_type: String::new(),
+            task_queue: String::new(),
+            input: serde_json::Value::Null,
+            enabled: false,
+        }
+    }
+
+    /// Whether the schedule runs (default `true`). A disabled schedule is
+    /// deleted on start if it exists, so turning one off in config stops it.
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
     }
 
     /// Start the workflow with `input`.
@@ -175,8 +210,15 @@ impl ScheduleSpec {
         self
     }
 
-    /// An error if a field is empty (the server checks the cron syntax).
+    /// An error if a field is empty (the server checks the cron syntax). A
+    /// disabled schedule needs only its id.
     pub fn validate(&self) -> Result<(), Error> {
+        if !self.enabled {
+            if self.id.trim().is_empty() {
+                return Err(Error::msg("temporal schedule ``: `id` is empty"));
+            }
+            return Ok(());
+        }
         for (field, v) in [
             ("id", &self.id),
             ("cron", &self.cron),
@@ -231,9 +273,9 @@ impl ScheduleSpec {
     }
 }
 
-/// Create each schedule, or update it if its id exists. Every schedule is
-/// tried; the first error is returned. Duplicate ids are an error, and
-/// nothing is applied then.
+/// Create each enabled schedule, or update it if its id exists; delete each
+/// disabled one that exists. Every schedule is tried; the first error is
+/// returned. Duplicate ids are an error, and nothing is applied then.
 pub async fn apply_schedules(client: &Client, specs: &[ScheduleSpec]) -> Result<(), Error> {
     check_schedules(specs)?;
     let mut first_err = None;
@@ -261,6 +303,23 @@ fn check_schedules(specs: &[ScheduleSpec]) -> Result<(), Error> {
 }
 
 async fn apply_schedule(client: &Client, s: &ScheduleSpec) -> Result<(), Error> {
+    if !s.enabled {
+        return match client
+            .get_schedule_handle(s.id.as_str())
+            .delete(client::schedules::DeleteScheduleOptions::default())
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(schedule = %s.id, "temporal: disabled schedule deleted");
+                Ok(())
+            }
+            Err(ScheduleError::Rpc(status)) if status.code() == client::tonic::Code::NotFound => {
+                tracing::debug!(schedule = %s.id, "temporal: disabled schedule is not there");
+                Ok(())
+            }
+            Err(e) => Err(Error::msg(format!("temporal schedule `{}`: {e}", s.id))),
+        };
+    }
     match client
         .create_schedule(s.id.as_str(), s.create_options()?)
         .await

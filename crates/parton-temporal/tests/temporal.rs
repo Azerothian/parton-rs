@@ -393,6 +393,14 @@ fn a_schedule_spec_builds_create_options() {
         ScheduleAction::StartWorkflow { input: None, .. }
     ));
 
+    // a disabled schedule needs only its id
+    assert!(ScheduleSpec::removed("old").validate().is_ok());
+    assert!(ScheduleSpec::new("n", "", "", "")
+        .enabled(false)
+        .validate()
+        .is_ok());
+    assert!(ScheduleSpec::removed("").validate().is_err());
+
     for bad in [
         ScheduleSpec::new("", "@hourly", "W", "q"),
         ScheduleSpec::new("n", "", "W", "q"),
@@ -403,10 +411,12 @@ fn a_schedule_spec_builds_create_options() {
     }
 }
 
-/// Returns one schedule; the task queue and input change between starts.
+/// Returns one schedule; the task queue and input change between starts,
+/// and it can be turned off.
 struct Cron {
     id: String,
     queue: Mutex<String>,
+    enabled: Mutex<bool>,
 }
 
 #[slice(name = "cron", depends(TemporalSlice))]
@@ -419,7 +429,8 @@ impl Cron {
         let queue = self.queue.lock().unwrap().clone();
         s.push(
             ScheduleSpec::new(&self.id, "0 3 * * *", "GreetWorkflow", &queue)
-                .input(serde_json::json!(queue)),
+                .input(serde_json::json!(queue))
+                .enabled(*self.enabled.lock().unwrap()),
         );
         Ok(s)
     }
@@ -437,6 +448,7 @@ async fn schedules_are_created_then_updated_on_restart() {
     let cron = Arc::new(Cron {
         id: id.clone(),
         queue: Mutex::new("queue-a".into()),
+        enabled: Mutex::new(true),
     });
     let (loaf, report) = Jam::new("t")
         .slice(TemporalSlice::connect(&address, &namespace).unwrap())
@@ -470,6 +482,23 @@ async fn schedules_are_created_then_updated_on_restart() {
     // a restart with a changed spec updates the existing schedule
     loaf.shutdown().await.unwrap();
     *cron.queue.lock().unwrap() = "queue-b".into();
+    loaf.start().await.unwrap();
+    check("queue-b").await;
+
+    // turned off in config: the next start deletes it, and a start after
+    // that (nothing to delete) is fine too
+    loaf.shutdown().await.unwrap();
+    *cron.enabled.lock().unwrap() = false;
+    loaf.start().await.unwrap();
+    let gone = handle.describe(RpcOptions::default()).await;
+    assert!(gone.is_err(), "the disabled schedule is deleted");
+    loaf.shutdown().await.unwrap();
+    loaf.start().await.unwrap();
+    assert!(handle.describe(RpcOptions::default()).await.is_err());
+
+    // back on: created again
+    loaf.shutdown().await.unwrap();
+    *cron.enabled.lock().unwrap() = true;
     loaf.start().await.unwrap();
     check("queue-b").await;
 
