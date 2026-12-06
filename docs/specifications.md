@@ -1476,7 +1476,9 @@ The validation hook, before every request runs:
    failures.
 3. The request's `context` becomes the rebuilt `to_json()`, then
    `TEMPORALIZE_REQUEST` runs; an error there refuses the request as a
-   non-retryable `Forbidden` carrying the error's message.
+   non-retryable `Forbidden` carrying the error's message (the handler's own,
+   without sandwich's "`temporalize:request` handler in slice … failed"
+   wrapping).
 
 ---
 

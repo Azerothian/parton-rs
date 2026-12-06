@@ -37,7 +37,8 @@
 //! 3. runs the [`TEMPORALIZE_REQUEST`] waterfall: any slice can inspect the
 //!    request with the rebuilt [`PartonContext`] and where it came from
 //!    ([`RequestInfo`]), rewrite it, or refuse it by returning an error
-//!    (a non-retryable `TemporalizeForbidden` carrying the error's message).
+//!    (a non-retryable `TemporalizeForbidden` carrying the handler's own
+//!    message).
 //!
 //! ```ignore
 //! #[on(TEMPORALIZE_REQUEST)]
@@ -167,7 +168,16 @@ async fn validate(loaf: Loaf, signer: ContextSigner, v: Validation) -> Result<Re
         },
     )
     .await
-    .map_err(|e| forbidden(e.to_string()))
+    .map_err(|e| forbidden(refusal(e)))
+}
+
+/// A `TEMPORALIZE_REQUEST` handler's refusal: its own message, without
+/// sandwich's wrapping (which names the event and the slice).
+fn refusal(e: Error) -> String {
+    match e {
+        Error::Handler { source, .. } => source.to_string(),
+        e => e.to_string(),
+    }
 }
 
 #[slice(name = NAME, depends(SeaOrmSlice, DataSlice), allow(TEMPORALIZE_REQUEST))]

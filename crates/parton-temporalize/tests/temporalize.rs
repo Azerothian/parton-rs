@@ -301,8 +301,8 @@ async fn slices_validate_every_request() {
     let refused = run(&loaf, Op::Destroy, by_root.clone()).await.unwrap_err();
     assert_eq!(refused.kind, Some(ErrorType::Forbidden));
     assert!(
-        refused.message.contains("only the system deletes"),
-        "{refused:?}"
+        refused.message == "only the system deletes",
+        "the guard's own message, nothing around it: {refused:?}"
     );
 
     let system = loaf
