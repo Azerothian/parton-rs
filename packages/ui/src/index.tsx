@@ -23,14 +23,27 @@ export {
   type PlaceholderProps,
 } from "./controls/placeholder";
 export { default as Loader, DefaultLoader } from "./controls/loader";
+export {
+  default as Slot,
+  type SlotProps as SlotComponentProps,
+} from "./controls/slot";
+export {
+  ExtensionBoundary,
+  type ExtensionBoundaryProps,
+  type ExtensionErrorInfo,
+} from "./controls/boundary";
 
 export {
   default as PartonUIConfigManager,
   PartonUIConfigContext,
+  PartonUIProvider,
   usePartonUIConfig,
   configDefaults,
   resolveConfig,
+  registryFor,
+  DefaultError,
   type PartonUIConfig,
+  type PartonUIControls,
   type PartonUIConfigInput,
   type PartonUIContextValue,
   type LayoutCollection,
@@ -49,8 +62,90 @@ export {
   default as Page,
   usePage,
   PageContext,
+  PageProvider,
+  layoutFor,
   type PageManagerProps,
 } from "./managers/page";
+
+export {
+  default as PartonRoutes,
+  type PartonRoutesProps,
+} from "./managers/routes";
+
+export {
+  definePartonPlugin,
+  buildRegistry,
+  checkRequires,
+  APP_PLUGIN_ID,
+  type AppLocales,
+  type BuildRegistryOptions,
+  type CheckedPlugins,
+} from "./plugins/registry";
+export type {
+  Entry,
+  Extension,
+  ExtensionKind,
+  FieldControlExtension,
+  FieldControlProps,
+  LayoutExtension,
+  LayoutProps,
+  Lazyish,
+  Locales,
+  NavExtension,
+  Needs,
+  NeedsContext,
+  PartonPlugin,
+  Problem,
+  Registry,
+  Requires,
+  RouteExtension,
+  SlotExtension,
+  SlotProps,
+  SublayoutExtension,
+} from "./plugins/types";
+export { schemaHas, holds } from "./plugins/gate";
+export { satisfies, validRange, parseVersion } from "./plugins/semver";
+export {
+  useRegistry,
+  useT,
+  useNeedsContext,
+  useGate,
+  useNav,
+  useFieldControl,
+  RenderExtension,
+  type NavEntry,
+  type RenderExtensionProps,
+} from "./plugins/hooks";
+export {
+  translate,
+  fallbacks,
+  partonWords,
+  PARTON_NS,
+  type Translate,
+} from "./i18n";
+export {
+  loadPlugins,
+  pluginOf,
+  allowedUrl,
+  manifestEntries,
+  defaultHost,
+  SHARED_GLOBAL,
+  type LoadedPlugins,
+  type LoadPluginsOptions,
+  type PluginFactory,
+  type PluginHost,
+  type PluginManifest,
+  type PluginModule,
+  type PluginSource,
+  type PluginUrl,
+} from "./plugins/loader";
+export {
+  installShared,
+  sharedModules,
+  SHARED_SPECIFIERS,
+  type SharedSpecifier,
+} from "./plugins/shared";
+export { PARTON_UI_VERSION } from "./version";
 
 export { useQuery, useMutation, useUpload, queryKey } from "./data";
 

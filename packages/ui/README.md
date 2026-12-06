@@ -44,11 +44,132 @@ createRoot(el).render(
 Or compose it yourself: `PartonUIConfigManager` (schema, client, React
 Query), a router, `AuthManager`, `Page`.
 
+### Plugins
+
+A plugin bundles what a feature adds to the UI. The app's own `layouts` /
+`sublayouts` above are the built-in `app` plugin, which wins any clash.
+
+```tsx
+import { definePartonPlugin, Slot, useT, useNav } from "@parton/ui";
+
+export const news = definePartonPlugin({
+  id: "news",
+  version: "1.0.0",
+  requires: { ui: "^0.3.0", plugins: { site: "^1.0.0" } },
+  locales: { en: { news: "News", latest: "Latest {count}" } },
+  extensions: [
+    {
+      kind: "layout",
+      itemType: "newsArticle",
+      component: React.lazy(() => import("./article")),
+    },
+    { kind: "sublayout", path: "/sublayouts/headlines", component: Headlines },
+    {
+      kind: "slot",
+      slot: "header",
+      name: "news-search",
+      order: 10,
+      component: Search,
+    },
+    { kind: "route", path: "/news/search", component: SearchPage },
+    { kind: "nav", id: "news", title: "news", to: "/news" },
+    // only for roles whose schema can create items
+    {
+      kind: "nav",
+      id: "news-new",
+      parent: "news",
+      title: "New",
+      to: "/news/new",
+      needs: (c) => c.has("mutation.models.Item.create"),
+    },
+    // replace site's header logo (site must be in requires.plugins)
+    {
+      kind: "slot",
+      slot: "header",
+      name: "logo",
+      overrides: "site",
+      component: Logo,
+    },
+  ],
+});
+
+<BaseManager config={{ plugins: [site, news], locale: "en" }} />;
+```
+
+- `<Slot name="header" />` renders a slot's entries; `useNav()` gives the
+  nav tree in each plugin's words; `useT("news")` translates;
+  `useFieldControl("st")` finds a field control.
+- Every extension renders in its own error boundary: a throw shows
+  `controls.Error` in its place (and calls `onError`), the rest of the page
+  stays.
+- Refused plugins and dropped extensions are reported to `onProblems`
+  (default `console.warn`); the rules are in docs/specifications.md §31.7.
+- `needs` only hides; the server is still the authority.
+
+### Plugins loaded at run time
+
+Besides plugin objects, `plugins` takes a function that imports one, or a
+URL; `pluginManifests` fetches lists of URLs:
+
+```tsx
+<BaseManager
+  config={{
+    plugins: [
+      site, // bundled with the app
+      () => import("./news"), // a chunk of the app, loaded at start
+      { url: "/plugins/shop/2.0.0/plugin.js", id: "shop" }, // built apart
+    ],
+    // {"plugins": [{"id": "blog", "version": "1.0.0", "entry": "blog/1.0.0/plugin.js"}]}
+    pluginManifests: "/plugins/plugins.json",
+    pluginOrigins: ["https://cdn.example"], // besides the page's own
+  }}
+/>
+```
+
+The app shows `controls.Loader` until they are in (`awaitPlugins: false` to
+render at once). One that fails, times out or is not the plugin its
+manifest names is reported to `onProblems`; the rest load.
+
+Build a plugin with `@parton/ui/vite`: React, the router, React Query,
+`graphql` and `@parton/ui` are taken from the app at run time (one React,
+one context), so the module carries only the plugin's own code:
+
+```ts
+// vite.config.ts of the plugin
+import react from "@vitejs/plugin-react";
+import { partonPlugin } from "@parton/ui/vite";
+export default defineConfig({ plugins: [react(), partonPlugin()] }); // src/plugin.tsx → dist/plugin.js
+
+// src/plugin.tsx: a plugin, or a factory given the host
+export default (host) => definePartonPlugin({ id: "shop", version: "2.0.0", extensions: [...] });
+```
+
+Serve `dist/` and the manifest as files (e.g. under parton-static's folder).
+A module runs with the app's rights: only list origins you trust.
+
+### Testing your components
+
+```tsx
+import { WithParton } from "@parton/ui/testing";
+
+render(
+  <WithParton
+    pages={{ "/": page }}
+    user={admin}
+    auth
+    config={{ plugins: [news] }}
+  />,
+);
+```
+
+`WithParton` serves a fake schema, `getPage` answers (`pages`), the current
+user and any other operation (`graphql`) with no network.
+
 ### What it exposes
 
 | Export                                                                                              | What                                                                                                                                                                                                                                                                                                         |
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `BaseManager`                                                                                       | config manager + `BrowserRouter` + (optional) `AuthManager` + `Page`                                                                                                                                                                                                                                         |
+| `BaseManager`                                                                                       | config manager + `BrowserRouter` (`basename`) + (optional) `AuthManager` + `PartonRoutes` (plugin routes, else `Page`)                                                                                                                                                                                       |
 | `PartonUIConfigManager`, `usePartonUIConfig`                                                        | fetches the role's JTD (shows `controls.Loader`, or `controls.Error`), provides the config, the client (`client`), `schemaVersion` and `reloadSchema()`                                                                                                                                                      |
 | `Page`, `usePage`                                                                                   | `getPage(uri: <router path>, levels)` → `layouts[page.layout.path]` (with the layout's props); no page or no layout → `controls.F404`                                                                                                                                                                        |
 | `Placeholder`                                                                                       | the page's sublayouts for one placeholder name, in `index` order, each with its props, the page's values and `page`                                                                                                                                                                                          |

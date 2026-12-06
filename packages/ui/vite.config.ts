@@ -16,6 +16,8 @@ export default defineConfig({
     lib: {
       entry: {
         index: "./src/index.tsx",
+        testing: "./src/testing.tsx",
+        vite: "./src/vite.ts",
         "tools/build": "./src/tools/build.ts",
       },
       fileName: (format, name) => `${name}.${format}.js`,

@@ -13,12 +13,15 @@ import {
 } from "../logic/user";
 import { usePartonUIConfig } from "./config";
 import type { LoginUser } from "../client";
+import Loader from "../controls/loader";
 
 export interface AuthContextValue {
   /** the signed-in user, from `classMethods.User.getCurrentUser` */
   user: CurrentUser | undefined;
   /** the current-user query is still loading */
   loading: boolean;
+  /** the current-user query failed (the caller is not known to be anonymous) */
+  error: Error | undefined;
   /**
    * Local login (`POST /auth.api/login`). Then the schema is reloaded (the
    * role decides it) and every query refetched.
@@ -39,6 +42,7 @@ export interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue>({
   user: undefined,
   loading: false,
+  error: undefined,
   login: () => Promise.reject(new Error("AuthManager is missing")),
   logout: () => Promise.reject(new Error("AuthManager is missing")),
   loginWithRedirect: () => {},
@@ -52,8 +56,10 @@ export interface AuthManagerProps {
 }
 
 /**
- * The signed-in user and login / logout for its children. With `to`, a
- * caller who is not signed in is sent there (inside the router).
+ * The signed-in user and login / logout for its children (`controls.Loader`
+ * until the first answer). With `to`, a caller the server says is not
+ * signed in is sent there (inside the router); a failed current-user query
+ * is not taken as anonymous (no redirect; see `error`).
  */
 export function AuthManager(props: AuthManagerProps) {
   const { to } = props;
@@ -63,12 +69,13 @@ export function AuthManager(props: AuthManagerProps) {
   const result = useQuery(getCurrentUserQuery);
   const user = getCurrentUserResult(result);
   const loading = result.isLoading;
+  const error = result.error ?? undefined;
 
   useEffect(() => {
-    if (to && !loading && !user && location.pathname !== to) {
+    if (to && result.isSuccess && !user && location.pathname !== to) {
       navigate(to, { replace: true });
     }
-  }, [to, loading, user, location.pathname, navigate]);
+  }, [to, result.isSuccess, user, location.pathname, navigate]);
 
   const login = useCallback(
     async (username: string, password: string) => {
@@ -96,13 +103,14 @@ export function AuthManager(props: AuthManagerProps) {
   }, [client]);
 
   if (loading && !user) {
-    return <React.Fragment />;
+    return <Loader />;
   }
   return (
     <AuthContext.Provider
       value={{
         user,
         loading,
+        error,
         login,
         logout,
         loginWithRedirect,

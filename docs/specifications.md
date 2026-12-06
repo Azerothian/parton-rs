@@ -2812,18 +2812,24 @@ the `prepare` script (`npm run build`) builds `dist/` on that install.
 
 | Export | Behaviour |
 | --- | --- |
-| `PartonUIConfigManager` | resolves the config (`endpoint`, `layouts`, `sublayouts`, `controls`, `graphql.jtdSchema`) over the defaults, fetches the role's schema (`controls.Loader` until then, `controls.Error` if it fails), provides `{...config, client, schemaVersion, reloadSchema}` and one `QueryClient` |
-| `Page` | `getPage(uri: <router pathname>, levels: 1)`; renders `layouts[page.layout.path]` with the layout's props in a `Suspense` (`controls.Loader`); no page, or no component for its layout → `controls.F404`; sets `document.title` to the display name |
-| `Placeholder name=` | the page's sublayouts whose `placeholder` is `name`, by `index`; each gets `sublayout.props`, then `page.values`, then the placeholder's `props`, then its other props, and `page`; a sublayout path with no component throws |
-| `AuthManager to?` | `useAuth()` → `{user, loading, login, logout, loginWithRedirect, logoutWithRedirect}`; `login` / `logout` call `/auth.api`, then `reloadSchema()`; `logoutWithRedirect()` POSTs the logout and navigates to its `redirect` (else `/`); with `to`, an anonymous caller is navigated there |
-| `BaseManager` | `PartonUIConfigManager` + `BrowserRouter` + optional `AuthManager` + `Page` |
+| `PartonUIConfigManager` | resolves the config (`endpoint`, `layouts`, `sublayouts`, `controls`, `graphql.jtdSchema`, `plugins`, `locale`, `locales`, `onError`, `onProblems`) over the defaults; an inline config with the same values is the same config (each field compared one level deep); builds the registry (§31.7); fetches the role's schema (`controls.Loader` until then, `controls.Error` if it fails; both inside the provider, so they get the app's words); provides `{...config, client, registry, schemaVersion, reloadSchema}` and one `QueryClient`. Importing the package creates no client |
+| `Page` | `getPage(uri: <router pathname>, levels: 1)`; renders the layout registered for `page.layout.path`, else for the page's item `type` (§31.7), with the layout's props, in its own error boundary and `Suspense`; no page, or no layout for it (or one whose `needs` do not hold) → `controls.F404`; a failed query → `controls.Error`; sets `document.title` to the display name |
+| `Placeholder name=` | the page's sublayouts whose `placeholder` is `name`, by `index`; each gets `sublayout.props`, then `page.values`, then the placeholder's `props`, then its other props, and `page`, in its own error boundary; a sublayout path with no component is skipped and reported to `onProblems`; one whose `needs` do not hold is skipped |
+| `Slot name=` | every `slot` extension for `name` whose `needs` hold, by `order` then extension id, each in its own error boundary, with the props given and `page` |
+| `PartonRoutes` | the `route` extensions whose `needs` hold (react-router ranks them), and `Page` for every other path |
+| `AuthManager to?` | `useAuth()` → `{user, loading, error, login, logout, loginWithRedirect, logoutWithRedirect}`; `controls.Loader` until the first answer; `login` / `logout` call `/auth.api`, then `reloadSchema()`; `logoutWithRedirect()` POSTs the logout and navigates to its `redirect` (else `/`); with `to`, a caller the server answered as anonymous is navigated there (a failed query is `error`, not anonymous: no redirect) |
+| `BaseManager` | `PartonUIConfigManager` + `BrowserRouter` (`basename`; `router={false}` for one of your own) + optional `AuthManager` + `PartonRoutes` |
 | `useQuery(doc, vars)`, `useMutation(doc)`, `useUpload(doc)` | React Query over the client; query key `["parton", schemaVersion, print(doc), vars]` |
+| `gql` | parses once per text (a bounded cache); an interpolated `DocumentNode` adds its fragment definitions, once each by name, after the document |
 | `createPartonClient(endpoint, fetch?)` | the data layer (§31.3) |
-| `@parton/ui/tools/build` | `buildComponentsFile(cwd, input, output, base)`: a `React.lazy` map of a components folder |
+| `@parton/ui/testing` | `WithParton` (the providers, a memory router at `path`, optional `AuthManager`, retries off) over `mockServer({schema?, pages?, user?, graphql?})`, a `fetch` answering the schema, `getPage`, `getCurrentUser` and anything else through `graphql` |
+| `loadPlugins`, `installShared`, `@parton/ui/vite` | loading plugins at run time (§31.8) |
+| `@parton/ui/tools/build` | `buildComponentsFile(cwd, input, output, base)`: a module mapping `<base>/<path without extension>` to a `React.lazy` import (relative to `output`) of each component under `input` (tests, stories and declarations left out); Node only |
 
 An app plugs in by naming components: `layouts` maps an item's
 `values.layout` path to a component, `sublayouts` maps each
-`values.sublayouts[].path`; both may be `React.lazy`.
+`values.sublayouts[].path`; both may be `React.lazy`. They are the `app`
+plugin's extensions (§31.7); other pieces come from `plugins`.
 
 ### 31.2 Schema and cleaning (graphql-jtd 4.0)
 
@@ -2896,6 +2902,102 @@ same way.
 - `pnpm test:live` (`__tests__/live`, node): against `PARTON_URL`; run by
   `examples/parton-server`'s `ui_live` stack test (§27.4), which writes the
   fixtures again when `PARTON_UI_FIXTURES` names a directory.
+- `plugins.test.ts` (semver, `checkRequires`, `buildRegistry`, gates,
+  words, `gql` fragments; the version constant equals `package.json`'s)
+  and `plugins-react.test.tsx` (through `WithParton`: layouts by type,
+  plugin sublayouts and slots, a throwing extension kept to its place,
+  gated entries, routes, nav, field controls, the error control and words,
+  `AuthManager`'s loader and query failure), `loader.test.tsx` (every
+  source kind, manifests, origins, timeouts, wrong ids and versions, the
+  manager waiting or not, the shared set) and `vite-plugin.test.ts` (a
+  plugin built with `@parton/ui/vite` bundles no React and runs its hooks
+  on the app's).
+
+### 31.7 Plugins
+
+A plugin is `definePartonPlugin({id, version, requires?, locales?,
+extensions})`. The app's `layouts`, `sublayouts` and `locales` are a
+built-in plugin `app`. The config's `plugins` takes a plugin, a function
+importing one (`() => import("./news")`: a chunk of the app, fetched when
+it starts) or `{url, id?, version?}` (an ES module imported at run time);
+`pluginManifests` names manifests to fetch (§31.8).
+
+| Kind | Key | Renders through |
+| --- | --- | --- |
+| `layout` | `path` (`values.layout`) and / or `itemType` (the item's `type`, used when the page names no layout registered) | `Page` |
+| `sublayout` | `path` (`values.sublayouts[].path`) | `Placeholder` |
+| `slot` | `slot` + `name` | `Slot` |
+| `route` | `path` (a react-router pattern) | `PartonRoutes` |
+| `nav` | `id` (`parent` names another; `title` is a key in the plugin's words) | `useNav()`: the tree, in the plugin's words |
+| `field-control` | `control`: a JTD type (`st`, `b`, `i32`, ...) or `<plugin>/<name>` (the plugin's own id) | `useFieldControl(control)` |
+
+- **Requires.** `requires.ui` is a semver range for `PARTON_UI_VERSION`
+  (`package.json`'s version); `requires.plugins` maps plugin ids to ranges.
+  A plugin is refused (and reported) for a bad id (`app` is taken) or
+  version, an id given twice (the first is kept), an unmet range, a missing
+  or refused dependency (to a fixpoint) or a dependency cycle. The rest are
+  ordered dependencies first, ties by id: the registry does not depend on
+  the order plugins are given in.
+- **Clashes.** Two extensions of one kind with one key: the first (in that
+  order) is kept and the other reported, unless it declares
+  `overrides: "<plugin>"` naming the plugin it replaces **and** that plugin
+  is in its `requires.plugins`. The `app` plugin's extensions and words
+  come last and replace any plugin's without declaring it.
+- **Bad extensions** (an unknown kind, no key, no component, a named
+  control outside the plugin's prefix) are dropped and reported. Problems go
+  to `onProblems` (default `console.warn`); building never throws.
+- **Needs.** `needs(ctx)` hides an extension unless it returns `true` (a
+  throw is `false`); `ctx = {user, schema, has(path)}`, `has` checking the
+  role's schema for `<operation>.<field>...` (refs followed). It only hides
+  what the role could not use: the server stays the authority (a hidden
+  route falls through to `getPage`, which answers for the role).
+- **Isolation.** Every extension renders in its own error boundary
+  (`controls.Error` in its place, `onError(error, {plugin, extension})`,
+  default `console.error`; cleared when the page changes) and `Suspense`
+  (`controls.Loader`).
+- **Words.** `useT(ns)` translates in namespace `ns` (a plugin id; the
+  package's own is `parton`: `loading`, `notFound`, `error`) in `locale`
+  (default the browser's): the language, its base, `en`, the package's
+  English, then the key; `{name}` is filled from the values. The app's
+  `locales` are `{lang: {namespace: {key: word}}}` over everything.
+
+### 31.8 Loading plugins at run time
+
+- **Module.** A plugin module's default export (or the module itself) is a
+  plugin or a factory `(host) => plugin | Promise<plugin>`; `host` is
+  `{version, shared}`.
+- **Manifest.** `GET <manifest>` (`accept: application/json`, with the
+  endpoint's `credentials`) answers `{"plugins": [{"id", "version"?,
+  "entry"}]}` or the array alone; `entry` is relative to the manifest's
+  URL. The module must declare that `id` (and `version`, when given).
+  Manifests and modules are files of the deployment: e.g. `plugins.json`
+  and `plugins/<id>/<version>/plugin.js` in the folder `parton-static`
+  serves (§32; `.immutable("/plugins")` for versioned paths, the manifest
+  `no-cache`). The server has no plugin endpoint of its own.
+- **Origins.** URLs resolve against the document (config URLs) or the
+  manifest; only `http(s)` on the page's origin or `pluginOrigins`
+  (`"*"`: any) are imported. A module runs with the app's rights.
+  `import()` has no integrity check: serve modules from origins you trust.
+- **Failures.** Each source (a manifest, each module) loads on its own
+  within `pluginTimeout` (10 s); a failure, a timeout, a disallowed origin
+  or a wrong id / version is a problem (`onProblems`) and the rest load.
+- **When.** All sources plugins already, and no manifests: synchronous, as
+  before. Otherwise `controls.Loader` shows until the schema and the
+  plugins are in (`awaitPlugins: false`: render at once, `pluginsLoading`
+  true until they are, then the registry is rebuilt). `reloadPlugins()`
+  loads them again (e.g. after login, for a manifest that depends on the
+  role); the loaded ones stay meanwhile. `importPlugin(url)` replaces
+  `import()` (tests, other loaders).
+- **Shared modules.** Before importing, the manager puts the app's
+  `react`, `react-dom`, `react/jsx-runtime`, `react/jsx-dev-runtime`,
+  `react-router-dom`, `@tanstack/react-query`, `graphql` and `@parton/ui`
+  (and the config's `shared`) on `globalThis.__PARTON_SHARED__`
+  (`installShared`). `@parton/ui/vite`'s `partonPlugin({entry?, fileName?,
+  shared?})` builds a plugin as one ES module (`dist/plugin.js`, lazy chunks
+  beside it, `base: "./"`, no inlined assets) in which each shared import is
+  a stand-in reading the app's copy, with the named exports the build's own
+  copy has: one React, one router, one `@parton/ui` context. A plugin's CSS
+  is not injected; style through the app.
 
 ---
 

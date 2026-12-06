@@ -1,6 +1,8 @@
-import React, { Suspense, useContext, useEffect } from "react";
+import React, { useContext, useEffect } from "react";
 import { useLocation } from "react-router-dom";
-import { PartonUIConfigContext } from "./config";
+import { DefaultError, PartonUIConfigContext } from "./config";
+import { RenderExtension, useGate } from "../plugins/hooks";
+import type { Entry, LayoutExtension, Registry } from "../plugins/types";
 import { useQuery } from "../data";
 import { getPageQuery, getPageQueryResult, type Page } from "../logic/page";
 
@@ -24,8 +26,10 @@ export interface PageManagerProps {
 /**
  * The page at the router's location: `getPage(uri: <path>)` (parton-rs
  * looks the item up by its path on the request's site, which the server
- * takes from the request's host), rendered with `layouts[page.layout.path]`.
- * No page (or no layout for it) renders `controls.F404`.
+ * takes from the request's host), rendered with the layout registered for
+ * `page.layout.path`, else for the page's item `type`, in its own error
+ * boundary. No page, or no layout for it (or one whose `needs` do not
+ * hold), renders `controls.F404`; a failed query renders `controls.Error`.
  */
 export default function Page(props: PageManagerProps) {
   const { levels = 1, setTitle = true } = props;
@@ -44,26 +48,44 @@ export default function Page(props: PageManagerProps) {
   }, [page, setTitle]);
 
   const config = useContext(PartonUIConfigContext);
-  const { layouts } = config;
-  const { Loader, F404 } = config.controls;
+  const gate = useGate();
+  const { registry } = config;
+  const { Loader, F404, Error: ErrorControl = DefaultError } = config.controls;
 
   if (error) {
-    return <>{`Error! ${error.message}`}</>;
+    return <ErrorControl error={error} />;
   }
   if (!page) {
     return isLoading ? <Loader /> : <F404 />;
   }
-  const Layout = page.layout ? layouts[page.layout.path] : undefined;
-  if (!Layout) {
+  const entry = layoutFor(registry, page, gate);
+  if (!entry) {
     return <F404 />;
   }
   return (
     <PageProvider value={{ page }}>
-      <Suspense fallback={<Loader />}>
-        <Layout {...(page.layout?.props ?? {})} />
-      </Suspense>
+      <RenderExtension
+        entry={entry}
+        resetKey={page.webPath}
+        props={page.layout?.props ?? {}}
+      />
     </PageProvider>
   );
+}
+
+/** The layout a page renders with: by its `layout.path`, else by its item `type`. */
+export function layoutFor(
+  registry: Registry,
+  page: Page,
+  gate: (e: LayoutExtension) => boolean = () => true,
+): Entry<LayoutExtension> | undefined {
+  const byPath = page.layout
+    ? registry.layouts.get(page.layout.path)
+    : undefined;
+  if (byPath && gate(byPath)) return byPath;
+  const byType = page.type ? registry.layoutsByType.get(page.type) : undefined;
+  if (byType && gate(byType)) return byType;
+  return undefined;
 }
 
 export function usePage() {

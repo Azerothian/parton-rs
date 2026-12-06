@@ -4,3 +4,4 @@ coverage
 *.log
 *.local
 .DS_Store
+.tmp-plugin-*

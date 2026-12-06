@@ -1,7 +1,7 @@
 {
   "name": "@parton/ui",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "React client for parton-rs: pages from parton-items, the role's JTD from parton-gqljdt, GraphQL at /graphql.api, login at /auth.api.",
   "license": "MIT",
   "type": "module",
@@ -17,6 +17,16 @@
     "./tools/build": {
       "types": "./dist/tools/build.d.ts",
       "import": "./dist/tools/build.es.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.es.js",
+      "require": "./dist/testing.cjs.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "import": "./dist/vite.es.js",
+      "require": "./dist/vite.cjs.js"
     }
   },
   "files": [
@@ -29,7 +39,7 @@
   "scripts": {
     "build": "rm -rf dist && vite build && tsc -p tsconfig.build.json && npm run check:dist",
     "prepare": "npm run build",
-    "check:dist": "node --input-type=module -e \"await import('./dist/index.es.js'); await import('./dist/tools/build.es.js')\"",
+    "check:dist": "node --input-type=module -e \"await import('./dist/index.es.js'); await import('./dist/testing.es.js'); await import('./dist/vite.es.js'); await import('./dist/tools/build.es.js')\"",
     "type-check": "tsc -p tsconfig.json --noEmit",
     "lint": "oxlint --deny-warnings src __tests__",
     "format": "prettier . --write --ignore-unknown",
@@ -40,14 +50,14 @@
   },
   "dependencies": {
     "@jsonjoy.com/json-pack": "^1.1.1",
-    "@tanstack/react-query": "^5.62.16",
-    "globby": "^14.0.2"
+    "@tanstack/react-query": "^5.62.16"
   },
   "peerDependencies": {
     "graphql": "^16.9.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.24.1"
+    "react-router-dom": "^6.24.1",
+    "vite": ">=5"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^6.4.6",
@@ -69,5 +79,10 @@
     "vite": "^5.4.11",
     "vitest": "^2.1.8",
     "vitest-fetch-mock": "^0.4.3"
+  },
+  "peerDependenciesMeta": {
+    "vite": {
+      "optional": true
+    }
   }
 }
