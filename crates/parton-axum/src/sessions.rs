@@ -32,6 +32,9 @@ pub(crate) fn apply<St: SessionStore + Clone>(layer: SessionManagerLayer<St>) ->
 
 pub(crate) enum Sessions {
     Off,
+    /// Asked for, but not available in this build: `start()` fails.
+    #[cfg_attr(feature = "redis", allow(dead_code))]
+    Unavailable(String),
     /// A store that needs no connection (memory, or one the app built).
     Ready(ApplySessions),
     /// Redis, connected during `INITIALIZE`.
@@ -43,7 +46,7 @@ impl Sessions {
     /// The layer to use now, if sessions are on and (for Redis) connected.
     pub(crate) fn current(&self) -> Option<ApplySessions> {
         match self {
-            Sessions::Off => None,
+            Sessions::Off | Sessions::Unavailable(_) => None,
             Sessions::Ready(apply) => Some(apply.clone()),
             #[cfg(feature = "redis")]
             Sessions::Redis(r) => r.current(),
@@ -58,6 +61,7 @@ impl Sessions {
         match self {
             #[cfg(feature = "redis")]
             Sessions::Redis(r) => r.connect().await,
+            Sessions::Unavailable(why) => Err(Error::msg(format!("axum sessions: {why}"))),
             _ => Ok(()),
         }
     }

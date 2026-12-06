@@ -190,6 +190,25 @@ mod redis {
         second.shutdown().await.unwrap();
     }
 
+    /// `sessions_from_env` is Redis when `REDIS_URL` is set: a second
+    /// instance sees the first one's session.
+    #[tokio::test]
+    async fn sessions_from_env_uses_redis_url() {
+        let Some(_) = redis_url() else { return };
+        let (first, a) = start(AxumSlice::bind("127.0.0.1:0").sessions_from_env())
+            .await
+            .unwrap();
+        let (second, b) = start(AxumSlice::bind("127.0.0.1:0").sessions_from_env())
+            .await
+            .unwrap();
+        let (_, set, _) = get_with(&a, "/count", None).await;
+        let cookie = pair(&set.unwrap());
+        assert_eq!(get_with(&b, "/count", Some(&cookie)).await.0, "2");
+        get_with(&b, "/forget", Some(&cookie)).await;
+        first.shutdown().await.unwrap();
+        second.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn restart_reconnects_redis() {
         let Some(url) = redis_url() else { return };

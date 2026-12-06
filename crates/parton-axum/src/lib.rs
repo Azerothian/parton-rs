@@ -19,7 +19,15 @@
 //!
 //! **Sessions:** [`AxumSlice::sessions`] (any tower-sessions store, such as
 //! [`MemoryStore`]) or, with the `redis` feature,
-//! [`AxumSlice::redis_sessions`]. Handlers then take a [`Session`].
+//! [`AxumSlice::redis_sessions`]; [`AxumSlice::sessions_from_env`] picks
+//! Redis when `REDIS_URL` is set and memory otherwise. Handlers then take a
+//! [`Session`].
+//!
+//! **Compression** (opt-in, [`AxumSlice::compression`]): gzip and brotli as
+//! the client's `Accept-Encoding` asks, around every route; already
+//! compressed media (images but SVG, video, audio, fonts, archives, PDFs,
+//! `application/octet-stream`), event streams, gRPC and tiny bodies are
+//! passed through ([`AxumSlice::compression_skip`] adds more).
 //!
 //! HTTP handlers get the `Loaf` as router state. The [`Inject<T>`] extractor
 //! fills in anything a sandwich handler parameter can be (`Dep<S>`,
@@ -61,6 +69,7 @@
 //! # }
 //! ```
 
+mod compression;
 mod error;
 mod extract;
 mod sessions;
@@ -76,6 +85,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+pub use compression::DEFAULT_SKIP as COMPRESSION_SKIP;
 pub use error::HttpError;
 pub use extract::{Inject, InjectRejection};
 pub use sandwich::FromCall;
@@ -128,6 +138,7 @@ pub struct AxumSlice {
     running: Mutex<Option<Running>>,
     drain_registered: AtomicBool,
     sessions: sessions::Sessions,
+    compression: Option<compression::Compression>,
 }
 
 #[slice(name = NAME, allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_SERVING))]
@@ -154,6 +165,61 @@ impl AxumSlice {
             running: Mutex::new(None),
             drain_registered: AtomicBool::new(false),
             sessions: sessions::Sessions::Off,
+            compression: None,
+        }
+    }
+
+    /// Compress responses (gzip, brotli) when the client accepts it
+    /// (default off). Skipped: what [`COMPRESSION_SKIP`] lists (media that
+    /// is compressed already, archives such as `application/zip`, binary
+    /// streams), `text/event-stream`, gRPC, bodies under 32 bytes, and
+    /// responses that already have a `Content-Encoding`.
+    pub fn compression(mut self, on: bool) -> Self {
+        self.compression = on.then(|| self.compression.take().unwrap_or_default());
+        self
+    }
+
+    /// Also leave responses whose `Content-Type` starts with `content_type`
+    /// uncompressed (turns compression on).
+    pub fn compression_skip(mut self, content_type: impl Into<String>) -> Self {
+        let mut c = self.compression.take().unwrap_or_default();
+        c.skip.push(content_type.into());
+        self.compression = Some(c);
+        self
+    }
+
+    /// Sessions from the environment: in Redis at `REDIS_URL` when it is set
+    /// and not empty (which needs the `redis` feature: without it, `start()`
+    /// fails rather than quietly keeping sessions in memory), else in memory
+    /// ([`MemoryStore`]: per replica, lost on restart; a warning is logged).
+    pub fn sessions_from_env(self) -> Self {
+        let url = std::env::var("REDIS_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        self.sessions_from(url)
+    }
+
+    /// [`AxumSlice::sessions_from_env`] with the URL given: Redis at `url`,
+    /// or memory for `None`.
+    pub fn sessions_from(self, redis_url: Option<String>) -> Self {
+        match redis_url {
+            #[cfg(feature = "redis")]
+            Some(url) => self.redis_sessions(url),
+            #[cfg(not(feature = "redis"))]
+            Some(_) => {
+                let mut me = self;
+                me.sessions = sessions::Sessions::Unavailable(
+                    "REDIS_URL is set, but parton-axum was built without the `redis` feature"
+                        .into(),
+                );
+                me
+            }
+            None => {
+                tracing::warn!(
+                    "axum: no REDIS_URL; sessions are in memory (per replica, lost on restart)"
+                );
+                self.sessions(MemoryStore::default())
+            }
         }
     }
 
@@ -328,7 +394,8 @@ impl AxumSlice {
 /// Build the app the way `READY` does, without serving it: run
 /// [`HTTP_ROUTES`], attach the `Loaf` as state, run [`HTTP_LAYERS`], then
 /// wrap everything in the session layer if sessions are configured (a Redis
-/// store only after `INITIALIZE` has connected it).
+/// store only after `INITIALIZE` has connected it), and that in the
+/// compression layer if [`AxumSlice::compression`] is on.
 ///
 /// Useful in tests (`tower::ServiceExt::oneshot`) or to serve the app
 /// yourself.
@@ -336,9 +403,14 @@ pub async fn build_router(loaf: &Loaf) -> Result<Router, Error> {
     let routes = loaf.execute(HTTP_ROUTES, Router::new(), ()).await?;
     let app = routes.with_state(loaf.clone());
     let app = loaf.execute(HTTP_LAYERS, app, ()).await?;
-    let sessions = loaf.get::<AxumSlice>().and_then(|a| a.sessions.current());
-    Ok(match sessions {
+    let me = loaf.get::<AxumSlice>();
+    let sessions = me.as_ref().and_then(|a| a.sessions.current());
+    let app = match sessions {
         Some(apply) => apply(app),
+        None => app,
+    };
+    Ok(match me.as_ref().and_then(|a| a.compression.as_ref()) {
+        Some(c) => c.apply(app),
         None => app,
     })
 }
