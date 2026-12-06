@@ -23,6 +23,12 @@ pub mod email_template {
         pub body: String,
         /// The fields an editor offers (the old app's `fields` document).
         pub fields: Json,
+        /// What seeding last wrote (a SHA-256 of the subject, body, type,
+        /// fields and attachments), so a later seed knows whether an admin
+        /// has edited the template since; `None`: not seeded (or seeded
+        /// before this was kept). Not exposed through GraphQL.
+        #[sea_orm(nullable)]
+        pub seeded_hash: Option<String>,
         #[sea_orm(has_many)]
         pub attachments: HasMany<super::email_template_attachment::Entity>,
         #[sea_orm(has_many)]

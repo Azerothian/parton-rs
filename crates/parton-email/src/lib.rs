@@ -23,6 +23,9 @@
 //! - **Seeding** templates from a directory ([`EmailSlice::seed_dir`],
 //!   [`seed_templates`]): `<name>.json` (`subject`, `fields`, `template`: the
 //!   MJML file, `type`, `attachments`) like the old app's `data/emails`.
+//!   Missing templates are added; one an admin has edited since it was
+//!   seeded is never overwritten (it is logged and skipped); an unedited
+//!   one follows the files.
 //! - The three tables are gqlize models (`EmailTemplate`,
 //!   `EmailTemplateAttachment`, `Email`) through `DATA_MODELS`, without the
 //!   attachment bytes and the email's `secretData`.
@@ -69,7 +72,7 @@ mod seed;
 mod smtp;
 
 pub use entities::{email, email_template, email_template_attachment};
-pub use seed::seed_templates;
+pub use seed::{seed_templates, SeedReport};
 pub use smtp::{SmtpConfig, SmtpSecurity};
 
 /// The slice name.
@@ -175,7 +178,8 @@ pub fn email_models(models: Models) -> Models {
                     "attachments",
                     email_template::Relation::EmailTemplateAttachment,
                 )
-                .has_many("emails", email_template::Relation::Email),
+                .has_many("emails", email_template::Relation::Email)
+                .ignore("seededHash"),
         )
         .model(
             describe::<email_template_attachment::Entity>("EmailTemplateAttachment")
@@ -389,8 +393,15 @@ impl EmailSlice {
     #[on(DB_READY)]
     async fn seed(self: Arc<Self>, db: Db) -> Result<(), Error> {
         if let Some(dir) = &self.seed_dir {
-            let n = seed_templates(&*db, dir).await?;
-            tracing::info!(templates = n, dir = %dir.display(), "email: seeded templates");
+            let r = seed_templates(&*db, dir).await?;
+            tracing::info!(
+                inserted = r.inserted.len(),
+                updated = r.updated.len(),
+                unchanged = r.unchanged.len(),
+                kept_edited = r.kept.len(),
+                dir = %dir.display(),
+                "email: seeded templates"
+            );
         }
         Ok(())
     }

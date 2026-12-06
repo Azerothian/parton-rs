@@ -84,11 +84,12 @@ async fn templates_are_seeded_from_a_directory_and_emails_queue() {
         ("attachment", "text/plain")
     );
 
-    // seeding again updates in place
-    let n = parton_email::seed_templates(&db, &fixtures())
+    // seeding the same files again changes nothing
+    let r = parton_email::seed_templates(&db, &fixtures())
         .await
         .unwrap();
-    assert_eq!(n, 1);
+    assert_eq!(r.unchanged, ["forgot"]);
+    assert_eq!(r.written(), 0);
     assert_eq!(
         email_template::Entity::find().all(&db).await.unwrap().len(),
         1
@@ -144,6 +145,85 @@ async fn templates_are_seeded_from_a_directory_and_emails_queue() {
     assert!(hidden("EmailTemplateAttachment", "data"));
     assert!(!hidden("EmailTemplateAttachment", "contentType"));
     loaf.shutdown().await.unwrap();
+}
+
+/// A copy of the fixtures in a directory of its own, to change.
+fn seed_copy(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("parton-email-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("mjml")).unwrap();
+    for f in ["forgot.json", "logo.png", "terms.txt", "mjml/forgot.mjml"] {
+        std::fs::copy(fixtures().join(f), dir.join(f)).unwrap();
+    }
+    dir
+}
+
+async fn template(db: &sea_orm::DatabaseConnection, name: &str) -> email_template::Model {
+    email_template::Entity::find()
+        .filter(email_template::Column::Name.eq(name))
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn seeding_adds_missing_follows_unedited_and_keeps_edited_templates() {
+    let dir = seed_copy("reseed");
+    let loaf = app(EmailSlice::new(), None).await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let seed = || parton_email::seed_templates(&db, &dir);
+
+    // missing: added
+    let r = seed().await.unwrap();
+    assert_eq!(r.inserted, ["forgot"]);
+
+    // unedited, the file changed: updated (attachments too: one removed)
+    let json_path = dir.join("forgot.json");
+    let text = std::fs::read_to_string(&json_path).unwrap();
+    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    doc["subject"] = json!("New subject, {{ firstName }}");
+    doc["attachments"].as_array_mut().unwrap().truncate(1);
+    std::fs::write(&json_path, doc.to_string()).unwrap();
+    let r = seed().await.unwrap();
+    assert_eq!(r.updated, ["forgot"], "{r:?}");
+    let t = template(&db, "forgot").await;
+    assert_eq!(t.subject, "New subject, {{ firstName }}");
+    let atts = email_template_attachment::Entity::find()
+        .filter(email_template_attachment::Column::TemplateId.eq(t.id))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        atts.len(),
+        1,
+        "the attachment gone from the file is removed"
+    );
+
+    // an admin edits it: the next seed (even of changed files) keeps the edit
+    let mut am: email_template::ActiveModel = t.into();
+    am.body = Set("<mjml><mj-body><mj-text>Edited by an admin</mj-text></mj-body></mjml>".into());
+    am.update(&db).await.unwrap();
+    doc["subject"] = json!("Another subject");
+    std::fs::write(&json_path, doc.to_string()).unwrap();
+    let r = seed().await.unwrap();
+    assert_eq!(r.kept, ["forgot"], "{r:?}");
+    assert_eq!(r.written(), 0);
+    let t = template(&db, "forgot").await;
+    assert!(t.body.contains("Edited by an admin"), "the edit is kept");
+    assert_eq!(t.subject, "New subject, {{ firstName }}");
+    // and again on the next start
+    assert_eq!(seed().await.unwrap().kept, ["forgot"]);
+
+    // a new file next to it is still added
+    std::fs::copy(&json_path, dir.join("welcome.json")).unwrap();
+    let r = seed().await.unwrap();
+    assert_eq!(
+        (r.inserted, r.kept),
+        (vec!["welcome".to_string()], vec!["forgot".to_string()])
+    );
+    loaf.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test(flavor = "multi_thread")]
