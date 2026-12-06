@@ -208,7 +208,7 @@ Not done / deliberately different:
   workflows is refused rather than handed off (its cross-file references
   can't travel).
 - Upstream: parton-rs pins the `postgis` branches of ormize-rs
-  (`bf4c023`), gqlize-rs (`fa8467b`) and temporalize-rs (`be537c3`), and
+  (`f070131`), gqlize-rs (`5904da0`) and temporalize-rs (`37c8809`), and
   graphql-jtd-rs `7c238e7` (0.3.0), until they merge.
 - Round 7: on those revs upstream opens the RLS transaction from the config
   alone and reports only the rows the database wrote, so parton no longer

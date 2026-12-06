@@ -1910,7 +1910,7 @@ dependencies = [
 [[package]]
 name = "gqlize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/gqlize-rs?rev=fa8467b8586fdfa209d9ab5104e477e067cc34fa#fa8467b8586fdfa209d9ab5104e477e067cc34fa"
+source = "git+https://github.com/Azerothian/gqlize-rs?rev=5904da01ff92b1d22d6cdfbfd1dce065fe3890d4#5904da01ff92b1d22d6cdfbfd1dce065fe3890d4"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3113,7 +3113,7 @@ dependencies = [
 [[package]]
 name = "ormize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/ormize-rs?rev=bf4c023b0b505d62377ec607103e4e9464631b10#bf4c023b0b505d62377ec607103e4e9464631b10"
+source = "git+https://github.com/Azerothian/ormize-rs?rev=f070131529fc1fcbd07c563573d78c42f5c24c69#f070131529fc1fcbd07c563573d78c42f5c24c69"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5819,7 +5819,7 @@ dependencies = [
 [[package]]
 name = "temporalize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/temporalize-rs?rev=be537c380507f5c321352fe67f0c941e91bd4f94#be537c380507f5c321352fe67f0c941e91bd4f94"
+source = "git+https://github.com/Azerothian/temporalize-rs?rev=37c880979ca301d534fc8a3bb282d453d873ad47#37c880979ca301d534fc8a3bb282d453d873ad47"
 dependencies = [
  "anyhow",
  "futures",

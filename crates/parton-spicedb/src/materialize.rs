@@ -26,6 +26,19 @@
 //! Removals are applied pessimistically (the user leaves every set the
 //! removed one feeds), and the materializer restores what SpiceDB still
 //! grants.
+//!
+//! **One revision at a time.** Every batch the materializer writes moves
+//! (or checks) `authz_checkpoint.revision` under a row lock: a rebuild holds
+//! the lock while it reads SpiceDB, and a change batch (or a sweep) commits
+//! only if the checkpoint is still the revision its reads followed. A batch
+//! read before a rebuild (or before another instance took over) is
+//! dropped, and the stream restarts from the checkpoint, so materialized
+//! state never goes back to an older revision.
+//!
+//! **Waiting for it.** [`MaterializerSlice::wait_materialized`] returns
+//! once the tables include every change up to a revision: it writes a
+//! fence relationship (type [`FENCE_TYPE`], declared on `SPICEDB_SCHEMA`)
+//! and waits until a batch at or past it has been applied (`authz_fence`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -42,9 +55,25 @@ use sea_orm::{
 use tokio::sync::{oneshot, watch};
 
 use crate::client::{Authz, AuthzError, Consistency, Filter, Object, Rel, Subject, Update};
-use crate::model::{AuthzSchema, Decomposition, SubjectType};
-use crate::slice::SpiceDbSlice;
-use crate::store::{authz_checkpoint, authz_grant, authz_member, now_secs};
+use crate::model::{AuthzSchema, Decomposition, Definition, SubjectType};
+use crate::slice::{SpiceDbSlice, SPICEDB_SCHEMA};
+use crate::store::{authz_checkpoint, authz_fence, authz_grant, authz_member, now_secs};
+
+/// The SpiceDB type of the materializer's fences
+/// (`parton_fence:<id>#seen@parton_fence:<id>`). [`MaterializerSlice`] adds
+/// `definition parton_fence { relation seen: parton_fence }` to the schema;
+/// an app that writes its schema itself (`SpiceDbSlice::write_schema(false)`)
+/// must include it to use [`MaterializerSlice::wait_materialized`].
+pub const FENCE_TYPE: &str = "parton_fence";
+const FENCE_RELATION: &str = "seen";
+
+/// Fence rows (and fence relationships a waiter left behind) older than
+/// this are removed.
+const FENCE_TTL: i64 = 3600;
+
+/// A test hook: each change batch waits here after reading SpiceDB, before
+/// it commits ([`MaterializerSlice::gate_applies`]).
+type GateMsg = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 /// The set everyone (anonymous included) is in.
 pub const EVERYONE: &str = "*";
@@ -195,13 +224,57 @@ struct Delta {
 
 /// What to recompute: some objects' grants, the sets of some kinds that
 /// grants reference, some sets, read at `consistency`; with `revision`, the
-/// checkpoint moves there.
+/// checkpoint moves there. It commits only while the checkpoint is still
+/// `expect` (the revision the reads follow), and records `fences`.
 struct Work {
     resources: BTreeSet<(String, String)>,
     kinds: Vec<(String, String)>,
     sets: BTreeSet<String>,
     consistency: Consistency,
     revision: Option<String>,
+    expect: Option<String>,
+    fences: Vec<String>,
+}
+
+/// What became of a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Applied,
+    /// The checkpoint moved while it was read (a rebuild, another
+    /// instance): dropped, nothing written.
+    Stale,
+}
+
+/// Lets change batches through one at a time (a test hook; see
+/// [`MaterializerSlice::gate_applies`]). Dropping it opens the gate.
+#[doc(hidden)]
+pub struct ApplyGate {
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<GateMsg>>,
+}
+
+impl ApplyGate {
+    /// Wait (up to `timeout`) for the next change batch to reach the gate,
+    /// having read SpiceDB; it stays there until released.
+    pub async fn hold(&self, timeout: Duration) -> Option<HeldBatch> {
+        let mut rx = self.rx.lock().await;
+        let (go, done) = tokio::time::timeout(timeout, rx.recv()).await.ok()??;
+        Some(HeldBatch { go, done })
+    }
+}
+
+/// A change batch held at an [`ApplyGate`].
+#[doc(hidden)]
+pub struct HeldBatch {
+    go: oneshot::Sender<()>,
+    done: oneshot::Receiver<()>,
+}
+
+impl HeldBatch {
+    /// Let it go on, and wait until it has committed or been dropped.
+    pub async fn release(self) {
+        let _ = self.go.send(());
+        let _ = self.done.await;
+    }
 }
 
 /// The slice. See the [module docs](self).
@@ -215,6 +288,7 @@ pub struct MaterializerSlice {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     applied: watch::Sender<u64>,
+    gate: Mutex<Option<tokio::sync::mpsc::UnboundedSender<GateMsg>>>,
 }
 
 #[slice(name = "spicedb-materializer", depends(SeaOrmSlice, SpiceDbSlice))]
@@ -234,6 +308,7 @@ impl MaterializerSlice {
             stop: Mutex::new(None),
             task: Mutex::new(None),
             applied: watch::channel(0).0,
+            gate: Mutex::new(None),
         }
     }
 
@@ -293,6 +368,110 @@ impl MaterializerSlice {
         self.applied.subscribe()
     }
 
+    /// Hold every change batch after it has read SpiceDB and before it
+    /// commits, until [`HeldBatch::release`] lets it go (a test hook:
+    /// it makes the race between a batch and a rebuild deterministic).
+    #[doc(hidden)]
+    pub fn gate_applies(&self) -> ApplyGate {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        ApplyGate {
+            rx: tokio::sync::Mutex::new(rx),
+        }
+    }
+
+    /// Wait at the gate, if one is set; the returned sender, dropped, tells
+    /// the gate the batch is done.
+    async fn at_gate(&self) -> Option<oneshot::Sender<()>> {
+        let tx = self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let (go_tx, go_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        if tx.send((go_tx, done_rx)).is_err() {
+            *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return None;
+        }
+        let _ = go_rx.await;
+        Some(done_tx)
+    }
+
+    /// Return once the materialized tables include every SpiceDB change up
+    /// to `revision` (a ZedToken, such as a write's), or fail after
+    /// `timeout`. Any revision SpiceDB returned before this call is covered:
+    /// ZedTokens cannot be compared, so unless the checkpoint is `revision`
+    /// itself, a fence relationship is written now (at a later revision) and
+    /// this waits until a rebuild or a change batch at or past it has
+    /// committed, in this process or the instance holding the lease. With
+    /// `None`, waits for everything committed to SpiceDB before the call.
+    /// Needs a running materializer (the lease holder) and Postgres or
+    /// SQLite tables of this slice.
+    pub async fn wait_materialized(
+        &self,
+        db: &DatabaseConnection,
+        authz: &Authz,
+        revision: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        if let Some(r) = revision {
+            let at = authz_checkpoint::Entity::find_by_id(1)
+                .one(db)
+                .await
+                .map_err(db_err)?
+                .and_then(|c| c.revision);
+            if at.as_deref() == Some(r) {
+                return Ok(());
+            }
+        }
+        let id = format!(
+            "{}-{:x}",
+            now_secs(),
+            rand_u64() ^ (std::process::id() as u64)
+        );
+        let fence = fence_rel(&id);
+        authz
+            .write(&[Update::Touch(fence.clone())])
+            .await
+            .map_err(Error::handler)?;
+        let mut applied = self.applied.subscribe();
+        let seen = loop {
+            let found = authz_fence::Entity::find_by_id(id.clone())
+                .one(db)
+                .await
+                .map_err(db_err)?
+                .is_some();
+            if found {
+                break true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break false;
+            }
+            // a batch in this process wakes us; another instance's, the poll
+            let _ = tokio::time::timeout(
+                (deadline - now).min(Duration::from_millis(100)),
+                applied.changed(),
+            )
+            .await;
+        };
+        // best effort: a fence left behind is removed by a later rebuild or
+        // sweep
+        if let Err(e) = authz.write(&[Update::Delete(fence)]).await {
+            tracing::debug!(error = %e, "materializer: removing a fence");
+        }
+        let _ = authz_fence::Entity::delete_by_id(id).exec(db).await;
+        if seen {
+            Ok(())
+        } else {
+            Err(Error::msg(format!(
+                "materializer: not caught up with SpiceDB within {timeout:?}"
+            )))
+        }
+    }
+
     fn plan(&self) -> Result<Arc<Plan>, Error> {
         self.plan
             .lock()
@@ -301,24 +480,49 @@ impl MaterializerSlice {
             .ok_or_else(|| Error::NotReady("the materializer".into()))
     }
 
-    /// Rebuild both tables from SpiceDB now, and restart the change stream
-    /// from that revision.
-    pub async fn rebuild(&self, db: &DatabaseConnection, authz: &Authz) -> Result<(), Error> {
+    /// Rebuild both tables from SpiceDB now (fully consistent) and move the
+    /// checkpoint there; returns that revision. It holds the checkpoint's
+    /// row lock while it reads, so a change batch read at an older revision
+    /// cannot commit after it: the batch is dropped and the stream restarts
+    /// from this revision (in whichever instance holds the lease).
+    pub async fn rebuild(&self, db: &DatabaseConnection, authz: &Authz) -> Result<String, Error> {
         let plan = self.plan()?;
-        let mut token: Option<String> = None;
+        let txn = db.begin().await.map_err(db_err)?;
+        lock_checkpoint(&txn).await?;
+        // one revision for every read: a check always returns one (a read of
+        // nothing does not)
+        let token = match plan
+            .targets
+            .iter()
+            .find_map(|(t, ps)| Some((t, ps.first()?)))
+        {
+            Some((ty, p)) => authz
+                .revision(
+                    &Object::new(ty.clone(), "parton_revision_probe"),
+                    p,
+                    &Subject::user("parton_revision_probe"),
+                )
+                .await
+                .map_err(Error::handler)?,
+            None => authz
+                .revision(
+                    &Object::new(FENCE_TYPE, "parton_revision_probe"),
+                    FENCE_RELATION,
+                    &Subject {
+                        object: Object::new(FENCE_TYPE, "parton_revision_probe"),
+                        relation: None,
+                    },
+                )
+                .await
+                .map_err(Error::handler)?,
+        };
+        let c = Consistency::AtExact(token.clone());
         let mut grants = Vec::new();
         for ty in plan.targets.keys() {
-            let c = match &token {
-                Some(t) => Consistency::AtExact(t.clone()),
-                None => Consistency::Full,
-            };
-            let (rels, at) = authz
-                .read(&Filter::resource_type(ty.clone()), c)
+            let (rels, _) = authz
+                .read(&Filter::resource_type(ty.clone()), c.clone())
                 .await
                 .map_err(Error::handler)?;
-            if token.is_none() && !at.is_empty() {
-                token = Some(at);
-            }
             let mut by_id: BTreeMap<String, Vec<Rel>> = BTreeMap::new();
             for r in rels {
                 by_id.entry(r.resource.id.clone()).or_default().push(r);
@@ -329,21 +533,6 @@ impl MaterializerSlice {
                 }
             }
         }
-        let token = match token {
-            Some(t) => t,
-            // no relationships of the targets yet: a revision to start from
-            None => {
-                let (_, at) = authz
-                    .read(
-                        &Filter::resource_type(plan.user_type.clone()),
-                        Consistency::Full,
-                    )
-                    .await
-                    .map_err(Error::handler)?;
-                at
-            }
-        };
-        let c = Consistency::AtExact(token.clone());
         let sets: BTreeSet<String> = grants.iter().map(|g| g.3.clone()).collect();
         let mut members = Vec::new();
         for s in &sets {
@@ -351,8 +540,19 @@ impl MaterializerSlice {
                 members.push((s.clone(), u));
             }
         }
+        // the fences written up to here are covered (a schema without the
+        // fence type has none)
+        let fences = match authz
+            .read(&Filter::resource_type(FENCE_TYPE), c.clone())
+            .await
+        {
+            Ok((rels, _)) => rels.into_iter().map(|r| r.resource.id).collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, "materializer: reading fences");
+                Vec::new()
+            }
+        };
         let cutoff = now_secs() - self.provisional_ttl.as_secs() as i64;
-        let txn = db.begin().await.map_err(db_err)?;
         // keep fresh provisional rows: their writes may not have reached
         // SpiceDB yet
         let stale = authz_grant::Column::ProvisionalAt
@@ -373,15 +573,25 @@ impl MaterializerSlice {
             .map_err(db_err)?;
         insert_grants(&txn, &grants, None).await?;
         insert_members(&txn, &members, None).await?;
-        self.checkpoint(&txn, Some(token)).await?;
+        let left_behind = record_fences(&txn, &fences).await?;
+        self.checkpoint(&txn, Some(token.clone())).await?;
         txn.commit().await.map_err(db_err)?;
         self.applied.send_modify(|n| *n += 1);
+        if !left_behind.is_empty() {
+            let gone: Vec<Update> = left_behind
+                .iter()
+                .map(|id| Update::Delete(fence_rel(id)))
+                .collect();
+            if let Err(e) = authz.write(&gone).await {
+                tracing::debug!(error = %e, "materializer: removing old fences");
+            }
+        }
         tracing::info!(
             grants = grants.len(),
             sets = sets.len(),
             "materializer: rebuilt"
         );
-        Ok(())
+        Ok(token)
     }
 
     /// Recompute some objects' grants and some sets' members at `c`, then
@@ -391,13 +601,15 @@ impl MaterializerSlice {
         db: &DatabaseConnection,
         authz: &Authz,
         work: Work,
-    ) -> Result<(), Error> {
+    ) -> Result<Outcome, Error> {
         let Work {
             resources,
             kinds,
             mut sets,
             consistency: c,
             revision,
+            expect,
+            fences,
         } = work;
         let plan = self.plan()?;
         let mut delta = Delta {
@@ -447,7 +659,20 @@ impl MaterializerSlice {
             }
         }
         delta.sets = sets;
+        // a change batch held here by a test sees the race a slow batch has
+        // with a rebuild
+        let _done = if revision.is_some() {
+            self.at_gate().await
+        } else {
+            None
+        };
         let txn = db.begin().await.map_err(db_err)?;
+        // only on top of the revision these reads followed: a rebuild (or
+        // another instance) that committed meanwhile wrote newer state
+        if lock_checkpoint(&txn).await? != expect {
+            txn.rollback().await.ok();
+            return Ok(Outcome::Stale);
+        }
         // a fresh provisional row may be newer than the revision read here:
         // keep it until the truth confirms it, or the sweep drops it
         let cutoff = now_secs() - self.provisional_ttl.as_secs() as i64;
@@ -492,27 +717,37 @@ impl MaterializerSlice {
             .exec(&txn)
             .await
             .map_err(db_err)?;
+        record_fences(&txn, &fences).await?;
         if let Some(r) = revision {
             self.checkpoint(&txn, Some(r)).await?;
         }
         txn.commit().await.map_err(db_err)?;
         self.applied.send_modify(|n| *n += 1);
-        Ok(())
+        Ok(Outcome::Applied)
     }
 
-    /// Apply one batch of changes from the stream.
+    /// Apply one batch of changes from the stream, on top of `from` (the
+    /// revision the stream has applied up to).
     async fn apply(
         &self,
         db: &DatabaseConnection,
         authz: &Authz,
         updates: &[Update],
+        from: &str,
         through: String,
-    ) -> Result<(), Error> {
+    ) -> Result<Outcome, Error> {
         let plan = self.plan()?;
         let mut resources = BTreeSet::new();
         let mut changed = BTreeSet::new();
+        let mut fences = Vec::new();
         for u in updates {
             let r = u.rel();
+            if r.resource.ty == FENCE_TYPE {
+                if matches!(u, Update::Touch(_)) {
+                    fences.push(r.resource.id.clone());
+                }
+                continue;
+            }
             if plan.targets.contains_key(&r.resource.ty) {
                 resources.insert((r.resource.ty.clone(), r.resource.id.clone()));
             }
@@ -525,12 +760,25 @@ impl MaterializerSlice {
             sets: BTreeSet::new(),
             consistency: Consistency::AtExact(through.clone()),
             revision: Some(through),
+            expect: Some(from.to_string()),
+            fences,
         };
         self.recompute(db, authz, work).await
     }
 
-    /// Recompute what is still provisional after the TTL.
+    /// Recompute what is still provisional after the TTL, and drop old
+    /// fence rows.
     async fn sweep(&self, db: &DatabaseConnection, authz: &Authz) -> Result<(), Error> {
+        authz_fence::Entity::delete_many()
+            .filter(authz_fence::Column::SeenAt.lt(now_secs() - FENCE_TTL))
+            .exec(db)
+            .await
+            .map_err(db_err)?;
+        let expect = authz_checkpoint::Entity::find_by_id(1)
+            .one(db)
+            .await
+            .map_err(db_err)?
+            .and_then(|c| c.revision);
         let cutoff = now_secs() - self.provisional_ttl.as_secs() as i64;
         let grants: Vec<(String, String)> = authz_grant::Entity::find()
             .select_only()
@@ -560,8 +808,11 @@ impl MaterializerSlice {
             sets: sets.into_iter().collect(),
             consistency: Consistency::Full,
             revision: None,
+            expect,
+            fences: vec![],
         };
-        self.recompute(db, authz, work).await
+        // a stale sweep is tried again on the next tick
+        self.recompute(db, authz, work).await.map(|_| ())
     }
 
     async fn checkpoint<C: ConnectionTrait>(
@@ -590,10 +841,12 @@ impl MaterializerSlice {
     async fn lead(&self, db: &DatabaseConnection) -> Result<Option<Option<String>>, Error> {
         let now = now_secs();
         let txn = db.begin().await.map_err(db_err)?;
-        let row = authz_checkpoint::Entity::find_by_id(1)
-            .one(&txn)
-            .await
-            .map_err(db_err)?;
+        // locked: two instances must not both take an expired lease
+        let mut q = authz_checkpoint::Entity::find_by_id(1);
+        if txn.get_database_backend() == sea_orm::DbBackend::Postgres {
+            q = q.lock_exclusive();
+        }
+        let row = q.one(&txn).await.map_err(db_err)?;
         let out = match row {
             None => {
                 authz_checkpoint::Entity::insert(authz_checkpoint::ActiveModel {
@@ -684,6 +937,7 @@ impl MaterializerSlice {
                     }
                 }
             };
+            let mut cursor = from.clone();
             let mut stream = match authz.watch(&plan.types, Some(from)).await {
                 Ok(s) => Box::pin(s),
                 Err(e) => {
@@ -712,9 +966,19 @@ impl MaterializerSlice {
                             if changes.updates.is_empty() {
                                 continue;
                             }
-                            if let Err(e) = self.apply(&db, &authz, &changes.updates, changes.through).await {
-                                tracing::warn!(error = %e, "materializer: apply");
-                                break;
+                            let through = changes.through.clone();
+                            match self.apply(&db, &authz, &changes.updates, &cursor, changes.through).await {
+                                Ok(Outcome::Applied) => cursor = through,
+                                // a rebuild (or another instance) moved the
+                                // checkpoint: follow on from there
+                                Ok(Outcome::Stale) => {
+                                    tracing::info!("materializer: the checkpoint moved; restarting the stream from it");
+                                    break;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "materializer: apply");
+                                    break;
+                                }
                             }
                         }
                         Some(Err(e)) => {
@@ -818,7 +1082,14 @@ impl MaterializerSlice {
     async fn schema(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
         Ok(b.register(authz_member::Entity)
             .register(authz_grant::Entity)
-            .register(authz_checkpoint::Entity))
+            .register(authz_checkpoint::Entity)
+            .register(authz_fence::Entity))
+    }
+
+    /// The fence type [`MaterializerSlice::wait_materialized`] writes.
+    #[on(SPICEDB_SCHEMA)]
+    async fn spicedb_schema(self: Arc<Self>, s: AuthzSchema) -> Result<AuthzSchema, Error> {
+        Ok(s.definition(Definition::new(FENCE_TYPE).relation(FENCE_RELATION, &[FENCE_TYPE])))
     }
 
     #[on(events::READY)]
@@ -960,4 +1231,74 @@ async fn insert_members<C: ConnectionTrait>(
             .map_err(db_err)?;
     }
     Ok(())
+}
+
+/// Lock the checkpoint row for this transaction (Postgres) and return its
+/// revision.
+async fn lock_checkpoint<C: ConnectionTrait>(txn: &C) -> Result<Option<String>, Error> {
+    let mut q = authz_checkpoint::Entity::find_by_id(1);
+    if txn.get_database_backend() == sea_orm::DbBackend::Postgres {
+        q = q.lock_exclusive();
+    }
+    Ok(q.one(txn).await.map_err(db_err)?.and_then(|c| c.revision))
+}
+
+/// `parton_fence:<id>#seen@parton_fence:<id>`.
+fn fence_rel(id: &str) -> Rel {
+    Rel::new(
+        Object::new(FENCE_TYPE, id),
+        FENCE_RELATION,
+        Subject {
+            object: Object::new(FENCE_TYPE, id),
+            relation: None,
+        },
+    )
+}
+
+/// Record fences as applied; returns the ids too old to keep (a waiter
+/// that never removed its fence), for the caller to delete from SpiceDB.
+async fn record_fences<C: ConnectionTrait>(db: &C, ids: &[String]) -> Result<Vec<String>, Error> {
+    let now = now_secs();
+    let mut old = Vec::new();
+    let mut rows = Vec::new();
+    for id in ids {
+        let written = id
+            .split('-')
+            .next()
+            .and_then(|t| t.parse::<i64>().ok())
+            .unwrap_or(now);
+        if written < now - FENCE_TTL {
+            old.push(id.clone());
+        } else {
+            rows.push(authz_fence::ActiveModel {
+                id: Set(id.clone()),
+                seen_at: Set(now),
+            });
+        }
+    }
+    if !rows.is_empty() {
+        authz_fence::Entity::insert_many(rows)
+            .on_conflict(
+                OnConflict::column(authz_fence::Column::Id)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_without_returning(db)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(old)
+}
+
+/// A random-enough fence id part (no `rand` dependency).
+fn rand_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default(),
+    );
+    h.finish()
 }

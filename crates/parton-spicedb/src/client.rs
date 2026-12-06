@@ -455,6 +455,34 @@ impl Authz {
         Ok(r.permissionship == pb::check_permission_response::Permissionship::HasPermission as i32)
     }
 
+    /// SpiceDB's current revision (fully consistent): the token of a check
+    /// of `resource#permission@subject`, which need not hold. A read of no
+    /// relationships returns no token; a check always does.
+    pub async fn revision(
+        &self,
+        resource: &Object,
+        permission: &str,
+        subject: &Subject,
+    ) -> Result<String, AuthzError> {
+        let r = self
+            .permissions
+            .clone()
+            .check_permission(pb::CheckPermissionRequest {
+                consistency: Some(Consistency::Full.pb()),
+                resource: Some(resource.pb()),
+                permission: permission.to_string(),
+                subject: Some(subject.pb()),
+                context: None,
+                with_tracing: false,
+            })
+            .await?
+            .into_inner();
+        r.checked_at
+            .map(|t| t.token)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| AuthzError::msg("spicedb returned no revision"))
+    }
+
     /// Every relationship `filter` matches, and the revision they were read
     /// at.
     pub async fn read(

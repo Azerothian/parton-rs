@@ -15,8 +15,8 @@ and the code disagree, the code and its tests (`crates/*/tests`,
   (keys, slices, dependency sorting, chains, crumbs, errors) are in
   sandwich-rs's `docs/specifications.md`; this document only restates what a
   parton crate relies on.
-- **Upstream model layer:** gqlize-rs `rev fa8467b8…` (it re-exports
-  ormize-rs, which it pins at `bf4c023`), temporalize-rs `rev be537c38…`
+- **Upstream model layer:** gqlize-rs `rev 5904da01…` (it re-exports
+  ormize-rs, which it pins at `f070131`), temporalize-rs `rev 37c88097…`
   (on the same ormize rev), graphql-jtd-rs `rev 7c238e76…` (0.3.0; only
   `parton-gqljdt`). gqlize-rs, ormize-rs and temporalize-rs are on their
   `postgis` branches (PostGIS geometry columns in ormize / gqlize) until
@@ -904,6 +904,7 @@ returns every `(type, relation)` whose changes can move members of
 | `authz_member` | `(set_id, user_id)` | `provisional_at: Option<i64>` | members of each subject set: `role:3#member` → user ids; `user:7` → `7`; `*` → `*` |
 | `authz_grant` | `(resource_type, resource_id, permission, set_id)` | `provisional_at` | which sets hold a permission on an object |
 | `authz_checkpoint` | `id` (always 1) | `revision`, `owner`, `heartbeat_at` | the stream position and the lease |
+| `authz_fence` | `id` | `seen_at` | fences a rebuild or batch has applied (`wait_materialized`); rows older than an hour are swept |
 
 On Postgres, `READY` also (in one transaction under
 `pg_advisory_xact_lock(hashtext('parton.authz.ddl'))`, so instances do not
@@ -923,7 +924,10 @@ permissions RLS policies check; calls for one type add up), `.targets()`,
 `.is_ready()` (the plan is compiled on `READY`), `.user_type(ty)` (default `user`),
 `.lease(d)` (default 30 s), `.provisional_ttl(d)` (default 10 min),
 `.applied()` (a `watch::Receiver<u64>` counting applied batches),
-`.rebuild(db, authz)`, `.provisional(conn, &updates)`.
+`.rebuild(db, authz) -> revision`, `.wait_materialized(db, authz,
+revision, timeout)`, `.provisional(conn, &updates)`. On `SPICEDB_SCHEMA` it
+adds `definition parton_fence { relation seen: parton_fence }`
+(`FENCE_TYPE`; an app writing its schema itself must include it to wait).
 
 **What a grant is.** For each target `(type, permission)` the decomposition
 gives the relations whose subjects grant it directly (subject set:
@@ -941,16 +945,52 @@ heartbeat is older than `lease`; others wait `lease / 3` and retry. The
 instance id is `<pid>-<nanos hex>`.
 
 **Follower loop** (spawned on `READY`): lead → if no revision, `rebuild`
-(read every target type's relationships at one revision — the first read's
-token, else a full read of the user type — compute grants and members, then
-in one transaction delete non-provisional and stale-provisional rows, insert,
-move the checkpoint) → `watch` from the revision over all schema types →
-for each non-empty batch, `apply`: recompute the touched target objects'
-grants and the members of every set kind whose `depends_on` includes a
-changed `(type, relation)`, plus new sets with no confirmed members, read
-`AtExact(through)`; delete and reinsert in one transaction (keeping fresh
-provisional rows), delete members of sets no grant references, move the
-checkpoint. Every `lease / 3` it renews the lease (losing it restarts the
+→ `watch` from the revision over all schema types → for each non-empty
+batch, `apply`: recompute the touched target objects' grants and the members
+of every set kind whose `depends_on` includes a changed `(type, relation)`,
+plus new sets with no confirmed members, read `AtExact(through)`; delete and
+reinsert in one transaction (keeping fresh provisional rows), delete members
+of sets no grant references, record the batch's fences, move the
+checkpoint.
+
+**Rebuild** (`rebuild(db, authz)`, by the loop or by an app, in any
+process): in one transaction that first locks the checkpoint row (`SELECT …
+FOR UPDATE`), take SpiceDB's current revision from a fully consistent
+`CheckPermission` probe (a read of no relationships returns no token, so
+the first read's token was not always there), read every target type's
+relationships and every set's members at exactly that revision, record the
+fences that exist then, delete non-provisional and stale-provisional rows,
+insert, move the checkpoint there and commit; returns the revision.
+
+**Never backwards.** A batch commits only on top of the revision its reads
+followed: after reading SpiceDB it locks the checkpoint row and compares the
+revision with the loop's cursor (the revision the stream started from, then
+each applied batch's `through`). If a rebuild (or another instance that took
+the lease) moved it meanwhile, the batch is dropped (nothing written) and
+the loop restarts the stream from the checkpoint. A rebuild holds the lock
+while it reads, so a batch read before it can no longer commit after it and
+put objects back to an older revision (the cause of a migration's
+`MISMATCH: user 5: documents: missing [1, 2]` right after a rebuild: the
+stream, lagging behind a large copy sync, recomputed locations at revisions
+older than the rebuild's). The sweep checks the checkpoint the same way; two
+instances taking an expired lease at once are serialized by the same lock
+in `lead()`.
+
+**Waiting for it** (`wait_materialized(db, authz, Some(token) | None,
+timeout)`): returns once the materialized tables include every SpiceDB
+change up to `token` (any revision SpiceDB returned before the call; `None`:
+everything committed before it). ZedTokens cannot be compared, so unless the
+checkpoint is `token` itself it writes a fence relationship
+`parton_fence:<secs>-<rand>#seen@parton_fence:<same>` (at a later revision
+than `token`) and polls `authz_fence` (waking on `applied()` in-process)
+until the lease holder's batch containing it, or a rebuild that read it,
+has committed; then deletes its fence row and relationship. Times out with
+`materializer: not caught up with SpiceDB within …` (no materializer
+running, or the fence type missing from the schema). A copy sync's
+provisional rows are visible before the stream applies its change; its
+over-revoke is restored only by the stream, so wait for the queue
+(`authz_copy_queue` empty) and then `wait_materialized` before checking
+what RLS shows. Every `lease / 3` it renews the lease (losing it restarts the
 loop) and **sweeps**: rows still provisional after `provisional_ttl` are
 recomputed at `Full` consistency. A stream error with code
 `FailedPrecondition`, `InvalidArgument` or `OutOfRange` (a garbage-collected
@@ -976,6 +1016,10 @@ transaction, the rows the updates imply, ahead of SpiceDB:
 - recomputes keep provisional rows younger than `provisional_ttl` (they may
   be newer than the revision read); the sweep drops older ones unless
   SpiceDB grants them.
+
+`gate_applies()` (hidden, for tests) holds every change batch after its
+reads and before its commit until `HeldBatch::release()`, which makes the
+batch-versus-rebuild race deterministic.
 
 `EVERYONE` = `"*"`; `subject_set(subject, user_type)` maps a subject to its
 set id.
@@ -2341,7 +2385,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 
 | Stack test | Covers |
 | --- | --- |
-| `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; role per site from `site_role` membership with default fallback; the system is unfiltered |
+| `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; **a change batch held after its reads while a rebuild commits is dropped, not committed over the rebuild, and the stream restarts from the rebuild's revision**; **`wait_materialized` returns only once an addition and a removal written straight to SpiceDB are in RLS**, and removes its fence; role per site from `site_role` membership with default fallback; the system is unfiltered |
 | `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
 | `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow`; anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`** |
@@ -2364,8 +2408,8 @@ From `docs/porting-plan.md`:
 - A multi-model CSV import (`csvImport`) into a model whose writes run as
   workflows is **refused** rather than handed off: its cross-file
   references cannot travel.
-- parton-rs pins the `postgis` branches of ormize-rs (`bf4c023`),
-  gqlize-rs (`fa8467b`) and temporalize-rs (`be537c3`), and graphql-jtd-rs
+- parton-rs pins the `postgis` branches of ormize-rs (`f070131`),
+  gqlize-rs (`5904da0`) and temporalize-rs (`37c8809`), and graphql-jtd-rs
   `7c238e7`; the `postgis` branches are local until they are pushed and
   merged (cargo resolves them from its git cache).
 - ormize has no Postgres schema-name option (everything is in `public`; the

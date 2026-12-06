@@ -65,6 +65,25 @@ pub mod authz_checkpoint {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+/// Fences the materializer has applied ([`crate::MaterializerSlice::wait_materialized`]):
+/// a fence relationship's id, once the materialized tables include every
+/// change up to the revision it was written at.
+pub mod authz_fence {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "authz_fence")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        /// When it was applied (unix seconds).
+        pub seen_at: i64,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -316,6 +316,69 @@ async fn rls_follows_spicedb() {
     assert_eq!(visible(&db, Some("10")).await, [5]);
     agrees_with_spicedb(&db, &authz, &users, &[1, 2, 3, 4, 5, 6]).await;
 
+    // a change batch read before a rebuild never commits after it: held
+    // after reading SpiceDB, released once a rebuild has committed newer
+    // state, it is dropped (it used to put item 4's grants back to its own
+    // revision, and user 21 lost item 4 until the stream caught up)
+    let gate = materializer.gate_applies();
+    authz.write(&[rel("item:4#viewer@user:20")]).await.unwrap();
+    let held = gate
+        .hold(Duration::from_secs(20))
+        .await
+        .expect("the batch reaches the gate");
+    authz.write(&[rel("item:4#viewer@user:21")]).await.unwrap();
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert_eq!(visible(&db, Some("20")).await, [4, 5]);
+    assert_eq!(visible(&db, Some("21")).await, [4, 5]);
+    held.release().await;
+    assert_eq!(
+        visible(&db, Some("21")).await,
+        [4, 5],
+        "a batch older than the rebuild took a grant back"
+    );
+    assert_eq!(visible(&db, Some("20")).await, [4, 5]);
+    // the stream restarts from the rebuild's revision: nothing older comes
+    assert!(
+        gate.hold(Duration::from_secs(2)).await.is_none(),
+        "no batch older than the rebuild is applied"
+    );
+    drop(gate);
+
+    // waiting for a revision: once it returns, RLS has the change
+    let at = authz.write(&[rel("item:4#viewer@user:22")]).await.unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&at), Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(visible(&db, Some("22")).await, [4, 5], "materialized");
+    authz
+        .write(&[unrel("item:4#viewer@user:22")])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, None, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(visible(&db, Some("22")).await, [5], "removal materialized");
+    let fences = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT count(*)::int AS n FROM authz_fence",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i32>("", "n")
+        .unwrap();
+    assert_eq!(fences, 0, "a waiter removes its fence row");
+    agrees_with_spicedb(
+        &db,
+        &authz,
+        &["7", "8", "9", "10", "20", "21", "22"],
+        &[1, 2, 3, 4, 5, 6],
+    )
+    .await;
+
     // a request's role on a site comes from SpiceDB role membership
     sql(
         &db,

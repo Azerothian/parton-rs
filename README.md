@@ -35,8 +35,8 @@ through events.
 
 sandwich is pinned to commit `c715ca4` (tokio-based handlers) in the workspace `Cargo.toml`.
 temporalize-rs is pinned by `rev` there too, on the same ormize rev as gqlize.
-gqlize-rs (`fa8467b`), ormize-rs (`bf4c023`, through gqlize) and
-temporalize-rs (`be537c3`) are pinned to their `postgis` branches (PostGIS
+gqlize-rs (`5904da0`), ormize-rs (`f070131`, through gqlize) and
+temporalize-rs (`37c8809`) are pinned to their `postgis` branches (PostGIS
 geometry columns read and written as GeoJSON, Postgres only), and
 graphql-jtd-rs (`7c238e7`, 0.3.0, used by `parton-gqljdt`), until those
 merge.
