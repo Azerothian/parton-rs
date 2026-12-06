@@ -49,7 +49,8 @@
 //! parameters. A login for an unknown user verifies a dummy hash, so it
 //! takes as long as a wrong password.
 //!
-//! **Rate limits** (in-process, per replica, forgotten on restart): failed
+//! **Rate limits** (in the database, `auth_rate_limits`: shared by every
+//! replica and kept across restarts; one atomic upsert per count): failed
 //! logins per account name (5 per 15 min) and per client address (30 per
 //! 15 min), counted for unknown names too, so a `429` says nothing about
 //! the account; forgot-password requests per address (10 per hour) and
@@ -151,6 +152,10 @@ impl Default for AuthLocalSlice {
 /// The JSON body of a refusal.
 fn refuse(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
+}
+
+fn unavailable() -> Response {
+    refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable")
 }
 
 fn too_many(wait: Duration) -> Response {
@@ -587,7 +592,20 @@ impl AuthLocalSlice {
         };
         let account = normalize(&body.username);
         let (akey, ikey) = (format!("login:a:{account}"), format!("login:i:{ip}"));
-        if let Some(wait) = self.limiter.blocked(&akey).or(self.limiter.blocked(&ikey)) {
+        let Ok(db) = SeaOrmSlice::from_loaf(&loaf) else {
+            return unavailable();
+        };
+        let blocked = match (
+            self.limiter.blocked(&db, &akey).await,
+            self.limiter.blocked(&db, &ikey).await,
+        ) {
+            (Ok(a), Ok(i)) => a.or(i),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::error!(error = %e, "auth-local: reading the rate limits");
+                return unavailable();
+            }
+        };
+        if let Some(wait) = blocked {
             tracing::info!(%ip, "auth-local: login rate limited");
             return too_many(wait);
         }
@@ -607,12 +625,17 @@ impl AuthLocalSlice {
                     None => "unknown user, no local password, or wrong password",
                 };
                 tracing::info!(%ip, reason = why, "auth-local: login failed");
-                self.limiter.hit(&akey, self.account_limit);
-                self.limiter.hit(&ikey, self.ip_limit);
+                for (key, limit) in [(&akey, self.account_limit), (&ikey, self.ip_limit)] {
+                    if let Err(e) = self.limiter.hit(&db, key, limit).await {
+                        tracing::error!(error = %e, "auth-local: counting a failed login");
+                    }
+                }
                 return refuse(StatusCode::UNAUTHORIZED, LOGIN_FAILED);
             }
         };
-        self.limiter.clear(&akey);
+        if let Err(e) = self.limiter.clear(&db, &akey).await {
+            tracing::warn!(error = %e, "auth-local: clearing a rate limit");
+        }
 
         let expires = now_secs() + self.session_ttl.as_secs();
         let id = i64::from(user.id);
@@ -685,12 +708,23 @@ impl AuthLocalSlice {
             Ok(b) => b,
             Err(res) => return res,
         };
-        if !self
+        let Ok(db) = SeaOrmSlice::from_loaf(&loaf) else {
+            return unavailable();
+        };
+        match self
             .limiter
-            .take(&format!("forgot:i:{ip}"), self.forgot_ip_limit)
+            .take(&db, &format!("forgot:i:{ip}"), self.forgot_ip_limit)
+            .await
         {
-            tracing::info!(%ip, "auth-local: forgot-password rate limited");
-            return too_many(self.forgot_ip_limit.window);
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(%ip, "auth-local: forgot-password rate limited");
+                return too_many(self.forgot_ip_limit.window);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "auth-local: counting a forgot-password request");
+                return unavailable();
+            }
         }
         let account = normalize(&body.username);
         // after the answer: neither it nor its timing tells whether the
@@ -727,7 +761,13 @@ impl AuthLocalSlice {
         };
         if !self
             .limiter
-            .take(&format!("forgot:a:{}", u.id), self.forgot_account_limit)
+            .take(
+                &db,
+                &format!("forgot:a:{}", u.id),
+                self.forgot_account_limit,
+            )
+            .await
+            .handler_err()?
         {
             tracing::info!(user = u.id, "auth-local: reset mails rate limited");
             return Ok(());
@@ -779,8 +819,16 @@ impl AuthLocalSlice {
             Err(res) => return res,
         };
         let ikey = format!("reset:i:{ip}");
-        if let Some(wait) = self.limiter.blocked(&ikey) {
-            return too_many(wait);
+        let Ok(db) = SeaOrmSlice::from_loaf(&loaf) else {
+            return unavailable();
+        };
+        match self.limiter.blocked(&db, &ikey).await {
+            Ok(Some(wait)) => return too_many(wait),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "auth-local: reading the rate limits");
+                return unavailable();
+            }
         }
         if let Err(m) = self.check_password(&body.password) {
             return refuse(StatusCode::BAD_REQUEST, &m);
@@ -788,7 +836,9 @@ impl AuthLocalSlice {
         match self.apply_reset(&loaf, &body.token, &body.password).await {
             Ok(true) => ok(),
             Ok(false) => {
-                self.limiter.hit(&ikey, self.ip_limit);
+                if let Err(e) = self.limiter.hit(&db, &ikey, self.ip_limit).await {
+                    tracing::error!(error = %e, "auth-local: counting a failed reset");
+                }
                 refuse(StatusCode::BAD_REQUEST, RESET_FAILED)
             }
             Err(e) => {
@@ -850,7 +900,13 @@ impl AuthLocalSlice {
             .await
             .handler_err()?;
         txn.commit().await.handler_err()?;
-        self.limiter.clear(&format!("forgot:a:{}", row.user_id));
+        if let Err(e) = self
+            .limiter
+            .clear(&db, &format!("forgot:a:{}", row.user_id))
+            .await
+        {
+            tracing::warn!(error = %e, "auth-local: clearing a rate limit");
+        }
         tracing::info!(user = row.user_id, "auth-local: password reset");
         Ok(true)
     }
@@ -882,7 +938,8 @@ impl AuthLocalSlice {
     #[on(DB_SCHEMA)]
     async fn schema(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
         Ok(b.register(user_password::Entity)
-            .register(password_reset::Entity))
+            .register(password_reset::Entity)
+            .register(entities::auth_rate_limit::Entity))
     }
 
     #[on(HTTP_ROUTES)]

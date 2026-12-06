@@ -22,7 +22,7 @@ use parton_axum::{AxumSlice, MemoryStore, Session, HTTP_ROUTES};
 use parton_core::PartonContext;
 use parton_data::{user, DataSlice};
 use parton_email::{email, EmailSlice};
-use parton_sea_orm::{ConnectOptions, Db, SeaOrmSlice, DB_READY};
+use parton_sea_orm::{ConnectOptions, Db, SchemaMode, SeaOrmSlice, DB_READY};
 use parton_temporal::TemporalSlice;
 use parton_temporalize::TemporalizeSlice;
 use sandwich::{slice, Error, Jam, Loaf};
@@ -116,10 +116,18 @@ fn local() -> AuthLocalSlice {
 }
 
 async fn app(auth: AuthLocalSlice) -> (Loaf, Router) {
-    let (loaf, report) = Jam::new("auth-local-test")
-        .slice(sqlite())
-        .slice(DataSlice::new())
-        .slice(Seed)
+    app_on(sqlite(), true, auth).await
+}
+
+/// On `db`; `seed`: create the schema and the users (the first instance).
+async fn app_on(db: SeaOrmSlice, seed: bool, auth: AuthLocalSlice) -> (Loaf, Router) {
+    let mut jam = Jam::new("auth-local-test")
+        .slice(db)
+        .slice(DataSlice::new());
+    if seed {
+        jam = jam.slice(Seed);
+    }
+    let (loaf, report) = jam
         .slice(EmailSlice::new().seed_dir(fixtures()))
         .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))
         .slice(auth)
@@ -431,6 +439,55 @@ async fn failed_logins_are_rate_limited_per_account_and_per_address() {
         StatusCode::OK
     );
     loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rate_limits_hold_across_replicas_and_restarts() {
+    // one database file, as replicas share one database
+    let path = std::env::temp_dir().join(format!("parton-auth-limits-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let file = |create: bool| {
+        let mut opts = ConnectOptions::new(format!("sqlite://{}?mode=rwc", path.display()));
+        opts.max_connections(1).sqlx_logging(false);
+        let s = SeaOrmSlice::new(opts);
+        if create {
+            s
+        } else {
+            s.schema_mode(SchemaMode::None)
+        }
+    };
+    let limits = || {
+        local()
+            .account_limit(RateLimit::new(3, Duration::from_secs(60)))
+            .ip_limit(RateLimit::new(30, Duration::from_secs(60)))
+    };
+    let (first, a) = app_on(file(true), true, limits()).await;
+    let (second, b) = app_on(file(false), false, limits()).await;
+    // failures on two replicas count together
+    for (i, app) in [&a, &b, &a].iter().enumerate() {
+        let r = login(app, "alice", "wrong", &format!("10.6.0.{i}")).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        login(&b, "alice", "alice-password", "10.6.1.1")
+            .await
+            .status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the other replica knows"
+    );
+    // a restart (every instance) keeps the count
+    first.shutdown().await.unwrap();
+    second.shutdown().await.unwrap();
+    let (again, c) = app_on(file(false), false, limits()).await;
+    assert_eq!(
+        login(&c, "alice", "alice-password", "10.6.1.2")
+            .await
+            .status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a restart forgets nothing"
+    );
+    again.shutdown().await.unwrap();
+    let _ = std::fs::remove_file(&path);
 }
 
 async fn reset_mail(loaf: &Loaf, user_id: i32, after: i32) -> email::Model {
