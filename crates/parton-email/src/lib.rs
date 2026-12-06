@@ -28,7 +28,9 @@
 //!   one follows the files.
 //! - The three tables are gqlize models (`EmailTemplate`,
 //!   `EmailTemplateAttachment`, `Email`) through `DATA_MODELS`, without the
-//!   attachment bytes and the email's `secretData`.
+//!   attachment bytes and the email's `secretData`. An email belongs to its
+//!   `template` and, when it has one, its `user` (parton's `User`, or the
+//!   app's description of it).
 //!
 //! Values that must not stay in the database (a password reset link) go in
 //! [`NewEmail::secret`]: they are rendered like `data` and cleared once the
@@ -193,7 +195,9 @@ pub fn email_models(models: Models) -> Models {
         .model(
             describe::<email::Entity>("Email")
                 .belongs_to("template", email::Relation::EmailTemplate)
+                .belongs_to("user", email::Relation::User)
                 .writable("templateId")
+                .writable("userId")
                 .ignore("secretData"),
         )
 }

@@ -113,10 +113,11 @@ async fn templates_are_seeded_from_a_directory_and_emails_queue() {
         Err(EmailError::BadRecipient(_))
     ));
     // without Temporal the email waits in the queue for the sweep
+    let ann = add_user(&db, "ann").await;
     let id = EmailSlice::enqueue(
         &loaf,
         NewEmail::new("Ann <ann@b.test>", "forgot")
-            .user(7)
+            .user(ann.into())
             .data(json!({"firstName": "Ann"}))
             .secret(json!({"resetUrl": "https://x.test/r?t=s3cret"})),
     )
@@ -124,7 +125,7 @@ async fn templates_are_seeded_from_a_directory_and_emails_queue() {
     .unwrap();
     let r = row(&loaf, id).await;
     assert!(!r.sent && !r.failed);
-    assert_eq!(r.user_id, Some(7));
+    assert_eq!(r.user_id, Some(ann));
     assert_eq!(
         r.secret_data,
         Some(json!({"resetUrl": "https://x.test/r?t=s3cret"}))
@@ -144,6 +145,118 @@ async fn templates_are_seeded_from_a_directory_and_emails_queue() {
     assert!(hidden("Email", "secretData") && !hidden("Email", "to"));
     assert!(hidden("EmailTemplateAttachment", "data"));
     assert!(!hidden("EmailTemplateAttachment", "contentType"));
+    loaf.shutdown().await.unwrap();
+}
+
+async fn add_user(db: &sea_orm::DatabaseConnection, name: &str) -> i32 {
+    parton_data::user::ActiveModel {
+        user_name: Set(name.into()),
+        disabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+    .id
+}
+
+/// `Email.user` (parton's `User`) through GraphQL, and the old models'
+/// create defaults: a template created without `fields` gets `[]`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_has_its_user_and_a_template_defaults_its_fields() {
+    use std::sync::Arc;
+
+    use gqlize::engine::Engine;
+    use gqlize::exec::{Executor, Request};
+    use gqlize::SchemaOptions;
+    use parton_core::PartonContext;
+
+    let loaf = app(EmailSlice::new().seed_dir(fixtures()), None).await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let registry = Arc::new(
+        parton_data::models(&loaf)
+            .await
+            .unwrap()
+            .registry()
+            .unwrap(),
+    );
+    let email_model = registry.model("Email").unwrap();
+    let user_rel = email_model
+        .definition
+        .relationships
+        .iter()
+        .find(|r| r.name == "user")
+        .expect("Email.user");
+    assert_eq!(user_rel.model, "User");
+    let options = parton_data::with_current_user(SchemaOptions::default());
+    let schema = gqlize::try_build(&registry, &options).unwrap();
+    let ex = Executor::new(
+        schema,
+        Arc::new(Engine::new(
+            registry,
+            SeaOrmSlice::from_loaf(&loaf).unwrap(),
+        )),
+    );
+    let run = |q: String| {
+        let ex = &ex;
+        async move {
+            ex.execute(Request::new(q).context(PartonContext::system().to_json()))
+                .await
+                .to_json()
+        }
+    };
+
+    // a template created without `fields`: `[]` (`kind` stays required, as
+    // the old `type` was)
+    let created = run(
+        r#"mutation { models { EmailTemplate(create: [{ name: "plain", kind: "generic", subject: "Hi", body: "<mjml><mj-body></mj-body></mjml>" }]) { id fields kind } } }"#
+            .into(),
+    )
+    .await;
+    assert_eq!(
+        created["data"]["models"]["EmailTemplate"][0]["fields"],
+        json!([]),
+        "{created}"
+    );
+    assert_eq!(template(&db, "plain").await.fields, json!([]));
+
+    // an email for a user answers its user; one for none answers null
+    let bea = add_user(&db, "bea").await;
+    let for_bea = insert(&db, &NewEmail::new("bea@b.test", "plain").user(bea.into()))
+        .await
+        .unwrap();
+    let for_none = insert(&db, &NewEmail::new("x@b.test", "plain"))
+        .await
+        .unwrap();
+    let read = |id: i64| {
+        run(format!(
+            r#"{{ models {{ Email(where: {{ id: {{ eq: {id} }} }}) {{ edges {{ node {{ to user {{ id userName }} }} }} }} }} }}"#
+        ))
+    };
+    let r = read(for_bea).await;
+    let node = &r["data"]["models"]["Email"]["edges"][0]["node"];
+    assert_eq!(node["to"], json!("bea@b.test"), "{r}");
+    assert_eq!(node["user"]["userName"], json!("bea"), "{r}");
+    let r = read(for_none).await;
+    assert_eq!(
+        r["data"]["models"]["Email"]["edges"][0]["node"]["user"],
+        Value::Null,
+        "{r}"
+    );
+    // and the user's emails by its key
+    let r = run(format!(
+        r#"{{ models {{ Email(where: {{ userId: {{ eq: {bea} }} }}) {{ total }} }} }}"#
+    ))
+    .await;
+    assert_eq!(r["data"]["models"]["Email"]["total"], json!(1), "{r}");
+
+    // deleting the user keeps the email, without its user (the old SET NULL)
+    parton_data::user::Entity::delete_by_id(bea)
+        .exec(&db)
+        .await
+        .unwrap();
+    let kept = row(&loaf, for_bea).await;
+    assert_eq!(kept.user_id, None);
     loaf.shutdown().await.unwrap();
 }
 

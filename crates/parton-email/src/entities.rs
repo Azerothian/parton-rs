@@ -21,7 +21,9 @@ pub mod email_template {
         /// MJML with placeholders.
         #[sea_orm(column_type = "Text")]
         pub body: String,
-        /// The fields an editor offers (the old app's `fields` document).
+        /// The fields an editor offers (the old app's `fields` document);
+        /// `[]` when a create leaves it out, as the old model's default.
+        #[sea_orm(default_expr = "Expr::cust(\"'[]'\")")]
         pub fields: Json,
         /// What seeding last wrote (a SHA-256 of the subject, body, type,
         /// fields and attachments), so a later seed knows whether an admin
@@ -83,7 +85,8 @@ pub mod email {
         #[sea_orm(column_type = "Text")]
         pub to: String,
         /// The parton user it is for, if any (kept for the record; the
-        /// address is `to`).
+        /// address is `to`). Set to null when the user is deleted, as the
+        /// old app's foreign key did.
         pub user_id: Option<i32>,
         pub template_id: i32,
         /// The placeholders' values.
@@ -105,6 +108,8 @@ pub mod email {
         pub created_at: DateTimeUtc,
         #[sea_orm(belongs_to, from = "template_id", to = "id", on_delete = "Cascade")]
         pub template: HasOne<super::email_template::Entity>,
+        #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "SetNull")]
+        pub user: HasOne<parton_data::user::Entity>,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
