@@ -19,7 +19,9 @@ pub mod proto {
 pub mod client;
 pub mod model;
 
-pub use client::{Authz, AuthzError, Changes, Consistency, Filter, Object, Rel, Subject, Update};
+pub use client::{
+    Authz, AuthzError, AuthzOptions, Changes, Consistency, Filter, Object, Rel, Subject, Update,
+};
 pub use model::{AuthzSchema, Decomposition, Definition, SchemaError};
 pub mod materialize;
 pub mod slice;

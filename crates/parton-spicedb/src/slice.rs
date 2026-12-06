@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, Signal};
 
-use crate::client::Authz;
+use crate::client::{Authz, AuthzOptions};
 use crate::model::AuthzSchema;
 
 /// The slice name.
@@ -22,6 +22,7 @@ pub struct SpiceDbSlice {
     endpoint: String,
     key: String,
     write_schema: bool,
+    options: AuthzOptions,
     authz: Mutex<Option<Authz>>,
     schema: Mutex<Option<AuthzSchema>>,
 }
@@ -34,6 +35,7 @@ impl SpiceDbSlice {
             endpoint: endpoint.into(),
             key: preshared_key.into(),
             write_schema: true,
+            options: AuthzOptions::default(),
             authz: Mutex::new(None),
             schema: Mutex::new(None),
         }
@@ -52,6 +54,14 @@ impl SpiceDbSlice {
     /// where the schema is applied separately (`zed schema write`).
     pub fn write_schema(mut self, on: bool) -> Self {
         self.write_schema = on;
+        self
+    }
+
+    /// Timeouts, keepalive and retries of the connection (default
+    /// [`AuthzOptions::default`]: 5 s connect, 10 s per call, keepalive
+    /// every 20 s, 2 retries of `UNAVAILABLE`).
+    pub fn options(mut self, options: AuthzOptions) -> Self {
+        self.options = options;
         self
     }
 
@@ -75,7 +85,7 @@ impl SpiceDbSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let authz = Authz::connect(&self.endpoint, &self.key)
+        let authz = Authz::connect_with(&self.endpoint, &self.key, self.options.clone())
             .await
             .map_err(Error::handler)?;
         let schema = loaf.execute(SPICEDB_SCHEMA, AuthzSchema::new(), ()).await?;

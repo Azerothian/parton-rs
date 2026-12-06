@@ -2,7 +2,9 @@
 //! values (`item:1#viewer@user:7`), and the calls the materializer and the
 //! mutation workflows need.
 
+use std::future::Future;
 use std::str::FromStr;
+use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use tonic::metadata::MetadataValue;
@@ -336,12 +338,96 @@ impl tonic::service::Interceptor for Bearer {
 
 type Svc = InterceptedService<Channel, Bearer>;
 
+/// How [`Authz`] talks to SpiceDB: timeouts, HTTP/2 keepalive and retries.
+///
+/// The connection is one HTTP/2 channel. While a call or a stream is open,
+/// HTTP/2 keepalive pings find a dead connection (a restarted, unreachable
+/// or hung server) within `keepalive_interval + keepalive_timeout`; TCP
+/// keepalive covers idle connections. The channel reconnects on the next
+/// call by itself. A call that fails with `UNAVAILABLE` (connection refused
+/// or reset, the server restarting) or `CANCELLED` (SpiceDB closes every
+/// connection after `--grpc-max-conn-age`, 30 s by default, and cancels
+/// what is still running on it) is retried `retries` times with a short
+/// backoff; every call [`Authz`] makes is idempotent (relationship writes
+/// are `TOUCH` / `DELETE`), so a retry is safe. Each call (unary, or a
+/// whole streamed answer) is cut off after `request_timeout` with
+/// `DEADLINE_EXCEEDED`; [`Authz::watch`] is not (its stream stays open),
+/// but it has the keepalive.
+///
+/// Pings are not sent on an idle connection: gRPC servers (SpiceDB
+/// included) close a connection that pings more often than every 5
+/// minutes without traffic (`too_many_pings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthzOptions {
+    /// How long a TCP connect may take (default 5 s); [`Authz::connect`]
+    /// waits this long for the first connection.
+    pub connect_timeout: Duration,
+    /// How long one call may take, retries apart (default 10 s); `None`:
+    /// no limit.
+    pub request_timeout: Option<Duration>,
+    /// HTTP/2 ping interval while calls are open (default 20 s); also the
+    /// TCP keepalive interval.
+    pub keepalive_interval: Duration,
+    /// How long a ping may go unanswered before the connection is dropped
+    /// (default 10 s).
+    pub keepalive_timeout: Duration,
+    /// Retries of a call that failed with `UNAVAILABLE` or `CANCELLED`
+    /// (default 2; the waits are 100 ms, 200 ms, ...).
+    pub retries: u32,
+}
+
+impl Default for AuthzOptions {
+    fn default() -> Self {
+        AuthzOptions {
+            connect_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(10)),
+            keepalive_interval: Duration::from_secs(20),
+            keepalive_timeout: Duration::from_secs(10),
+            retries: 2,
+        }
+    }
+}
+
+impl AuthzOptions {
+    pub fn connect_timeout(mut self, d: Duration) -> Self {
+        self.connect_timeout = d;
+        self
+    }
+
+    pub fn request_timeout(mut self, d: Option<Duration>) -> Self {
+        self.request_timeout = d;
+        self
+    }
+
+    pub fn keepalive(mut self, interval: Duration, timeout: Duration) -> Self {
+        self.keepalive_interval = interval;
+        self.keepalive_timeout = timeout;
+        self
+    }
+
+    pub fn retries(mut self, n: u32) -> Self {
+        self.retries = n;
+        self
+    }
+}
+
 /// A SpiceDB connection. Cheap to clone.
 #[derive(Clone)]
 pub struct Authz {
     permissions: PermissionsServiceClient<Svc>,
     schema: SchemaServiceClient<Svc>,
     watch: WatchServiceClient<Svc>,
+    options: AuthzOptions,
+}
+
+/// `msg` as a request carrying the call's deadline (`grpc-timeout`), so
+/// SpiceDB stops working on it too.
+fn request<T>(msg: T, timeout: Option<Duration>) -> Request<T> {
+    let mut r = Request::new(msg);
+    if let Some(t) = timeout {
+        r.set_timeout(t);
+    }
+    r
 }
 
 impl std::fmt::Debug for Authz {
@@ -351,15 +437,61 @@ impl std::fmt::Debug for Authz {
 }
 
 impl Authz {
-    /// Connect to `endpoint` (`http://spicedb:50051`) with its preshared key.
+    /// Connect to `endpoint` (`http://spicedb:50051`) with its preshared key
+    /// and the default [`AuthzOptions`].
     pub async fn connect(endpoint: &str, preshared_key: &str) -> Result<Self, AuthzError> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| AuthzError::msg(format!("spicedb endpoint `{endpoint}`: {e}")))?
-            .connect()
+        Self::connect_with(endpoint, preshared_key, AuthzOptions::default()).await
+    }
+
+    /// Connect with `options`. Fails if the first connection cannot be made
+    /// within `options.connect_timeout`; later losses reconnect by
+    /// themselves.
+    pub async fn connect_with(
+        endpoint: &str,
+        preshared_key: &str,
+        options: AuthzOptions,
+    ) -> Result<Self, AuthzError> {
+        let channel = Self::endpoint(endpoint, &options)?;
+        let channel = tokio::time::timeout(options.connect_timeout, channel.connect())
             .await
+            .map_err(|_| {
+                AuthzError::msg(format!(
+                    "spicedb: cannot connect to `{endpoint}`: timed out after {:?}",
+                    options.connect_timeout
+                ))
+            })?
             .map_err(|e| {
                 AuthzError::msg(format!("spicedb: cannot connect to `{endpoint}`: {e}"))
             })?;
+        Self::with_channel(channel, preshared_key, options)
+    }
+
+    /// Like [`Authz::connect_with`], but connects on the first call (and
+    /// never fails here for an unreachable server).
+    pub fn connect_lazy(
+        endpoint: &str,
+        preshared_key: &str,
+        options: AuthzOptions,
+    ) -> Result<Self, AuthzError> {
+        let channel = Self::endpoint(endpoint, &options)?.connect_lazy();
+        Self::with_channel(channel, preshared_key, options)
+    }
+
+    fn endpoint(endpoint: &str, o: &AuthzOptions) -> Result<Endpoint, AuthzError> {
+        Ok(Endpoint::from_shared(endpoint.to_string())
+            .map_err(|e| AuthzError::msg(format!("spicedb endpoint `{endpoint}`: {e}")))?
+            .connect_timeout(o.connect_timeout)
+            .tcp_keepalive(Some(o.keepalive_interval))
+            .http2_keep_alive_interval(o.keepalive_interval)
+            .keep_alive_timeout(o.keepalive_timeout)
+            .keep_alive_while_idle(false))
+    }
+
+    fn with_channel(
+        channel: Channel,
+        preshared_key: &str,
+        options: AuthzOptions,
+    ) -> Result<Self, AuthzError> {
         let token: MetadataValue<_> = format!("Bearer {preshared_key}")
             .parse()
             .map_err(|_| AuthzError::msg("spicedb: the preshared key is not a valid header"))?;
@@ -371,64 +503,142 @@ impl Authz {
             ),
             schema: SchemaServiceClient::with_interceptor(channel.clone(), bearer.clone()),
             watch: WatchServiceClient::with_interceptor(channel, bearer),
+            options,
         })
     }
 
+    /// The options this connection was made with.
+    pub fn options(&self) -> &AuthzOptions {
+        &self.options
+    }
+
+    /// Run one call within the request timeout (retries included),
+    /// retrying `UNAVAILABLE` and `CANCELLED` while time is left.
+    async fn call<T, F, Fut>(&self, what: &str, f: F) -> Result<T, AuthzError>
+    where
+        F: Fn(Option<Duration>) -> Fut,
+        Fut: Future<Output = Result<T, AuthzError>>,
+    {
+        let timeout = self.options.request_timeout;
+        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+        let timed_out = || AuthzError {
+            message: format!(
+                "spicedb: {what} timed out after {:?}",
+                timeout.unwrap_or_default()
+            ),
+            code: Some(tonic::Code::DeadlineExceeded),
+        };
+        let mut attempt = 0u32;
+        loop {
+            let left = deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+            let r = match left {
+                Some(l) if l.is_zero() => return Err(timed_out()),
+                // the deadline goes to SpiceDB too (`grpc-timeout`)
+                Some(l) => match tokio::time::timeout(l, f(Some(l))).await {
+                    Ok(r) => r,
+                    Err(_) => return Err(timed_out()),
+                },
+                None => f(None).await,
+            };
+            match r {
+                Err(e)
+                    if matches!(
+                        e.code,
+                        Some(tonic::Code::Unavailable | tonic::Code::Cancelled)
+                    ) =>
+                {
+                    // tonic's own `grpc-timeout` ends a call as CANCELLED
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return Err(timed_out());
+                    }
+                    if attempt >= self.options.retries {
+                        return Err(e);
+                    }
+                    let wait = Duration::from_millis(100u64 << attempt.min(6));
+                    tracing::debug!(error = %e, ?wait, "spicedb: {what} failed; retrying");
+                    attempt += 1;
+                    tokio::time::sleep(wait).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
     pub async fn write_schema(&self, schema: &str) -> Result<(), AuthzError> {
-        self.schema
-            .clone()
-            .write_schema(pb::WriteSchemaRequest {
-                schema: schema.to_string(),
-            })
-            .await?;
-        Ok(())
+        self.call("WriteSchema", |t| {
+            let mut c = self.schema.clone();
+            let req = request(
+                pb::WriteSchemaRequest {
+                    schema: schema.to_string(),
+                },
+                t,
+            );
+            async move {
+                c.write_schema(req).await?;
+                Ok(())
+            }
+        })
+        .await
     }
 
     /// The current schema text (empty when none is written).
     pub async fn read_schema(&self) -> Result<String, AuthzError> {
-        match self
-            .schema
-            .clone()
-            .read_schema(pb::ReadSchemaRequest {})
-            .await
-        {
-            Ok(r) => Ok(r.into_inner().schema_text),
-            Err(s) if s.code() == tonic::Code::NotFound => Ok(String::new()),
-            Err(s) => Err(s.into()),
-        }
+        self.call("ReadSchema", |t| {
+            let mut c = self.schema.clone();
+            let req = request(pb::ReadSchemaRequest {}, t);
+            async move {
+                match c.read_schema(req).await {
+                    Ok(r) => Ok(r.into_inner().schema_text),
+                    Err(s) if s.code() == tonic::Code::NotFound => Ok(String::new()),
+                    Err(s) => Err(s.into()),
+                }
+            }
+        })
+        .await
     }
 
     /// Apply `updates` atomically; returns the revision they were written at.
     pub async fn write(&self, updates: &[Update]) -> Result<String, AuthzError> {
-        let r = self
-            .permissions
-            .clone()
-            .write_relationships(pb::WriteRelationshipsRequest {
-                updates: updates.iter().map(Update::pb).collect(),
-                optional_preconditions: vec![],
-                optional_transaction_metadata: None,
-            })
-            .await?
-            .into_inner();
-        Ok(r.written_at.map(|t| t.token).unwrap_or_default())
+        let updates: Vec<_> = updates.iter().map(Update::pb).collect();
+        self.call("WriteRelationships", |t| {
+            let mut c = self.permissions.clone();
+            let req = request(
+                pb::WriteRelationshipsRequest {
+                    updates: updates.clone(),
+                    optional_preconditions: vec![],
+                    optional_transaction_metadata: None,
+                },
+                t,
+            );
+            async move {
+                let r = c.write_relationships(req).await?.into_inner();
+                Ok(r.written_at.map(|t| t.token).unwrap_or_default())
+            }
+        })
+        .await
     }
 
     /// Delete every relationship `filter` matches; returns the revision.
     pub async fn delete(&self, filter: &Filter) -> Result<String, AuthzError> {
-        let r = self
-            .permissions
-            .clone()
-            .delete_relationships(pb::DeleteRelationshipsRequest {
-                relationship_filter: Some(filter.pb()),
-                optional_preconditions: vec![],
-                optional_limit: 0,
-                optional_allow_partial_deletions: false,
-                optional_transaction_metadata: None,
-                optional_cursor: None,
-            })
-            .await?
-            .into_inner();
-        Ok(r.deleted_at.map(|t| t.token).unwrap_or_default())
+        self.call("DeleteRelationships", |t| {
+            let mut c = self.permissions.clone();
+            let req = request(
+                pb::DeleteRelationshipsRequest {
+                    relationship_filter: Some(filter.pb()),
+                    optional_preconditions: vec![],
+                    optional_limit: 0,
+                    optional_allow_partial_deletions: false,
+                    optional_transaction_metadata: None,
+                    optional_cursor: None,
+                },
+                t,
+            );
+            async move {
+                let r = c.delete_relationships(req).await?.into_inner();
+                Ok(r.deleted_at.map(|t| t.token).unwrap_or_default())
+            }
+        })
+        .await
     }
 
     /// Whether `subject` has `permission` on `resource`.
@@ -440,19 +650,34 @@ impl Authz {
         consistency: Consistency,
     ) -> Result<bool, AuthzError> {
         let r = self
-            .permissions
-            .clone()
-            .check_permission(pb::CheckPermissionRequest {
-                consistency: Some(consistency.pb()),
-                resource: Some(resource.pb()),
-                permission: permission.to_string(),
-                subject: Some(subject.pb()),
-                context: None,
-                with_tracing: false,
-            })
-            .await?
-            .into_inner();
+            .check_raw(resource, permission, subject, &consistency)
+            .await?;
         Ok(r.permissionship == pb::check_permission_response::Permissionship::HasPermission as i32)
+    }
+
+    async fn check_raw(
+        &self,
+        resource: &Object,
+        permission: &str,
+        subject: &Subject,
+        consistency: &Consistency,
+    ) -> Result<pb::CheckPermissionResponse, AuthzError> {
+        self.call("CheckPermission", |t| {
+            let mut c = self.permissions.clone();
+            let req = request(
+                pb::CheckPermissionRequest {
+                    consistency: Some(consistency.pb()),
+                    resource: Some(resource.pb()),
+                    permission: permission.to_string(),
+                    subject: Some(subject.pb()),
+                    context: None,
+                    with_tracing: false,
+                },
+                t,
+            );
+            async move { Ok(c.check_permission(req).await?.into_inner()) }
+        })
+        .await
     }
 
     /// SpiceDB's current revision (fully consistent): the token of a check
@@ -465,18 +690,8 @@ impl Authz {
         subject: &Subject,
     ) -> Result<String, AuthzError> {
         let r = self
-            .permissions
-            .clone()
-            .check_permission(pb::CheckPermissionRequest {
-                consistency: Some(Consistency::Full.pb()),
-                resource: Some(resource.pb()),
-                permission: permission.to_string(),
-                subject: Some(subject.pb()),
-                context: None,
-                with_tracing: false,
-            })
-            .await?
-            .into_inner();
+            .check_raw(resource, permission, subject, &Consistency::Full)
+            .await?;
         r.checked_at
             .map(|t| t.token)
             .filter(|t| !t.is_empty())
@@ -490,28 +705,33 @@ impl Authz {
         filter: &Filter,
         consistency: Consistency,
     ) -> Result<(Vec<Rel>, String), AuthzError> {
-        let mut stream = self
-            .permissions
-            .clone()
-            .read_relationships(pb::ReadRelationshipsRequest {
-                consistency: Some(consistency.pb()),
-                relationship_filter: Some(filter.pb()),
-                optional_limit: 0,
-                optional_cursor: None,
-            })
-            .await?
-            .into_inner();
-        let mut out = Vec::new();
-        let mut at = String::new();
-        while let Some(item) = stream.message().await? {
-            if let Some(t) = item.read_at {
-                at = t.token;
+        self.call("ReadRelationships", |t| {
+            let mut c = self.permissions.clone();
+            let req = request(
+                pb::ReadRelationshipsRequest {
+                    consistency: Some(consistency.pb()),
+                    relationship_filter: Some(filter.pb()),
+                    optional_limit: 0,
+                    optional_cursor: None,
+                },
+                t,
+            );
+            async move {
+                let mut stream = c.read_relationships(req).await?.into_inner();
+                let mut out = Vec::new();
+                let mut at = String::new();
+                while let Some(item) = stream.message().await? {
+                    if let Some(t) = item.read_at {
+                        at = t.token;
+                    }
+                    if let Some(r) = item.relationship.and_then(Rel::from_pb) {
+                        out.push(r);
+                    }
+                }
+                Ok((out, at))
             }
-            if let Some(r) = item.relationship.and_then(Rel::from_pb) {
-                out.push(r);
-            }
-        }
-        Ok((out, at))
+        })
+        .await
     }
 
     /// The ids of every `subject_type` with `permission` on `resource`
@@ -523,32 +743,37 @@ impl Authz {
         subject_type: &str,
         consistency: Consistency,
     ) -> Result<Vec<String>, AuthzError> {
-        let mut stream = self
-            .permissions
-            .clone()
-            .lookup_subjects(pb::LookupSubjectsRequest {
-                consistency: Some(consistency.pb()),
-                resource: Some(resource.pb()),
-                permission: permission.to_string(),
-                subject_object_type: subject_type.to_string(),
-                optional_subject_relation: String::new(),
-                context: None,
-                optional_concrete_limit: 0,
-                optional_cursor: None,
-                wildcard_option: pb::lookup_subjects_request::WildcardOption::IncludeWildcards
-                    as i32,
-            })
-            .await?
-            .into_inner();
-        let mut out = Vec::new();
-        while let Some(item) = stream.message().await? {
-            if let Some(s) = item.subject {
-                out.push(s.subject_object_id);
+        self.call("LookupSubjects", |t| {
+            let mut c = self.permissions.clone();
+            let req = request(
+                pb::LookupSubjectsRequest {
+                    consistency: Some(consistency.pb()),
+                    resource: Some(resource.pb()),
+                    permission: permission.to_string(),
+                    subject_object_type: subject_type.to_string(),
+                    optional_subject_relation: String::new(),
+                    context: None,
+                    optional_concrete_limit: 0,
+                    optional_cursor: None,
+                    wildcard_option: pb::lookup_subjects_request::WildcardOption::IncludeWildcards
+                        as i32,
+                },
+                t,
+            );
+            async move {
+                let mut stream = c.lookup_subjects(req).await?.into_inner();
+                let mut out = Vec::new();
+                while let Some(item) = stream.message().await? {
+                    if let Some(s) = item.subject {
+                        out.push(s.subject_object_id);
+                    }
+                }
+                out.sort();
+                out.dedup();
+                Ok(out)
             }
-        }
-        out.sort();
-        out.dedup();
-        Ok(out)
+        })
+        .await
     }
 
     /// The ids of every `resource_type` `subject` has `permission` on.
@@ -559,34 +784,41 @@ impl Authz {
         subject: &Subject,
         consistency: Consistency,
     ) -> Result<Vec<String>, AuthzError> {
-        let mut stream = self
-            .permissions
-            .clone()
-            .lookup_resources(pb::LookupResourcesRequest {
-                consistency: Some(consistency.pb()),
-                resource_object_type: resource_type.to_string(),
-                permission: permission.to_string(),
-                subject: Some(subject.pb()),
-                context: None,
-                optional_limit: 0,
-                optional_cursor: None,
-                with_debug: false,
-                optional_response_batch_size: 0,
-            })
-            .await?
-            .into_inner();
-        let mut out = Vec::new();
-        while let Some(item) = stream.message().await? {
-            out.push(item.resource_object_id);
-        }
-        out.sort();
-        out.dedup();
-        Ok(out)
+        self.call("LookupResources", |t| {
+            let mut c = self.permissions.clone();
+            let req = request(
+                pb::LookupResourcesRequest {
+                    consistency: Some(consistency.pb()),
+                    resource_object_type: resource_type.to_string(),
+                    permission: permission.to_string(),
+                    subject: Some(subject.pb()),
+                    context: None,
+                    optional_limit: 0,
+                    optional_cursor: None,
+                    with_debug: false,
+                    optional_response_batch_size: 0,
+                },
+                t,
+            );
+            async move {
+                let mut stream = c.lookup_resources(req).await?.into_inner();
+                let mut out = Vec::new();
+                while let Some(item) = stream.message().await? {
+                    out.push(item.resource_object_id);
+                }
+                out.sort();
+                out.dedup();
+                Ok(out)
+            }
+        })
+        .await
     }
 
     /// Changes to relationships of `types` (all types when empty) after
     /// `from` (from now when `None`). Checkpoints with no updates still
-    /// advance the revision.
+    /// advance the revision. The stream has no request timeout (it stays
+    /// open); a lost connection ends it with an error (keepalive finds a
+    /// silent one), and the caller watches again from its last revision.
     pub async fn watch(
         &self,
         types: &[String],
