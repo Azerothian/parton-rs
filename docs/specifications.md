@@ -1592,9 +1592,14 @@ The write's activity is tried `WRITE_ATTEMPTS` (3) times, 200 ms then
 policy would retry a write the database keeps refusing for ever.
 
 Errors: a caller failure becomes `Not permitted: <message>` (the guard's
-wording is kept); a constraint the database refused keeps ormize's wording
-(`Validation error`, `SQLITE_CONSTRAINT: …`, what a direct write answers);
-any other failure is logged and becomes `the mutation's workflow failed`. Missing temporalize, engine or Temporal client →
+wording is kept); a write the caller's input made fail keeps ormize's
+wording, as a direct write answers it: a constraint the database refused
+(`Validation error`, `SQLITE_CONSTRAINT: …`) or a required field left out
+(`notNull Violation: <Model>.<field> cannot be null`); any other failure
+becomes `the mutation's workflow failed`, and its cause (the innermost
+failure's message), the model and the operation go to the server log at
+`error` (`workflow mutations: the workflow failed`); refusals and input
+errors are logged at `info`. The cause never reaches the caller. Missing temporalize, engine or Temporal client →
 `workflow mutations: … is not available`.
 
 ---

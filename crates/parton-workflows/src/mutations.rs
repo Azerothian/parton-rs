@@ -62,11 +62,15 @@ pub fn write_activity_options() -> ActivityConfig {
     }
 }
 
-/// ormize's wording of a constraint failure (`Validation error`,
-/// `SQLITE_CONSTRAINT: …`): meant for the caller, as gqlize answers it for
-/// writes that are not handed off.
-fn is_constraint_message(m: &str) -> bool {
-    m == "Validation error" || m.starts_with("SQLITE_CONSTRAINT: ")
+/// ormize's wording of a write the caller's input made fail, as gqlize
+/// answers it for writes that are not handed off: a constraint the database
+/// refused (`Validation error`, `SQLITE_CONSTRAINT: …`) or a required field
+/// left out (`notNull Violation: <Model>.<field> cannot be null`). No
+/// database detail is in it.
+fn is_input_message(m: &str) -> bool {
+    m == "Validation error"
+        || m.starts_with("SQLITE_CONSTRAINT: ")
+        || m.starts_with("notNull Violation: ")
 }
 
 /// The plugin. See the [module docs](self).
@@ -157,22 +161,82 @@ impl WorkflowMutations {
         let out = t
             .run(op, request, None)
             .await
-            .map_err(|e| match e.kind {
-                // a caller error keeps its message (the guards' wording)
-                Some(_) => OrmError::msg(format!("Not permitted: {}", e.message)),
-                // a constraint the database refused, as ormize words it for
-                // any writer (no database detail in it): kept, as a direct
-                // write would answer
-                None if is_constraint_message(&e.message) => OrmError::msg(e.message),
-                None => {
-                    tracing::error!(error = %e, model = %model, "workflow mutations: the workflow failed");
-                    OrmError::msg("the mutation's workflow failed")
-                }
-            })?;
+            .map_err(|e| failure(&model, op, e))?;
         Ok(out
             .as_array()
             .map(|rows| rows.iter().filter_map(|r| r.as_object().cloned()).collect())
             .unwrap_or_default())
+    }
+}
+
+/// The caller's answer for a failed workflow; the server log has the cause.
+fn failure(
+    model: &str,
+    op: Op,
+    e: parton_temporalize::temporalize::temporal::ClientError,
+) -> OrmError {
+    let op = op.as_str();
+    match e.kind {
+        // a caller error keeps its message (the guards' wording)
+        Some(kind) => {
+            tracing::info!(model, op, kind = ?kind, error = %e.message, "workflow mutations: refused");
+            OrmError::msg(format!("Not permitted: {}", e.message))
+        }
+        // the caller's input, as ormize words it for any writer: kept, as a
+        // direct write would answer
+        None if is_input_message(&e.message) => {
+            tracing::info!(model, op, error = %e.message, "workflow mutations: the write was refused");
+            OrmError::msg(e.message)
+        }
+        // anything else stays in the log: the caller learns only that it
+        // failed
+        None => {
+            tracing::error!(
+                model,
+                op,
+                cause = %e.message,
+                "workflow mutations: the workflow failed (the caller is told only that)"
+            );
+            OrmError::msg("the mutation's workflow failed")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parton_temporalize::temporalize::names::ErrorType;
+    use parton_temporalize::temporalize::temporal::ClientError;
+
+    fn answer(kind: Option<ErrorType>, message: &str) -> String {
+        failure(
+            "SiteRole",
+            Op::Mutate,
+            ClientError {
+                kind,
+                message: message.into(),
+            },
+        )
+        .message
+    }
+
+    #[test]
+    fn input_errors_keep_their_wording_and_the_rest_is_generic() {
+        let not_null = "notNull Violation: SiteRole.siteId cannot be null,\nnotNull Violation: SiteRole.roleId cannot be null";
+        assert_eq!(answer(None, not_null), not_null);
+        assert_eq!(answer(None, "Validation error"), "Validation error");
+        assert_eq!(
+            answer(Some(ErrorType::Forbidden), "no"),
+            "Not permitted: no"
+        );
+        // a database or engine error never reaches the caller
+        assert_eq!(
+            answer(
+                None,
+                "error returned from database: relation \"x\" does not exist"
+            ),
+            "the mutation's workflow failed"
+        );
     }
 }
 
