@@ -243,7 +243,8 @@ async fn login_changes_the_session_id_and_logout_flushes_it() {
     let r = login(&app, "Alice@Example.test", "alice-password", "10.0.0.2").await;
     assert_eq!(r.status, StatusCode::OK);
 
-    // logout deletes the session from the store
+    // logout is POST only: a GET (a link, an image on another site) and a
+    // form POST are refused, and the session stays
     let out = call(
         &app,
         "GET",
@@ -253,24 +254,58 @@ async fn login_changes_the_session_id_and_logout_flushes_it() {
         "10.0.0.1",
     )
     .await;
-    assert!(out.status.is_redirection());
-    assert_eq!(out.location.as_deref(), Some("/"));
-    assert_eq!(whoami(&app, &cookie).await, Value::Null);
-    // POST works too
-    let c2 = login(&app, "alice", "alice-password", "10.0.0.1")
-        .await
-        .cookie
+    assert_eq!(out.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(whoami(&app, &cookie).await, json!(1), "GET did not log out");
+    let mut form = Request::builder()
+        .method("POST")
+        .uri("/auth.api/logout")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::empty())
         .unwrap();
+    form.extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>("10.0.0.1:1".parse().unwrap()));
+    let res = app.clone().oneshot(form).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        whoami(&app, &cookie).await,
+        json!(1),
+        "a form did not log out"
+    );
+
+    // a JSON POST deletes the session from the store
     let out = call(
         &app,
         "POST",
         "/auth.api/logout",
-        None,
-        Some(&c2),
+        Some(json!({})),
+        Some(&cookie),
         "10.0.0.1",
     )
     .await;
     assert!(out.status.is_redirection());
+    assert_eq!(out.location.as_deref(), Some("/"));
+    assert_eq!(whoami(&app, &cookie).await, Value::Null);
+    // with `Accept: application/json`, where to go next as JSON
+    let c2 = login(&app, "alice", "alice-password", "10.0.0.1")
+        .await
+        .cookie
+        .unwrap();
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/auth.api/logout")
+        .header(header::COOKIE, &c2)
+        .header("x-requested-with", "fetch")
+        .header(header::ACCEPT, "application/json")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>("10.0.0.1:1".parse().unwrap()));
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body, json!({"redirect": "/"}));
     assert_eq!(whoami(&app, &c2).await, Value::Null);
     loaf.shutdown().await.unwrap();
 }

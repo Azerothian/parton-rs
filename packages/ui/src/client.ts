@@ -8,7 +8,7 @@
  * | queries, mutations | `POST {host}{path}` (`/graphql.api`), `content-type: application/json` |
  * | uploads | `POST {host}{path}`, `multipart/form-data` with `GraphQL-Require-Preflight: 1` |
  * | local login | `POST {host}{authPath}/login`, JSON `{username, password}` |
- * | logout | `GET {host}{authPath}/logout` |
+ * | logout | `POST {host}{authPath}/logout`, JSON `{}` (`GET` is refused: no other site can log a user out) |
  * | forgot password | `POST {host}{authPath}/forgot-password`, JSON `{username}` |
  * | reset password | `POST {host}{authPath}/reset-password`, JSON `{token, password}` |
  * | OIDC login | the browser goes to `{host}{authPath}/login?return_to=<path>` |
@@ -154,11 +154,19 @@ export interface PartonClient {
   ): Promise<T>;
   /** Local login (parton-auth-local); keeps the session cookie. */
   login(username: string, password: string): Promise<LoginUser>;
-  /** Ends the session (`GET /auth.api/logout`, its redirect not followed). */
-  logout(): Promise<void>;
+  /**
+   * Ends the session (`POST /auth.api/logout` as JSON; a redirect answer is
+   * not followed, and any 2xx or 3xx is success). Resolves to where the
+   * browser should go next when the server says (`{"redirect": url}`: `/`,
+   * or the OIDC provider's end-session URL), else `undefined`.
+   */
+  logout(): Promise<string | undefined>;
   /** Where the browser goes for an OIDC login. */
   loginUrl(returnTo?: string): string;
-  /** Where the browser goes to log out (ends the provider's session too). */
+  /**
+   * The logout endpoint. It takes only a JSON `POST` ({@link logout}): a
+   * link or a navigation to it does not log out.
+   */
   logoutUrl(): string;
   /**
    * Asks for a reset mail (`POST /auth.api/forgot-password`, a user name or
@@ -371,16 +379,28 @@ export function createPartonClient(
     },
     async logout() {
       const res = await doFetch(join(ep.host, `${ep.authPath}/logout`), {
-        ...base(),
-        method: "GET",
+        ...base({
+          "content-type": "application/json",
+          accept: "application/json",
+        }),
+        method: "POST",
+        body: "{}",
         redirect: "manual",
       });
-      // a redirect (to `/` or the provider) is the answer; it is not followed
+      // a redirect (to `/` or the provider) is an answer too; it is not
+      // followed
       if (res.type !== "opaqueredirect" && res.status >= 400) {
         throw new PartonRequestError(
           `Logout failed: ${res.status}`,
           res.status,
         );
+      }
+      if (!res.ok) return undefined;
+      try {
+        const to = ((await res.json()) as { redirect?: unknown }).redirect;
+        return typeof to === "string" && to ? to : undefined;
+      } catch {
+        return undefined;
       }
     },
     loginUrl(returnTo?: string) {

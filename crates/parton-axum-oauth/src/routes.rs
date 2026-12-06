@@ -1,12 +1,13 @@
-//! `{prefix}/login`, the callback, `{prefix}/logout` and `{prefix}/me`.
+//! `{prefix}/login`, the callback, `POST {prefix}/logout` and `{prefix}/me`.
 
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -30,8 +31,7 @@ pub(crate) fn add(me: Arc<OAuthSlice>, r: Router<Loaf>) -> Router<Loaf> {
     };
     let login_me = me.clone();
     let callback_me = me.clone();
-    let logout_me = me.clone();
-    let logout_me2 = me;
+    let logout_me = me;
     r.route(
         &format!("{p}/login"),
         get(move |s: Session, q: Query<LoginParams>| login(login_me.clone(), s, q)),
@@ -46,8 +46,7 @@ pub(crate) fn add(me: Arc<OAuthSlice>, r: Router<Loaf>) -> Router<Loaf> {
     )
     .route(
         &format!("{p}/logout"),
-        get(move |s: Session| logout(logout_me.clone(), s))
-            .post(move |s: Session| logout(logout_me2.clone(), s)),
+        post(move |s: Session, h: HeaderMap| logout(logout_me.clone(), s, h)),
     )
 }
 
@@ -250,10 +249,7 @@ async fn exchange_code(
     })
 }
 
-async fn logout(me: Arc<OAuthSlice>, session: Session) -> Result<Response, HttpError> {
-    // delete it from the store, not just the cookie: a copy of the cookie
-    // stops working too
-    session.flush().await.map_err(store_error)?;
+async fn logout(me: Arc<OAuthSlice>, session: Session, headers: HeaderMap) -> Response {
     let location = match (
         &me.after_logout,
         me.provider()
@@ -271,7 +267,56 @@ async fn logout(me: Arc<OAuthSlice>, session: Session) -> Result<Response, HttpE
         (Some(after), None) => after.clone(),
         (None, _) => "/".to_owned(),
     };
-    Ok(Redirect::to(&location).into_response())
+    end_session(&session, &headers, &location).await
+}
+
+/// Whether a `POST` is one a page on another site cannot forge: sent as
+/// `application/json`, or with a non-empty `X-Requested-With` or
+/// `GraphQL-Require-Preflight` header (each needs a CORS preflight the
+/// server never grants another site). A plain HTML form can send neither.
+pub fn is_preflighted_post(headers: &HeaderMap) -> bool {
+    let json = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    json || ["x-requested-with", "graphql-require-preflight"]
+        .iter()
+        .any(|h| headers.get(*h).is_some_and(|v| !v.is_empty()))
+}
+
+/// The logout every login slice serves (`POST {prefix}/logout` only; a
+/// `GET` is `405`, so another site cannot log a user out with a link or an
+/// image, even though the `SameSite=Lax` cookie goes with top-level `GET`s).
+///
+/// Refuses (`415`) a `POST` that is not [`is_preflighted_post`], then
+/// deletes the session from the store (not just the cookie: a copy of it
+/// stops working too) and answers where the browser goes next, `location`
+/// (`/`, or the provider's end-session URL): `200 {"redirect": location}`
+/// when the request accepts `application/json` (a script then navigates
+/// there), else `303` to it.
+pub async fn end_session(session: &Session, headers: &HeaderMap, location: &str) -> Response {
+    if !is_preflighted_post(headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({
+                "error": "Send the request as application/json."
+            })),
+        )
+            .into_response();
+    }
+    if let Err(e) = session.flush().await {
+        return store_error(e).into_response();
+    }
+    let wants_json = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"));
+    if wants_json {
+        Json(serde_json::json!({ "redirect": location })).into_response()
+    } else {
+        Redirect::to(location).into_response()
+    }
 }
 
 fn store_error(e: parton_axum::tower_sessions::session::Error) -> HttpError {

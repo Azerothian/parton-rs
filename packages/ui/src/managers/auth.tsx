@@ -24,12 +24,16 @@ export interface AuthContextValue {
    * role decides it) and every query refetched.
    */
   login: (username: string, password: string) => Promise<LoginUser>;
-  /** `GET /auth.api/logout`, then the schema is reloaded. */
+  /** `POST /auth.api/logout`, then the schema is reloaded. */
   logout: () => Promise<void>;
   /** Sends the browser to the OIDC login, back to `returnTo` (default: here). */
   loginWithRedirect: (returnTo?: string) => void;
-  /** Sends the browser to the logout route (ends the provider session too). */
-  logoutWithRedirect: () => void;
+  /**
+   * Logs out (`POST /auth.api/logout`), then sends the browser where the
+   * server says: the OIDC provider's end-session URL (ending its session
+   * too) when configured, else `/`.
+   */
+  logoutWithRedirect: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue>({
@@ -38,7 +42,7 @@ const AuthContext = createContext<AuthContextValue>({
   login: () => Promise.reject(new Error("AuthManager is missing")),
   logout: () => Promise.reject(new Error("AuthManager is missing")),
   loginWithRedirect: () => {},
-  logoutWithRedirect: () => {},
+  logoutWithRedirect: () => Promise.reject(new Error("AuthManager is missing")),
 });
 
 export interface AuthManagerProps {
@@ -86,8 +90,9 @@ export function AuthManager(props: AuthManagerProps) {
     },
     [client, location.pathname, location.search],
   );
-  const logoutWithRedirect = useCallback(() => {
-    window.location.assign(client.logoutUrl());
+  const logoutWithRedirect = useCallback(async () => {
+    const to = await client.logout();
+    window.location.assign(to ?? "/");
   }, [client]);
 
   if (loading && !user) {

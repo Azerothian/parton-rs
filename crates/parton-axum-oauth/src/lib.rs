@@ -9,9 +9,11 @@
 //! - **Browsers:** `GET {prefix}/login` starts an authorization-code login
 //!   with PKCE, the callback verifies the ID token, and the user is kept in
 //!   the axum slice's server-side session ([`AxumSlice::sessions`] or
-//!   `redis_sessions`, which login needs). `{prefix}/logout` deletes the
-//!   session (and ends the provider's session, if
-//!   [`OAuthSlice::after_logout`] is set).
+//!   `redis_sessions`, which login needs). `POST {prefix}/logout` (as
+//!   `application/json` or with `X-Requested-With`; never a `GET`, which any
+//!   site could trigger) deletes the session and answers where to go next:
+//!   the provider's end-session URL if [`OAuthSlice::after_logout`] is set
+//!   ([`end_session`]).
 //!
 //! Handlers take an [`AuthUser`] (or [`MaybeAuthUser`]) and get the caller
 //! from either source. `GET {prefix}/me` returns it as JSON.
@@ -74,7 +76,8 @@
 //!   `HttpOnly` and `Secure`. Over plain `http` in development, use
 //!   `sessions_with(store, |l| l.with_secure(false))`.
 //! - **CSRF.** `SameSite=Lax` keeps cross-site `POST`s from carrying the
-//!   session. Keep state-changing routes off `GET`.
+//!   session. Keep state-changing routes off `GET`, and take their `POST`s
+//!   only as [`is_preflighted_post`] (logout does).
 
 mod provider;
 mod routes;
@@ -93,6 +96,7 @@ use url::Url;
 
 use provider::Provider;
 pub use provider::{ProviderMetadata, TokenError};
+pub use routes::{end_session, is_preflighted_post};
 pub use session::{SessionUser, USER_KEY as SESSION_USER_KEY};
 pub use user::{AuthRejection, AuthSource, AuthUser, MaybeAuthUser};
 

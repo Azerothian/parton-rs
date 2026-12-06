@@ -340,6 +340,19 @@ impl App {
         req.send().await.unwrap()
     }
 
+    /// `POST {path}` as the UI sends it: JSON.
+    async fn post_json(&self, path: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut req = self
+            .http
+            .post(self.url(path))
+            .header("content-type", "application/json")
+            .body("{}");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send().await.unwrap()
+    }
+
     async fn bearer(&self, path: &str, token: &str) -> (u16, String) {
         let res = self
             .get(path, &[("authorization", &format!("Bearer {token}"))])
@@ -604,7 +617,27 @@ async fn browser_login_sets_a_session_and_logout_ends_it() {
     assert_eq!(me["email"], "ada@example.com");
     assert!(me["expires_at"].as_u64().unwrap() > now() + 8 * 3600 - 60);
 
+    // logout is POST only: a GET (a link or an image on another site, which
+    // the SameSite=Lax cookie goes with) and a form POST are refused
     let out = app.get("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(out.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let out = app
+        .http
+        .post(app.url("/auth/logout"))
+        .header("cookie", &cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("a=1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        200,
+        "still logged in"
+    );
+
+    let out = app.post_json("/auth/logout", &[("cookie", &cookie)]).await;
     assert_eq!(out.status(), StatusCode::SEE_OTHER);
     assert_eq!(location(&out), "/");
     let cleared = out.headers()[SET_COOKIE].to_str().unwrap();
@@ -624,7 +657,7 @@ async fn browser_login_sets_a_session_and_logout_ends_it() {
 #[tokio::test]
 async fn logout_ends_the_provider_session_when_configured() {
     let app = app(|o, a| with_login(o, a).after_logout("http://app.example/bye")).await;
-    let out = app.get("/auth/logout", &[]).await;
+    let out = app.post_json("/auth/logout", &[]).await;
     let to = url::Url::parse(&location(&out)).unwrap();
     assert_eq!(
         to.as_str().split('?').next().unwrap(),
@@ -633,6 +666,18 @@ async fn logout_ends_the_provider_session_when_configured() {
     let q: HashMap<_, _> = to.query_pairs().into_owned().collect();
     assert_eq!(q["client_id"], "my-app");
     assert_eq!(q["post_logout_redirect_uri"], "http://app.example/bye");
+    // a script asks for JSON and navigates there itself
+    let out = app
+        .http
+        .post(app.url("/auth/logout"))
+        .header("x-requested-with", "fetch")
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::OK);
+    let body: Value = out.json().await.unwrap();
+    assert_eq!(body["redirect"].as_str(), Some(to.as_str()));
     app.loaf.shutdown().await.unwrap();
 }
 
@@ -780,7 +825,9 @@ async fn a_redis_session_survives_an_app_restart() {
         r#"Ada Session ["admin", "seen-by-hook"]"#
     );
     // logout deletes it from Redis
-    second.get("/auth/logout", &[("cookie", &cookie)]).await;
+    second
+        .post_json("/auth/logout", &[("cookie", &cookie)])
+        .await;
     assert_eq!(
         second
             .get("/private", &[("cookie", &cookie)])

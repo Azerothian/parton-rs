@@ -10,9 +10,13 @@
 //!   `401 {"error": "Invalid username or password"}` whatever went wrong
 //!   (unknown user, wrong password, disabled user, no local password); the
 //!   reason is logged, never answered. `429` when rate limited.
-//! - `GET|POST {prefix}/logout`: deletes the session from the store and
-//!   redirects to `/` (served by `OAuthSlice` instead when its login is on
-//!   the same prefix: the same session, the same flush).
+//! - `POST {prefix}/logout`, as `application/json` or with a non-empty
+//!   `X-Requested-With` / `GraphQL-Require-Preflight` header (a `GET` is
+//!   `405`, another form `415`: no other site can log a user out): deletes
+//!   the session from the store and answers `303` to `/`, or
+//!   `200 {"redirect": "/"}` to `Accept: application/json` (served by
+//!   `OAuthSlice` instead when its login is on the same prefix: the same
+//!   session, the same flush, the provider's end-session URL).
 //! - `POST {prefix}/forgot-password` `{"username"}` (a user name or email):
 //!   always `200 {"ok": true}`; if a user with a local password and an email
 //!   address matches, a single-use reset link (a random 256-bit token; only
@@ -65,8 +69,8 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -902,7 +906,7 @@ impl AuthLocalSlice {
             );
         }
         if self.serves_logout(&loaf) {
-            r = r.route(&format!("{p}/logout"), get(logout).post(logout));
+            r = r.route(&format!("{p}/logout"), post(logout));
         }
         Ok(r)
     }
@@ -1031,14 +1035,10 @@ async fn session_user(loaf: &Loaf, bearer: bool, session: Option<Session>) -> Op
     }
 }
 
-async fn logout(session: Session) -> Response {
-    // from the store, not just the cookie: a copy of the cookie stops
-    // working too
-    if let Err(e) = session.flush().await {
-        tracing::error!(error = %e, "auth-local: the session store failed");
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
-    }
-    Redirect::to("/").into_response()
+/// `POST` only, as `application/json` or with `X-Requested-With`: see
+/// [`parton_axum_oauth::end_session`].
+async fn logout(session: Session, headers: HeaderMap) -> Response {
+    parton_axum_oauth::end_session(&session, &headers, "/").await
 }
 
 #[cfg(test)]

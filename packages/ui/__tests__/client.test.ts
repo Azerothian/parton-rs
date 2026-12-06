@@ -243,14 +243,32 @@ describe("login and logout (/auth.api)", () => {
     expect((err as Error).message).toBe("Invalid username or password");
   });
 
-  it("GETs /auth.api/logout without following its redirect", async () => {
+  it("POSTs JSON to /auth.api/logout without following its redirect", async () => {
     const { f, calls } = mock(
       () => new Response(null, { status: 303, headers: { location: "/" } }),
     );
-    await createPartonClient({}, f).logout();
+    expect(await createPartonClient({}, f).logout()).toBeUndefined();
     expect(calls[0].url).toBe("/auth.api/logout");
-    expect(calls[0].init.method).toBe("GET");
+    expect(calls[0].init.method).toBe("POST");
+    expect(header(calls[0], "content-type")).toBe("application/json");
     expect(calls[0].init.redirect).toBe("manual");
+  });
+
+  it("answers where to go after logout when the server says", async () => {
+    const { f } = mock(() =>
+      json({ redirect: "https://idp.example/logout?client_id=app" }),
+    );
+    expect(await createPartonClient({}, f).logout()).toBe(
+      "https://idp.example/logout?client_id=app",
+    );
+  });
+
+  it("throws when logout is refused", async () => {
+    const { f } = mock(() => json({ error: "no" }, 415));
+    const err = await createPartonClient({}, f)
+      .logout()
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PartonRequestError);
   });
 
   it("POSTs forgot-password and reset-password as JSON", async () => {
