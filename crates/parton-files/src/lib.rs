@@ -85,7 +85,8 @@ pub fn policies(p: RlsPolicies) -> RlsPolicies {
 mod store;
 
 pub use store::{
-    Bytes, GetOptions, ObjectInfo, ObjectStream, Presigned, PutOptions, S3Config, Store, MAX_EXPIRY,
+    Bytes, GetOptions, ObjectInfo, ObjectStream, Presigned, PutOptions, S3Config, StableSigning,
+    Store, MAX_EXPIRY,
 };
 
 /// The slice. See the [crate docs](crate).

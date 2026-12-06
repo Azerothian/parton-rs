@@ -111,6 +111,35 @@ async fn presigns_lists_streams_and_deletes_by_prefix() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(http.get(&short.url).send().await.unwrap().status(), 403);
 
+    // stable presigning: the same URL within a time bucket (signed at its
+    // start, in the past), and S3 takes it
+    let stable = store
+        .presign_get_stable(&format!("{a}1.txt"), &GetOptions::default())
+        .unwrap();
+    assert_eq!(
+        stable,
+        store
+            .presign_get_stable(&format!("{a}1.txt"), &GetOptions::default())
+            .unwrap()
+    );
+    let r = http.get(&stable.url).send().await.unwrap();
+    assert_eq!(r.status(), 200, "a URL signed at the bucket's start works");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"one");
+    // one signed 14 minutes ago (late in its bucket) still works
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let old = store
+        .presign_get_stable_at(&format!("{a}1.txt"), &GetOptions::default(), now - 14 * 60)
+        .unwrap();
+    assert_eq!(http.get(&old.url).send().await.unwrap().status(), 200);
+    // and one whose expiry has passed does not
+    let gone = store
+        .presign_get_stable_at(&format!("{a}1.txt"), &GetOptions::default(), now - 2 * 3600)
+        .unwrap();
+    assert_eq!(http.get(&gone.url).send().await.unwrap().status(), 403);
+
     // presigned PUT: the signed headers must be sent as signed
     let up_key = format!("{root}/up/photo.jpg");
     let p = store

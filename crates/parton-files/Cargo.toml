@@ -19,6 +19,8 @@ sea-orm = { workspace = true, features = ["postgres-array"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 rusty-s3 = "0.12"
+# the time rusty-s3 signs at (stable presigned URLs)
+jiff = { version = "1", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream"] }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["time"] }

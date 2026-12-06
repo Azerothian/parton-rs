@@ -123,6 +123,53 @@ impl ObjectStream {
 
 pub use axum::body::Bytes;
 
+/// How [`Store::presign_get_stable`] signs: against the start of the
+/// current time bucket (`floor(now / bucket) * bucket`) rather than now, so
+/// the same key and options give the **same URL** for the whole bucket and
+/// a client polling a page (thumbnails) keeps hitting its cache. Each URL
+/// lasts `expires` from the bucket's start, so it works for at least
+/// `expires - bucket` after it is handed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StableSigning {
+    /// Default 15 minutes.
+    pub bucket: Duration,
+    /// Default 1 hour; more than `bucket`, at most 7 days.
+    pub expires: Duration,
+}
+
+impl Default for StableSigning {
+    fn default() -> Self {
+        StableSigning {
+            bucket: Duration::from_secs(15 * 60),
+            expires: Duration::from_secs(3600),
+        }
+    }
+}
+
+impl StableSigning {
+    pub fn new(bucket: Duration, expires: Duration) -> Result<Self, Error> {
+        let s = StableSigning { bucket, expires };
+        s.check()?;
+        Ok(s)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        expiry(self.expires)?;
+        if self.bucket.as_secs() == 0 || self.bucket >= self.expires {
+            return Err(Error::msg(
+                "object store: a stable signing bucket is at least 1 second and shorter than the expiry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The bucket's start for `now` (unix seconds).
+    fn start(&self, now: u64) -> u64 {
+        let b = self.bucket.as_secs();
+        now - now % b
+    }
+}
+
 /// A bucket on an S3-compatible store (presigned requests over reqwest).
 #[derive(Clone)]
 pub struct Store {
@@ -131,6 +178,7 @@ pub struct Store {
     public: Bucket,
     credentials: Credentials,
     http: reqwest::Client,
+    stable: StableSigning,
 }
 
 const SIGNED_FOR: Duration = Duration::from_secs(60);
@@ -179,7 +227,21 @@ impl Store {
             public: bucket_at(c.public_endpoint.as_deref().unwrap_or(&c.endpoint))?,
             credentials: Credentials::new(c.access_key.clone(), c.secret_key.clone()),
             http: reqwest::Client::new(),
+            stable: StableSigning::default(),
         })
+    }
+
+    /// How [`Store::presign_get_stable`] signs (default
+    /// [`StableSigning::default`]: 15 minute buckets, 1 hour URLs).
+    pub fn stable_signing(mut self, s: StableSigning) -> Result<Self, Error> {
+        s.check()?;
+        self.stable = s;
+        Ok(self)
+    }
+
+    /// The current [`StableSigning`].
+    pub fn stable(&self) -> StableSigning {
+        self.stable
     }
 
     fn check(r: reqwest::Response, what: &str) -> Result<reqwest::Response, Error> {
@@ -264,13 +326,45 @@ impl Store {
     /// A URL that reads `key` until `expires_in` passes (1 s to 7 days),
     /// answering with the overrides in `options`. Hand it only to callers
     /// allowed to read the object: anyone holding it can, until it expires.
+    /// Each call signs a new URL; for URLs a page shows again and again
+    /// (and a browser should cache), use [`Store::presign_get_stable`].
     pub fn presign_get(
         &self,
         key: &str,
         expires_in: Duration,
         options: &GetOptions,
     ) -> Result<Presigned, Error> {
-        let expires_in = expiry(expires_in)?;
+        self.presign_get_at(key, expiry(expires_in)?, options, now_secs())
+    }
+
+    /// Like [`Store::presign_get`], but the same `key` and `options` give
+    /// the same URL for the whole current time bucket
+    /// ([`Store::stable_signing`]): it is signed at the bucket's start and
+    /// lasts the stable expiry from there, so it stays valid for at least
+    /// `expires - bucket` (45 minutes by default). Signing is a local HMAC;
+    /// nothing is cached.
+    pub fn presign_get_stable(&self, key: &str, options: &GetOptions) -> Result<Presigned, Error> {
+        self.presign_get_stable_at(key, options, now_secs())
+    }
+
+    /// [`Store::presign_get_stable`] as if it were `now` (unix seconds).
+    pub fn presign_get_stable_at(
+        &self,
+        key: &str,
+        options: &GetOptions,
+        now: u64,
+    ) -> Result<Presigned, Error> {
+        let start = self.stable.start(now);
+        self.presign_get_at(key, self.stable.expires, options, start)
+    }
+
+    fn presign_get_at(
+        &self,
+        key: &str,
+        expires_in: Duration,
+        options: &GetOptions,
+        at: u64,
+    ) -> Result<Presigned, Error> {
         let mut action = GetObject::new(&self.public, Some(&self.credentials), key);
         if let Some(v) = &options.content_disposition {
             header_value("content disposition", v)?;
@@ -284,10 +378,12 @@ impl Store {
                 .query_mut()
                 .insert("response-content-type", v.clone());
         }
+        let time = jiff::Timestamp::from_second(i64::try_from(at).map_err(Error::handler)?)
+            .map_err(Error::handler)?;
         Ok(Presigned {
-            url: action.sign(expires_in).to_string(),
+            url: action.sign_with_time(expires_in, &time).to_string(),
             headers: Vec::new(),
-            expires_at: now_secs() + expires_in.as_secs(),
+            expires_at: at + expires_in.as_secs(),
         })
     }
 
@@ -398,5 +494,78 @@ impl Store {
             removed += batch.len();
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Store {
+        Store::new(&S3Config {
+            endpoint: "http://s3.internal:9000".into(),
+            bucket: "files".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            region: "us-east-1".into(),
+            public_endpoint: Some("https://files.example".into()),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn stable_urls_hold_within_a_bucket_and_change_across_buckets() {
+        let s = store();
+        let o = GetOptions {
+            content_type: Some("image/jpeg".into()),
+            ..Default::default()
+        };
+        let t0 = 900 * 2_000_001; // a bucket's start
+        let a = s.presign_get_stable_at("t/1.jpg", &o, t0).unwrap();
+        let b = s.presign_get_stable_at("t/1.jpg", &o, t0 + 899).unwrap();
+        assert_eq!(a, b, "the same URL for the whole bucket");
+        assert_eq!(a.expires_at, t0 + 3600);
+        assert!(a.url.starts_with("https://files.example/files/t/1.jpg?"));
+        let next = s.presign_get_stable_at("t/1.jpg", &o, t0 + 900).unwrap();
+        assert_ne!(a.url, next.url, "a new bucket, a new URL");
+        assert_eq!(next.expires_at, t0 + 900 + 3600);
+        // other keys and options sign differently
+        assert_ne!(
+            a.url,
+            s.presign_get_stable_at("t/2.jpg", &o, t0).unwrap().url
+        );
+        assert_ne!(
+            a.url,
+            s.presign_get_stable_at("t/1.jpg", &GetOptions::default(), t0)
+                .unwrap()
+                .url
+        );
+        // valid for at least expires - bucket after it is handed out
+        assert!(b.expires_at - (t0 + 899) > 2700);
+        // plain presigning signs at the time it is asked
+        let p = s
+            .presign_get("t/1.jpg", Duration::from_secs(60), &o)
+            .unwrap();
+        assert!(p.expires_at >= now_secs() + 59);
+    }
+
+    #[test]
+    fn stable_signing_is_configurable_and_checked() {
+        let s = store()
+            .stable_signing(
+                StableSigning::new(Duration::from_secs(60), Duration::from_secs(300)).unwrap(),
+            )
+            .unwrap();
+        let a = s
+            .presign_get_stable_at("k", &GetOptions::default(), 120)
+            .unwrap();
+        let b = s
+            .presign_get_stable_at("k", &GetOptions::default(), 179)
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.expires_at, 420);
+        assert!(StableSigning::new(Duration::from_secs(600), Duration::from_secs(600)).is_err());
+        assert!(StableSigning::new(Duration::ZERO, Duration::from_secs(600)).is_err());
+        assert!(StableSigning::new(Duration::from_secs(60), MAX_EXPIRY * 2).is_err());
     }
 }
