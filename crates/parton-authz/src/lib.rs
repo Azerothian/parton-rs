@@ -1389,8 +1389,12 @@ impl AuthzFile {
         };
         insert(expected.iter().map(|r| r.to_string()).collect()).await?;
         for chunk in updates.chunks(500) {
-            env.authz
+            let token = env
+                .authz
                 .write(chunk)
+                .await
+                .map_err(AuthzFileError::failed)?;
+            parton_spicedb::record_role_writes(env.db, chunk, &token)
                 .await
                 .map_err(AuthzFileError::failed)?;
         }

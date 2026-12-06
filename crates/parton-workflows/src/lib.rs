@@ -217,7 +217,13 @@ impl CoreActivities {
             .ok_or_else(|| transient("the spicedb slice is not loaded"))?
             .authz()
             .map_err(transient)?;
-        authz.write(&updates).await.map_err(transient)
+        let token = authz.write(&updates).await.map_err(transient)?;
+        // a role change applies to the user's next request, on every replica
+        let db = SeaOrmSlice::from_loaf(&self.loaf).map_err(transient)?;
+        parton_spicedb::record_role_writes(&db, &updates, &token)
+            .await
+            .map_err(transient)?;
+        Ok(token)
     }
 
     /// The changes that give `user` exactly `role` on `site`.

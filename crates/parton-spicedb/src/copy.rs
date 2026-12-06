@@ -333,7 +333,10 @@ impl RelationCopy {
                 .map_err(|e| failed(&e))?;
         }
         for chunk in updates.chunks(CHUNK) {
-            authz.write(chunk).await.map_err(|e| failed(&e))?;
+            let token = authz.write(chunk).await.map_err(|e| failed(&e))?;
+            crate::roles::record_role_writes(&txn, chunk, &token)
+                .await
+                .map_err(|e| failed(&e))?;
         }
         txn.commit().await.map_err(|e| failed(&e))?;
         Ok(updates)

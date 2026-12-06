@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parton_core::{ContextRequest, PartonContext, UserRef};
-use parton_data::DataSlice;
+use parton_data::{DataSlice, RoleResolver};
 use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice};
 use parton_spicedb::{
     Authz, AuthzSchema, Command, Consistency, Definition, MaterializerSlice, Object,
@@ -410,6 +410,75 @@ async fn rls_follows_spicedb() {
     assert_eq!(role_of(7).await.as_deref(), Some("readers"));
     // not a member of any site role: the site's default
     assert_eq!(role_of(99).await.as_deref(), Some("guests"));
+
+    // a role change applies to every following request, with SpiceDB's
+    // default 5 s quantization (the stack runs it with the defaults): the
+    // writer records the write's token, and the default resolver (any
+    // replica: the token is in Postgres) reads at least that fresh
+    let resolver = SpiceDbRoles::new();
+    let candidates = [(1i64, 1i64), (2, 2)];
+    let user30 = UserRef {
+        id: 30,
+        user_name: String::new(),
+        email: None,
+        role_id: None,
+    };
+    let role30 = |r: SpiceDbRoles| {
+        let loaf = loaf.clone();
+        let user = user30.clone();
+        async move { r.role_for(&loaf, &user, 1, &candidates).await.unwrap() }
+    };
+    let assign = |from: i64, to: i64| {
+        let (authz, db) = (authz.clone(), db.clone());
+        async move {
+            let updates = [
+                unrel(&format!("site_role:{from}#member@user:30")),
+                rel(&format!("site_role:{to}#member@user:30")),
+            ];
+            let token = authz.write(&updates).await.unwrap();
+            parton_spicedb::record_role_writes(&db, &updates, &token)
+                .await
+                .unwrap();
+        }
+    };
+    assign(2, 1).await;
+    assert_eq!(role30(resolver.clone()).await, Some(1));
+    // let SpiceDB's cached revision catch up with the first role, so a
+    // stale read would answer it
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut stale_without_token = 0;
+    for (from, to) in [(1, 2), (2, 1), (1, 2)] {
+        assign(from, to).await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut n = 0;
+        while tokio::time::Instant::now() < until {
+            // another replica: a fresh resolver, the token from Postgres
+            assert_eq!(
+                role30(SpiceDbRoles::new()).await,
+                Some(to),
+                "request {n} after the change from site role {from} to {to} saw the old role"
+            );
+            n += 1;
+            if n % 10 == 0 {
+                // what minimize_latency alone would have answered
+                let held = authz
+                    .lookup_resources(
+                        "site_role",
+                        "member",
+                        &Subject::user(30),
+                        Consistency::MinimizeLatency,
+                    )
+                    .await
+                    .unwrap();
+                if !held.contains(&to.to_string()) {
+                    stale_without_token += 1;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(n > 50, "{n} requests");
+    }
+    eprintln!("minimize_latency alone answered the old role {stale_without_token} times");
 
     // the system (the connecting role) is not filtered
     let all = db

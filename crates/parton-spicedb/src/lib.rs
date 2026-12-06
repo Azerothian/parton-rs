@@ -34,7 +34,7 @@ pub mod rls;
 pub use rls::{Check, Command, Ids, RlsError, RlsPolicies, TablePolicy, MODEL_PERMISSIONS};
 pub mod roles;
 
-pub use roles::{base_schema, PartonAuthzSlice, SpiceDbRoles};
+pub use roles::{base_schema, record_role_writes, role_members, PartonAuthzSlice, SpiceDbRoles};
 pub mod permission;
 
 pub use permission::{model_schema, SpiceDbPermission, SpiceDbPermissions};

@@ -57,7 +57,9 @@ use tokio::sync::{oneshot, watch};
 use crate::client::{Authz, AuthzError, Consistency, Filter, Object, Rel, Subject, Update};
 use crate::model::{AuthzSchema, Decomposition, Definition, SubjectType};
 use crate::slice::{SpiceDbSlice, SPICEDB_SCHEMA};
-use crate::store::{authz_checkpoint, authz_fence, authz_grant, authz_member, now_secs};
+use crate::store::{
+    authz_checkpoint, authz_fence, authz_grant, authz_member, authz_role_token, now_secs,
+};
 
 /// The SpiceDB type of the materializer's fences
 /// (`parton_fence:<id>#seen@parton_fence:<id>`). [`MaterializerSlice`] adds
@@ -1083,7 +1085,8 @@ impl MaterializerSlice {
         Ok(b.register(authz_member::Entity)
             .register(authz_grant::Entity)
             .register(authz_checkpoint::Entity)
-            .register(authz_fence::Entity))
+            .register(authz_fence::Entity)
+            .register(authz_role_token::Entity))
     }
 
     /// The fence type [`MaterializerSlice::wait_materialized`] writes.
