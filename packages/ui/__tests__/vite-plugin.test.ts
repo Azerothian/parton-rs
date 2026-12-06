@@ -26,7 +26,7 @@ describe("@parton/ui/vite", () => {
     fs.writeFileSync(
       path.join(root, "src", "plugin.tsx"),
       `import { useState } from "react";
-import { useInRouterContext } from "react-router-dom";
+import { useInRouterContext } from "react-router";
 function Counter() {
   const [n] = useState(41);
   return <p>{n + 1}{useInRouterContext() ? "" : " outside a router"}</p>;

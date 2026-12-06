@@ -10,8 +10,9 @@
  * export default defineConfig({ plugins: [react(), partonPlugin({ entry: "src/plugin.tsx" })] });
  * ```
  *
- * Imports of the shared modules (`react`, `react-dom`, the JSX runtimes,
- * `react-router-dom`, `@tanstack/react-query`, `graphql`, `@parton/ui`, and
+ * Imports of the shared modules (`react`, `react-dom` and
+ * `react-dom/client`, the JSX runtimes, `react-router` (and `react-router/dom`,
+ * `react-router-dom`), `@tanstack/react-query`, `graphql`, `@parton/ui`, and
  * any `shared` given) are not bundled: each becomes a module that reads the
  * app's copy from `globalThis.__PARTON_SHARED__` (put there by the app
  * before it imports the plugin), with the same named exports.
@@ -27,8 +28,11 @@ export const SHARED_GLOBAL = "__PARTON_SHARED__";
 export const SHARED = [
   "react",
   "react-dom",
+  "react-dom/client",
   "react/jsx-runtime",
   "react/jsx-dev-runtime",
+  "react-router",
+  "react-router/dom",
   "react-router-dom",
   "@tanstack/react-query",
   "graphql",

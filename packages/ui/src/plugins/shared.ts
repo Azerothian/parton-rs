@@ -6,9 +6,11 @@
  */
 import * as React from "react";
 import * as ReactDOM from "react-dom";
+import * as ReactDOMClient from "react-dom/client";
 import * as jsxRuntime from "react/jsx-runtime";
 import * as jsxDevRuntime from "react/jsx-dev-runtime";
-import * as ReactRouterDom from "react-router-dom";
+import * as ReactRouter from "react-router";
+import * as ReactRouterDOM from "react-router/dom";
 import * as ReactQuery from "@tanstack/react-query";
 import * as GraphQL from "graphql";
 // the package's own entry: a plugin's `@parton/ui` is the app's
@@ -19,8 +21,11 @@ import { SHARED_GLOBAL } from "./loader";
 export const SHARED_SPECIFIERS = [
   "react",
   "react-dom",
+  "react-dom/client",
   "react/jsx-runtime",
   "react/jsx-dev-runtime",
+  "react-router",
+  "react-router/dom",
   "react-router-dom",
   "@tanstack/react-query",
   "graphql",
@@ -34,9 +39,14 @@ export function sharedModules(): Record<SharedSpecifier, unknown> {
   return {
     react: React,
     "react-dom": ReactDOM,
+    "react-dom/client": ReactDOMClient,
     "react/jsx-runtime": jsxRuntime,
     "react/jsx-dev-runtime": jsxDevRuntime,
-    "react-router-dom": ReactRouterDom,
+    "react-router": ReactRouter,
+    "react-router/dom": ReactRouterDOM,
+    // v7's react-router-dom is react-router plus its DOM entry; a plugin
+    // still importing it gets the app's router
+    "react-router-dom": { ...ReactRouter, ...ReactRouterDOM },
     "@tanstack/react-query": ReactQuery,
     graphql: GraphQL,
     "@parton/ui": PartonUI,

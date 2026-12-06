@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { print } from "graphql";
 import { render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import { decodeJtd } from "../src/client";
 import { cleanDocument } from "../src/jtd";
 import { getPageQuery, getPageQueryResult } from "../src/logic/page";

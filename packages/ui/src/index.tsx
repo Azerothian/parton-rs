@@ -56,7 +56,12 @@ export {
   type AuthManagerProps,
 } from "./managers/auth";
 
-export { default as BaseManager, type BaseManagerProps } from "./managers/base";
+export {
+  default as BaseManager,
+  PartonRouter,
+  type BaseManagerProps,
+  type PartonRouterProps,
+} from "./managers/base";
 
 export {
   default as Page,

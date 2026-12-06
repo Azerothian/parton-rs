@@ -1,5 +1,5 @@
 import React from "react";
-import { Route, Routes, useLocation } from "react-router-dom";
+import { Route, Routes, useLocation } from "react-router";
 import { usePartonUIConfig } from "./config";
 import Page from "./page";
 import { RenderExtension, useGate } from "../plugins/hooks";

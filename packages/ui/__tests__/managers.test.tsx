@@ -6,7 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router";
 import { CborEncoder } from "@jsonjoy.com/json-pack/lib/cbor/CborEncoder";
 import PartonUIConfigManager from "../src/managers/config";
 import Page, { usePage } from "../src/managers/page";

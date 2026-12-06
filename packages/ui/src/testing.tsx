@@ -3,7 +3,7 @@
  * fake parton server, with no network. Test-runner agnostic.
  */
 import React from "react";
-import { MemoryRouter } from "react-router-dom";
+import { PartonRouter } from "./managers/base";
 import { QueryClient } from "@tanstack/react-query";
 import PartonUIConfigManager, {
   type PartonUIConfigInput,
@@ -147,7 +147,7 @@ export interface WithPartonProps extends MockServerOptions {
 }
 
 /**
- * The providers an app gets (config, the schema, React Query, a memory
+ * The providers an app gets (config, the schema, React Query, a memory data
  * router, optionally auth) around `children`, served by a fake server. Each
  * render gets its own QueryClient with retries off.
  */
@@ -169,9 +169,9 @@ export function WithParton(props: WithPartonProps) {
       fetch={server.fetch}
       queryClient={queryClient}
     >
-      <MemoryRouter initialEntries={[props.path ?? "/"]}>
+      <PartonRouter initialPath={props.path ?? "/"}>
         {props.auth ? <AuthManager>{body}</AuthManager> : body}
-      </MemoryRouter>
+      </PartonRouter>
     </PartonUIConfigManager>
   );
 }

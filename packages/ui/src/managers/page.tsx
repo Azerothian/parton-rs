@@ -1,5 +1,5 @@
 import React, { useContext, useEffect } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation } from "react-router";
 import { DefaultError, PartonUIConfigContext } from "./config";
 import { RenderExtension, useGate } from "../plugins/hooks";
 import type { Entry, LayoutExtension, Registry } from "../plugins/types";

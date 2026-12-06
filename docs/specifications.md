@@ -2805,7 +2805,7 @@ sent again on retry.
 parton repository (`packages/ui` at `20ba6bc`) so both sides of the wire are
 in one repository. TypeScript, built with Vite (ES and CJS bundles, `tsc`
 declarations), tested with vitest; node >= 24, pnpm 9. Peer dependencies:
-`react` / `react-dom` 18, `react-router-dom` 6, `graphql` 16; dependencies:
+`react` / `react-dom` 19, `react-router` 7, `graphql` 16; dependencies:
 `@tanstack/react-query` 5, `@jsonjoy.com/json-pack` (CBOR).
 Not published: an app depends on it by git at the parton-rs commit its
 Cargo `rev` names (`git+https://github.com/Azerothian/parton-rs.git#<rev>&path:/packages/ui`);
@@ -2821,11 +2821,12 @@ the `prepare` script (`npm run build`) builds `dist/` on that install.
 | `Slot name=` | every `slot` extension for `name` whose `needs` hold, by `order` then extension id, each in its own error boundary, with the props given and `page` |
 | `PartonRoutes` | the `route` extensions whose `needs` hold (react-router ranks them), and `Page` for every other path |
 | `AuthManager to?` | `useAuth()` → `{user, loading, error, login, logout, loginWithRedirect, logoutWithRedirect}`; `controls.Loader` until the first answer; `login` / `logout` call `/auth.api`, then `reloadSchema()`; `logoutWithRedirect()` POSTs the logout and navigates to its `redirect` (else `/`); with `to`, a caller the server answered as anonymous is navigated there (a failed query is `error`, not anonymous: no redirect) |
-| `BaseManager` | `PartonUIConfigManager` + `BrowserRouter` (`basename`; `router={false}` for one of your own) + optional `AuthManager` + `PartonRoutes` |
+| `BaseManager` | `PartonUIConfigManager` + `PartonRouter` (`basename`; `router={false}` for one of your own) + optional `AuthManager` + `PartonRoutes` |
+| `PartonRouter basename? initialPath?` | a data router (browser; memory from `initialPath`), so `useBlocker` and the other data APIs work: one splat route rendering `children`, made once per `basename` / `initialPath`, the children passed through context |
 | `useQuery(doc, vars)`, `useMutation(doc)`, `useUpload(doc)` | React Query over the client; query key `["parton", schemaVersion, print(doc), vars]` |
 | `gql` | parses once per text (a bounded cache); an interpolated `DocumentNode` adds its fragment definitions, once each by name, after the document |
 | `createPartonClient(endpoint, fetch?)` | the data layer (§31.3) |
-| `@parton/ui/testing` | `WithParton` (the providers, a memory router at `path`, optional `AuthManager`, retries off) over `mockServer({schema?, pages?, user?, graphql?})`, a `fetch` answering the schema, `getPage`, `getCurrentUser` and anything else through `graphql` |
+| `@parton/ui/testing` | `WithParton` (the providers, a memory `PartonRouter` at `path`, optional `AuthManager`, retries off) over `mockServer({schema?, pages?, user?, graphql?})`, a `fetch` answering the schema, `getPage`, `getCurrentUser` and anything else through `graphql` |
 | `loadPlugins`, `installShared`, `@parton/ui/vite` | loading plugins at run time (§31.8) |
 | `@parton/ui/tools/build` | `buildComponentsFile(cwd, input, output, base)`: a module mapping `<base>/<path without extension>` to a `React.lazy` import (relative to `output`) of each component under `input` (tests, stories and declarations left out); Node only |
 
@@ -2914,7 +2915,8 @@ same way.
   source kind, manifests, origins, timeouts, wrong ids and versions, the
   manager waiting or not, the shared set) and `vite-plugin.test.ts` (a
   plugin built with `@parton/ui/vite` bundles no React and runs its hooks
-  on the app's).
+  on the app's), and `router.test.tsx` (`PartonRouter` is a data router in
+  both modes, so `useBlocker` works; a re-render keeps the router).
 
 ### 31.7 Plugins
 
@@ -2992,8 +2994,10 @@ it starts) or `{url, id?, version?}` (an ES module imported at run time);
   role); the loaded ones stay meanwhile. `importPlugin(url)` replaces
   `import()` (tests, other loaders).
 - **Shared modules.** Before importing, the manager puts the app's
-  `react`, `react-dom`, `react/jsx-runtime`, `react/jsx-dev-runtime`,
-  `react-router-dom`, `@tanstack/react-query`, `graphql` and `@parton/ui`
+  `react`, `react-dom`, `react-dom/client`, `react/jsx-runtime`,
+  `react/jsx-dev-runtime`, `react-router`, `react-router/dom` (and
+  `react-router-dom`, the two merged, for plugins still importing it),
+  `@tanstack/react-query`, `graphql` and `@parton/ui`
   (and the config's `shared`) on `globalThis.__PARTON_SHARED__`
   (`installShared`). `@parton/ui/vite`'s `partonPlugin({entry?, fileName?,
   shared?})` builds a plugin as one ES module (`dist/plugin.js`, lazy chunks

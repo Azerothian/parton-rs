@@ -1,7 +1,7 @@
 import React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
-import { useLocation } from "react-router-dom";
+import { useLocation } from "react-router";
 import { WithParton, mockServer } from "../src/testing";
 import { definePartonPlugin } from "../src/plugins/registry";
 import Placeholder from "../src/controls/placeholder";
