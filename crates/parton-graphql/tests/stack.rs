@@ -27,7 +27,9 @@ use std::sync::Mutex;
 
 /// One temporalize request a worker ran: the op, the workflow type, the
 /// caller's role.
-type Seen = (Op, Option<String>, Option<String>);
+/// `(op, workflow type, role, activity type, the activity's model's own
+/// activity name)`.
+type Seen = (Op, Option<String>, Option<String>, Option<String>, String);
 
 /// Records the temporalize requests the workers run.
 #[derive(Default)]
@@ -47,6 +49,8 @@ impl Recorder {
             info.op,
             info.origin.workflow_type.clone(),
             info.context.role.as_ref().map(|r| r.name.clone()),
+            info.origin.activity_type.clone(),
+            info.op.activity(&req.model),
         ));
         Ok(req)
     }
@@ -432,13 +436,21 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         assert_eq!(csv["data"]["models"]["Config"][0]["kind"], json!("layout"), "{csv}");
         let seen = recorder.seen.lock().unwrap().clone();
         assert!(
-            seen.iter().any(|(op, wf, role)| *op == Op::Mutate
+            seen.iter().any(|(op, wf, role, _, _)| *op == Op::Mutate
                 && wf.as_deref() == Some("mutateWorkflow")
                 && role.as_deref() == Some("admin")),
             "{seen:?}"
         );
         assert!(
-            seen.iter().any(|(op, wf, _)| *op == Op::Csv && wf.as_deref() == Some("csvWorkflow")),
+            seen.iter().any(|(op, wf, _, activity, _)| *op == Op::Csv
+                && wf.as_deref() == Some("csvWorkflow")
+                && activity.as_deref() == Some("config.csv")),
+            "{seen:?}"
+        );
+        // every request came through its model's own activity
+        // (`<model-service>.<op>`)
+        assert!(
+            seen.iter().all(|(_, _, _, activity, own)| activity.as_deref() == Some(own.as_str())),
             "{seen:?}"
         );
 

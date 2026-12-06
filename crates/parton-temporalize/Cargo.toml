@@ -25,6 +25,13 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+# the live Temporal test's workflow (an untyped per-model activity call and
+# a header-stamping interceptor)
+temporalio-sdk = { workspace = true }
+temporalio-client = { workspace = true }
+temporalio-common = { workspace = true }
+temporalio-macros = { workspace = true }
+temporalio-workflow = { workspace = true }
 
 [lints]
 workspace = true

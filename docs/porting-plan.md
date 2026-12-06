@@ -85,9 +85,10 @@ Supersedes the role documents of phase 1 (removed in round 4).
   activities, workflows and per-model queues generated from ormize).
 - **temporalize-rs** (github.com/Azerothian/temporalize-rs, pinned by rev):
   `Temporalize` runs every op in-process over ormize (guards, scopes, RLS,
-  projection); the `temporal` feature adds activities `temporalize.<op>`
-  (one per operation: the Rust SDK registers activities by compile-time
-  name), the TS-named generic workflows, `register` and
+  projection); the `temporal` feature adds per-model activities
+  `<model-service>.<op>` (`user.count`, `site-role.findAll`; registered at
+  run time for the models a worker's queue hosts; the request may leave the
+  model out), the TS-named generic workflows, `register` and
   `TemporalizeClient`, plus `ModelProxy` for app workflows and request
   hooks (`Options::validate`, with the call's `Origin`).
 - **`parton-temporalize`**: models from `DATA_MODELS`, one queue
@@ -208,7 +209,7 @@ Not done / deliberately different:
   workflows is refused rather than handed off (its cross-file references
   can't travel).
 - Upstream: parton-rs pins the `postgis` branches of ormize-rs
-  (`f070131`), gqlize-rs (`5904da0`) and temporalize-rs (`37c8809`), and
+  (`760ad2c`), gqlize-rs (`1183772`) and temporalize-rs (`6d617f5`), and
   graphql-jtd-rs `7c238e7` (0.3.0), until they merge.
 - Round 7: on those revs upstream opens the RLS transaction from the config
   alone and reports only the rows the database wrote, so parton no longer

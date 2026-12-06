@@ -16,7 +16,12 @@
 //!   RLS from the config alone on Postgres).
 //! - **`TEMPORAL_WORKER`** registers the activities and generic workflows on
 //!   the worker for [`TemporalizeSlice::queue`] (default `parton.models`;
-//!   run `TemporalSlice::worker("parton.models")`).
+//!   run `TemporalSlice::worker("parton.models")`). temporalize names each
+//!   model's activities `<model-service>.<op>` (`user.count`,
+//!   `site-role.findAll`: [`temporalize::model_service_name`]); parton hosts
+//!   every model on the one queue, so that worker registers them all.
+//!   [`TemporalizeSlice::options`] can split models onto queues of their own
+//!   (`queue_name`), each served by its own worker.
 //!
 //! ## Contexts and validation
 //!
@@ -29,12 +34,18 @@
 //!
 //! On the worker, before any request runs, this slice's hook:
 //!
-//! 1. verifies the signature and its expiry (anything else is refused, as
-//!    `TemporalizeForbidden`, without saying why);
+//! 1. verifies the signature and its expiry of the request's own `context`
+//!    (anything else is refused, as `TemporalizeForbidden`, without saying
+//!    why). A per-model activity may be called with the model left out (the
+//!    activity names it); the context never may: Temporal headers
+//!    ([`Origin::headers`]) are never read for it, so a header can neither
+//!    stand in for a missing context nor override a signed one;
 //! 2. reloads the user (missing or disabled: refused) and rebuilds the
 //!    context through [`parton_core::CONTEXT_CREATE`], so role, site and
 //!    site role come from the database, never from the payload;
-//! 3. runs the [`TEMPORALIZE_REQUEST`] waterfall: any slice can inspect the
+//! 3. names the model as registered (temporalize matches a name
+//!    case-insensitively; the waterfall sees `User`, never `uSeR`);
+//! 4. runs the [`TEMPORALIZE_REQUEST`] waterfall: any slice can inspect the
 //!    request with the rebuilt [`PartonContext`] and where it came from
 //!    ([`RequestInfo`]), rewrite it, or refuse it by returning an error
 //!    (a non-retryable `TemporalizeForbidden` carrying the handler's own
@@ -158,6 +169,14 @@ async fn validate(loaf: Loaf, signer: ContextSigner, v: Validation) -> Result<Re
         .map_err(|e| Failure::transient(e.to_string()))?;
     let mut req = v.request;
     req.context = context.to_json();
+    // temporalize resolves a model name case-insensitively after the hooks:
+    // the waterfall sees the model's own name, so a guard matching
+    // `req.model` cannot be passed by spelling it differently
+    if let Some(engine) = loaf.get::<TemporalizeSlice>().and_then(|t| t.engine().ok()) {
+        if let Some(name) = engine.resolve(&req.model) {
+            req.model = name.to_string();
+        }
+    }
     loaf.execute(
         TEMPORALIZE_REQUEST,
         req,

@@ -15,8 +15,8 @@ and the code disagree, the code and its tests (`crates/*/tests`,
   (keys, slices, dependency sorting, chains, crumbs, errors) are in
   sandwich-rs's `docs/specifications.md`; this document only restates what a
   parton crate relies on.
-- **Upstream model layer:** gqlize-rs `rev 5904da01…` (it re-exports
-  ormize-rs, which it pins at `f070131`), temporalize-rs `rev 37c88097…`
+- **Upstream model layer:** gqlize-rs `rev 11837727…` (it re-exports
+  ormize-rs, which it pins at `760ad2c`), temporalize-rs `rev 6d617f58…`
   (on the same ormize rev), graphql-jtd-rs `rev 7c238e76…` (0.3.0; only
   `parton-gqljdt`). gqlize-rs, ormize-rs and temporalize-rs are on their
   `postgis` branches (PostGIS geometry columns in ormize / gqlize) until
@@ -1407,8 +1407,9 @@ caller contexts.
 
 - `TEMPORALIZE_REQUEST` = `"temporalize:request"`:
   `Event<Request, RequestInfo>`. `RequestInfo { op: Op, origin: Origin
-  (queue and workflow type), context: PartonContext }`. A handler can
-  inspect, rewrite or refuse (return an error) every request.
+  (queue, workflow type, activity type and Temporal headers), context:
+  PartonContext }`. A handler can inspect, rewrite or refuse (return an
+  error) every request.
 - `DEFAULT_QUEUE` = `"parton.models"`. Re-exports `temporalize`, `ErrorType`,
   `Failure`, `Op`, `Origin`, `Request`, `Temporalize`, `Validation`.
 
@@ -1438,7 +1439,16 @@ caller contexts.
   `model` / `model_field` runs `refresh_roles` after each change and every
   `refresh_every`. `parton-graphql`'s `grant` also calls it.
 - `TEMPORAL_WORKER`: on a queue the engine serves,
-  `temporalize::temporal::register(opts, engine, queue, false)`.
+  `temporalize::temporal::register(opts, engine, queue, false)`: the
+  generic workflows (`createWorkflow`, `mutateWorkflow`, ...) and every
+  hosted model's **per-model activities** `<model-service>.<op>`
+  (`temporalize::model_service_name`, lowercase kebab-case: `user.count`,
+  `site-role.findAll`, `note.mutate`). With the default one queue that is
+  every model's; models split onto queues of their own
+  (`.options(..)` setting temporalize's `queue_name`) are each served only by their queue's
+  worker, and an activity refuses a model it does not host. A request may
+  leave `model` out (the activity names it); one that names another model
+  is refused as `UnknownModel`.
 - `SHUTDOWN`: stop the watcher, drop the engine (its hook holds the loaf).
 
 ### 11.3 Signed contexts
@@ -1461,7 +1471,10 @@ site role or permission.
 
 The validation hook, before every request runs:
 
-1. `verify`: not an object or no `sig` → `NotSigned`; bad hex or MAC →
+1. `verify` (the request's own `context`; Temporal activity headers,
+   `Origin::headers`, are never read for it, so a header can neither stand
+   in for a missing context nor override a signed one): not an object or
+   no `sig` → `NotSigned`; bad hex or MAC →
    `BadSignature` (constant-time check); `parton != 1`, wrongly typed
    fields, no `iat` / `exp`, or an `iat` more than 5 minutes ahead →
    `Malformed`; `now >= exp`, or `now - iat >= max_age` of the verifier →
@@ -1474,8 +1487,10 @@ The validation hook, before every request runs:
    hostname and site id, so role, site and site role come from the database
    (a role change applies on the next call). Database errors are transient
    failures.
-3. The request's `context` becomes the rebuilt `to_json()`, then
-   `TEMPORALIZE_REQUEST` runs; an error there refuses the request as a
+3. The request's `context` becomes the rebuilt `to_json()` and its
+   `model` the registered name (`Temporalize::resolve`: temporalize matches
+   names case-insensitively, so a guard comparing `req.model` sees `User`,
+   never `uSeR`), then `TEMPORALIZE_REQUEST` runs; an error there refuses the request as a
    non-retryable `Forbidden` carrying the error's message (the handler's own,
    without sandwich's "`temporalize:request` handler in slice … failed"
    wrapping).
@@ -1557,8 +1572,9 @@ slice's models on `DATA_MODELS`. For a claimed model, any ormize writer
    (if any) and the site id from the context, via `sign_for_site`. **The
    role is never signed**; the worker looks it up;
 2. `TemporalizeClient::run(Op::Mutate, …)` runs temporalize's
-   `mutateWorkflow` on the models' queue (CSV uploads: `Op::Csv`,
-   `csvWorkflow`, the upload's rows in one transaction);
+   `mutateWorkflow` on the models' queue, whose activity is the model's
+   own `<model-service>.mutate` (CSV uploads: `Op::Csv`, `csvWorkflow` and
+   `<model-service>.csv`, the upload's rows in one transaction);
 3. the worker verifies, rebuilds, runs `TEMPORALIZE_REQUEST` and writes
    directly (`ScopeCx::direct`, so the plugin does not re-dispatch), as the
    app role under RLS (the default; `without_rls` turns it off). A write RLS
@@ -2284,7 +2300,9 @@ kept.
 16. `parton-temporalize` never trusts a context it did not sign: unsigned,
     tampered, foreign-key-signed, expired (or expiry-extended),
     missing-user and disabled-user contexts are all refused with one
-    message (`tests/temporalize.rs`).
+    message (`tests/temporalize.rs`); through a per-model activity on a
+    Temporal server too, with the model left out and headers claiming the
+    system (refused without a signed context, never elevating one).
 17. Signed contexts never carry a role; the workflow mutation plugin signs
     only user and site id.
 18. A disabled user is anonymous over HTTP (`ContextSlice`) and refused in
@@ -2420,7 +2438,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-authz` | `tests/file.rs`: the parton-server file parses; problems name their place; unknown keys and bad YAML; copies and relationships may not overlap; definitions, policies and materialization |
 | `parton-auth-local` | argon2id / bcrypt (c2's `$2b$05$`) verification and rehash flags; rate limiter windows (in SQLite, seen by a second limiter); over HTTP (SQLite, memory sessions, with `ContextSlice` listed after it): **login cycles the session id, logout flushes** (`GET` 405 and a form 415 leave the session; a JSON request gets `{"redirect": "/"}`), email as name; **rate limits hold across two replicas on one database and across a restart**; **every failure answers the same** (wrong password, unknown, disabled, no password, oversized, non-JSON `415`); **legacy hash rehashed on first login**; **rate limits per account (unknown names too) and per address**; **forgot answers the same for any name, reset token single use and expiring**, stored hashed; disabled after login loses the session; needs sessions |
 | `parton-email` | placeholders escaped / flattened / not rescanned; MJML renders and a value cannot inject markup or leave an attribute; seeding from a directory (idempotent, attachments, bad file fails start); **re-seeding adds missing templates, follows unedited ones (attachments too), and keeps an admin's edit** on every later seed; unknown template and bad recipient refused; queued without Temporal; models hide `secretData` and attachment `data` |
-| `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request |
+| `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request and sees the model's registered name however the request spelled it. With `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` (a queue of its own): per-model activities (`user.count`, `site.count`) called by name with the model left out and headers claiming the system: a signed context verified and rebuilt (the member's own role, never the headers'), no context / unsigned / tampered / disabled / expired refused, another model than the activity's refused, and only verified requests reach the waterfall |
 | `parton-gqljdt` | `GQLTDate` → timestamp; each role gets only its own document (redirects, CBOR); documents follow a schema rebuild |
 | `parton-migrate` | migrations before every other `DB_READY` handler; a failing one fails start first; `before_schema` migrations before the schema step; a name once across both lists; needs sea-orm |
 | `parton-cors`, `parton-healthz`, `parton-metrics`, `parton-cli` | preflight allowed / not; no origin by default; credentials + wildcard fails start; OK → Not OK → stopped; OK without checks; busy port; counter at `/metrics`, custom path, bad label; subcommand dispatch, unhandled, help/parse errors before initialize, shutdown after failure, load failure is an error |
@@ -2482,7 +2500,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; **a change batch held after its reads while a rebuild commits is dropped, not committed over the rebuild, and the stream restarts from the rebuild's revision**; **`wait_materialized` returns only once an addition and a removal written straight to SpiceDB are in RLS**, and removes its fence; role per site from `site_role` membership with default fallback; **a role change applies to every following request** (three changes, each followed by 6 s of requests through a fresh `SpiceDbRoles::new()` reading the recorded token, with SpiceDB's default 5 s quantization; `MinimizeLatency` alone is sampled and reported, and does answer the old role); the system is unfiltered |
 | `parton-spicedb` `calls_recover_after_a_restart_and_time_out_while_hung` | the restartable SpiceDB paused: a call ends `DEADLINE_EXCEEDED` within the timeout, then works once unpaused; restarted: once it serves again the same `Authz` works on its first call (reads and writes) |
 | `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
-| `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow`; anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
+| `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow` (activity `config.csv`); every temporalize request comes through its model's own activity (`<model-service>.<op>`); anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`**; **re-import with `ImportMode::Sync`**: new paths added with their structure, a changed item updated in place (same id, template dropped), missing items kept without `remove_missing`, the file's grants written and another grant kept; the same file again changes nothing; with `remove_missing` the missing rows and their SpiceDB relationships are gone; the reader sees the synced page |
 | `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
 | `parton-files` `presigns_lists_streams_and_deletes_by_prefix` | list by prefix (pages, sizes); a 3 MiB object streams in several chunks; a missing object is `None`; presigned GET with content-disposition / content-type overrides, a tampered URL and an expired one are 403; a stable presigned URL is the same twice, works though signed at its bucket's start (also 14 minutes back) and is 403 once its expiry passed; presigned PUT refuses another content type and stores the signed one; expiry bounds and header injection refused; delete by prefix removes only under it and refuses the empty prefix |
@@ -2503,8 +2521,8 @@ From `docs/porting-plan.md`:
 - A multi-model CSV import (`csvImport`) into a model whose writes run as
   workflows is **refused** rather than handed off: its cross-file
   references cannot travel.
-- parton-rs pins the `postgis` branches of ormize-rs (`f070131`),
-  gqlize-rs (`5904da0`) and temporalize-rs (`37c8809`), and graphql-jtd-rs
+- parton-rs pins the `postgis` branches of ormize-rs (`760ad2c`),
+  gqlize-rs (`1183772`) and temporalize-rs (`6d617f5`), and graphql-jtd-rs
   `7c238e7`; the `postgis` branches are local until they are pushed and
   merged (cargo resolves them from its git cache).
 - ormize has no Postgres schema-name option (everything is in `public`; the

@@ -3,7 +3,8 @@
 //! [`WorkflowMutationsSlice`] adds a [`MutationPlugin`] to every slice's
 //! models (`DATA_MODELS`): the writes of the models it claims, from any
 //! engine (gqlize's GraphQL, a slice's own writer), run as temporalize's
-//! `mutateWorkflow` on the models' queue instead of in the request:
+//! `mutateWorkflow` on the models' queue instead of in the request (its
+//! activity is the model's own, `<model-service>.mutate`: `note.mutate`):
 //!
 //! 1. the caller's context is signed (`parton-temporalize`'s signer: the
 //!    user, and the site by id; the system as the system);
@@ -14,7 +15,8 @@
 //! 3. the rows it wrote come back as the mutation's result.
 //!
 //! CSV uploads to a claimed model run the same way (temporalize's
-//! `csvWorkflow`, the upload's rows in one transaction).
+//! `csvWorkflow` and `<model-service>.csv`, the upload's rows in one
+//! transaction).
 //!
 //! Run a worker on `parton_temporalize::DEFAULT_QUEUE` (or the
 //! `TemporalizeSlice::queue` you set).

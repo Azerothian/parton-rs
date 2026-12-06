@@ -63,7 +63,11 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   the HMAC and the signed expiry (`iat` / `exp`, 24 h by default), reloads
   the user (missing or disabled: refused) and rebuilds role and site through
   `CONTEXT_CREATE`; a refusal never says why. Keep the forged / tampered /
-  expired / disabled cases in its tests. temporalize
+  expired / disabled cases in its tests. Activities are temporalize's
+  per-model ones (`<model-service>.<op>`, every model on `parton.models` by
+  default); a request may leave out the model, never the signed context:
+  Temporal headers (`Origin::headers`) are never read for it (keep the live
+  per-model activity test). temporalize
   (github.com/Azerothian/temporalize-rs) is pinned by `rev`; keep it on the
   same ormize rev as gqlize. Fix temporalize behaviour upstream, then bump.
 - Authorization: SpiceDB is the source, Postgres RLS the enforcement
