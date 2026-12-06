@@ -1568,9 +1568,15 @@ A mutation with no entries (gqlize runs a mutation field's JSON lists before
 its CSV uploads, so a CSV-only request brings an empty one) writes nothing
 and starts no workflow; temporalize refuses empty mutations.
 
+The write's activity is tried `WRITE_ATTEMPTS` (3) times, 200 ms then
+400 ms apart (`write_activity_options()`, unless the request sets its own
+`activity_options`): the caller waits for the answer, and Temporal's default
+policy would retry a write the database keeps refusing for ever.
+
 Errors: a caller failure becomes `Not permitted: <message>` (the guard's
-wording is kept); any other failure is logged and becomes `the mutation's
-workflow failed`. Missing temporalize, engine or Temporal client →
+wording is kept); a constraint the database refused keeps ormize's wording
+(`Validation error`, `SQLITE_CONSTRAINT: …`, what a direct write answers);
+any other failure is logged and becomes `the mutation's workflow failed`. Missing temporalize, engine or Temporal client →
 `workflow mutations: … is not available`.
 
 ---
@@ -2227,7 +2233,9 @@ kept.
    missing one (on `GET` and `DELETE`); adding and removing need `edit` on
    the item; objects stay in a private bucket and are streamed with
    `nosniff` and a sanitised file name.
-5. CORS defaults to no origin and refuses credentials with any wildcard.
+5. CORS defaults to no origin and refuses credentials with any wildcard; a
+   request from an origin it does not allow gets no `access-control-*`
+   header at all (`tests/cors.rs`).
 6. `/metrics` is unauthenticated by design; `/healthz` is on its own
    loopback listener by default and never says why a check failed.
 6a. Logout (`parton-axum-oauth`, `parton-auth-local`) is `POST` only, as

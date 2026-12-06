@@ -37,7 +37,9 @@ use std::time::Duration;
 
 mod mutations;
 
-pub use mutations::{WorkflowMutations, WorkflowMutationsSlice};
+pub use mutations::{
+    write_activity_options, WorkflowMutations, WorkflowMutationsSlice, WRITE_ATTEMPTS,
+};
 
 use parton_axum_oauth::{AuthUser, OAUTH_LOGIN};
 use parton_core::PartonContext;

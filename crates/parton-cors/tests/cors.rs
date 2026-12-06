@@ -104,9 +104,27 @@ async fn preflight_from_an_allowed_origin_gets_the_headers_and_others_do_not() {
         "https://app.example:8443",
     ] {
         let res = preflight(&url, origin).await;
-        assert_eq!(
-            header(&res, "access-control-allow-origin"),
-            None,
+        // no CORS header at all: not the methods, headers or credentials
+        // the server would allow either
+        let cors: Vec<&str> = res
+            .headers()
+            .keys()
+            .map(|k| k.as_str())
+            .filter(|k| k.starts_with("access-control-"))
+            .collect();
+        assert!(cors.is_empty(), "{origin}: {cors:?}");
+        // nor on the request itself
+        let res = reqwest::Client::new()
+            .get(&url)
+            .header("origin", origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert!(
+            !res.headers()
+                .keys()
+                .any(|k| k.as_str().starts_with("access-control-")),
             "{origin}"
         );
     }
@@ -138,7 +156,10 @@ async fn no_origin_by_default() {
     loaf.start().await.unwrap();
     let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
     let res = preflight(&format!("http://{addr}/"), "https://app.example").await;
-    assert_eq!(header(&res, "access-control-allow-origin"), None);
+    assert!(!res
+        .headers()
+        .keys()
+        .any(|k| k.as_str().starts_with("access-control-")));
     loaf.shutdown().await.unwrap();
 }
 

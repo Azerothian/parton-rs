@@ -21,6 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gqlize::ormize::adapter::BoxFut;
 use gqlize::ormize::plugin::{CsvCall, MutationCall, MutationPlugin};
@@ -30,11 +31,41 @@ use gqlize::Models;
 use parton_core::{is_override, PartonContext, UserRef};
 use parton_data::DATA_MODELS;
 use parton_temporal::TemporalSlice;
+use parton_temporalize::temporalize::names::{ActivityConfig, RetryConfig};
 use parton_temporalize::temporalize::temporal::TemporalizeClient;
 use parton_temporalize::temporalize::CsvUpload;
 use parton_temporalize::{Op, Request, TemporalizeSlice};
 use sandwich::{slice, Error, Loaf};
 use serde_json::Value;
+
+/// How many times a claimed write's activity is tried before its failure is
+/// the mutation's answer.
+pub const WRITE_ATTEMPTS: u32 = 3;
+
+/// The activity options of a claimed write ([`WRITE_ATTEMPTS`] attempts,
+/// 200 ms then 400 ms apart, a minute each), unless the request names its
+/// own. Temporal's default retries for ever, and the request would wait for
+/// ever on a write the database keeps refusing.
+pub fn write_activity_options() -> ActivityConfig {
+    ActivityConfig {
+        start_to_close_timeout: Some(Duration::from_secs(60).into()),
+        retry: Some(RetryConfig {
+            initial_interval: Some(Duration::from_millis(200).into()),
+            backoff_coefficient: Some(2.0),
+            maximum_interval: Some(Duration::from_secs(2).into()),
+            maximum_attempts: Some(WRITE_ATTEMPTS),
+            non_retryable_error_types: Vec::new(),
+        }),
+        ..Default::default()
+    }
+}
+
+/// ormize's wording of a constraint failure (`Validation error`,
+/// `SQLITE_CONSTRAINT: …`): meant for the caller, as gqlize answers it for
+/// writes that are not handed off.
+fn is_constraint_message(m: &str) -> bool {
+    m == "Validation error" || m.starts_with("SQLITE_CONSTRAINT: ")
+}
 
 /// The plugin. See the [module docs](self).
 pub struct WorkflowMutations {
@@ -113,7 +144,13 @@ impl WorkflowMutations {
                 .signer()
                 .sign_for_site(&base, None, id_of(&call_context, "site"))
         };
-        let request = fill(Request::new(model.clone(), context));
+        let mut request = fill(Request::new(model.clone(), context));
+        // the caller waits for the answer: a write that keeps failing (a
+        // constraint the database checks, a hook's refusal) ends after a few
+        // attempts instead of being retried for ever
+        if request.activity_options.is_none() {
+            request.activity_options = Some(write_activity_options());
+        }
         let t = TemporalizeClient::new(client, engine.queue_map().clone());
         let out = t
             .run(op, request, None)
@@ -121,6 +158,10 @@ impl WorkflowMutations {
             .map_err(|e| match e.kind {
                 // a caller error keeps its message (the guards' wording)
                 Some(_) => OrmError::msg(format!("Not permitted: {}", e.message)),
+                // a constraint the database refused, as ormize words it for
+                // any writer (no database detail in it): kept, as a direct
+                // write would answer
+                None if is_constraint_message(&e.message) => OrmError::msg(e.message),
                 None => {
                     tracing::error!(error = %e, model = %model, "workflow mutations: the workflow failed");
                     OrmError::msg("the mutation's workflow failed")

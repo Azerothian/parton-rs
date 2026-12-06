@@ -7,7 +7,10 @@
 //! - **Origins are an exact list**, compared byte for byte with the request's
 //!   `Origin` (`https://app.example.com`, scheme and port included). The
 //!   default is no origin: cross-origin requests get no CORS headers, so the
-//!   browser refuses them. `"*"` allows any origin.
+//!   browser refuses them. `"*"` allows any origin. A request from an origin
+//!   that is not allowed gets no `access-control-*` header at all (tower-http
+//!   would still send the allowed methods, headers and credentials on a
+//!   preflight).
 //! - **Credentials are never combined with a wildcard** (origin, method or
 //!   header `"*"`): the browser would refuse it anyway, and an app that asks
 //!   for it has a configuration bug. Building the layer then fails with an
@@ -41,7 +44,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::Request;
+use axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
 use axum::http::{HeaderName, HeaderValue, Method};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::Router;
 use parton_axum::{AxumSlice, HTTP_LAYERS};
 use sandwich::{slice, Error, Event, Loaf};
@@ -257,8 +264,32 @@ impl CorsSlice {
         let options = loaf
             .execute(CORS_CONFIGURE, self.options.clone(), ())
             .await?;
-        Ok(app.layer(options.layer()?))
+        Ok(app
+            .layer(options.layer()?)
+            .layer(middleware::from_fn(only_for_allowed_origins)))
     }
+}
+
+/// tower-http's `CorsLayer` answers a preflight from an origin it does not
+/// allow with its other headers anyway (`access-control-allow-credentials`,
+/// `-methods`, `-headers`), only without `access-control-allow-origin`.
+/// Harmless to a browser, but it tells any caller what the server would
+/// allow: a response without `access-control-allow-origin` gets no
+/// `access-control-*` header at all.
+async fn only_for_allowed_origins(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    if !res.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN) {
+        let cors: Vec<HeaderName> = res
+            .headers()
+            .keys()
+            .filter(|k| k.as_str().starts_with("access-control-"))
+            .cloned()
+            .collect();
+        for k in cors {
+            res.headers_mut().remove(k);
+        }
+    }
+    res
 }
 
 #[cfg(test)]

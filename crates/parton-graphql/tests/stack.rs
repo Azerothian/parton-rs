@@ -374,6 +374,18 @@ async fn each_role_gets_its_schema_at_graphql_api() {
             .try_get::<i32>("", "n")
             .unwrap();
         assert_eq!(n, 1);
+        // a claimed write the database refuses (`configs.kind` is unique):
+        // tried a few times, then answered with ormize's constraint wording,
+        // as a direct write would be (Temporal's default would retry it for
+        // ever, and the request would never end)
+        let again = tokio::time::timeout(std::time::Duration::from_secs(30), gql(
+            &base,
+            Some(9),
+            json!({"query": "mutation { models { Config(create: [{ kind: \"theme\", config: {} }]) { kind } } }"}),
+        ))
+        .await
+        .expect("a refused claimed write answers");
+        assert_eq!(again["errors"][0]["message"], json!("Validation error"), "{again}");
         // field level: a hidden field is not in the schema; a read-only one
         // reads but is not in the inputs
         let email = gql(&base, Some(9), json!({"query": "{ models { User { edges { node { email } } } } }"})).await;
