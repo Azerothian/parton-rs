@@ -14,7 +14,9 @@
 //!
 //! Documents are CBOR (`application/cbor`, what `@parton/ui` decodes) or,
 //! with [`GqljdtSlice::json`], compact JSON. `GQLTDate` maps to
-//! `timestamp`.
+//! `timestamp`; gqlize's other scalars (`GQLTJson`, `GQLTUpload`,
+//! `GQLTBigInt`, `IP`) map to `unknown` explicitly, which is what
+//! graphql-jtd falls back to anyway, but without logging an error for each.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -53,12 +55,24 @@ impl Default for GqljdtSlice {
     }
 }
 
+/// The JTD type of one of gqlize's custom scalars, or `None` for a scalar
+/// gqlize does not serve (graphql-jtd then logs it and uses `unknown`).
+pub fn scalar_type(name: &str) -> Option<JtdMinType> {
+    match name {
+        "GQLTDate" => Some(JtdMinType::Timestamp),
+        // raw JSON (and PostGIS geometry as GeoJSON), uploads, big integers
+        // (strings) and addresses: no JTD type fits, as before
+        "GQLTJson" | "GQLTUpload" | "GQLTBigInt" | "IP" => Some(JtdMinType::Unknown),
+        _ => None,
+    }
+}
+
 /// The minified JTD of `sdl`, as JSON.
 pub fn jtd_min(sdl: &str) -> Result<serde_json::Value, Error> {
     let resolve = |_: &str,
                    ty: &graphql_jtd::apollo_compiler::schema::Type,
                    _: &graphql_jtd::CurrentObject<'_>| {
-        (ty.inner_named_type().as_str() == "GQLTDate").then_some(JtdMinType::Timestamp)
+        scalar_type(ty.inner_named_type().as_str())
     };
     let options = JtdMinOptions {
         custom_scalar_resolver: Some(Box::new(resolve)),

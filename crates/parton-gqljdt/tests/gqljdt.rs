@@ -196,3 +196,149 @@ async fn documents_follow_schema_rebuilds() {
     }
     loaf.shutdown().await.unwrap();
 }
+
+mod blob {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "blobs")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub data: Json,
+        pub bytes: Vec<u8>,
+        pub at: DateTimeUtc,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Collects the message of every ERROR event (graphql-jtd logs one for each
+/// scalar the resolver leaves unmapped).
+#[derive(Clone, Default)]
+struct Errors(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Errors {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+struct Message<'a>(&'a mut String);
+
+impl tracing::field::Visit for Message<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Errors {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::ERROR {
+            let mut msg = String::new();
+            event.record(&mut Message(&mut msg));
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}: {msg}", event.metadata().target()));
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What the resolver mapped before gqlize's other scalars were mapped
+/// explicitly: `GQLTDate` only, graphql-jtd falling back to `unknown` (and
+/// logging an error) for the rest.
+fn jtd_min_date_only(sdl: &str) -> serde_json::Value {
+    let resolve = |_: &str,
+                   ty: &graphql_jtd::apollo_compiler::schema::Type,
+                   _: &graphql_jtd::CurrentObject<'_>| {
+        (ty.inner_named_type().as_str() == "GQLTDate").then_some(graphql_jtd::JtdMinType::Timestamp)
+    };
+    let options = graphql_jtd::JtdMinOptions {
+        custom_scalar_resolver: Some(Box::new(resolve)),
+        ..Default::default()
+    };
+    serde_json::to_value(graphql_jtd::generate_jtd_min_from_sdl(sdl, &options).unwrap()).unwrap()
+}
+
+#[test]
+fn gqlize_scalars_are_unknown_without_an_error() {
+    let errors = Errors::default();
+    let _guard = tracing::subscriber::set_default(errors.clone());
+    let sdl = "scalar GQLTDate\nscalar GQLTJson\nscalar GQLTUpload\nscalar GQLTBigInt\nscalar IP\n\
+               type Query { at: GQLTDate, json: GQLTJson, list: [GQLTJson!], file: GQLTUpload, \
+               big: GQLTBigInt, ip: IP, n: Int }";
+    let jtd = jtd_min(sdl).unwrap();
+    assert_eq!(errors.take(), Vec::<String>::new());
+    // the same document as before, when graphql-jtd fell back to unknown
+    assert_eq!(jtd, jtd_min_date_only(sdl));
+    // which the old resolver only reached by logging each one
+    assert_eq!(errors.take().len(), 5, "the fallback is what logged");
+    // a scalar gqlize does not serve is still graphql-jtd's to report
+    jtd_min("scalar Other\ntype Query { o: Other }").unwrap();
+    assert_eq!(errors.take().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn served_documents_are_unchanged_and_log_no_error() {
+    let errors = Errors::default();
+    let _guard = tracing::subscriber::set_default(errors.clone());
+    let mut opts = ConnectOptions::new("sqlite::memory:");
+    opts.max_connections(1).sqlx_logging(false);
+    let gqlize = GqlizeSlice::new(
+        Models::new()
+            .model(describe::<note::Entity>("Note"))
+            .model(describe::<blob::Entity>("Blob")),
+    )
+    .unwrap()
+    .variants(|_| async { Ok(vec![(parton_core::role_hex(12), SchemaOptions::default())]) });
+    let (loaf, _) = Jam::new("gqljdt-scalars")
+        .slice(SeaOrmSlice::new(opts))
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(gqlize)
+        .slice(GqljdtSlice::new().json())
+        .slice(Ctx)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let base = format!(
+        "http://{}",
+        loaf.get::<AxumSlice>().unwrap().local_addr().unwrap()
+    );
+    let served = reqwest::Client::new()
+        .get(format!("{base}/gqljdt.api/3132"))
+        .header("x-role", "12")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let served: serde_json::Value = serde_json::from_str(&served).unwrap();
+    let logged = errors.take();
+    assert!(
+        !logged.iter().any(|e| e.starts_with("graphql_jtd")),
+        "{logged:?}"
+    );
+    let sdls = loaf.get::<GqlizeSlice>().unwrap().sdls();
+    let (_, sdl) = sdls.iter().find(|(k, _)| k == "3132").unwrap();
+    for scalar in ["GQLTJson", "GQLTUpload", "GQLTDate"] {
+        assert!(sdl.contains(&format!("scalar {scalar}")), "{scalar}\n{sdl}");
+    }
+    assert_eq!(served, jtd_min_date_only(sdl));
+    loaf.shutdown().await.unwrap();
+}
