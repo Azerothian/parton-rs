@@ -26,6 +26,40 @@ pub fn default_layer<St: SessionStore + Clone>(store: St) -> SessionManagerLayer
         .with_expiry(Expiry::OnInactivity(CookieDuration::hours(24)))
 }
 
+/// Cookie options that apply to any store's layer, for
+/// [`crate::AxumSlice::sessions_from_env_with`] (which picks Redis or memory
+/// at run time, so a `configure` function on one layer type cannot be
+/// given). Starts from [`default_layer`]'s cookie.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SessionCookie {
+    /// The `Secure` attribute (default on; off only for plain `http` in
+    /// development).
+    pub secure: bool,
+}
+
+impl Default for SessionCookie {
+    fn default() -> Self {
+        SessionCookie { secure: true }
+    }
+}
+
+impl SessionCookie {
+    /// Sets the `Secure` attribute.
+    pub fn secure(mut self, on: bool) -> Self {
+        self.secure = on;
+        self
+    }
+
+    /// `layer` with these options.
+    pub fn apply<St: SessionStore + Clone>(
+        &self,
+        layer: SessionManagerLayer<St>,
+    ) -> SessionManagerLayer<St> {
+        layer.with_secure(self.secure)
+    }
+}
+
 pub(crate) fn apply<St: SessionStore + Clone>(layer: SessionManagerLayer<St>) -> ApplySessions {
     Arc::new(move |r: Router| r.layer(layer.clone()))
 }

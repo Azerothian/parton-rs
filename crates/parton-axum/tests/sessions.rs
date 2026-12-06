@@ -10,7 +10,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
-use parton_axum::{AxumSlice, MemoryStore, Session, HTTP_LAYERS, HTTP_ROUTES};
+use parton_axum::{AxumSlice, MemoryStore, Session, SessionCookie, HTTP_LAYERS, HTTP_ROUTES};
 use sandwich::{slice, Error, Jam, Loaf};
 
 /// A counter kept in the session, and a middleware that reads the session.
@@ -141,6 +141,33 @@ async fn sessions_with_adjusts_the_layer() {
     loaf.shutdown().await.unwrap();
 }
 
+/// `sessions_from_with` applies its cookie options to the store it picks
+/// (memory here; the Redis case is in `mod redis`).
+#[tokio::test]
+async fn sessions_from_with_sets_the_cookie_options() {
+    let (loaf, base) = start(
+        AxumSlice::bind("127.0.0.1:0")
+            .sessions_from_with(None, SessionCookie::default().secure(false)),
+    )
+    .await
+    .unwrap();
+    let (_, set, _) = get_with(&base, "/count", None).await;
+    let set = set.unwrap();
+    assert!(set.starts_with("parton.sid="), "{set}");
+    assert!(!set.contains("Secure"), "{set}");
+    for attr in ["HttpOnly", "SameSite=Lax"] {
+        assert!(set.contains(attr), "{attr} in {set}");
+    }
+    loaf.shutdown().await.unwrap();
+    // the default keeps `Secure`
+    let (loaf, base) = start(AxumSlice::bind("127.0.0.1:0").sessions_from(None))
+        .await
+        .unwrap();
+    let (_, set, _) = get_with(&base, "/count", None).await;
+    assert!(set.unwrap().contains("Secure"));
+    loaf.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn without_sessions_the_extractor_fails_cleanly() {
     let axum = AxumSlice::bind("127.0.0.1:0");
@@ -207,6 +234,24 @@ mod redis {
         get_with(&b, "/forget", Some(&cookie)).await;
         first.shutdown().await.unwrap();
         second.shutdown().await.unwrap();
+    }
+
+    /// `sessions_from_with` sets the cookie options on the Redis layer too.
+    #[tokio::test]
+    async fn sessions_from_with_sets_the_redis_cookie_options() {
+        let Some(url) = redis_url() else { return };
+        let (loaf, base) = start(
+            AxumSlice::bind("127.0.0.1:0")
+                .sessions_from_with(Some(url), SessionCookie::default().secure(false)),
+        )
+        .await
+        .unwrap();
+        let (_, set, _) = get_with(&base, "/count", None).await;
+        let set = set.unwrap();
+        assert!(!set.contains("Secure") && set.contains("HttpOnly"), "{set}");
+        let cookie = pair(&set);
+        get_with(&base, "/forget", Some(&cookie)).await;
+        loaf.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -110,6 +110,7 @@ loaf.shutdown().await?;
 AxumSlice::bind("0.0.0.0:3000").sessions(MemoryStore::default())   // one process
 AxumSlice::bind("0.0.0.0:3000").redis_sessions("redis://redis:6379/0")  // `redis` feature
 AxumSlice::bind("0.0.0.0:3000").sessions_from_env()   // Redis at REDIS_URL if set, else memory
+AxumSlice::bind("0.0.0.0:3000").sessions_from_env_with(SessionCookie::default().secure(false))  // plain http
     .compression(true)                                  // gzip / br; media and archives untouched
 
 async fn count(session: Session) -> String { /* session.get / insert / flush */ }

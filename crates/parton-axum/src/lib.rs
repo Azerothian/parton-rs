@@ -20,8 +20,9 @@
 //! **Sessions:** [`AxumSlice::sessions`] (any tower-sessions store, such as
 //! [`MemoryStore`]) or, with the `redis` feature,
 //! [`AxumSlice::redis_sessions`]; [`AxumSlice::sessions_from_env`] picks
-//! Redis when `REDIS_URL` is set and memory otherwise. Handlers then take a
-//! [`Session`].
+//! Redis when `REDIS_URL` is set and memory otherwise
+//! ([`AxumSlice::sessions_from_env_with`] sets the cookie's [`SessionCookie`]
+//! options on either). Handlers then take a [`Session`].
 //!
 //! **Compression** (opt-in, [`AxumSlice::compression`]): gzip and brotli as
 //! the client's `Accept-Encoding` asks, around every route; already
@@ -91,7 +92,7 @@ pub use extract::{Inject, InjectRejection};
 pub use sandwich::FromCall;
 #[cfg(feature = "redis")]
 pub use sessions::redis::RedisSessionLayer;
-pub use sessions::{default_layer as default_session_layer, DEFAULT_SESSION_COOKIE};
+pub use sessions::{default_layer as default_session_layer, SessionCookie, DEFAULT_SESSION_COOKIE};
 /// tower-sessions, re-exported so apps and slices use the same version.
 pub use tower_sessions::{self, Expiry, MemoryStore, Session, SessionManagerLayer, SessionStore};
 /// The Redis session store and its client (`fred`), with the `redis` feature.
@@ -193,18 +194,31 @@ impl AxumSlice {
     /// fails rather than quietly keeping sessions in memory), else in memory
     /// ([`MemoryStore`]: per replica, lost on restart; a warning is logged).
     pub fn sessions_from_env(self) -> Self {
+        self.sessions_from_env_with(SessionCookie::default())
+    }
+
+    /// [`AxumSlice::sessions_from_env`], with `cookie` applied to whichever
+    /// store it picks (`SessionCookie::default().secure(false)` for plain
+    /// `http` in development).
+    pub fn sessions_from_env_with(self, cookie: SessionCookie) -> Self {
         let url = std::env::var("REDIS_URL")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        self.sessions_from(url)
+        self.sessions_from_with(url, cookie)
     }
 
     /// [`AxumSlice::sessions_from_env`] with the URL given: Redis at `url`,
     /// or memory for `None`.
     pub fn sessions_from(self, redis_url: Option<String>) -> Self {
+        self.sessions_from_with(redis_url, SessionCookie::default())
+    }
+
+    /// [`AxumSlice::sessions_from`], with `cookie` applied to the store's
+    /// layer.
+    pub fn sessions_from_with(self, redis_url: Option<String>, cookie: SessionCookie) -> Self {
         match redis_url {
             #[cfg(feature = "redis")]
-            Some(url) => self.redis_sessions(url),
+            Some(url) => self.redis_sessions_with(url, move |l| cookie.apply(l)),
             #[cfg(not(feature = "redis"))]
             Some(_) => {
                 let mut me = self;
@@ -218,7 +232,7 @@ impl AxumSlice {
                 tracing::warn!(
                     "axum: no REDIS_URL; sessions are in memory (per replica, lost on restart)"
                 );
-                self.sessions(MemoryStore::default())
+                self.sessions_with(MemoryStore::default(), move |l| cookie.apply(l))
             }
         }
     }
