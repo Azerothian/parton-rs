@@ -623,9 +623,21 @@ async fn each_role_gets_its_schema_at_graphql_api() {
             )
             .await
             .unwrap();
+        let (editors, _) = authz
+            .read(
+                &parton_spicedb::Filter::resource_type("note").relation("editor"),
+                parton_spicedb::Consistency::Full,
+            )
+            .await
+            .unwrap();
+        let invalid = |r: &&Rel| {
+            r.subject.object.ty == "user" && r.resource.ty == "model"
+                || r.resource.ty == "model" && r.subject.relation.is_none()
+                || ["*", "02", "999", "99999"].contains(&r.subject.object.id.as_str())
+        };
         assert!(
-            !in_spicedb.iter().any(|r| r.resource.id == "Note"),
-            "no invalid grant reached SpiceDB: {in_spicedb:?}"
+            !in_spicedb.iter().chain(&editors).any(|r| invalid(&r)),
+            "no invalid grant reached SpiceDB: {in_spicedb:?} {editors:?}"
         );
         let assign = |base: String| async move {
             gql(
