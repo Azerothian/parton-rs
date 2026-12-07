@@ -336,12 +336,15 @@ impl MaterializerSlice {
     /// row implies it, however long SpiceDB takes (the copy follower
     /// retries until it accepts); it is cleared once SpiceDB agrees (or a
     /// row implies it again), and the sets it fed are recomputed. Calls add
-    /// up; `parton-authz` registers its file's copies.
+    /// up, one copy per relation owned (a later one replaces it);
+    /// `parton-authz` registers its file's copies once an apply succeeded.
     pub fn follow_rows(&self, copies: &[RelationCopy]) {
         let mut have = self.row_copies.lock().unwrap_or_else(|e| e.into_inner());
         for c in copies {
-            if !have.contains(c) {
-                have.push(c.clone());
+            // one per relation owned (a file applied again replaces it)
+            match have.iter_mut().find(|h| h.owns() == c.owns()) {
+                Some(h) => *h = c.clone(),
+                None => have.push(c.clone()),
             }
         }
     }
@@ -436,8 +439,25 @@ impl MaterializerSlice {
         clearable: Option<&BTreeSet<i64>>,
     ) -> Result<(), Error> {
         let (keep, clear) = self.pending_removals(txn, authz, c).await?;
-        let revoked: Vec<Update> = keep.iter().map(|p| Update::Delete(p.rel.clone())).collect();
+        let mut revoked: Vec<Update> = keep.iter().map(|p| Update::Delete(p.rel.clone())).collect();
         if !revoked.is_empty() {
+            // the over-revoke takes the user out of every set the removed
+            // relationship feeds: what the rows still give them is put back
+            // (provisional, after the deletes), so a role changed rather
+            // than removed keeps its new membership
+            let copies = self.row_copies();
+            let mut again = BTreeSet::new();
+            for p in &keep {
+                let subject = &p.rel.subject.object.id;
+                for copy in copies.iter().filter(|c| c.owns_rel(&p.rel)) {
+                    let rels = copy
+                        .expected_for_subject(txn, subject)
+                        .await
+                        .map_err(|e| Error::msg(format!("materializer: {e}")))?;
+                    again.extend(rels);
+                }
+            }
+            revoked.extend(again.into_iter().map(Update::Touch));
             self.provisional(txn, &revoked).await?;
         }
         let done: Vec<i64> = clear

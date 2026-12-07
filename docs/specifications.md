@@ -1399,15 +1399,25 @@ subject relation): `owns()`, `owns_rel(rel)`.
   checkpoint row `FOR SHARE`, so a materializer batch in flight commits
   before it and the next one reads the pending row. The request role reads
   and writes neither table.
+- **An addition is visible at its commit.** A plain copy (no `filter`)
+  whose subject is a user also writes, after any revoke, the row's
+  relationship as provisional rows in the writing transaction (the user in
+  `<type>:<id>#<relation>` and `user:<id>`, its direct grants), which the
+  materializer confirms from SpiceDB or the sweep drops; a role changed
+  (one row updated) is therefore revoked and given in one commit.
 - **The rows own the relation.** The materializer (given the copies by
   `MaterializerSlice::follow_rows`; `parton-authz` registers its file's)
   checks the pending removals in every change batch, rebuild and sweep,
   inside the batch's transaction after its rows are written: one SpiceDB
   still has (at the batch's revision) that no committed row implies is
   revoked again, so no recompute, rebuild or sweep brings it back while
-  SpiceDB is behind (or down); one SpiceDB no longer has, or a row implies
-  again, is cleared, and the sets it fed are recomputed in that batch
-  (restoring the over-revoke).
+  SpiceDB is behind (or down), and what the rows still give that user
+  (`RelationCopy::expected_for_subject`) is written again as provisional
+  rows after it, so the over-revoke never takes a new role away; one
+  SpiceDB no longer has, or a row implies again, is cleared, and the sets
+  it fed are recomputed in that batch (restoring the over-revoke). The
+  materializer follows one copy per relation owned, registered once a
+  file's apply succeeded (a file that fails its checks never reaches it).
   Triggers `source` installed for copies it no longer lists are dropped,
   with their queued rows.
 - `drain(db, authz, materializer, copies, limit)`: in one transaction,

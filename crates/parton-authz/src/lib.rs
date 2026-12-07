@@ -1583,10 +1583,6 @@ impl AuthzFileSlice {
             .registry()
             .map_err(|e| Error::msg(e.0))?;
         let materializer = loaf.get::<MaterializerSlice>();
-        if let Some(m) = &materializer {
-            // the rows own the copies' relations (removals held revoked)
-            m.follow_rows(&self.file.copies());
-        }
         let targets = materializer.as_ref().map(|m| m.targets().to_vec());
         let mut functions = loaf
             .execute(parton_spicedb::AUTHZ_FUNCTIONS, Vec::new(), ())
@@ -1611,6 +1607,13 @@ impl AuthzFileSlice {
             .apply(&env, dry_run)
             .await
             .map_err(Error::handler)?;
+        if !dry_run {
+            if let Some(m) = &materializer {
+                // the rows own the applied copies' relations (removals held
+                // revoked); only once the file is known good
+                m.follow_rows(&self.file.copies());
+            }
+        }
         if !dry_run && !report.is_noop() {
             if let Some(data) = loaf.get::<DataSlice>() {
                 data.invalidate();

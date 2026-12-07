@@ -878,7 +878,15 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     })
     .await;
     assert!(!visible(&db, "items", &u30s).await.contains(&2));
-    // and back: the role again, visible again
+    // and back: the role again, visible at its commit (the copy trigger's
+    // provisional row), before SpiceDB has it (the sync held again)
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('parton.copy.user_site_roles.{}'))",
+        membership.copy().owns()
+    ))
+    .await
+    .unwrap();
     {
         let txn = db.begin().await.unwrap();
         membership
@@ -887,6 +895,21 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
             .unwrap();
         txn.commit().await.unwrap();
     }
+    assert!(
+        visible(&db, "items", &u30s).await.contains(&2),
+        "the role given is not visible at its commit"
+    );
+    assert!(!exists(&authz, &member).await, "SpiceDB took it early");
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert!(
+        visible(&db, "items", &u30s).await.contains(&2),
+        "a rebuild dropped the fresh provisional membership"
+    );
+    hold.rollback().await.unwrap();
+    eventually("SpiceDB follows the role given back", || async {
+        exists(&authz, &member).await
+    })
+    .await;
     eventually("RLS follows the role given back", || async {
         visible(&db, "items", &u30s).await.contains(&2)
     })

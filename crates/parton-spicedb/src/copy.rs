@@ -258,6 +258,46 @@ impl RelationCopy {
         Ok(out)
     }
 
+    /// The relationships the committed rows give one subject (its id).
+    pub async fn expected_for_subject<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        subject: &str,
+    ) -> Result<BTreeSet<Rel>, SyncError> {
+        self.check()?;
+        let SubjectSource::Column(c) = &self.subject else {
+            return Ok(BTreeSet::new());
+        };
+        let failed = |e: &dyn std::fmt::Display| SyncError::Failed(e.to_string());
+        let t = &self.table;
+        let rc = &self.resource_column;
+        let mut wheres = vec![
+            format!("\"{t}\".\"{rc}\" IS NOT NULL"),
+            format!("\"{t}\".\"{c}\"::text = $1"),
+        ];
+        if let Some(f) = &self.filter {
+            wheres.push(format!("({f})"));
+        }
+        let sql = format!(
+            "SELECT DISTINCT \"{t}\".\"{rc}\"::text AS r FROM \"{t}\" WHERE {}",
+            wheres.join(" AND ")
+        );
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                [subject.into()],
+            ))
+            .await
+            .map_err(|e| failed(&e))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            let r: String = row.try_get("", "r").map_err(|e| failed(&e))?;
+            out.insert(self.rel(r, subject.to_string()));
+        }
+        Ok(out)
+    }
+
     /// The relationships SpiceDB has that this copy owns (for one resource
     /// id, or all).
     pub async fn current(
@@ -425,6 +465,27 @@ BEGIN
         DELETE FROM public.authz_grant WHERE resource_type = TG_ARGV[2] AND resource_id = o
           AND ((set_id = TG_ARGV[4] || ':' || os AND permission = ANY (r.direct_perms))
             OR set_id = ANY (ARRAY(SELECT TG_ARGV[4] || ':' || os || '#' || x FROM unnest(r.arrow_names) x)));
+      END IF;
+    END IF;
+  END IF;
+  -- the row's relationship is visible at once (provisional, after any
+  -- revoke above): the user joins its set and gets its direct grants until
+  -- the materializer confirms them from SpiceDB (or drops them)
+  IF TG_NARGS >= 7 AND TG_ARGV[5] <> '' AND TG_ARGV[6] = 'plain' AND TG_OP <> 'DELETE' AND n IS NOT NULL THEN
+    ns := to_jsonb(NEW) ->> TG_ARGV[5];
+    IF ns IS NOT NULL THEN
+      SELECT * INTO r FROM public.authz_revoke_rule
+        WHERE resource_type = TG_ARGV[2] AND relation = TG_ARGV[3] AND user_type = TG_ARGV[4];
+      IF FOUND AND to_regclass('public.authz_member') IS NOT NULL THEN
+        PERFORM 1 FROM public.authz_checkpoint WHERE id = 1 FOR SHARE;
+        INSERT INTO public.authz_member (set_id, user_id, provisional_at) VALUES
+          (TG_ARGV[2] || ':' || n || '#' || TG_ARGV[3], ns, extract(epoch FROM clock_timestamp())::bigint),
+          (TG_ARGV[4] || ':' || ns, ns, extract(epoch FROM clock_timestamp())::bigint)
+          ON CONFLICT DO NOTHING;
+        INSERT INTO public.authz_grant (resource_type, resource_id, permission, set_id, provisional_at)
+          SELECT TG_ARGV[2], n, p, TG_ARGV[4] || ':' || ns, extract(epoch FROM clock_timestamp())::bigint
+          FROM unnest(r.direct_perms) p
+          ON CONFLICT DO NOTHING;
       END IF;
     END IF;
   END IF;
