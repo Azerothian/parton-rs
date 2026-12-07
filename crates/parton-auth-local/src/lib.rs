@@ -59,7 +59,10 @@
 //! [`AuthLocalSlice::trusted_proxies`] (`TRUSTED_PROXIES`, CIDR blocks):
 //! only a peer in them is believed, and the client is the rightmost
 //! `X-Forwarded-For` entry that is not a trusted proxy, so every client
-//! gets its own limit and a client's own header changes nothing.
+//! gets its own limit and a client's own header changes nothing. The
+//! blocks must contain **only the proxies**: a client whose own address is
+//! in a trusted block is skipped like a proxy, so the entry to its left (one
+//! it wrote itself) becomes its address, and it can pick its limit.
 //!
 //! **CSRF.** Every `POST` must be `application/json` (anything else is
 //! `415`): a cross-site form cannot send that without a CORS preflight.
@@ -443,7 +446,8 @@ impl AuthLocalSlice {
         self
     }
 
-    /// The proxies (address blocks) whose `X-Forwarded-For` is believed:
+    /// The proxies (address blocks, only the proxies' own: a client inside
+    /// one can choose its address) whose `X-Forwarded-For` is believed:
     /// for a peer in them the client is the rightmost entry that is not a
     /// trusted proxy; any other peer is the client itself (its header is
     /// ignored). Empty (the default): the peer always.
