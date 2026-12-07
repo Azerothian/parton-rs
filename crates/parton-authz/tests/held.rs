@@ -11,6 +11,8 @@
 //! - What a batch spends on held removals does not grow with their number
 //!   unless it writes rows for their users, and then it is set-based:
 //!   1,001 and 10,000 held removals.
+//! - A batch over held users' sets leaves out the memberships the revoke
+//!   would take at once, and keeps one another grant still gives.
 //! - A removal marked applied without a usable fence (synced without a
 //!   materializer, its fence expired, marked before fences existed) gets a
 //!   new fence from the sweep and is cleared, never held forever.
@@ -238,6 +240,32 @@ impl App {
     }
 }
 
+/// Each batch's time and what of it the pending removals took: their SQL,
+/// the SpiceDB reads and the revoke (`HELD_TIMING` lines, so a failure
+/// names the slow part).
+fn breakdown(batches: &[BatchStats]) -> String {
+    batches
+        .iter()
+        .map(|b| {
+            format!(
+                "\nHELD_TIMING #{} {}: {:?} total, pending SQL {:?}, SpiceDB reads {:?} ({}), \
+                 revoke {:?}, held {} revoked again {} cleared {} statements {}",
+                b.seq,
+                b.kind,
+                b.elapsed,
+                b.pending_sql_time,
+                b.spicedb_read_time,
+                b.spicedb_reads,
+                b.revoke_time,
+                b.held,
+                b.revoked_again,
+                b.cleared,
+                b.statements
+            )
+        })
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn held_removals_cost_what_the_batch_touches_not_their_number() {
     let Some((url, endpoint, key)) = env() else {
@@ -327,7 +355,10 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
         // revoked again, set-based, well inside the wait
         let staff = format!("role:{}#member@user:{}", app.admin, 80_000 + c);
         let (took, batches) = app.batch(Update::Touch(staff.parse().unwrap())).await;
-        eprintln!("{n} held: a batch over their sets took {took:?}: {batches:?}");
+        eprintln!(
+            "{n} held: a batch over their sets took {took:?}: {}",
+            breakdown(&batches)
+        );
         let b = batches
             .iter()
             .find(|b| b.revoked_again == n as usize)
@@ -335,8 +366,9 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
         assert!(b.statements <= 12, "{b:?}");
         assert!(b.spicedb_reads <= 2, "{b:?}");
         assert!(
-            took < Duration::from_secs(20),
-            "{n} held: {took:?} (the wait is {MATERIALIZER_WAIT:?})"
+            took < MATERIALIZER_WAIT / 2,
+            "{n} held: {took:?} (the wait is {MATERIALIZER_WAIT:?}): {}",
+            breakdown(&batches)
         );
         assert_eq!(
             visible(&app.db, "locations", &(80_000 + c).to_string())
@@ -387,10 +419,12 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
             .into_iter()
             .filter(|b| b.elapsed > Duration::from_secs(1))
             .collect();
-        eprintln!("{n} held: batches over 1 s: {slow:?}");
+        eprintln!("{n} held: batches over 1 s: {}", breakdown(&slow));
         assert!(
-            slow.iter().all(|b| b.elapsed < Duration::from_secs(20)),
-            "{slow:?}"
+            slow.iter().all(|b| b.elapsed < MATERIALIZER_WAIT / 2),
+            "{n} held: a batch over {:?}: {}",
+            MATERIALIZER_WAIT / 2,
+            breakdown(&slow)
         );
         eprintln!(
             "{n} held: the delete took {delete:?}, the sync {sync:?}, cleared after {:?}",
@@ -418,6 +452,86 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
             .await
             .unwrap();
     }
+    app.stop().await;
+    scratch.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_leaves_held_memberships_out_but_keeps_another_path() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _one = SERIAL.lock().await;
+    let scratch = Scratch::new(&url, "authz_heldpath").await;
+    let app = start(&scratch.url, &endpoint, &key).await;
+    let c = 9200;
+    // 9201 a member only; 9202 a member and staff (view_published through
+    // the platform's team as well)
+    let (only, staff) = (9201, 9202);
+    app.client(c, "heldpath").await;
+    sql(
+        &app.db,
+        &format!(
+            "INSERT INTO user_clients (user_id, client_id) VALUES ({only}, {c}), ({staff}, {c})"
+        ),
+    )
+    .await;
+    app.sync(c, true).await;
+    let staff_rel = format!("role:{}#member@user:{staff}", app.admin);
+    app.batch(Update::Touch(staff_rel.parse().unwrap())).await;
+    eventually("RLS follows the two members", || async {
+        visible(&app.db, "locations", &only.to_string()).await == [c * 10]
+            && visible(&app.db, "locations", &staff.to_string())
+                .await
+                .contains(&(c * 10))
+    })
+    .await;
+    let member_of = |set: String, u: i32| {
+        format!("SELECT 1 FROM authz_member WHERE set_id = '{set}' AND user_id = '{u}'")
+    };
+    let view = format!("client:{c}#view_published");
+    let member = format!("client:{c}#member");
+
+    // both removed while SpiceDB still has them: held
+    sql(
+        &app.db,
+        &format!("DELETE FROM user_clients WHERE client_id = {c}"),
+    )
+    .await;
+    // a batch over their sets (a staff change) leaves the held
+    // memberships out, and keeps the one the platform still gives
+    let other = format!("role:{}#member@user:{}", app.admin, 9299);
+    let (_, batches) = app.batch(Update::Touch(other.parse().unwrap())).await;
+    eprintln!("a batch over two held: {}", breakdown(&batches));
+    assert!(batches.iter().any(|b| b.revoked_again == 2), "{batches:?}");
+    assert_eq!(app.count(&member_of(view.clone(), only)).await, 0);
+    assert_eq!(app.count(&member_of(member.clone(), only)).await, 0);
+    assert_eq!(app.count(&member_of(member.clone(), staff)).await, 0);
+    assert_eq!(
+        app.count(&member_of(view.clone(), staff)).await,
+        1,
+        "the staff member lost the client it still sees as staff"
+    );
+    assert!(visible(&app.db, "locations", &only.to_string())
+        .await
+        .is_empty());
+    assert!(visible(&app.db, "locations", &staff.to_string())
+        .await
+        .contains(&(c * 10)));
+
+    // no longer staff: the held removal takes the client too
+    let (_, _) = app.batch(Update::Delete(staff_rel.parse().unwrap())).await;
+    assert_eq!(app.count(&member_of(view.clone(), staff)).await, 0);
+    assert!(visible(&app.db, "locations", &staff.to_string())
+        .await
+        .is_empty());
+
+    app.authz
+        .write(&[Update::Delete(other.parse().unwrap())])
+        .await
+        .unwrap();
+    app.sync(c, true).await;
+    app.drop_client(c).await;
     app.stop().await;
     scratch.drop().await;
 }

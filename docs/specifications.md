@@ -1445,7 +1445,21 @@ subject relation): `owns()`, `owns_rel(rel)`.
   fall back to the kinds' coarse revoke), with what the rows still give
   them read in one query per copy (`expected_for_subjects`) and put back
   set-based (`parton_authz_add_set`), and the cleared rows dropped in one
-  `DELETE`; `provisional` itself is set-based the same way. SpiceDB is
+  `DELETE`; `provisional` itself is set-based the same way. The touched
+  users' held removals are read before the batch writes its rows, so it
+  leaves out the memberships their revoke would take at once (each
+  removal's own set and the sets of the permissions its relation feeds on
+  the object) instead of writing them for the revoke to delete; of those,
+  the ones another grant still gives the user (to everyone, to the user,
+  or through a set they are in, not counting the grants the revoke itself
+  deletes) are written first, set-based to a fixpoint, so the revoke
+  decides on the same rows as before and keeps them (`parton-authz`
+  `held` test: a held member who is also staff keeps the client). The
+  revoke deletes the removed relationships' direct and arrow grants by
+  key, never scanning an object's grants per removal (an object can have
+  one grant per user). `BatchStats` (a test hook) splits what a batch
+  spent on held removals into their SQL, the SpiceDB reads and the
+  revoke. SpiceDB is
   read once per object, or once per relation when the removals span more
   than 16 objects of it. A batch that writes no row for a held removal's
   user does no per-removal work, however many are held

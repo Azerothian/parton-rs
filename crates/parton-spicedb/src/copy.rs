@@ -772,7 +772,8 @@ BEGIN
   IF to_regclass('public.authz_member') IS NULL OR to_regclass('public.authz_grant') IS NULL THEN
     RETURN ARRAY(SELECT generate_subscripts(rts, 1));
   END IF;
-  DROP TABLE IF EXISTS pg_temp.parton_rv_rule, pg_temp.parton_rv_in, pg_temp.parton_rv_c;
+  DROP TABLE IF EXISTS pg_temp.parton_rv_rule, pg_temp.parton_rv_in, pg_temp.parton_rv_c,
+    pg_temp.parton_rv_g;
   CREATE TEMP TABLE parton_rv_rule ON COMMIT DROP AS
     SELECT k.rt, k.rel,
       ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.fallback_like) x
@@ -791,11 +792,19 @@ BEGIN
     FROM unnest(rts, os, rels, us) AS i(rt, o, rel, u) JOIN pg_temp.parton_rv_rule k USING (rt, rel);
   missing := ARRAY(SELECT i.n::int FROM unnest(rts, rels) WITH ORDINALITY AS i(rt, rel, n)
     WHERE NOT EXISTS (SELECT 1 FROM pg_temp.parton_rv_rule k WHERE k.rt = i.rt AND k.rel = i.rel));
-  -- the grants each relationship gave its user on its object
-  DELETE FROM public.authz_grant g USING pg_temp.parton_rv_in i
-    WHERE g.resource_type = i.rt AND g.resource_id = i.o
-      AND ((g.set_id = ut || ':' || i.u AND g.permission = ANY (i.dp))
-        OR g.set_id IN (SELECT ut || ':' || i.u || '#' || x FROM unnest(i.an) x));
+  ANALYZE pg_temp.parton_rv_in;
+  -- the grants each relationship gave its user on its object, by key (an
+  -- object's grants can be one per user: never scanned per removal)
+  CREATE TEMP TABLE parton_rv_g ON COMMIT DROP AS
+    SELECT DISTINCT i.rt, i.o, d.p, ut || ':' || i.u AS s
+    FROM pg_temp.parton_rv_in i, unnest(i.dp) AS d(p);
+  ANALYZE pg_temp.parton_rv_g;
+  DELETE FROM public.authz_grant g USING pg_temp.parton_rv_g k
+    WHERE g.resource_type = k.rt AND g.resource_id = k.o AND g.permission = k.p AND g.set_id = k.s;
+  DELETE FROM public.authz_grant g
+    USING (SELECT DISTINCT i.rt, i.o, ut || ':' || i.u || '#' || x AS s
+           FROM pg_temp.parton_rv_in i, unnest(i.an) AS x) k
+    WHERE g.set_id = k.s AND g.resource_type = k.rt AND g.resource_id = k.o;
   -- per user, the sets that can derive from their removals: the objects'
   -- own, those of kinds the grants cannot follow, and every set (the user
   -- is in) granted through one
