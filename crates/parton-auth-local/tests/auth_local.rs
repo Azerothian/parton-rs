@@ -41,7 +41,8 @@ fn fast() -> HashParams {
 }
 
 /// `alice` (password), `bob` (disabled, password), `carol` (legacy bcrypt
-/// hash), `dave` (no local password).
+/// hash), `dave` (no local password), `  Erin ` (stored with surrounding
+/// spaces and mixed case, as an older write or an import left it; password).
 struct Seed;
 
 #[slice(name = "seed", depends(DataSlice))]
@@ -73,6 +74,16 @@ impl Seed {
             .map_err(Error::handler)?
             .format_for_version(bcrypt::Version::TwoB);
         import_hash(&*db, 3, &legacy).await?;
+        let erin = user::ActiveModel {
+            user_name: Set("  Erin ".into()),
+            email: Set(Some(" Erin@Example.Test  ".into())),
+            disabled: Set(false),
+            ..Default::default()
+        }
+        .insert(&*db)
+        .await
+        .map_err(Error::handler)?;
+        set_password(&*db, &h, i64::from(erin.id), "erin-password").await?;
         Ok(())
     }
 }
@@ -349,6 +360,33 @@ async fn every_failed_login_answers_the_same() {
         .insert(ConnectInfo("10.1.2.1:1".parse::<SocketAddr>().unwrap()));
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    loaf.shutdown().await.unwrap();
+}
+
+/// The lookup compares `lower(trim(..))` on both sides: a user name or email
+/// stored with surrounding spaces and another case logs in by its trimmed
+/// name, in any case, with or without spaces typed around it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_name_with_surrounding_spaces_logs_in_trimmed() {
+    let (loaf, app) = app(local()).await;
+    for (i, name) in [
+        "erin",
+        "ERIN",
+        " erin  ",
+        "erin@example.test",
+        " ERIN@example.TEST ",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = login(&app, name, "erin-password", &format!("10.3.0.{i}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{name:?}: {}", r.body);
+        assert_eq!(r.body["id"], json!(5), "{name:?}");
+        assert!(r.cookie.is_some(), "{name:?}: a session");
+    }
+    // still the password that decides
+    let r = login(&app, "erin", "wrong-password", "10.3.1.1").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     loaf.shutdown().await.unwrap();
 }
 

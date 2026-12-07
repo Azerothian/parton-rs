@@ -2674,8 +2674,11 @@ has passed; Postgres or SQLite), a check reads the key's row, and expired
 rows are deleted every 256 counts per process. A failure to read the limits
 answers `503` (fail closed).
 
-A name matches `lower(user_name)`, else `lower(email)` (up to 5 users,
-each password tried), after trimming and lowercasing. Login steps: rate
+A name matches `lower(trim(user_name))`, else `lower(trim(email))` (up to
+5 users, each password tried), the name typed trimmed and lowercased: a
+user name or email stored with surrounding spaces still logs in, and an
+expression index on `lower(trim(user_name))` / `lower(trim(email))`
+serves the lookup. Login steps: rate
 limit check (account `login:a:<name>`, address `login:i:<ip>`); candidates
 and their passwords; verification off the runtime (`spawn_blocking`), or a
 dummy argon2id verification when there is none; a disabled user, an

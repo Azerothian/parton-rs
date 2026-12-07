@@ -218,14 +218,22 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// Users whose user name, else whose email, is `name` (normalized), at most
-/// five.
+/// `lower(trim(<col>))`: how a stored user name / email is compared with a
+/// [`normalize`]d one, so a name stored with surrounding spaces (an older
+/// write, an imported row) still logs in. An expression index on
+/// `lower(trim(user_name))` (and on `lower(trim(email))`) serves the lookup.
+fn lower_trim(col: user::Column) -> Expr {
+    Expr::expr(Func::lower(Func::cust("TRIM").arg(Expr::col(col))))
+}
+
+/// Users whose user name, else whose email, is `name` (normalized; compared
+/// with [`lower_trim`]), at most five.
 async fn candidates<C: ConnectionTrait>(db: &C, name: &str) -> Result<Vec<user::Model>, Error> {
     if name.is_empty() {
         return Ok(Vec::new());
     }
     let by_name = user::Entity::find()
-        .filter(Expr::expr(Func::lower(Expr::col(user::Column::UserName))).eq(name))
+        .filter(lower_trim(user::Column::UserName).eq(name))
         .limit(1)
         .all(db)
         .await
@@ -234,7 +242,7 @@ async fn candidates<C: ConnectionTrait>(db: &C, name: &str) -> Result<Vec<user::
         return Ok(by_name);
     }
     user::Entity::find()
-        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Email))).eq(name))
+        .filter(lower_trim(user::Column::Email).eq(name))
         .limit(5)
         .all(db)
         .await
