@@ -2014,10 +2014,17 @@ storage (RustFS; path-style URLs).
   its item's (apply them only when the `files` table exists, i.e. with
   `FilesSlice`).
 - `S3Config { endpoint, bucket, access_key, secret_key, region,
-  public_endpoint }`, `from_env()` (`S3_ENDPOINT`, `S3_BUCKET`,
+  public_endpoint, timeouts }`, `from_env()` (`S3_ENDPOINT`, `S3_BUCKET`,
   `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` default
-  `us-east-1`, `S3_PUBLIC_ENDPOINT` optional); `Debug` hides the keys.
-  `Store` uses presigned requests (60 s) over reqwest (rusty-s3).
+  `us-east-1`, `S3_PUBLIC_ENDPOINT` optional, `StoreTimeouts::from_env`);
+  `Debug` hides the keys. `Store` uses presigned requests (60 s) over
+  reqwest (rusty-s3), bounded by `StoreTimeouts { connect, read, request }`
+  (10 s / 30 s per read / 120 s): connecting, each read (the headers, then
+  every body chunk: an idle timeout, so `get` / `get_stream` downloads are
+  never cut off while they move), and each request answered whole (put,
+  delete, list, the bucket checks). Unit test
+  `a_store_that_never_answers_fails_within_the_bounds` (a stub server
+  that never answers, or stalls half-way through a body).
 - `Store` (from `FilesSlice::store()` or `Store::new(&config)`), for apps
   and workers:
   - `put(key, content_type, body)`, `get(key)` (a `reqwest::Response`),
@@ -2546,6 +2553,7 @@ listed; everything else is builder configuration.
 | `SPICEDB_ENDPOINT`, `SPICEDB_PRESHARED_KEY` | `SpiceDbSlice::from_env` | gRPC endpoint (`http://host:50051`) and key; both required |
 | `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE` | `TemporalSlice::from_env` (Temporal's config loader; also `temporal.toml`) | default `localhost:7233`, `default` |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_PUBLIC_ENDPOINT` | `S3Config::from_env` | region defaults to `us-east-1`; the public endpoint (optional) is the host presigned URLs name |
+| `S3_CONNECT_TIMEOUT`, `S3_READ_TIMEOUT`, `S3_REQUEST_TIMEOUT` | `StoreTimeouts::from_env` | 10 s to connect; 30 s per read (headers, then each body chunk: an idle timeout, so streamed downloads are never cut off while they move); 120 s for a whole non-streamed request |
 | `AUTHZ_FILE` | `parton-server` | the authorization file (default: the built-in `authz.yaml`) |
 | `ADDR`, `DATABASE_URL` | examples | listen address; database (`todo-api`, `greetings`, `library-graphql` default to `sqlite::memory:`; `parton-server` requires it) |
 | `PARTON_SIGNING_KEY` | `parton-server` | the `TemporalizeSlice` HMAC key (≥ 32 random bytes) |
