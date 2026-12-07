@@ -1436,14 +1436,25 @@ subject relation): `owns()`, `owns_rel(rel)`.
   row implies again is cleared. One SpiceDB no longer has is cleared only
   once the copy's own sync has applied it (`applied_at`, set in the sync's
   transaction for the pending rows it read before the rows: it deleted the
-  relationship, `applied_token` its write's ZedToken, or found it absent;
-  no later sync of the copy can write it again, as syncs of one copy run one
-  at a time and read the rows after it) **and** the batch's revision
-  provably includes that: a change batch that deletes the relationship, a
-  rebuild for the marks it read before taking its revision, a sweep (a
-  fully consistent read after the marks). A batch that read SpiceDB before
+  relationship, or found it absent; no later sync of the copy can write it
+  again, as syncs of one copy run one at a time and read the rows after it)
+  **and** the batch's revision provably includes that sync. ZedTokens
+  cannot be compared, so the proof is a fence: the sync writes a fence
+  relationship (`parton_fence:<id>`, recorded as `applied_fence`) in the
+  same SpiceDB write as its last deletes (or alone), so at the same
+  revision, and a removal clears only in a batch that carries that fence or
+  after one has (`authz_fence`); a rebuild clears the marks it read before
+  taking its revision (the checkpoint moves there, so no older batch
+  follows). `applied_token` (the write's ZedToken) is kept for diagnosis
+  only. A change batch from before the sync (another, older removal of the
+  same relationship: remove, re-add, remove again) therefore clears
+  nothing, and the re-add's batch finds the second removal pending and
+  revokes it again until the second sync's batch. A marked removal with no
+  fence the materializer can see (marked without a materializer, or by an
+  older version, or whose fence was not recorded within the fence TTL) is
+  given one by the sweep, written then. A batch that read SpiceDB before
   a stale write of the relationship (a sync that read the row before its
-  delete) therefore clears nothing, and the write's own batch finds it
+  delete) likewise clears nothing, and the write's own batch finds it
   pending and revokes it again. A cleared removal's sets are recomputed in
   that batch. The materializer follows one copy per relation owned,
   registered once a file's apply succeeded (a file that fails its checks
@@ -1462,9 +1473,19 @@ subject relation): `owns()`, `owns_rel(rel)`.
   running at once (a rolling deploy) keep both rule sets, and the functions
   revoke by their union (at least what either would), so nothing is
   rewritten back and forth; the lease holder's sweep drops a set no process
-  refreshed for 24 hours. The first deploy of version 2 replaces the
-  version-1 table `authz_revoke_rule`; a version-1 process (which rewrote
-  its rules and functions on every start) must not run alongside it.
+  refreshed for 24 hours (`drop_stale_rule_sets`, which takes the time so a
+  test can move the clock); the functions grant and revoke exactly the
+  union of the live sets of their version, no more (`tests/copy_ddl.rs`).
+  The first deploy of version 2 replaces the version-1 table
+  `authz_revoke_rule`; a version-1 process (from before the version table:
+  it rewrote its rules and functions on every start, with no check) must
+  not run after the upgrade. If one starts anyway, it replaces the trigger
+  function: version 2's carries a marker (`-- parton-copy-ddl 2`), and
+  `repair_queue_functions` (the lease holder's sweep, and every
+  `ensure_queue_ddl` at the same version) finds it missing and reinstalls
+  version 2's functions, logging an error; until then that process's
+  trigger revokes nothing (its rule table is gone), so stop it. A version
+  newer than this one is never repaired over.
 - `drain(db, authz, materializer, copies, limit)`: in one transaction,
   takes up to `limit` queue rows of these copies (`FOR UPDATE SKIP LOCKED`:
   several instances share the queue), runs `sync_resource` once per

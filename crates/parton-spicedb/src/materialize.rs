@@ -309,7 +309,34 @@ pub const REVOKE_RULES_VERSION: i32 = crate::copy::COPY_DDL_VERSION;
 
 /// How long a rule set no running process has written or refreshed is kept
 /// (another schema's, from before a deploy).
-const RULE_SET_TTL_HOURS: i64 = 24;
+pub const RULE_SET_TTL_HOURS: i64 = 24;
+
+/// Drop the revoke rule sets other than `keep` (this process's) that no
+/// process has written or refreshed for [`RULE_SET_TTL_HOURS`] as of `now`
+/// (unix seconds; `None`: the database's clock); returns how many. The
+/// sweep runs it; `now` lets a test move the clock.
+#[doc(hidden)]
+pub async fn drop_stale_rule_sets<C: ConnectionTrait>(
+    db: &C,
+    keep: &str,
+    now: Option<i64>,
+) -> Result<u64, sea_orm::DbErr> {
+    if db.get_database_backend() != sea_orm::DbBackend::Postgres {
+        return Ok(0);
+    }
+    let done = db
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "DELETE FROM authz_revoke_rule_sets WHERE digest <> $1 \
+                 AND seen_at < coalesce(to_timestamp($2::bigint), now()) \
+                   - interval '{RULE_SET_TTL_HOURS} hours'"
+            ),
+            [keep.into(), now.into()],
+        ))
+        .await?;
+    Ok(done.rows_affected())
+}
 
 /// A row of `authz_revoke_rules`: how a removal of `<type>#<relation>@user`
 /// is revoked (and an addition given) at its commit.
@@ -339,14 +366,19 @@ struct PendingRemoval {
 /// Which pending removals a batch may clear (besides those a row implies
 /// again): only one the copy's sync marked applied (SpiceDB without it,
 /// written by the sync or never there) and that the batch's revision
-/// provably includes.
+/// provably includes. ZedTokens cannot be compared, so "includes" is a
+/// fence: the sync writes one (`applied_fence`) in the same SpiceDB write
+/// as its deletes, and a batch includes the sync once that fence has been
+/// applied (recorded in `authz_fence`, by this batch or an earlier one).
+/// A change batch from before the sync (an older removal of the same
+/// relationship, say) has not seen the fence, so it clears nothing.
 enum Clearing {
-    /// A fully consistent read after the marks were read (a sweep).
-    Marked,
-    /// The marks read before the batch's revision was taken (a rebuild).
+    /// The marks read before the batch's revision was taken (a rebuild,
+    /// which moves the checkpoint to that revision).
     MarkedIds(BTreeSet<i64>),
-    /// A change batch: those whose relationship it deletes.
-    Deleted(BTreeSet<Rel>),
+    /// A change batch (with the fences it carries) or a sweep (none): the
+    /// marked removals whose fence is applied.
+    Fenced(BTreeSet<String>),
 }
 
 #[slice(name = "spicedb-materializer", depends(SeaOrmSlice, SpiceDbSlice))]
@@ -428,16 +460,18 @@ impl MaterializerSlice {
         if !exists {
             return Ok((vec![], vec![]));
         }
-        // (copy, resource) -> subject -> [(id, marked)]
-        type Entries = BTreeMap<String, Vec<(i64, bool)>>;
+        // (copy, resource) -> subject -> [(id, marked, fence, fence applied)]
+        type Entries = BTreeMap<String, Vec<(i64, bool, Option<String>, bool)>>;
         let mut grouped: BTreeMap<(String, String), Entries> = BTreeMap::new();
         let mut after = 0i64;
         loop {
             let rows = db
                 .query_all_raw(sea_orm::Statement::from_sql_and_values(
                     sea_orm::DbBackend::Postgres,
-                    "SELECT id, copy, resource, subject, applied_at IS NOT NULL AS marked \
-                     FROM authz_copy_pending WHERE id > $1 ORDER BY id LIMIT 1000",
+                    "SELECT p.id, p.copy, p.resource, p.subject, \
+                       p.applied_at IS NOT NULL AS marked, p.applied_fence AS fence, \
+                       EXISTS (SELECT 1 FROM authz_fence f WHERE f.id = p.applied_fence) AS seen \
+                     FROM authz_copy_pending p WHERE p.id > $1 ORDER BY p.id LIMIT 1000",
                     [after.into()],
                 ))
                 .await
@@ -451,13 +485,15 @@ impl MaterializerSlice {
                 let resource: String = r.try_get("", "resource").map_err(db_err)?;
                 let subject: String = r.try_get("", "subject").map_err(db_err)?;
                 let marked: bool = r.try_get("", "marked").map_err(db_err)?;
+                let fence: Option<String> = r.try_get("", "fence").map_err(db_err)?;
+                let seen: bool = r.try_get("", "seen").map_err(db_err)?;
                 after = Ord::max(after, id);
                 grouped
                     .entry((copy, resource))
                     .or_default()
                     .entry(subject)
                     .or_default()
-                    .push((id, marked));
+                    .push((id, marked, fence, seen));
             }
         }
         let (mut keep, mut clear) = (Vec::new(), Vec::new());
@@ -483,26 +519,27 @@ impl MaterializerSlice {
             for (subject, entries) in subjects {
                 let rel = copy.rel(resource.clone(), subject);
                 if implied.contains(&rel) {
-                    let ids = entries.iter().map(|(id, _)| *id).collect();
+                    let ids = entries.iter().map(|e| e.0).collect();
                     clear.push(PendingRemoval { ids, rel });
                     continue;
                 }
                 if has.contains(&rel) {
-                    let ids = entries.iter().map(|(id, _)| *id).collect();
+                    let ids = entries.iter().map(|e| e.0).collect();
                     keep.push(PendingRemoval { ids, rel });
                     continue;
                 }
                 let ids: Vec<i64> = entries
                     .iter()
-                    .filter(|(id, marked)| {
+                    .filter(|(id, marked, fence, seen)| {
                         *marked
                             && match clearing {
-                                Clearing::Marked => true,
                                 Clearing::MarkedIds(ids) => ids.contains(id),
-                                Clearing::Deleted(rels) => rels.contains(&rel),
+                                Clearing::Fenced(fences) => {
+                                    *seen || fence.as_ref().is_some_and(|f| fences.contains(f))
+                                }
                             }
                     })
-                    .map(|(id, _)| *id)
+                    .map(|e| e.0)
                     .collect();
                 if !ids.is_empty() {
                     clear.push(PendingRemoval { ids, rel });
@@ -838,11 +875,7 @@ impl MaterializerSlice {
                 return Ok(());
             }
         }
-        let id = format!(
-            "{}-{:x}",
-            now_secs(),
-            rand_u64() ^ (std::process::id() as u64)
-        );
+        let id = new_fence_id();
         let fence = fence_rel(&id);
         authz
             .write(&[Update::Touch(fence.clone())])
@@ -1183,12 +1216,8 @@ impl MaterializerSlice {
         let mut resources = BTreeSet::new();
         let mut changed = BTreeSet::new();
         let mut fences = Vec::new();
-        let mut deleted = BTreeSet::new();
         for u in updates {
             let r = u.rel();
-            if matches!(u, Update::Delete(_)) {
-                deleted.insert(r.clone());
-            }
             if r.resource.ty == FENCE_TYPE {
                 if matches!(u, Update::Touch(_)) {
                     fences.push(r.resource.id.clone());
@@ -1208,8 +1237,8 @@ impl MaterializerSlice {
             consistency: Consistency::AtExact(through.clone()),
             revision: Some(through),
             expect: Some(from.to_string()),
+            clearing: Clearing::Fenced(fences.iter().cloned().collect()),
             fences,
-            clearing: Clearing::Deleted(deleted),
         };
         self.recompute(db, authz, work).await
     }
@@ -1217,11 +1246,39 @@ impl MaterializerSlice {
     /// Recompute what is still provisional after the TTL, and drop old
     /// fence rows.
     async fn sweep(&self, db: &DatabaseConnection, authz: &Authz) -> Result<(), Error> {
-        authz_fence::Entity::delete_many()
+        let old: Vec<String> = authz_fence::Entity::find()
+            .select_only()
+            .column(authz_fence::Column::Id)
             .filter(authz_fence::Column::SeenAt.lt(now_secs() - FENCE_TTL))
-            .exec(db)
+            .into_tuple()
+            .all(db)
             .await
             .map_err(db_err)?;
+        if !old.is_empty() {
+            authz_fence::Entity::delete_many()
+                .filter(authz_fence::Column::Id.is_in(old.clone()))
+                .exec(db)
+                .await
+                .map_err(db_err)?;
+            // their relationships too (a copy's, a waiter's left behind):
+            // best effort, a later rebuild removes what is left
+            for chunk in old.chunks(500) {
+                let gone: Vec<Update> = chunk
+                    .iter()
+                    .map(|id| Update::Delete(fence_rel(id)))
+                    .collect();
+                if let Err(e) = authz.write(&gone).await {
+                    tracing::debug!(error = %e, "materializer: removing old fences");
+                    break;
+                }
+            }
+        }
+        if !self.row_copies().is_empty() {
+            crate::copy::repair_queue_functions(db)
+                .await
+                .map_err(db_err)?;
+            self.fence_marked(db, authz).await?;
+        }
         // rule sets no running process has refreshed for a day (another
         // schema's, from before a deploy)
         let mine = self
@@ -1230,16 +1287,9 @@ impl MaterializerSlice {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(mine) = mine {
-            db.execute_raw(sea_orm::Statement::from_sql_and_values(
-                sea_orm::DbBackend::Postgres,
-                format!(
-                    "DELETE FROM authz_revoke_rule_sets WHERE digest <> $1 \
-                     AND seen_at < now() - interval '{RULE_SET_TTL_HOURS} hours'"
-                ),
-                [mine.into()],
-            ))
-            .await
-            .map_err(db_err)?;
+            drop_stale_rule_sets(db, &mine, None)
+                .await
+                .map_err(db_err)?;
         }
         let expect = authz_checkpoint::Entity::find_by_id(1)
             .one(db)
@@ -1279,10 +1329,54 @@ impl MaterializerSlice {
             revision: None,
             expect,
             fences: vec![],
-            clearing: Clearing::Marked,
+            clearing: Clearing::Fenced(BTreeSet::new()),
         };
         // a stale sweep is tried again on the next tick
         self.recompute(db, authz, work).await.map(|_| ())
+    }
+
+    /// Give a fence to the marked pending removals that have none the
+    /// materializer can still see: marked by a sync without a materializer
+    /// (or by an older version), or whose fence was never recorded within
+    /// [`FENCE_TTL`] (applied while too old, or its row expired). The fence
+    /// is written now, after the sync that marked them, so the batch that
+    /// applies it includes that sync.
+    async fn fence_marked(&self, db: &DatabaseConnection, authz: &Authz) -> Result<(), Error> {
+        if db.get_database_backend() != sea_orm::DbBackend::Postgres || !pending_exists(db).await? {
+            return Ok(());
+        }
+        let rows = db
+            .query_all_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "SELECT id FROM authz_copy_pending p WHERE applied_at IS NOT NULL AND ( \
+                   applied_fence IS NULL OR ( \
+                     NOT EXISTS (SELECT 1 FROM authz_fence f WHERE f.id = p.applied_fence) \
+                     AND (applied_fence !~ '^[0-9]+-' \
+                          OR split_part(applied_fence, '-', 1)::bigint < $1)))",
+                [(now_secs() - FENCE_TTL).into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        let ids: Vec<i64> = rows
+            .iter()
+            .map(|r| r.try_get::<i64>("", "id").map_err(db_err))
+            .collect::<Result<_, _>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let fence = new_fence_id();
+        authz
+            .write(&[Update::Touch(fence_rel(&fence))])
+            .await
+            .map_err(Error::handler)?;
+        db.execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE authz_copy_pending SET applied_fence = $2 WHERE id = ANY($1)",
+            [ids.into(), fence.into()],
+        ))
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     async fn checkpoint<C: ConnectionTrait>(
@@ -1880,8 +1974,17 @@ async fn lock_checkpoint<C: ConnectionTrait>(txn: &C) -> Result<Option<String>, 
     Ok(q.one(txn).await.map_err(db_err)?.and_then(|c| c.revision))
 }
 
+/// A new fence id: `<written, unix seconds>-<random hex>`.
+pub(crate) fn new_fence_id() -> String {
+    format!(
+        "{}-{:x}",
+        now_secs(),
+        rand_u64() ^ (std::process::id() as u64)
+    )
+}
+
 /// `parton_fence:<id>#seen@parton_fence:<id>`.
-fn fence_rel(id: &str) -> Rel {
+pub(crate) fn fence_rel(id: &str) -> Rel {
     Rel::new(
         Object::new(FENCE_TYPE, id),
         FENCE_RELATION,

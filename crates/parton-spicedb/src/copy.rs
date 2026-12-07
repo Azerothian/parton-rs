@@ -380,10 +380,14 @@ impl RelationCopy {
         let have = self.current(authz, resource).await?;
         let updates = diff(&have, &want);
         // the pending removals this sync leaves SpiceDB without (it deletes
-        // them now, or they were never there): marked applied, with the
-        // write's token; the materializer clears one only at a revision that
-        // includes this (no sync of the copy can write it again: they run one
-        // at a time and read the rows after it)
+        // them now, or they were never there): marked applied. With a
+        // materializer, a fence relationship goes in the same SpiceDB write
+        // as the last of the updates (or alone), at the same revision: the
+        // materializer clears a marked removal only once a batch that
+        // includes that fence has been applied, so a batch from before this
+        // write (an older removal of the same relationship) never clears it.
+        // No later sync of the copy can write the relationship again: they
+        // run one at a time and read the rows after this one.
         let applied: Vec<i64> = pending
             .iter()
             .filter(|(_, r, s)| !want.contains(&self.rel(r.clone(), s.clone())))
@@ -398,8 +402,20 @@ impl RelationCopy {
                 .await
                 .map_err(|e| failed(&e))?;
         }
+        let fence = match (materializer, applied.is_empty()) {
+            (Some(_), false) => Some(crate::materialize::new_fence_id()),
+            _ => None,
+        };
+        let mut writes: Vec<Vec<Update>> = updates.chunks(CHUNK).map(<[Update]>::to_vec).collect();
+        if let Some(f) = &fence {
+            let touch = Update::Touch(crate::materialize::fence_rel(f));
+            match writes.last_mut() {
+                Some(last) => last.push(touch),
+                None => writes.push(vec![touch]),
+            }
+        }
         let mut last = None;
-        for chunk in updates.chunks(CHUNK) {
+        for chunk in &writes {
             let token = authz.write(chunk).await.map_err(|e| failed(&e))?;
             crate::roles::record_role_writes(&txn, chunk, &token)
                 .await
@@ -409,9 +425,9 @@ impl RelationCopy {
         if !applied.is_empty() {
             txn.execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
-                "UPDATE authz_copy_pending SET applied_at = now(), applied_token = $2 \
-                 WHERE id = ANY($1) AND applied_at IS NULL",
-                [applied.into(), last.into()],
+                "UPDATE authz_copy_pending SET applied_at = now(), applied_token = $2, \
+                 applied_fence = $3 WHERE id = ANY($1) AND applied_at IS NULL",
+                [applied.into(), last.into(), fence.into()],
             ))
             .await
             .map_err(|e| failed(&e))?;
@@ -462,6 +478,7 @@ CREATE TABLE IF NOT EXISTS authz_copy_pending (
 );
 ALTER TABLE authz_copy_pending ADD COLUMN IF NOT EXISTS applied_at timestamptz;
 ALTER TABLE authz_copy_pending ADD COLUMN IF NOT EXISTS applied_token text;
+ALTER TABLE authz_copy_pending ADD COLUMN IF NOT EXISTS applied_fence text;
 CREATE INDEX IF NOT EXISTS authz_copy_pending_key ON authz_copy_pending (copy, resource);
 REVOKE ALL ON authz_copy_pending FROM PUBLIC;
 CREATE TABLE IF NOT EXISTS authz_revoke_rule_sets (
@@ -608,6 +625,7 @@ CREATE OR REPLACE FUNCTION parton_copy_enqueue() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
 DECLARE o text; n text; os text; ns text; removed boolean;
 BEGIN
+  -- parton-copy-ddl 2
   IF TG_OP <> 'INSERT' THEN o := to_jsonb(OLD) ->> TG_ARGV[1]; END IF;
   IF TG_OP <> 'DELETE' THEN n := to_jsonb(NEW) ->> TG_ARGV[1]; END IF;
   IF o IS NOT NULL THEN
@@ -683,6 +701,14 @@ pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
             [COPY_DDL_VERSION.into()],
         ))
         .await?;
+    } else if have == Some(COPY_DDL_VERSION) && !functions_are_mine(&txn).await? {
+        // a process from before the version table (v1 replaced the functions
+        // unconditionally) started again after the upgrade: put these back
+        tracing::error!(
+            mine = COPY_DDL_VERSION,
+            "copies: an older version's functions replaced these (an old process started after the upgrade); reinstalled"
+        );
+        txn.execute_unprepared(QUEUE_FUNCTIONS).await?;
     } else if have.is_some_and(|v| v > COPY_DDL_VERSION) {
         tracing::info!(
             installed = have,
@@ -692,6 +718,58 @@ pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
     }
     txn.commit().await?;
     Ok(install)
+}
+
+/// The marker [`QUEUE_FUNCTIONS`]' trigger function carries.
+fn ddl_marker() -> String {
+    format!("-- parton-copy-ddl {COPY_DDL_VERSION}\n")
+}
+
+/// Whether the installed trigger function is this version's (it carries
+/// the version's marker; one from before the version table does not).
+async fn functions_are_mine<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
+    let src: Option<String> = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT prosrc FROM pg_proc WHERE proname = 'parton_copy_enqueue' \
+             AND pronamespace = 'public'::regnamespace",
+        ))
+        .await?
+        .and_then(|r| r.try_get::<String>("", "prosrc").ok());
+    Ok(src.is_some_and(|s| s.contains(&ddl_marker())))
+}
+
+/// Put this version's copy functions back if a process of a version from
+/// before the version table (which replaced them on every start, with no
+/// version check) replaced them after the upgrade. Only while this version
+/// is the one recorded; cheap (one catalog read) when nothing changed. The
+/// materializer runs it on every sweep.
+pub async fn repair_queue_functions<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+) -> Result<bool, sea_orm::DbErr> {
+    if db.get_database_backend() != DbBackend::Postgres || functions_are_mine(db).await? {
+        return Ok(false);
+    }
+    let txn = db.begin().await?;
+    txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('parton.copy.ddl'))")
+        .await?;
+    let have: Option<i32> = txn
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT version FROM authz_copy_ddl WHERE id = 1",
+        ))
+        .await?
+        .and_then(|r| r.try_get::<i32>("", "version").ok());
+    let repair = have == Some(COPY_DDL_VERSION) && !functions_are_mine(&txn).await?;
+    if repair {
+        tracing::error!(
+            mine = COPY_DDL_VERSION,
+            "copies: an older version's functions replaced these (an old process started after the upgrade); reinstalled"
+        );
+        txn.execute_unprepared(QUEUE_FUNCTIONS).await?;
+    }
+    txn.commit().await?;
+    Ok(repair)
 }
 
 /// The pending removals of copy `key` (for one resource, or all) no sync
@@ -1062,6 +1140,9 @@ mod tests {
             "every read of the rules filters on {v}"
         );
         assert_eq!(crate::materialize::REVOKE_RULES_VERSION, COPY_DDL_VERSION);
+        // the trigger function carries its version's marker (an old
+        // process's replacement is recognised and repaired)
+        assert!(QUEUE_FUNCTIONS.contains(&ddl_marker()));
     }
 
     #[test]

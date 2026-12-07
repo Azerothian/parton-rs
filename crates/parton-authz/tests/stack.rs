@@ -1232,6 +1232,81 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     assert!(visible(&db, "locations", "51").await.is_empty());
     agrees(&db, &authz, &["7", "8", "9", "10", "41", &u43s]).await;
 
+    // remove, re-add, remove again, with the materializer behind all
+    // three syncs: the first removal's change batch (which deletes the
+    // relationship too) must not clear the second removal, which only a
+    // batch that includes its own sync may clear; else the re-add's batch
+    // grants it again until the second removal's batch arrives
+    let pending_52 = "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '52'";
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (52, 2)",
+    )
+    .await;
+    eventually("52 joins client 2", || async {
+        exists(&authz, "client:2#member@user:52").await
+    })
+    .await;
+    let token = authz
+        .write(&[Update::Touch("item:3#viewer@user:82".parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(visible(&db, "locations", "52").await, [20]);
+    let gate = materializer.gate_applies();
+    authz
+        .write(&[Update::Touch("item:3#viewer@user:83".parse().unwrap())])
+        .await
+        .unwrap();
+    let batch = gate
+        .hold(Duration::from_secs(30))
+        .await
+        .expect("a change batch");
+    sql(&db, "DELETE FROM user_clients WHERE user_id = 52").await;
+    eventually("the first removal's sync", || async {
+        !exists(&authz, "client:2#member@user:52").await
+    })
+    .await;
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (52, 2)",
+    )
+    .await;
+    eventually("the re-add's sync", || async {
+        exists(&authz, "client:2#member@user:52").await
+    })
+    .await;
+    sql(&db, "DELETE FROM user_clients WHERE user_id = 52").await;
+    eventually("the second removal's sync marks both applied", || async {
+        !exists(&authz, "client:2#member@user:52").await
+            && id_of(&db, &format!("{pending_52} AND applied_at IS NULL")).await == 0
+    })
+    .await;
+    assert_eq!(id_of(&db, pending_52).await, 2);
+    assert!(visible(&db, "locations", "52").await.is_empty());
+    batch.release().await;
+    // every later batch, one at a time: removed at each
+    let mut batches = 0;
+    while let Some(b) = gate.hold(Duration::from_secs(5)).await {
+        b.release().await;
+        batches += 1;
+        assert!(
+            visible(&db, "locations", "52").await.is_empty(),
+            "batch {batches} gave a twice-removed member client 2 back"
+        );
+    }
+    assert!(batches >= 1, "the syncs' batches were not seen");
+    drop(gate);
+    eventually("52's removals clear", || async {
+        id_of(&db, pending_52).await == 0
+    })
+    .await;
+    assert!(visible(&db, "locations", "52").await.is_empty());
+    assert!(!exists(&authz, "client:2#member@user:52").await);
+
     // with SpiceDB out of reach (no process here talks to it below): set up
     // a member of clients 1 and 2 and a member of client 2 with the client
     // role, confirmed, then stop every follower and materializer
