@@ -6,13 +6,13 @@
 //!
 //! - **`INITIALIZE`** connects the client, so an unreachable server fails
 //!   `loaf.start()`. Then it emits [`TEMPORAL_CONNECTED`].
-//! - **`READY`** builds one worker per task queue given to
-//!   [`TemporalSlice::worker`]. For each queue it runs the
-//!   [`TEMPORAL_WORKER`] waterfall, where slices register their workflows and
-//!   activities on the [`WorkerOptions`]. Then it starts the workers and
-//!   emits [`TEMPORAL_WORKERS_STARTED`]. Last, it runs the
-//!   [`TEMPORAL_SCHEDULES`] waterfall and creates or updates each
-//!   [`ScheduleSpec`] it returns (see [Cron](#cron)).
+//! - **`READY`** builds one worker per task queue it polls (see
+//!   [Queues](#queues)). For each queue it runs the [`TEMPORAL_WORKER`]
+//!   waterfall, where slices register their workflows and activities on the
+//!   [`WorkerOptions`]. Then it starts the workers and emits
+//!   [`TEMPORAL_WORKERS_STARTED`]. Last, it runs the [`TEMPORAL_SCHEDULES`]
+//!   waterfall and creates or updates each [`ScheduleSpec`] it returns (see
+//!   [Cron](#cron)).
 //! - **`SHUTDOWN`**: the workers stop polling and finish in-flight tasks (up
 //!   to [`TemporalSlice::shutdown_timeout`]) **before any slice's `SHUTDOWN`
 //!   handler runs**, so activities can still use the slices they depend on.
@@ -56,6 +56,34 @@
 //! }
 //! ```
 //!
+//! ## Queues
+//!
+//! parton runs every workflow on **one workflow queue**
+//! ([`TemporalSlice::workflow_queue`], default [`WORKFLOW_QUEUE`],
+//! `parton.workflows`) and their activities on **activity queues** of their
+//! own (each model's, the functions', `parton.core`, `parton.email`, ...).
+//! A slice registers its workflows on the workflow queue's worker
+//! (`opts.task_queue == workflow_queue(&loaf)`) and its activities on its
+//! activity queue's worker, and schedules each activity on that queue
+//! (`ActivityOptions::task_queue`). A worker polls only the task types it
+//! has registrations for.
+//!
+//! The queues a process polls:
+//!
+//! - every queue given to [`TemporalSlice::worker`];
+//! - with a [`QueueSet`] other than [`QueueSet::Listed`]
+//!   ([`TemporalSlice::poll`], [`QueueSet::from_env`]), also the workflow
+//!   queue and every queue a slice adds in the [`TEMPORAL_QUEUES`]
+//!   waterfall, kept when the set matches them. [`QueueSet::All`] polls them
+//!   all; `PARTON_TEMPORAL_QUEUES=parton.workflows,parton.User` only those,
+//!   so a deployment can split its workers over processes. Work for a queue
+//!   no process polls waits on the server until one does.
+//!
+//! A contributed queue no slice registers anything on is skipped. Every
+//! worker shares the slice's one client connection, and the workers share
+//! [`TemporalSlice::worker_threads`] blocking threads (default one: the
+//! workflows are light, and activities run as tokio tasks on the runtime).
+//!
 //! ## Cron
 //!
 //! The TS cron module ran jobs in-process and held a lock so a run never
@@ -89,13 +117,15 @@
 //! ## Runtime
 //!
 //! Temporal workflows are `!Send` (the SDK runs them on a `LocalSet`), so
-//! each worker runs on a tokio blocking thread that drives it with the
-//! current runtime's handle. Use a **multi-thread** tokio runtime.
+//! the workers run on tokio blocking threads ([`TemporalSlice::worker_threads`],
+//! the queues dealt out among them) that drive them with the current
+//! runtime's handle. Use a **multi-thread** tokio runtime.
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
 use temporalio_client::schedules::{
@@ -113,6 +143,93 @@ pub use temporalio_sdk::{self as sdk, Runtime, Worker, WorkerOptions};
 
 /// The slice name.
 pub const NAME: &str = "temporal";
+
+/// The queue every parton workflow runs on by default
+/// ([`TemporalSlice::workflow_queue`]).
+pub const WORKFLOW_QUEUE: &str = "parton.workflows";
+
+/// The environment variable [`QueueSet::from_env`] reads.
+pub const QUEUES_ENV: &str = "PARTON_TEMPORAL_QUEUES";
+
+/// The environment variable [`TemporalSlice::poll_from_env`] reads for the
+/// number of worker threads.
+pub const WORKER_THREADS_ENV: &str = "PARTON_TEMPORAL_WORKER_THREADS";
+
+/// Waterfall on `READY`, before the workers start: add the task queues your
+/// slice registers workflows or activities on (its activity queues; the
+/// workflow queue is added for you). A [`QueueSet`] picks which of them
+/// this process polls.
+pub const TEMPORAL_QUEUES: Event<Vec<String>> = Event::new("temporal:queues");
+
+/// Which task queues a process polls (see [Queues](crate#queues)).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum QueueSet {
+    /// Only the queues given to [`TemporalSlice::worker`] (the default).
+    #[default]
+    Listed,
+    /// Those, the workflow queue and every queue the slices add.
+    All,
+    /// Of all those, the ones these patterns match: a name, a prefix ending
+    /// in `*` (`parton.*`), or `*`; a pattern starting with `!` leaves the
+    /// queues it matches out (`*,!snp.imaging`). Only exclusions: every
+    /// queue but those.
+    Only(Vec<String>),
+}
+
+impl QueueSet {
+    /// From [`QUEUES_ENV`] (`PARTON_TEMPORAL_QUEUES`): unset, empty, `all`
+    /// or `*`: [`QueueSet::All`]; `listed`: [`QueueSet::Listed`]; else a
+    /// comma-separated list of patterns ([`QueueSet::Only`]).
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var(QUEUES_ENV).ok().as_deref().unwrap_or(""))
+    }
+
+    /// See [`QueueSet::from_env`].
+    pub fn parse(s: &str) -> Self {
+        let s = s.trim();
+        match s {
+            "" | "all" | "*" => QueueSet::All,
+            "listed" => QueueSet::Listed,
+            _ => QueueSet::Only(
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Whether the slices' queues and the workflow queue are candidates.
+    pub fn contributed(&self) -> bool {
+        !matches!(self, QueueSet::Listed)
+    }
+
+    /// Whether `queue` is polled (of the candidates).
+    pub fn matches(&self, queue: &str) -> bool {
+        let m = |p: &str| match p.strip_suffix('*') {
+            Some(prefix) => queue.starts_with(prefix),
+            None => p == queue,
+        };
+        match self {
+            QueueSet::Listed | QueueSet::All => true,
+            QueueSet::Only(patterns) => {
+                let (out, inc): (Vec<&String>, Vec<&String>) =
+                    patterns.iter().partition(|p| p.starts_with('!'));
+                let included = inc.is_empty() || inc.iter().any(|p| m(p));
+                included && !out.iter().any(|p| m(&p[1..]))
+            }
+        }
+    }
+}
+
+/// The workflow queue of the jam's [`TemporalSlice`] ([`WORKFLOW_QUEUE`]
+/// without one).
+pub fn workflow_queue(loaf: &Loaf) -> String {
+    loaf.get::<TemporalSlice>()
+        .map(|t| t.workflow_queue_name().to_string())
+        .unwrap_or_else(|| WORKFLOW_QUEUE.to_string())
+}
 
 /// Emitted once the client is connected, still inside `INITIALIZE`.
 pub const TEMPORAL_CONNECTED: Signal = Signal::new("temporal:connected");
@@ -357,7 +474,8 @@ type WorkerResult = Result<(), String>;
 struct RunningWorker {
     task_queue: String,
     stop: oneshot::Sender<()>,
-    task: JoinHandle<WorkerResult>,
+    result: oneshot::Receiver<WorkerResult>,
+    done: Arc<AtomicBool>,
 }
 
 /// The slice. Build it with [`TemporalSlice::connect`],
@@ -368,10 +486,14 @@ pub struct TemporalSlice {
     connection: ConnectionOptions,
     client_options: ClientOptions,
     task_queues: Vec<String>,
+    workflow_queue: String,
+    poll: QueueSet,
+    worker_threads: usize,
     shutdown_timeout: Duration,
     client: Mutex<Option<Client>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     workers: Mutex<Vec<RunningWorker>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
     drain_registered: AtomicBool,
 }
 
@@ -381,7 +503,8 @@ pub struct TemporalSlice {
         TEMPORAL_CONNECTED,
         TEMPORAL_WORKER,
         TEMPORAL_WORKERS_STARTED,
-        TEMPORAL_SCHEDULES
+        TEMPORAL_SCHEDULES,
+        TEMPORAL_QUEUES
     )
 )]
 impl TemporalSlice {
@@ -391,10 +514,14 @@ impl TemporalSlice {
             connection,
             client_options,
             task_queues: Vec::new(),
+            workflow_queue: WORKFLOW_QUEUE.into(),
+            poll: QueueSet::Listed,
+            worker_threads: 1,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             client: Mutex::new(None),
             runtime: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
+            threads: Mutex::new(Vec::new()),
             drain_registered: AtomicBool::new(false),
         }
     }
@@ -436,6 +563,51 @@ impl TemporalSlice {
         self
     }
 
+    /// The queue every parton workflow runs on (default [`WORKFLOW_QUEUE`]).
+    pub fn workflow_queue(mut self, queue: impl Into<String>) -> Self {
+        self.workflow_queue = queue.into();
+        self
+    }
+
+    /// The workflow queue (see [`TemporalSlice::workflow_queue`]).
+    pub fn workflow_queue_name(&self) -> &str {
+        &self.workflow_queue
+    }
+
+    /// Which queues this process polls besides the listed ones (default
+    /// [`QueueSet::Listed`]: only those). See [Queues](crate#queues).
+    pub fn poll(mut self, set: QueueSet) -> Self {
+        self.poll = set;
+        self
+    }
+
+    /// [`QueueSet::from_env`], and the worker thread count from
+    /// [`WORKER_THREADS_ENV`] (`PARTON_TEMPORAL_WORKER_THREADS`) when set.
+    pub fn poll_from_env(mut self) -> Result<Self, Error> {
+        self.poll = QueueSet::from_env();
+        if let Ok(n) = std::env::var(WORKER_THREADS_ENV) {
+            let n: usize = n.trim().parse().map_err(|_| {
+                Error::msg(format!(
+                    "{WORKER_THREADS_ENV}: a number of threads, not `{n}`"
+                ))
+            })?;
+            self = self.worker_threads(n);
+        }
+        Ok(self)
+    }
+
+    /// The queue set (see [`TemporalSlice::poll`]).
+    pub fn queue_set(&self) -> &QueueSet {
+        &self.poll
+    }
+
+    /// How many blocking threads the workers share (default 1, at least 1):
+    /// the queues are dealt out among them in turn.
+    pub fn worker_threads(mut self, n: usize) -> Self {
+        self.worker_threads = n.max(1);
+        self
+    }
+
     /// How long `SHUTDOWN` waits for each worker's in-flight tasks (default
     /// [`DEFAULT_SHUTDOWN_TIMEOUT`]). A worker that takes longer is left to
     /// finish in the background, and a warning is logged.
@@ -470,9 +642,17 @@ impl TemporalSlice {
     pub fn running_workers(&self) -> Vec<String> {
         lock(&self.workers)
             .iter()
-            .filter(|w| !w.task.is_finished())
+            .filter(|w| !w.done.load(Ordering::SeqCst))
             .map(|w| w.task_queue.clone())
             .collect()
+    }
+
+    /// How many worker threads are running now.
+    pub fn running_threads(&self) -> usize {
+        lock(&self.threads)
+            .iter()
+            .filter(|t| !t.is_finished())
+            .count()
     }
 
     /// Stop every worker: stop polling, wait for in-flight tasks up to the
@@ -480,18 +660,21 @@ impl TemporalSlice {
     /// the first worker error, after stopping all of them.
     pub async fn stop_workers(&self) -> Result<(), Error> {
         let workers = std::mem::take(&mut *lock(&self.workers));
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        // every worker stops polling at once, then each is waited for
+        let mut waiting = Vec::new();
+        for w in workers {
+            let _ = w.stop.send(());
+            waiting.push((w.task_queue, w.result));
+        }
+        let deadline = Instant::now() + self.shutdown_timeout;
         let mut first_err = None;
-        for RunningWorker {
-            task_queue,
-            stop,
-            mut task,
-        } in workers
-        {
-            let _ = stop.send(());
-            let result = match tokio::time::timeout(self.shutdown_timeout, &mut task).await {
+        for (task_queue, result) in waiting {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let result = match tokio::time::timeout(left, result).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(e))) => Err(format!("temporal worker `{task_queue}` failed: {e}")),
-                Ok(Err(join)) => Err(format!("temporal worker `{task_queue}` panicked: {join}")),
+                Ok(Err(_)) => Err(format!("temporal worker `{task_queue}` panicked")),
                 Err(_elapsed) => {
                     tracing::warn!(
                         %task_queue,
@@ -505,6 +688,10 @@ impl TemporalSlice {
                 tracing::error!("{e}");
                 first_err.get_or_insert(Error::msg(e));
             }
+        }
+        for t in threads {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(left, t).await;
         }
         first_err.map_or(Ok(()), Err)
     }
@@ -545,22 +732,65 @@ impl TemporalSlice {
         apply_schedules(&self.client()?, &schedules).await
     }
 
+    /// The queues to poll: the listed ones, then (with a queue set) the
+    /// workflow queue and the slices' queues it matches; each once.
+    pub async fn queues_to_poll(&self, loaf: &Loaf) -> Result<Vec<String>, Error> {
+        let mut queues: Vec<String> = Vec::new();
+        let push = |q: String, queues: &mut Vec<String>| {
+            if !q.is_empty() && !queues.contains(&q) {
+                queues.push(q);
+            }
+        };
+        for q in &self.task_queues {
+            if self.poll.matches(q) {
+                push(q.clone(), &mut queues);
+            }
+        }
+        if self.poll.contributed() {
+            let mut added = vec![self.workflow_queue.clone()];
+            added.extend(loaf.execute(TEMPORAL_QUEUES, Vec::new(), ()).await?);
+            for q in added {
+                if self.poll.matches(&q) {
+                    push(q, &mut queues);
+                }
+            }
+        }
+        Ok(queues)
+    }
+
     async fn start_workers(&self, loaf: &Loaf) -> Result<(), Error> {
-        if self.task_queues.is_empty() {
+        let queues = self.queues_to_poll(loaf).await?;
+        if queues.is_empty() {
             return Ok(());
         }
         let client = self.client()?;
         let runtime = self.runtime()?;
-        let mut started = Vec::new();
-        for q in &self.task_queues {
+        let mut options = Vec::new();
+        for q in &queues {
             let opts = loaf
                 .execute(TEMPORAL_WORKER, WorkerOptions::new(q.as_str()).build(), ())
                 .await?;
-            let worker = spawn_worker(runtime.clone(), client.clone(), opts).await?;
-            lock(&self.workers).push(worker);
-            started.push(q.clone());
+            // a listed queue must have something on it; a slice's queue with
+            // nothing registered here (its slice serves it elsewhere) is left
+            let required = self.task_queues.contains(q);
+            options.push((opts, required));
         }
-        tracing::info!(task_queues = ?started, "temporal: workers running");
+        // the queues dealt out among the threads in turn
+        let n = self.worker_threads.min(options.len()).max(1);
+        let mut groups: Vec<Vec<(WorkerOptions, bool)>> = (0..n).map(|_| Vec::new()).collect();
+        for (i, o) in options.into_iter().enumerate() {
+            groups[i % n].push(o);
+        }
+        let mut started = Vec::new();
+        for group in groups {
+            let (thread, workers) = spawn_workers(runtime.clone(), client.clone(), group).await?;
+            started.extend(workers.iter().map(|w| w.task_queue.clone()));
+            lock(&self.workers).extend(workers);
+            if let Some(t) = thread {
+                lock(&self.threads).push(t);
+            }
+        }
+        tracing::info!(task_queues = ?started, threads = n, "temporal: workers running");
         loaf.emit(TEMPORAL_WORKERS_STARTED, started).await
     }
 
@@ -585,56 +815,112 @@ impl TemporalSlice {
     }
 }
 
-/// Start a worker on a blocking thread and wait until it is created. A
-/// creation error (bad options) fails the caller; later errors end the
-/// worker's task.
-async fn spawn_worker(
+/// The SDK's refusal of a worker with nothing registered.
+const NOTHING_REGISTERED: &str = "At least one workflow or activity must be registered";
+
+/// Start the workers of `group` on one blocking thread and wait until each
+/// is created. A creation error (bad options, or nothing registered on a
+/// required queue) fails the caller, and the workers already created there
+/// are stopped; a queue with nothing registered that is not required is
+/// skipped. Later errors end that worker.
+async fn spawn_workers(
     runtime: Arc<Runtime>,
     client: Client,
-    opts: WorkerOptions,
-) -> Result<RunningWorker, Error> {
-    let task_queue = opts.task_queue.clone();
-    let (created_tx, created_rx) = oneshot::channel::<WorkerResult>();
-    let (stop, stopped) = oneshot::channel::<()>();
+    group: Vec<(WorkerOptions, bool)>,
+) -> Result<(Option<JoinHandle<()>>, Vec<RunningWorker>), Error> {
+    type Created = Result<bool, String>;
+    let mut handles = Vec::new();
+    let mut parts = Vec::new();
+    for (opts, required) in group {
+        let (created_tx, created_rx) = oneshot::channel::<Created>();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (result_tx, result) = oneshot::channel::<WorkerResult>();
+        let done = Arc::new(AtomicBool::new(false));
+        handles.push((
+            opts.task_queue.clone(),
+            stop,
+            result,
+            done.clone(),
+            created_rx,
+        ));
+        parts.push((opts, required, created_tx, stopped, result_tx, done));
+    }
     let handle = tokio::runtime::Handle::current();
-    let q = task_queue.clone();
-    let task = tokio::task::spawn_blocking(move || {
+    let thread = tokio::task::spawn_blocking(move || {
         handle.block_on(async move {
-            let worker = match Worker::new(&runtime, client, opts) {
-                Ok(w) => {
-                    let _ = created_tx.send(Ok(()));
-                    w
+            let mut running = Vec::new();
+            for (opts, required, created_tx, stopped, result_tx, done) in parts {
+                let q = opts.task_queue.clone();
+                match Worker::new(&runtime, client.clone(), opts) {
+                    Ok(w) => {
+                        let _ = created_tx.send(Ok(true));
+                        running.push((q, w, stopped, result_tx, done));
+                    }
+                    Err(e) if !required && e.to_string().contains(NOTHING_REGISTERED) => {
+                        tracing::debug!(task_queue = %q, "temporal: nothing registered on the queue here; not polled");
+                        let _ = created_tx.send(Ok(false));
+                        done.store(true, Ordering::SeqCst);
+                        let _ = result_tx.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = created_tx.send(Err(e.to_string()));
+                        done.store(true, Ordering::SeqCst);
+                        let _ = result_tx.send(Err(e.to_string()));
+                    }
                 }
-                Err(e) => {
-                    let _ = created_tx.send(Err(e.to_string()));
-                    return Err(e.to_string());
-                }
-            };
-            let result = worker
-                .run_until(async {
-                    let _ = stopped.await;
-                })
-                .await
-                .map_err(|e| e.to_string());
-            if let Err(e) = &result {
-                tracing::error!(task_queue = %q, error = %e, "temporal: worker stopped with an error");
             }
-            result
+            let runs = running.into_iter().map(|(q, w, stopped, result_tx, done)| async move {
+                let result = w
+                    .run_until(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+                    .map_err(|e| e.to_string());
+                if let Err(e) = &result {
+                    tracing::error!(task_queue = %q, error = %e, "temporal: worker stopped with an error");
+                }
+                done.store(true, Ordering::SeqCst);
+                let _ = result_tx.send(result);
+            });
+            futures::future::join_all(runs).await;
         })
     });
-    match created_rx.await {
-        Ok(Ok(())) => Ok(RunningWorker {
-            task_queue,
-            stop,
-            task,
-        }),
-        Ok(Err(e)) => Err(Error::msg(format!(
-            "could not create the temporal worker for `{task_queue}`: {e}"
-        ))),
-        Err(_) => Err(Error::msg(format!(
-            "the temporal worker thread for `{task_queue}` ended before starting"
-        ))),
+    let mut workers = Vec::new();
+    let mut failed = None;
+    for (task_queue, stop, result, done, created_rx) in handles {
+        match created_rx.await {
+            Ok(Ok(true)) => workers.push(RunningWorker {
+                task_queue,
+                stop,
+                result,
+                done,
+            }),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => {
+                failed.get_or_insert_with(|| {
+                    format!("could not create the temporal worker for `{task_queue}`: {e}")
+                });
+            }
+            Err(_) => {
+                failed.get_or_insert_with(|| {
+                    format!("the temporal worker thread for `{task_queue}` ended before starting")
+                });
+            }
+        }
     }
+    if let Some(e) = failed {
+        for w in workers {
+            let _ = w.stop.send(());
+            let _ = w.result.await;
+        }
+        let _ = thread.await;
+        return Err(Error::msg(e));
+    }
+    if workers.is_empty() {
+        let _ = thread.await;
+        return Ok((None, workers));
+    }
+    Ok((Some(thread), workers))
 }
 
 /// A handler parameter holding the client:
@@ -672,6 +958,27 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queue_set_picks_queues_by_name_prefix_and_exclusion() {
+        assert_eq!(QueueSet::parse(""), QueueSet::All);
+        assert_eq!(QueueSet::parse(" all "), QueueSet::All);
+        assert_eq!(QueueSet::parse("listed"), QueueSet::Listed);
+        assert!(!QueueSet::Listed.contributed());
+        let only = QueueSet::parse("parton.workflows, parton.User");
+        assert!(only.matches("parton.workflows"));
+        assert!(only.matches("parton.User"));
+        assert!(!only.matches("parton.Users"));
+        assert!(!only.matches("parton.core"));
+        let prefix = QueueSet::parse("parton.*,!parton.email");
+        assert!(prefix.matches("parton.core"));
+        assert!(!prefix.matches("parton.email"));
+        assert!(!prefix.matches("snp.imaging"));
+        let but = QueueSet::parse("!snp.imaging");
+        assert!(but.matches("parton.workflows"));
+        assert!(!but.matches("snp.imaging"));
+        assert!(QueueSet::parse("*").matches("anything"));
+    }
 
     #[test]
     fn schedules_are_checked_before_any_is_applied() {

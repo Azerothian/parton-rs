@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use parton_temporal::{
-    ScheduleSpec, TemporalClient, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED,
-    TEMPORAL_SCHEDULES, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
+    QueueSet, ScheduleSpec, TemporalClient, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED,
+    TEMPORAL_QUEUES, TEMPORAL_SCHEDULES, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
 };
 use sandwich::{events, slice, Dep, Error, Jam, LoadError, Loaf, ResultExt};
 use temporalio_client::{NamespacedClient, WorkflowGetResultOptions, WorkflowStartOptions};
@@ -507,4 +507,161 @@ async fn schedules_are_created_then_updated_on_restart() {
         .await
         .unwrap();
     loaf.shutdown().await.unwrap();
+}
+
+// ----- a workflow queue and activity queues -------------------------------------
+
+/// A workflow on the workflow queue whose activity runs on another queue.
+#[workflow]
+pub struct SplitWorkflow {
+    input: (String, String),
+}
+
+#[workflow_methods]
+impl SplitWorkflow {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: (String, String)) -> Self {
+        Self { input }
+    }
+
+    #[run]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
+        let (queue, name) = ctx.state(|s| s.input.clone());
+        let mut o = ActivityOptions::start_to_close_timeout(Duration::from_secs(20));
+        o.task_queue = Some(queue);
+        Ok(ctx.execute_activity(EchoActivities::echo, name, o).await?)
+    }
+}
+
+pub struct EchoActivities;
+
+#[activities]
+impl EchoActivities {
+    #[activity]
+    pub async fn echo(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        name: String,
+    ) -> Result<String, ActivityError> {
+        Ok(format!("echo {name}"))
+    }
+}
+
+/// Serves `SplitWorkflow` on the workflow queue and its activity on its
+/// activity queues (adding them to `TEMPORAL_QUEUES`), as parton's slices
+/// do.
+struct Split {
+    activity_queues: Vec<String>,
+}
+
+#[slice(name = "split", depends(TemporalSlice))]
+impl Split {
+    #[on(TEMPORAL_QUEUES)]
+    async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        q.extend(self.activity_queues.iter().cloned());
+        Ok(q)
+    }
+
+    #[on(TEMPORAL_WORKER)]
+    async fn worker(
+        self: Arc<Self>,
+        loaf: Loaf,
+        mut opts: WorkerOptions,
+    ) -> Result<WorkerOptions, Error> {
+        if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
+            opts.register_workflow::<SplitWorkflow>().handler_err()?;
+        }
+        if self.activity_queues.contains(&opts.task_queue) {
+            opts.register_activities(EchoActivities);
+        }
+        Ok(opts)
+    }
+}
+
+async fn split_process(
+    address: &str,
+    namespace: &str,
+    wf: &str,
+    activity_queues: Vec<String>,
+    poll: QueueSet,
+) -> Loaf {
+    let (loaf, report) = Jam::new("t")
+        .slice(Split { activity_queues })
+        .slice(
+            TemporalSlice::connect(address, namespace)
+                .unwrap()
+                .workflow_queue(wf)
+                .poll(poll)
+                .shutdown_timeout(Duration::from_secs(20)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    loaf
+}
+
+/// A process that polls a subset of the queues polls only those: a
+/// workflow it runs waits for its activity until a process polling the
+/// activity's queue starts, which then runs it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_polls_only_its_subset_of_queues() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let wf = unique("parton-wf");
+    let act = format!("{wf}.echo");
+    // the workflow queue only
+    let a = split_process(
+        &address,
+        &namespace,
+        &wf,
+        vec![act.clone()],
+        QueueSet::Only(vec![wf.clone()]),
+    )
+    .await;
+    let ta = a.get::<TemporalSlice>().unwrap();
+    assert_eq!(ta.running_workers(), std::slice::from_ref(&wf));
+    let client = TemporalSlice::client_from_loaf(&a).unwrap();
+    let id = unique("split");
+    let handle = client
+        .start_workflow(
+            SplitWorkflow::run,
+            (act.clone(), "x".to_string()),
+            WorkflowStartOptions::new(wf.as_str(), id.as_str()).build(),
+        )
+        .await
+        .unwrap();
+    // no one polls the activity's queue: the workflow waits
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.get_result(WorkflowGetResultOptions::default())
+        )
+        .await
+        .is_err(),
+        "the activity ran without a worker for its queue"
+    );
+    // a process for the activity's queue only (`PARTON_TEMPORAL_QUEUES` form)
+    let b = split_process(
+        &address,
+        &namespace,
+        &wf,
+        vec![act.clone()],
+        QueueSet::parse(&format!("{wf}.*")),
+    )
+    .await;
+    let tb = b.get::<TemporalSlice>().unwrap();
+    assert_eq!(tb.running_workers(), std::slice::from_ref(&act));
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.get_result(WorkflowGetResultOptions::default()),
+    )
+    .await
+    .expect("the workflow finished once its activity's queue was polled")
+    .unwrap();
+    assert_eq!(out, "echo x");
+    b.shutdown().await.unwrap();
+    a.shutdown().await.unwrap();
 }
