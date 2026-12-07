@@ -778,6 +778,7 @@ async fn set_password_is_a_system_only_workflow() {
                 hash: hash.clone(),
                 activity_queue: None,
             },
+            parton_temporal::DEFAULT_CALL_TIMEOUT,
         )
         .await;
         assert!(err.is_err());

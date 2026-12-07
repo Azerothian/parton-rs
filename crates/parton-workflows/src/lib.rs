@@ -517,6 +517,16 @@ pub struct Workflows {
     client: Client,
     queue: String,
     activity_queue: String,
+    timeout: std::time::Duration,
+}
+
+/// A waited workflow's error: its timeout is `parton_temporal::NO_WORKER`.
+fn waited_error(e: temporalio_client::errors::WorkflowGetResultError) -> Error {
+    if parton_temporal::timed_out(&e) {
+        Error::msg(parton_temporal::NO_WORKER)
+    } else {
+        Error::handler(e)
+    }
 }
 
 fn unique(kind: &str) -> String {
@@ -533,13 +543,24 @@ impl Workflows {
             client,
             queue: parton_temporal::WORKFLOW_QUEUE.into(),
             activity_queue: CORE_QUEUE.into(),
+            timeout: parton_temporal::DEFAULT_CALL_TIMEOUT,
         }
+    }
+
+    /// How long a caller waits for a workflow it starts (default the jam's
+    /// call timeout, `parton_temporal::call_timeout`): its execution
+    /// timeout. Past it the call fails with `parton_temporal::NO_WORKER`
+    /// and the workflow never runs.
+    pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// From the jam's `TemporalSlice` client, on its workflow queue.
     pub fn from_loaf(loaf: &Loaf) -> Result<Self, Error> {
         Ok(Self::new(TemporalSlice::client_from_loaf(loaf)?)
-            .queue(parton_temporal::workflow_queue(loaf)))
+            .queue(parton_temporal::workflow_queue(loaf))
+            .timeout(parton_temporal::call_timeout(loaf)))
     }
 
     /// The queue the workflows start on (default `parton.workflows`).
@@ -562,6 +583,12 @@ impl Workflows {
         WorkflowStartOptions::new(self.queue.as_str(), id).build()
     }
 
+    /// The options of a workflow a caller waits for: bounded by the
+    /// timeout.
+    fn waited(&self, id: &str) -> WorkflowStartOptions {
+        parton_temporal::bounded_start(self.opts(id), self.timeout)
+    }
+
     /// Apply `changes`; returns the SpiceDB revision.
     pub async fn grant(&self, context: Value, changes: Changes) -> Result<String, Error> {
         let id = unique("grant");
@@ -574,13 +601,13 @@ impl Workflows {
                     changes,
                     activity_queue: self.aq(),
                 },
-                self.opts(&id),
+                self.waited(&id),
             )
             .await
             .handler_err()?;
         h.get_result(WorkflowGetResultOptions::default())
             .await
-            .handler_err()
+            .map_err(waited_error)
     }
 
     /// Give `user_id` `role_id` (or none) on `site_id`.
@@ -601,12 +628,12 @@ impl Workflows {
         };
         let h = self
             .client
-            .start_workflow(AssignRoleWorkflow::run, input, self.opts(&id))
+            .start_workflow(AssignRoleWorkflow::run, input, self.waited(&id))
             .await
             .handler_err()?;
         h.get_result(WorkflowGetResultOptions::default())
             .await
-            .handler_err()
+            .map_err(waited_error)
     }
 
     /// Start copying row `id`'s structural relationship to SpiceDB, without
@@ -642,12 +669,12 @@ impl Workflows {
         let id = format!("parton-provision-{}", input.subject);
         let h = self
             .client
-            .start_workflow(ProvisionUserWorkflow::run, input, self.opts(&id))
+            .start_workflow(ProvisionUserWorkflow::run, input, self.waited(&id))
             .await
             .handler_err()?;
         h.get_result(WorkflowGetResultOptions::default())
             .await
-            .handler_err()
+            .map_err(waited_error)
     }
 }
 
@@ -686,6 +713,14 @@ impl WorkflowsSlice {
 
     #[on(TEMPORAL_QUEUES)]
     async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        q.push(CORE_QUEUE.into());
+        Ok(q)
+    }
+
+    /// `grant`, `assignRole` and a login's provisioning wait on the
+    /// workflow queue and the core activities.
+    #[on(parton_temporal::TEMPORAL_AWAITED)]
+    async fn awaited(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
         q.push(CORE_QUEUE.into());
         Ok(q)
     }

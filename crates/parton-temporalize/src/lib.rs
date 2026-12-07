@@ -96,7 +96,7 @@ use temporalize::temporal::{ClientError, TemporalizeClient};
 pub use temporalize;
 pub use temporalize::{
     handler, Completion, ErrorType, Failure, Function, FunctionCx, Op, Origin, Request,
-    Temporalize, Validation,
+    Temporalize, Validation, OUT_OF_TIME,
 };
 
 mod signer;
@@ -196,9 +196,10 @@ impl CallRecord {
     }
 
     /// Whether the call was refused (a caller error: not trusted, not
-    /// permitted, unknown, invalid), as opposed to failing.
+    /// permitted, unknown, invalid), as opposed to failing (or running out
+    /// of time: `ErrorType::Unavailable`).
     pub fn refused(&self) -> bool {
-        matches!(&self.outcome, Err(f) if f.kind.is_some())
+        matches!(&self.outcome, Err(f) if f.refused())
     }
 }
 
@@ -307,10 +308,12 @@ async fn validate(loaf: Loaf, signer: ContextSigner, v: Validation) -> Result<Re
     .map_err(|e| forbidden(refusal(e)))
 }
 
-/// A function call's default activity options: one attempt, a minute.
-fn once() -> ActivityConfig {
+/// A function call's default activity options: one attempt, within the
+/// call timeout (the workflow bounds it by what is left of that, so the
+/// caller's wait and the function's start-to-close agree).
+fn once(timeout: std::time::Duration) -> ActivityConfig {
     ActivityConfig {
-        start_to_close_timeout: Some(std::time::Duration::from_secs(60).into()),
+        start_to_close_timeout: Some(timeout.into()),
         retry: Some(temporalize::names::RetryConfig {
             maximum_attempts: Some(1),
             ..Default::default()
@@ -438,6 +441,14 @@ impl TemporalizeSlice {
     /// its answer. Tried once unless `options` say otherwise: a function's
     /// caller sees its failure. A refused or failed call is a
     /// [`ClientError`] (`kind` set for a caller error).
+    ///
+    /// The wait is bounded by the call timeout
+    /// (`parton_temporal::call_timeout`, `PARTON_TEMPORAL_CALL_TIMEOUT`,
+    /// 30 s by default): when no worker finishes the call in time it fails
+    /// with `kind: Some(ErrorType::Unavailable)` and temporalize's
+    /// `OUT_OF_TIME` message, and it never runs afterwards (the workflow's
+    /// execution timeout; the function rolls back rather than commit past
+    /// its activity's deadline).
     pub async fn call_function(
         &self,
         loaf: &Loaf,
@@ -452,12 +463,14 @@ impl TemporalizeSlice {
         };
         let engine = self.engine().map_err(|e| fail(e.to_string()))?;
         let client = TemporalSlice::client_from_loaf(loaf).map_err(|e| fail(e.to_string()))?;
+        let timeout = parton_temporal::call_timeout(loaf);
         let context = self.sign_caller(caller);
         let request = Request::function(name, context)
             .input(input)
-            .activity_options(options.unwrap_or_else(once));
+            .activity_options(options.unwrap_or_else(|| once(timeout)));
         TemporalizeClient::new(client, engine.queue_map().clone())
             .workflow_id_prefix("parton-fn-")
+            .call_timeout(timeout)
             .run(Op::Function, request, None)
             .await
     }
@@ -563,6 +576,19 @@ impl TemporalizeSlice {
     #[on(TEMPORAL_QUEUES)]
     async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
         q.extend(self.engine()?.queue_map().queues());
+        Ok(q)
+    }
+
+    /// A request that calls a function waits on its queue (the workflow
+    /// queue is the temporal slice's own).
+    #[on(parton_temporal::TEMPORAL_AWAITED)]
+    async fn awaited(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        let engine = self.engine()?;
+        for f in engine.functions() {
+            if let Some(queue) = engine.queue_map().queue_for_function(f.name()) {
+                q.push(queue.to_string());
+            }
+        }
         Ok(q)
     }
 

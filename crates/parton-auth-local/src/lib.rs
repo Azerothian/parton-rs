@@ -481,6 +481,7 @@ impl AuthLocalSlice {
                 hash,
                 activity_queue: Some(self.queue.clone()),
             },
+            parton_temporal::call_timeout(loaf),
         )
         .await
     }

@@ -163,6 +163,7 @@ pub async fn run_set_password(
     client: &Client,
     queue: &str,
     input: SetPasswordInput,
+    timeout: std::time::Duration,
 ) -> Result<(), Error> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -173,11 +174,17 @@ pub async fn run_set_password(
         .start_workflow(
             SetPasswordWorkflow::run,
             input,
-            WorkflowStartOptions::new(queue, id).build(),
+            parton_temporal::bounded_start(WorkflowStartOptions::new(queue, id).build(), timeout),
         )
         .await
         .handler_err()?;
     h.get_result(WorkflowGetResultOptions::default())
         .await
-        .handler_err()
+        .map_err(|e| {
+            if parton_temporal::timed_out(&e) {
+                Error::msg(parton_temporal::NO_WORKER)
+            } else {
+                Error::handler(e)
+            }
+        })
 }
