@@ -1100,8 +1100,9 @@ until the lease holder's batch containing it, or a rebuild that read it,
 has committed; then deletes its fence row and relationship. Times out with
 `materializer: not caught up with SpiceDB within …` (no materializer
 running, or the fence type missing from the schema). A copy sync's
-provisional rows are visible before the stream applies its change; its
-over-revoke is restored only by the stream, so wait for the queue
+provisional rows are visible before the stream applies its change; a set it
+revoked that SpiceDB still grants through another path is restored only by
+the stream, so wait for the queue
 (`authz_copy_queue` empty) and then `wait_materialized` before checking
 what RLS shows. Every `lease / 3` it renews the lease (losing it restarts the
 loop) and **sweeps**: rows still provisional after `provisional_ttl` are
@@ -1119,11 +1120,28 @@ transaction, the rows the updates imply, ahead of SpiceDB:
 - a touch inserts its grants and, for a user subject, the memberships
   `user:<id>` and `<resource>:<id>#<relation>` for that user, with
   `provisional_at = now` (`ON CONFLICT DO NOTHING`: a provisional insert
-  never overrides a confirmed row);
-- a delete removes its grants and, for a user subject, removes the user from
-  that set and from every set of a kind the changed relation feeds (an
-  **over-revoke**: fail closed); the materializer restores whatever SpiceDB
-  still grants;
+  never overrides a confirmed row); on Postgres also every set granted
+  through that set, transitively (`parton_authz_add`, below), so what the
+  relationship gives is visible at once;
+- a delete removes its grants and, for a user subject, revokes the user's
+  sets that derive from it. On Postgres this is precise
+  (`parton_authz_revoke`, with the rules the materializer writes on `READY`,
+  `authz_revoke_rules`): the user loses its direct grants on the object and
+  leaves `<resource>:<id>#<relation>`, the object's sets of the
+  materialized permissions the relation feeds (directly or by an arrow
+  through it), and every set granted through one of those that the user is
+  in, transitively (the edges are `authz_grant` rows: a materialized
+  permission's members are the union of its grants' sets); set kinds the
+  grants cannot follow (a relation with nested subject sets, a permission
+  with a hierarchy arrow, a permission not materialized) are revoked whole
+  for that user (every set of the kind it is in: the old over-revoke, fail
+  closed). Of those sets, the ones the remaining grants still give the user
+  (a least fixpoint over the same edges) are kept; no other set is touched,
+  so a member of two clients removed from one keeps the other, and a role
+  change keeps what the user's other relationships give. Elsewhere (SQLite,
+  or before the rules exist) the user leaves every set of every kind the
+  relation feeds (an **over-revoke**: fail closed). Either way the
+  materializer restores whatever SpiceDB still grants;
 - confirmed inserts (`provisional_at = NULL`) update `provisional_at`, so the
   truth confirms a provisional row;
 - recomputes keep provisional rows younger than `provisional_ttl` (they may
@@ -1389,20 +1407,20 @@ subject relation): `owns()`, `owns_rel(rel)`.
   plain column (a user: `revoke_column()`), a write that removes a row's
   relationship (a delete, or an update changing its resource or subject;
   with a `filter`, any update) also revokes it in the writing transaction,
-  by `authz_revoke_rule` (one row per schema relation, written by the
-  materializer on `READY`: the set kinds the relation feeds, the
-  materialized permissions it grants directly, the arrows through it): the
-  user leaves `<type>:<id>#<relation>` and every set of those kinds, and
-  loses its direct grants on the object (the over-revoke of §10.6's
-  provisional rows), and the removal is recorded in `authz_copy_pending
-  (id, copy, resource, subject)`. The trigger first takes the materializer
+  by `parton_authz_revoke` (the precise revoke of §10.6's provisional rows,
+  with `authz_revoke_rules`: per schema relation, the set kinds the grants
+  cannot follow, the materialized permissions it feeds and grants directly,
+  the arrows through it), and the removal is recorded in
+  `authz_copy_pending (id, copy, resource, subject, applied_at,
+  applied_token)`. The trigger first takes the materializer
   checkpoint row `FOR SHARE`, so a materializer batch in flight commits
   before it and the next one reads the pending row. The request role reads
   and writes neither table.
 - **An addition is visible at its commit.** A plain copy (no `filter`)
   whose subject is a user also writes, after any revoke, the row's
-  relationship as provisional rows in the writing transaction (the user in
-  `<type>:<id>#<relation>` and `user:<id>`, its direct grants), which the
+  relationship as provisional rows in the writing transaction
+  (`parton_authz_add`: the user in `<type>:<id>#<relation>` and `user:<id>`,
+  its direct grants, and every set granted through them), which the
   materializer confirms from SpiceDB or the sweep drops; a role changed
   (one row updated) is therefore revoked and given in one commit.
 - **The rows own the relation.** The materializer (given the copies by
@@ -1413,13 +1431,40 @@ subject relation): `owns()`, `owns_rel(rel)`.
   revoked again, so no recompute, rebuild or sweep brings it back while
   SpiceDB is behind (or down), and what the rows still give that user
   (`RelationCopy::expected_for_subject`) is written again as provisional
-  rows after it, so the over-revoke never takes a new role away; one
-  SpiceDB no longer has, or a row implies again, is cleared, and the sets
-  it fed are recomputed in that batch (restoring the over-revoke). The
-  materializer follows one copy per relation owned, registered once a
-  file's apply succeeded (a file that fails its checks never reaches it).
-  Triggers `source` installed for copies it no longer lists are dropped,
-  with their queued rows.
+  rows after it, so a revoke never takes a new role away. Every pending
+  removal is read (in pages of 1000, one SpiceDB read per object). One a
+  row implies again is cleared. One SpiceDB no longer has is cleared only
+  once the copy's own sync has applied it (`applied_at`, set in the sync's
+  transaction for the pending rows it read before the rows: it deleted the
+  relationship, `applied_token` its write's ZedToken, or found it absent;
+  no later sync of the copy can write it again, as syncs of one copy run one
+  at a time and read the rows after it) **and** the batch's revision
+  provably includes that: a change batch that deletes the relationship, a
+  rebuild for the marks it read before taking its revision, a sweep (a
+  fully consistent read after the marks). A batch that read SpiceDB before
+  a stale write of the relationship (a sync that read the row before its
+  delete) therefore clears nothing, and the write's own batch finds it
+  pending and revokes it again. A cleared removal's sets are recomputed in
+  that batch. The materializer follows one copy per relation owned,
+  registered once a file's apply succeeded (a file that fails its checks
+  never reaches it). Triggers `source` installed for copies it no longer
+  lists are dropped, with their queued rows.
+- **Versions.** `ensure_queue_ddl` (run by `install_triggers` and the
+  materializer's `READY`, under an advisory lock) creates the tables
+  idempotently and installs the functions (`parton_copy_enqueue`,
+  `parton_authz_revoke`, `parton_authz_add`) only when `authz_copy_ddl`
+  records no version or an older one than `COPY_DDL_VERSION` (2): never over
+  a newer one, never again over the same one. The functions read only the
+  rules of their version (`authz_revoke_rules.version`). The materializer
+  writes its rule set (`authz_revoke_rule_sets`, keyed by a digest of the
+  rules and the user type) once: a start that finds its digest only moves
+  `seen_at` (every instance refreshes it hourly while it runs). Two schemas
+  running at once (a rolling deploy) keep both rule sets, and the functions
+  revoke by their union (at least what either would), so nothing is
+  rewritten back and forth; the lease holder's sweep drops a set no process
+  refreshed for 24 hours. The first deploy of version 2 replaces the
+  version-1 table `authz_revoke_rule`; a version-1 process (which rewrote
+  its rules and functions on every start) must not run alongside it.
 - `drain(db, authz, materializer, copies, limit)`: in one transaction,
   takes up to `limit` queue rows of these copies (`FOR UPDATE SKIP LOCKED`:
   several instances share the queue), runs `sync_resource` once per
@@ -2432,8 +2477,9 @@ Temporal). The rules:
 - a provisional row SpiceDB never confirms is dropped by the sweep after
   `provisional_ttl`;
 - **removals fail closed and apply before additions**: a removed member
-  leaves every set the changed relation feeds, and the materializer restores
-  what SpiceDB still grants;
+  leaves the sets that derive from the removed relationship (precisely on
+  Postgres, every set of the kinds it feeds elsewhere; see "Provisional
+  rows"), and the materializer restores what SpiceDB still grants;
 - confirmed rows are never downgraded to provisional.
 
 ### 24.6 Signed contexts in Temporal

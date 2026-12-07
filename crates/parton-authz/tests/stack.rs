@@ -145,11 +145,13 @@ site_roles:
   - { site: main, role: admin }
 definitions:
   platform:
-    relations: { staff: ["role#member"] }
+    relations: { staff: ["role#member"], staff_role: ["site_role#member"] }
+    permissions:
+      team: [staff, staff_role]
   client:
     relations: { platform: [platform], member: [user] }
     permissions:
-      staff: ["platform->staff"]
+      staff: ["platform->team"]
       view: [staff]
       view_published: [member, view]
       edit: [staff]
@@ -164,6 +166,9 @@ definitions:
     permissions: { view: [viewer] }
 relationships:
   - platform:main#staff@role:admin#member
+  - platform:main#staff_role@site_role:main/admin#member
+materialize:
+  platform: [team]
 copies:
   - { table: user_clients, resource: client, column: client_id, relation: member, subject: user, subject_column: user_id }
   - { table: clients, resource: client, relation: platform, subject: platform, subject_id: main }
@@ -916,6 +921,361 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     .await;
     agrees(&db, &authz, &users).await;
 
+    // the revoke at a removal's commit is precise: a member of clients 1
+    // and 2 removed from 1 keeps 2's locations and documents while the
+    // copy is held (SpiceDB still has the membership), through a rebuild
+    // and a change batch
+    let uc_lock = format!(
+        "SELECT pg_advisory_xact_lock(hashtext('parton.copy.user_clients.{}'))",
+        copy.owns()
+    );
+    let role_lock = format!(
+        "SELECT pg_advisory_xact_lock(hashtext('parton.copy.user_site_roles.{}'))",
+        membership.copy().owns()
+    );
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (41, 1), (41, 2)",
+    )
+    .await;
+    eventually("SpiceDB and RLS follow 41's memberships", || async {
+        exists(&authz, "client:1#member@user:41").await
+            && exists(&authz, "client:2#member@user:41").await
+            && visible(&db, "locations", "41").await == [10, 20]
+    })
+    .await;
+    let token = authz
+        .write(&[Update::Touch("item:3#viewer@user:78".parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(visible(&db, "documents", "41").await, [100, 102, 200]);
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&uc_lock).await.unwrap();
+    sql(
+        &db,
+        "DELETE FROM user_clients WHERE user_id = 41 AND client_id = 1",
+    )
+    .await;
+    assert_eq!(
+        visible(&db, "locations", "41").await,
+        [20],
+        "removed from client 1: client 2's locations at the commit"
+    );
+    assert_eq!(visible(&db, "documents", "41").await, [200]);
+    assert!(exists(&authz, "client:1#member@user:41").await);
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert_eq!(
+        visible(&db, "locations", "41").await,
+        [20],
+        "after a rebuild"
+    );
+    let token = authz
+        .write(&[Update::Touch("item:3#viewer@user:79".parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        visible(&db, "locations", "41").await,
+        [20],
+        "after a change batch"
+    );
+    assert_eq!(visible(&db, "documents", "41").await, [200]);
+    hold.rollback().await.unwrap();
+    eventually("SpiceDB takes 41's removal", || async {
+        !exists(&authz, "client:1#member@user:41").await
+    })
+    .await;
+    eventually("41's pending removal clears", || async {
+        id_of(
+            &db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '41'",
+        )
+        .await
+            == 0
+    })
+    .await;
+    assert_eq!(visible(&db, "locations", "41").await, [20]);
+
+    // a role changed (client -> admin, one row updated) keeps the member's
+    // client access at its commit, and the new role's access (staff, by
+    // platform:main#staff_role) is there at once, while the copy is held
+    let sr_admin = id_of(
+        &db,
+        &format!("SELECT id FROM site_roles WHERE role_id = {admin}"),
+    )
+    .await;
+    let u43 = id_of(
+        &db,
+        "INSERT INTO users (user_name, disabled) VALUES ('u43', false) RETURNING id",
+    )
+    .await;
+    let u43s = u43.to_string();
+    {
+        let txn = db.begin().await.unwrap();
+        membership
+            .assign(&txn, u43.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    sql(
+        &db,
+        &format!("INSERT INTO user_clients (user_id, client_id) VALUES ({u43}, 2)"),
+    )
+    .await;
+    eventually("SpiceDB and RLS follow 43's role and client", || async {
+        exists(&authz, &format!("site_role:{sr_client}#member@user:{u43}")).await
+            && exists(&authz, &format!("client:2#member@user:{u43}")).await
+            && visible(&db, "locations", &u43s).await == [20]
+            && visible(&db, "items", &u43s).await.contains(&2)
+    })
+    .await;
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&role_lock).await.unwrap();
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u43.into(), main.into(), Some(sr_admin.into()))
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(
+        visible(&db, "locations", &u43s).await,
+        [10, 11, 20],
+        "the new role's access (and client 2's) at the role change's commit"
+    );
+    assert!(
+        !visible(&db, "items", &u43s).await.contains(&2),
+        "the old role's pages stay at the commit"
+    );
+    assert!(exists(&authz, &format!("site_role:{sr_client}#member@user:{u43}")).await);
+    assert!(!exists(&authz, &format!("site_role:{sr_admin}#member@user:{u43}")).await);
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert_eq!(
+        visible(&db, "locations", &u43s).await,
+        [10, 11, 20],
+        "after a rebuild"
+    );
+    assert!(!visible(&db, "items", &u43s).await.contains(&2));
+    hold.rollback().await.unwrap();
+    eventually("SpiceDB follows 43's role change", || async {
+        exists(&authz, &format!("site_role:{sr_admin}#member@user:{u43}")).await
+            && !exists(&authz, &format!("site_role:{sr_client}#member@user:{u43}")).await
+    })
+    .await;
+    eventually("RLS confirms 43's role change", || async {
+        visible(&db, "locations", &u43s).await == [10, 11, 20]
+            && !visible(&db, "items", &u43s).await.contains(&2)
+            && id_of(
+                &db,
+                &format!(
+                    "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '{u43}'"
+                ),
+            )
+            .await
+                == 0
+    })
+    .await;
+
+    // more than 1000 pending removals are all held: 1001 members of client
+    // 2 removed while the copy is held, and a batch recomputing client 2's
+    // sets (a staff change) brings none of them back
+    let many = "(SELECT g::text FROM generate_series(5000, 6000) g)";
+    let many_in = |set: &str| {
+        format!("SELECT count(*)::int AS id FROM authz_member WHERE set_id = '{set}' AND user_id IN {many}")
+    };
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) SELECT g, 2 FROM generate_series(5000, 6000) g",
+    )
+    .await;
+    eventually("SpiceDB and RLS follow the 1001 members", || async {
+        id_of(
+            &db,
+            &format!(
+                "{} AND provisional_at IS NULL",
+                many_in("client:2#view_published")
+            ),
+        )
+        .await
+            == 1001
+            && id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_queue").await == 0
+    })
+    .await;
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&uc_lock).await.unwrap();
+    sql(
+        &db,
+        "DELETE FROM user_clients WHERE user_id BETWEEN 5000 AND 6000",
+    )
+    .await;
+    assert_eq!(id_of(&db, &many_in("client:2#view_published")).await, 0);
+    assert_eq!(
+        id_of(
+            &db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject::int BETWEEN 5000 AND 6000",
+        )
+        .await,
+        1001
+    );
+    let staff = format!("role:{admin}#member@user:7777");
+    let token = authz
+        .write(&[Update::Touch(staff.parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(
+        visible(&db, "locations", "7777").await,
+        [10, 11, 20],
+        "the batch was not applied"
+    );
+    assert_eq!(
+        id_of(&db, &many_in("client:2#view_published")).await,
+        0,
+        "a batch brought a removed member back"
+    );
+    assert_eq!(
+        id_of(
+            &db,
+            &format!("SELECT count(*)::int AS id FROM authz_grant WHERE resource_type = 'client' AND resource_id = '2' AND set_id IN (SELECT 'user:' || g FROM {many} q(g))")
+        )
+        .await,
+        0,
+        "a batch gave a removed member client 2's grants back"
+    );
+    hold.rollback().await.unwrap();
+    eventually("the 1001 removals clear", || async {
+        id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_pending").await == 0
+    })
+    .await;
+    assert_eq!(id_of(&db, &many_in("client:2#view_published")).await, 0);
+    authz
+        .write(&[Update::Delete(staff.parse().unwrap())])
+        .await
+        .unwrap();
+
+    // a pending removal is cleared only at a revision that includes the
+    // copy's own delete: a batch read before a stale write of the removed
+    // relationship (held at the gate) clears nothing, so the write's batch
+    // finds it still pending and keeps it revoked
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&uc_lock).await.unwrap();
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (51, 2)",
+    )
+    .await;
+    assert_eq!(
+        visible(&db, "locations", "51").await,
+        [20],
+        "an added membership at its commit"
+    );
+    sql(&db, "DELETE FROM user_clients WHERE user_id = 51").await;
+    assert!(visible(&db, "locations", "51").await.is_empty());
+    let gate = materializer.gate_applies();
+    authz
+        .write(&[Update::Touch("item:3#viewer@user:80".parse().unwrap())])
+        .await
+        .unwrap();
+    let batch = gate
+        .hold(Duration::from_secs(30))
+        .await
+        .expect("a change batch");
+    // the stale write (a sync that read the row before its delete)
+    let stale = authz
+        .write(&[Update::Touch("client:2#member@user:51".parse().unwrap())])
+        .await
+        .unwrap();
+    batch.release().await;
+    drop(gate);
+    materializer
+        .wait_materialized(&db, &authz, Some(&stale), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        visible(&db, "locations", "51").await.is_empty(),
+        "the pending removal cleared before the stale write's batch"
+    );
+    assert!(
+        id_of(
+            &db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '51'",
+        )
+        .await
+            > 0
+    );
+    hold.rollback().await.unwrap();
+    eventually("the copy deletes the stale relationship", || async {
+        !exists(&authz, "client:2#member@user:51").await
+    })
+    .await;
+    eventually("51's removal clears once the sync applied it", || async {
+        id_of(
+            &db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '51'",
+        )
+        .await
+            == 0
+    })
+    .await;
+    assert!(visible(&db, "locations", "51").await.is_empty());
+    agrees(&db, &authz, &["7", "8", "9", "10", "41", &u43s]).await;
+
+    // with SpiceDB out of reach (no process here talks to it below): set up
+    // a member of clients 1 and 2 and a member of client 2 with the client
+    // role, confirmed, then stop every follower and materializer
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (44, 1), (44, 2)",
+    )
+    .await;
+    let u45 = id_of(
+        &db,
+        "INSERT INTO users (user_name, disabled) VALUES ('u45', false) RETURNING id",
+    )
+    .await;
+    let u45s = u45.to_string();
+    {
+        let txn = db.begin().await.unwrap();
+        membership
+            .assign(&txn, u45.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    sql(
+        &db,
+        &format!("INSERT INTO user_clients (user_id, client_id) VALUES ({u45}, 2)"),
+    )
+    .await;
+    eventually("SpiceDB and RLS follow 44 and 45", || async {
+        exists(&authz, "client:1#member@user:44").await
+            && exists(&authz, &format!("client:2#member@user:{u45}")).await
+            && exists(&authz, &format!("site_role:{sr_client}#member@user:{u45}")).await
+            && visible(&db, "locations", "44").await == [10, 20]
+            && visible(&db, "locations", &u45s).await == [20]
+    })
+    .await;
+    let token = authz
+        .write(&[Update::Touch("item:3#viewer@user:81".parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+
     // from the command line: a dry run of the applied file is a no-op
     let outcome = parton_cli::run(
         Jam::new("authz-cli")
@@ -933,4 +1293,47 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     assert_eq!(outcome, CliOutcome::Exit(0));
 
     loaf.shutdown().await.unwrap();
+    // nothing follows the rows or SpiceDB now: what RLS shows at each
+    // commit is the copy triggers' alone
+    let db = sea_orm::Database::connect(url.as_str()).await.unwrap();
+    sql(
+        &db,
+        "DELETE FROM user_clients WHERE user_id = 44 AND client_id = 1",
+    )
+    .await;
+    assert_eq!(
+        visible(&db, "locations", "44").await,
+        [20],
+        "removed from client 1 without SpiceDB: client 2's locations stay"
+    );
+    assert_eq!(visible(&db, "documents", "44").await, [200]);
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u45.into(), main.into(), Some(sr_admin.into()))
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(
+        visible(&db, "locations", &u45s).await,
+        [10, 11, 20],
+        "a role change without SpiceDB keeps client 2 and gives the new role"
+    );
+    assert!(!visible(&db, "items", &u45s).await.contains(&2));
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u45.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(
+        visible(&db, "locations", &u45s).await,
+        [20],
+        "back to the client role without SpiceDB: client 2's locations stay"
+    );
+    assert!(visible(&db, "items", &u45s).await.contains(&2));
+    db.close().await.ok();
 }

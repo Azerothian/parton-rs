@@ -60,8 +60,9 @@ Supersedes the role documents of phase 1 (removed in round 4).
   writing SpiceDB (retried by Temporal); the materializer confirms them from
   the change stream, and drops those SpiceDB never confirms after a TTL.
   Revocations fail closed: the user leaves every set reachable from the
-  revoked one (an over-revoke), and the materializer restores what SpiceDB
-  still grants.
+  revoked one (on Postgres precisely, following the materialized grants;
+  see docs/specifications.md, "Provisional rows"), and the materializer
+  restores what SpiceDB still grants.
 
 ### Decisions (round 3)
 

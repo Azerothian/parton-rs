@@ -29,7 +29,9 @@
 
 use std::collections::BTreeSet;
 
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionSession, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{Authz, Consistency, Filter, Object, Rel, Subject, Update};
@@ -371,8 +373,23 @@ impl RelationCopy {
         ))
         .await
         .map_err(|e| failed(&e))?;
-        let updates = self.plan(&txn, authz, resource).await?;
-        if updates.is_empty() {
+        // the removals the triggers left pending, read before the rows (a
+        // row's delete commits with its pending row, so the read below sees it)
+        let pending = unapplied_pending(&txn, &self.owns(), resource).await?;
+        let want = self.expected(&txn, resource).await?;
+        let have = self.current(authz, resource).await?;
+        let updates = diff(&have, &want);
+        // the pending removals this sync leaves SpiceDB without (it deletes
+        // them now, or they were never there): marked applied, with the
+        // write's token; the materializer clears one only at a revision that
+        // includes this (no sync of the copy can write it again: they run one
+        // at a time and read the rows after it)
+        let applied: Vec<i64> = pending
+            .iter()
+            .filter(|(_, r, s)| !want.contains(&self.rel(r.clone(), s.clone())))
+            .map(|(id, _, _)| *id)
+            .collect();
+        if updates.is_empty() && applied.is_empty() {
             txn.rollback().await.ok();
             return Ok(updates);
         }
@@ -381,11 +398,23 @@ impl RelationCopy {
                 .await
                 .map_err(|e| failed(&e))?;
         }
+        let mut last = None;
         for chunk in updates.chunks(CHUNK) {
             let token = authz.write(chunk).await.map_err(|e| failed(&e))?;
             crate::roles::record_role_writes(&txn, chunk, &token)
                 .await
                 .map_err(|e| failed(&e))?;
+            last = Some(token);
+        }
+        if !applied.is_empty() {
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE authz_copy_pending SET applied_at = now(), applied_token = $2 \
+                 WHERE id = ANY($1) AND applied_at IS NULL",
+                [applied.into(), last.into()],
+            ))
+            .await
+            .map_err(|e| failed(&e))?;
         }
         txn.commit().await.map_err(|e| failed(&e))?;
         Ok(updates)
@@ -400,12 +429,22 @@ pub const QUEUE_TABLE: &str = "authz_copy_queue";
 /// tables agree with the rows (see [`install_triggers`]).
 pub const PENDING_TABLE: &str = "authz_copy_pending";
 
-/// The queue, the pending removals, the revoke rules and the trigger
-/// function (idempotent). Shared with the materializer, which fills
-/// `authz_revoke_rule` on `READY` (it alone knows which sets a relation
-/// feeds).
-pub(crate) const QUEUE_DDL: &str = r#"
-SELECT pg_advisory_xact_lock(hashtext('parton.copy.ddl'));
+/// The version of the copy DDL (the trigger function, the revoke and add
+/// functions, and the rule format they read). [`ensure_queue_ddl`]
+/// installs the functions only over an older version (recorded in
+/// `authz_copy_ddl`), never over a newer one and never again over the same
+/// one, so processes of two versions running at once (a rolling deploy)
+/// never replace each other's functions back and forth. The functions read
+/// only the revoke rules of this version (`authz_revoke_rules.version`).
+pub const COPY_DDL_VERSION: i32 = 2;
+
+/// The tables (idempotent, every version).
+const QUEUE_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS authz_copy_ddl (
+  id int PRIMARY KEY CHECK (id = 1),
+  version int NOT NULL
+);
+REVOKE ALL ON authz_copy_ddl FROM PUBLIC;
 CREATE TABLE IF NOT EXISTS authz_copy_queue (
   id bigserial PRIMARY KEY,
   copy text NOT NULL,
@@ -421,20 +460,153 @@ CREATE TABLE IF NOT EXISTS authz_copy_pending (
   subject text NOT NULL,
   queued_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE authz_copy_pending ADD COLUMN IF NOT EXISTS applied_at timestamptz;
+ALTER TABLE authz_copy_pending ADD COLUMN IF NOT EXISTS applied_token text;
+CREATE INDEX IF NOT EXISTS authz_copy_pending_key ON authz_copy_pending (copy, resource);
 REVOKE ALL ON authz_copy_pending FROM PUBLIC;
-CREATE TABLE IF NOT EXISTS authz_revoke_rule (
+CREATE TABLE IF NOT EXISTS authz_revoke_rule_sets (
+  digest text PRIMARY KEY,
+  version int NOT NULL,
+  seen_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON authz_revoke_rule_sets FROM PUBLIC;
+CREATE TABLE IF NOT EXISTS authz_revoke_rules (
+  digest text NOT NULL REFERENCES authz_revoke_rule_sets (digest) ON DELETE CASCADE,
+  version int NOT NULL,
   resource_type text NOT NULL,
   relation text NOT NULL,
   user_type text NOT NULL,
-  member_like text[] NOT NULL,
+  fallback_like text[] NOT NULL,
+  seed_perms text[] NOT NULL,
   direct_perms text[] NOT NULL,
   arrow_names text[] NOT NULL,
-  PRIMARY KEY (resource_type, relation)
+  PRIMARY KEY (digest, resource_type, relation, user_type)
 );
-REVOKE ALL ON authz_revoke_rule FROM PUBLIC;
+CREATE INDEX IF NOT EXISTS authz_revoke_rules_rel ON authz_revoke_rules (resource_type, relation, user_type);
+REVOKE ALL ON authz_revoke_rules FROM PUBLIC;
+"#;
+
+/// The functions of [`COPY_DDL_VERSION`] (installed by [`ensure_queue_ddl`]
+/// over an older version only).
+///
+/// - `parton_authz_revoke(type, id, relation, user_type, user)`: the user
+///   loses `<type>:<id>#<relation>` in the materialized tables, precisely:
+///   its direct grants on the object; the sets that can derive from the
+///   removed relationship (that object's own sets, then every set granted
+///   through one of them, transitively, that the user is in: the edges are
+///   `authz_grant` rows) and, for set kinds whose membership the grants
+///   cannot follow (`fallback_like`: a relation with nested subject sets, a
+///   permission through the hierarchy, one not materialized), every set of
+///   the kind the user is in; of those it keeps the ones the remaining
+///   grants still give the user (a least fixpoint over the same edges), and
+///   leaves every other set alone. `false` without rules (no materializer).
+/// - `parton_authz_add(type, id, relation, user_type, user, at)`: the
+///   opposite, provisional (`provisional_at = at`): the user joins the set
+///   and every set granted through it, transitively.
+/// - `parton_copy_enqueue()`: the copies' row trigger (see
+///   [`install_triggers`]).
+const QUEUE_FUNCTIONS: &str = r#"
+DROP TABLE IF EXISTS authz_revoke_rule;
+CREATE OR REPLACE FUNCTION parton_authz_revoke(rt text, o text, rel text, ut text, u text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
+DECLARE fb text[]; sp text[]; dp text[]; an text[]; cl text[]; kept text[] := '{}'; more text[];
+BEGIN
+  IF to_regclass('public.authz_member') IS NULL OR to_regclass('public.authz_grant') IS NULL THEN
+    RETURN false;
+  END IF;
+  PERFORM 1 FROM public.authz_revoke_rules
+    WHERE version = 2 AND resource_type = rt AND relation = rel AND user_type = ut;
+  IF NOT FOUND THEN RETURN false; END IF;
+  fb := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.fallback_like) x
+    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+  sp := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.seed_perms) x
+    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+  dp := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.direct_perms) x
+    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+  an := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.arrow_names) x
+    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+  -- the grants the relationship gave the user on the object
+  DELETE FROM public.authz_grant WHERE resource_type = rt AND resource_id = o
+    AND ((set_id = ut || ':' || u AND permission = ANY (dp))
+      OR set_id = ANY (ARRAY(SELECT ut || ':' || u || '#' || x FROM unnest(an) x)));
+  -- the sets that can derive from it: the object's own, those of kinds the
+  -- grants cannot follow, and every set (the user is in) granted through one
+  WITH RECURSIVE c(s) AS (
+      SELECT x FROM (
+        SELECT rt || ':' || o || '#' || rel
+        UNION SELECT rt || ':' || o || '#' || p FROM unnest(sp) p
+        UNION SELECT m.set_id FROM public.authz_member m
+          WHERE m.user_id = u AND m.set_id LIKE ANY (fb)
+      ) seeds(x)
+    UNION
+      SELECT g.resource_type || ':' || g.resource_id || '#' || g.permission
+      FROM public.authz_grant g JOIN c ON g.set_id = c.s
+      WHERE EXISTS (SELECT 1 FROM public.authz_member m WHERE m.user_id = u
+        AND m.set_id = g.resource_type || ':' || g.resource_id || '#' || g.permission)
+  )
+  SELECT ARRAY(SELECT s FROM c) INTO cl;
+  -- of those, what the remaining grants still give the user
+  LOOP
+    more := ARRAY(
+      SELECT q.x FROM (
+        SELECT x, split_part(x, ':', 1) AS t, substring(x from '#([^#]*)$') AS p FROM unnest(cl) x
+      ) q
+      WHERE q.p IS NOT NULL AND NOT (q.x = ANY (kept)) AND EXISTS (
+        SELECT 1 FROM public.authz_grant g
+        WHERE g.resource_type = q.t
+          AND g.resource_id = substr(q.x, length(q.t) + 2, length(q.x) - length(q.t) - length(q.p) - 2)
+          AND g.permission = q.p
+          AND (g.set_id IN (ut || ':' || u, '*')
+            OR (EXISTS (SELECT 1 FROM public.authz_member m WHERE m.set_id = g.set_id AND m.user_id = u)
+                AND (NOT (g.set_id = ANY (cl)) OR g.set_id = ANY (kept))))));
+    EXIT WHEN cardinality(more) = 0;
+    kept := kept || more;
+  END LOOP;
+  DELETE FROM public.authz_member WHERE user_id = u AND set_id = ANY (cl) AND NOT (set_id = ANY (kept));
+  RETURN true;
+END
+$f$;
+REVOKE ALL ON FUNCTION parton_authz_revoke(text, text, text, text, text) FROM PUBLIC;
+CREATE OR REPLACE FUNCTION parton_authz_add(rt text, o text, rel text, ut text, u text, at bigint) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
+DECLARE dp text[];
+BEGIN
+  IF to_regclass('public.authz_member') IS NULL OR to_regclass('public.authz_grant') IS NULL THEN
+    RETURN false;
+  END IF;
+  PERFORM 1 FROM public.authz_revoke_rules
+    WHERE version = 2 AND resource_type = rt AND relation = rel AND user_type = ut;
+  IF NOT FOUND THEN RETURN false; END IF;
+  dp := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.direct_perms) x
+    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+  INSERT INTO public.authz_member (set_id, user_id, provisional_at) VALUES
+    (rt || ':' || o || '#' || rel, u, at), (ut || ':' || u, u, at)
+    ON CONFLICT DO NOTHING;
+  INSERT INTO public.authz_grant (resource_type, resource_id, permission, set_id, provisional_at)
+    SELECT rt, o, p, ut || ':' || u, at FROM unnest(dp) p
+    ON CONFLICT DO NOTHING;
+  -- every set granted through one the user is now in (that a grant uses)
+  WITH RECURSIVE c(s) AS (
+      SELECT x FROM (
+        SELECT rt || ':' || o || '#' || rel
+        UNION SELECT rt || ':' || o || '#' || p FROM unnest(dp) p
+      ) seeds(x)
+    UNION
+      SELECT g.resource_type || ':' || g.resource_id || '#' || g.permission
+      FROM public.authz_grant g JOIN c ON g.set_id = c.s
+      WHERE EXISTS (SELECT 1 FROM public.authz_grant g2
+        WHERE g2.set_id = g.resource_type || ':' || g.resource_id || '#' || g.permission)
+  )
+  INSERT INTO public.authz_member (set_id, user_id, provisional_at)
+    SELECT c.s, u, at FROM c WHERE EXISTS (SELECT 1 FROM public.authz_grant g3 WHERE g3.set_id = c.s)
+    ON CONFLICT DO NOTHING;
+  RETURN true;
+END
+$f$;
+REVOKE ALL ON FUNCTION parton_authz_add(text, text, text, text, text, bigint) FROM PUBLIC;
 CREATE OR REPLACE FUNCTION parton_copy_enqueue() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
-DECLARE o text; n text; os text; ns text; r record; removed boolean;
+DECLARE o text; n text; os text; ns text; removed boolean;
 BEGIN
   IF TG_OP <> 'INSERT' THEN o := to_jsonb(OLD) ->> TG_ARGV[1]; END IF;
   IF TG_OP <> 'DELETE' THEN n := to_jsonb(NEW) ->> TG_ARGV[1]; END IF;
@@ -445,48 +617,34 @@ BEGIN
     INSERT INTO public.authz_copy_queue (copy, resource) VALUES (TG_ARGV[0], n);
   END IF;
   -- a removal of a user's relationship fails closed in this transaction:
-  -- the user leaves the sets it feeds and loses its direct grants, and
+  -- the user leaves the sets that derive from it (parton_authz_revoke), and
   -- the materializer keeps it so (authz_copy_pending) until SpiceDB agrees
-  IF TG_NARGS >= 7 AND TG_ARGV[5] <> '' AND TG_OP <> 'INSERT' AND o IS NOT NULL THEN
+  IF TG_NARGS >= 7 AND TG_ARGV[5] <> '' AND TG_OP <> 'INSERT' AND o IS NOT NULL
+     AND to_regclass('public.authz_checkpoint') IS NOT NULL THEN
     os := to_jsonb(OLD) ->> TG_ARGV[5];
     IF TG_OP <> 'DELETE' THEN ns := to_jsonb(NEW) ->> TG_ARGV[5]; END IF;
     removed := TG_OP = 'DELETE' OR o IS DISTINCT FROM n OR os IS DISTINCT FROM ns
       OR TG_ARGV[6] = 'filtered';
     IF os IS NOT NULL AND removed THEN
-      SELECT * INTO r FROM public.authz_revoke_rule
-        WHERE resource_type = TG_ARGV[2] AND relation = TG_ARGV[3] AND user_type = TG_ARGV[4];
-      IF FOUND AND to_regclass('public.authz_member') IS NOT NULL THEN
-        -- after any materializer batch in flight has committed, and before
-        -- the next one reads what is pending (it locks this row for update)
-        PERFORM 1 FROM public.authz_checkpoint WHERE id = 1 FOR SHARE;
+      -- after any materializer batch in flight has committed, and before
+      -- the next one reads what is pending (it locks this row for update)
+      PERFORM 1 FROM public.authz_checkpoint WHERE id = 1 FOR SHARE;
+      IF public.parton_authz_revoke(TG_ARGV[2], o, TG_ARGV[3], TG_ARGV[4], os) THEN
         INSERT INTO public.authz_copy_pending (copy, resource, subject) VALUES (TG_ARGV[0], o, os);
-        DELETE FROM public.authz_member WHERE user_id = os
-          AND (set_id = TG_ARGV[2] || ':' || o || '#' || TG_ARGV[3] OR set_id LIKE ANY (r.member_like));
-        DELETE FROM public.authz_grant WHERE resource_type = TG_ARGV[2] AND resource_id = o
-          AND ((set_id = TG_ARGV[4] || ':' || os AND permission = ANY (r.direct_perms))
-            OR set_id = ANY (ARRAY(SELECT TG_ARGV[4] || ':' || os || '#' || x FROM unnest(r.arrow_names) x)));
       END IF;
     END IF;
   END IF;
   -- the row's relationship is visible at once (provisional, after any
-  -- revoke above): the user joins its set and gets its direct grants until
-  -- the materializer confirms them from SpiceDB (or drops them)
-  IF TG_NARGS >= 7 AND TG_ARGV[5] <> '' AND TG_ARGV[6] = 'plain' AND TG_OP <> 'DELETE' AND n IS NOT NULL THEN
+  -- revoke above): the user joins its set, gets its direct grants and joins
+  -- the sets granted through them, until the materializer confirms them
+  -- from SpiceDB (or drops them)
+  IF TG_NARGS >= 7 AND TG_ARGV[5] <> '' AND TG_ARGV[6] = 'plain' AND TG_OP <> 'DELETE' AND n IS NOT NULL
+     AND to_regclass('public.authz_checkpoint') IS NOT NULL THEN
     ns := to_jsonb(NEW) ->> TG_ARGV[5];
     IF ns IS NOT NULL THEN
-      SELECT * INTO r FROM public.authz_revoke_rule
-        WHERE resource_type = TG_ARGV[2] AND relation = TG_ARGV[3] AND user_type = TG_ARGV[4];
-      IF FOUND AND to_regclass('public.authz_member') IS NOT NULL THEN
-        PERFORM 1 FROM public.authz_checkpoint WHERE id = 1 FOR SHARE;
-        INSERT INTO public.authz_member (set_id, user_id, provisional_at) VALUES
-          (TG_ARGV[2] || ':' || n || '#' || TG_ARGV[3], ns, extract(epoch FROM clock_timestamp())::bigint),
-          (TG_ARGV[4] || ':' || ns, ns, extract(epoch FROM clock_timestamp())::bigint)
-          ON CONFLICT DO NOTHING;
-        INSERT INTO public.authz_grant (resource_type, resource_id, permission, set_id, provisional_at)
-          SELECT TG_ARGV[2], n, p, TG_ARGV[4] || ':' || ns, extract(epoch FROM clock_timestamp())::bigint
-          FROM unnest(r.direct_perms) p
-          ON CONFLICT DO NOTHING;
-      END IF;
+      PERFORM 1 FROM public.authz_checkpoint WHERE id = 1 FOR SHARE;
+      PERFORM public.parton_authz_add(TG_ARGV[2], n, TG_ARGV[3], TG_ARGV[4], ns,
+        extract(epoch FROM clock_timestamp())::bigint);
     END IF;
   END IF;
   RETURN NULL;
@@ -494,6 +652,89 @@ END
 $f$;
 REVOKE ALL ON FUNCTION parton_copy_enqueue() FROM PUBLIC;
 "#;
+
+/// Install the copy tables (idempotent) and, unless a version at least as
+/// new is installed already, the functions of [`COPY_DDL_VERSION`], in one
+/// transaction (a savepoint inside `db`'s) under an advisory lock (concurrent
+/// `CREATE OR REPLACE` collide). Returns whether the functions were
+/// (re)installed. Shared with the materializer, which writes the revoke rules
+/// on `READY` (it alone knows which sets a relation feeds). Postgres only.
+pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+) -> Result<bool, sea_orm::DbErr> {
+    let txn = db.begin().await?;
+    txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('parton.copy.ddl'))")
+        .await?;
+    txn.execute_unprepared(QUEUE_TABLES).await?;
+    let have: Option<i32> = txn
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT version FROM authz_copy_ddl WHERE id = 1",
+        ))
+        .await?
+        .and_then(|r| r.try_get::<i32>("", "version").ok());
+    let install = have.is_none_or(|v| v < COPY_DDL_VERSION);
+    if install {
+        txn.execute_unprepared(QUEUE_FUNCTIONS).await?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO authz_copy_ddl (id, version) VALUES (1, $1) \
+             ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version",
+            [COPY_DDL_VERSION.into()],
+        ))
+        .await?;
+    } else if have.is_some_and(|v| v > COPY_DDL_VERSION) {
+        tracing::info!(
+            installed = have,
+            mine = COPY_DDL_VERSION,
+            "copies: a newer version's functions are installed; left as they are"
+        );
+    }
+    txn.commit().await?;
+    Ok(install)
+}
+
+/// The pending removals of copy `key` (for one resource, or all) no sync
+/// has applied yet: `(id, resource, subject)`. Read before the rows are, so
+/// each row's delete is visible to that read (they commit together).
+async fn unapplied_pending<C: ConnectionTrait>(
+    db: &C,
+    key: &str,
+    resource: Option<&str>,
+) -> Result<Vec<(i64, String, String)>, SyncError> {
+    let failed = |e: &dyn std::fmt::Display| SyncError::Failed(e.to_string());
+    let exists = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT to_regclass('public.authz_copy_pending') IS NOT NULL AS e",
+        ))
+        .await
+        .map_err(|e| failed(&e))?
+        .and_then(|r| r.try_get::<bool>("", "e").ok())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(vec![]);
+    }
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id, resource, subject FROM authz_copy_pending \
+             WHERE copy = $1 AND applied_at IS NULL AND ($2::text IS NULL OR resource = $2) \
+             ORDER BY id",
+            [key.into(), resource.map(str::to_string).into()],
+        ))
+        .await
+        .map_err(|e| failed(&e))?;
+    rows.iter()
+        .map(|r| {
+            Ok((
+                r.try_get("", "id").map_err(|e| failed(&e))?,
+                r.try_get("", "resource").map_err(|e| failed(&e))?,
+                r.try_get("", "subject").map_err(|e| failed(&e))?,
+            ))
+        })
+        .collect()
+}
 
 /// FNV-1a: a short stable name for a copy's trigger.
 fn short_hash(s: &str) -> String {
@@ -536,7 +777,7 @@ pub fn trigger_name(source: &str, copy: &RelationCopy) -> String {
 /// syncs them. Idempotent; the triggers `source` installed earlier for
 /// copies no longer listed are dropped (with their queued rows). Postgres
 /// only (a no-op elsewhere).
-pub async fn install_triggers<C: ConnectionTrait>(
+pub async fn install_triggers<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     source: &str,
     copies: &[RelationCopy],
@@ -548,11 +789,7 @@ pub async fn install_triggers<C: ConnectionTrait>(
     for c in copies {
         c.check()?;
     }
-    // one string: one implicit transaction, under the advisory lock its
-    // first statement takes (concurrent `CREATE OR REPLACE` collide)
-    db.execute_unprepared(QUEUE_DDL)
-        .await
-        .map_err(|e| failed(&e))?;
+    ensure_queue_ddl(db).await.map_err(|e| failed(&e))?;
     let prefix = format!("parton_copy_{}_", source_part(source));
     let want: BTreeSet<(String, String)> = copies
         .iter()
@@ -810,6 +1047,21 @@ mod tests {
             "main",
         );
         assert_ne!(n, trigger_name("authz", &f));
+    }
+
+    #[test]
+    fn the_functions_read_only_their_versions_rules() {
+        let v = format!("version = {COPY_DDL_VERSION} ");
+        let reads = QUEUE_FUNCTIONS
+            .matches("FROM public.authz_revoke_rules")
+            .count();
+        assert!(reads > 0);
+        assert_eq!(
+            QUEUE_FUNCTIONS.matches(&v).count(),
+            reads,
+            "every read of the rules filters on {v}"
+        );
+        assert_eq!(crate::materialize::REVOKE_RULES_VERSION, COPY_DDL_VERSION);
     }
 
     #[test]
