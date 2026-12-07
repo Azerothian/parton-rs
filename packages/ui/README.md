@@ -97,8 +97,12 @@ export const news = definePartonPlugin({
 ```
 
 - `<Slot name="header" />` renders a slot's entries; `useNav()` gives the
-  nav tree in each plugin's words; `useT("news")` translates;
-  `useFieldControl("st")` finds a field control.
+  nav tree in each plugin's words; `useT("news")` translates (with
+  `{count}`, `<key>_one` / `<key>_other` / the language's other plural
+  forms are tried first); `useFieldControl("st")` finds a field control.
+- `kind: "provider"` (`name`, `order`, a plain component taking
+  `children`) wraps the pages inside the router, e.g. a design system's
+  theme, tooltip and toast providers; the lowest `order` is outermost.
 - Every extension renders in its own error boundary: a throw shows
   `controls.Error` in its place (and calls `onError`), the rest of the page
   stays.
@@ -178,7 +182,7 @@ user and any other operation (`graphql`) with no network.
 | `createPartonClient`                                                                                | the data layer without React (`fetchSchema`, `request`, `upload`, `login`, `logout`, `loginUrl`, `logoutUrl`, `forgotPassword`, `resetPassword`)                                                                                                                                                             |
 | `cleanDocument`, `cleanVariables`, `JtdMinRoot`, ...                                                | the graphql-jtd 4.0 document types and the cleaner                                                                                                                                                                                                                                                           |
 | `getPageQuery`, `normalizePage`, `getCurrentUserQuery`, `getRolesQuery`, `setPasswordMutation`, ... | the documents and result readers the managers use (and the admins' `setPassword`)                                                                                                                                                                                                                            |
-| `FileNotFound`, `Loader`                                                                            | the configured controls                                                                                                                                                                                                                                                                                      |
+| `FileNotFound`, `Loader`, `Empty`, `ErrorControl`                                                   | the configured controls (`controls.F404`, `.Loader`, `.Empty`, `.Error` with `retry`)                                                                                                                                                                                                                        |
 | `@parton/ui/tools/build`                                                                            | `buildComponentsFile()`: writes a `React.lazy` map of a components folder (node, at build time)                                                                                                                                                                                                              |
 
 ### Pages

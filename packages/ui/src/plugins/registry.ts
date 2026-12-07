@@ -149,6 +149,8 @@ function keyOf(e: Extension): string | undefined {
       return e.id;
     case "field-control":
       return e.control;
+    case "provider":
+      return e.name;
   }
 }
 
@@ -159,6 +161,7 @@ const KINDS: readonly ExtensionKind[] = [
   "route",
   "nav",
   "field-control",
+  "provider",
 ];
 
 function invalid(e: Extension, plugin: string): string | undefined {
@@ -327,6 +330,10 @@ export function buildRegistry(
       values<Extract<Extension, { kind: "route" }>>("route").sort(byOrder),
     nav: values<Extract<Extension, { kind: "nav" }>>("nav").sort(byOrder),
     fieldControls: byKind.get("field-control")! as Registry["fieldControls"],
+    providers:
+      values<Extract<Extension, { kind: "provider" }>>("provider").sort(
+        byOrder,
+      ),
     locales,
     problems,
   };

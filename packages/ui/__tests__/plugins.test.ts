@@ -129,6 +129,7 @@ describe("buildRegistry", () => {
       { kind: "route", path: "/login", component: A },
       { kind: "nav", id: "home", title: "home", to: "/" },
       { kind: "field-control", control: "st", component: A },
+      { kind: "provider", name: "theme", order: 2, component: A },
     ],
   });
 
@@ -144,6 +145,9 @@ describe("buildRegistry", () => {
     expect(r.routes.map((e) => e.path)).toEqual(["/login"]);
     expect(r.nav.map((e) => e.id)).toEqual(["home"]);
     expect(r.fieldControls.get("st")?.component).toBe(A);
+    expect(r.providers.map((e) => e.extensionId)).toEqual([
+      "provider:base/theme",
+    ]);
     expect(r.locales.get("en")?.get("base")).toEqual({ home: "Home" });
   });
 
@@ -285,6 +289,51 @@ describe("translate", () => {
       "missing 1",
     );
     expect(translate(locales, "en", "p", "hi")).toBe("Hi {name}");
+  });
+
+  it("picks the plural form for a numeric count", () => {
+    const words = new Map<string, Map<string, Record<string, string>>>([
+      [
+        "en",
+        new Map([
+          [
+            "p",
+            {
+              items_one: "{count} item",
+              items_other: "{count} items",
+              files: "{count} file(s)",
+            },
+          ],
+        ]),
+      ],
+      [
+        "pl",
+        new Map([
+          [
+            "p",
+            {
+              items_one: "{count} plik",
+              items_few: "{count} pliki",
+              items_other: "{count} plików",
+            },
+          ],
+        ]),
+      ],
+    ]);
+    expect(translate(words, "en", "p", "items", { count: 1 })).toBe("1 item");
+    expect(translate(words, "en", "p", "items", { count: 0 })).toBe("0 items");
+    expect(translate(words, "pl", "p", "items", { count: 3 })).toBe("3 pliki");
+    expect(translate(words, "pl", "p", "items", { count: 5 })).toBe("5 plików");
+    // a language without the word falls back, plurals still chosen
+    expect(translate(words, "de", "p", "items", { count: 2 })).toBe("2 items");
+    // no plural forms: the key itself; no count: never a plural form
+    expect(translate(words, "en", "p", "files", { count: 2 })).toBe(
+      "2 file(s)",
+    );
+    expect(translate(words, "en", "p", "items")).toBe("items");
+    // inherited names are not words
+    expect(translate(words, "en", "p", "constructor")).toBe("constructor");
+    expect(translate(words, "en", "parton", "empty")).toBe("Nothing here yet");
   });
 });
 

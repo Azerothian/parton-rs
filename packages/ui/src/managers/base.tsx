@@ -7,6 +7,7 @@ import {
 import PartonRoutes from "./routes";
 import PartonUIConfigManager, { type PartonUIConfigInput } from "./config";
 import { AuthManager } from "./auth";
+import PartonProviders from "../controls/providers";
 
 export interface BaseManagerProps {
   config?: PartonUIConfigInput;
@@ -62,16 +63,16 @@ export function PartonRouter(props: PartonRouterProps) {
 
 /**
  * A whole app: config (and the role's schema), a browser data router,
- * optionally the auth manager, and `PartonRoutes`: the plugins' routes, else
+ * optionally the auth manager, the plugins' providers, and `PartonRoutes`: the plugins' routes, else
  * the page at the current location. `children` render before them (inside
  * the router), e.g. global chrome.
  */
 export default function BaseManager(props: BaseManagerProps) {
   const page = (
-    <>
+    <PartonProviders>
       {props.children}
       <PartonRoutes levels={props.levels} />
-    </>
+    </PartonProviders>
   );
   const auth = props.auth;
   const body = auth ? (

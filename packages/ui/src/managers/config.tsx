@@ -8,6 +8,7 @@ import React, {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Default404 } from "../controls/f404";
 import { DefaultLoader } from "../controls/loader";
+import { DefaultEmpty } from "../controls/empty";
 import {
   createPartonClient,
   endpointDefaults,
@@ -39,11 +40,18 @@ export interface PartonUIConfigGraphQL {
 export interface PartonUIControls {
   F404: React.ComponentType<Record<string, unknown>>;
   Loader: React.ComponentType<Record<string, unknown>>;
+  /** a list or page with nothing in it (`Empty`; default: the `empty` word) */
+  Empty: React.ComponentType<Record<string, unknown>>;
   /**
    * Shown when the schema or the page cannot be loaded, and in place of an
-   * extension that threw (default: the message).
+   * extension that threw (default: the message). `retry` is given when
+   * trying again may help.
    */
-  Error?: React.ComponentType<{ error: Error }>;
+  Error?: React.ComponentType<{
+    error: Error;
+    retry?: () => void;
+    [key: string]: unknown;
+  }>;
 }
 
 export interface PartonUIConfig {
@@ -131,6 +139,7 @@ export const configDefaults: PartonUIConfig = {
   controls: {
     F404: Default404,
     Loader: DefaultLoader,
+    Empty: DefaultEmpty,
   },
   graphql: {
     jtdSchema: undefined,
@@ -253,7 +262,7 @@ export interface PartonUIConfigManagerProps {
   children?: React.ReactNode;
 }
 
-export function DefaultError({ error }: { error: Error }) {
+export function DefaultError({ error }: { error: Error; retry?: () => void }) {
   const ui = usePartonUIConfig();
   return (
     <>
@@ -403,7 +412,7 @@ export default function PartonUIConfigManager(
         {schema && !(loaded.loading && config.awaitPlugins) ? (
           props.children
         ) : error ? (
-          <ErrorControl error={error} />
+          <ErrorControl error={error} retry={() => void reloadSchema()} />
         ) : (
           <Loader />
         )}

@@ -4,6 +4,11 @@
  * in the language, then its base (`en-AU` → `en`), then `en`, then the
  * package's defaults, then shown as is. `{name}` in a word is replaced by
  * `values.name`.
+ *
+ * Plurals: when `values.count` is a number, each language is first asked
+ * for `<key>_<category>` (the language's plural category for the count:
+ * `zero`, `one`, `two`, `few`, `many`, `other`), then `<key>_other`, then
+ * `<key>`: `{ items_one: "{count} item", items_other: "{count} items" }`.
  */
 import type { Registry } from "./plugins/types";
 
@@ -15,6 +20,7 @@ export const partonWords: Record<string, string> = {
   loading: "Loading",
   notFound: "404: Not Found",
   error: "Error! {message}",
+  empty: "Nothing here yet",
 };
 
 export type Translate = (
@@ -38,6 +44,29 @@ export function fallbacks(locale: string): string[] {
   return out;
 }
 
+const rules = new Map<string, Intl.PluralRules | null>();
+function pluralRules(lang: string): Intl.PluralRules | null {
+  let r = rules.get(lang);
+  if (r === undefined) {
+    try {
+      r = new Intl.PluralRules(lang);
+    } catch {
+      r = null;
+    }
+    rules.set(lang, r);
+  }
+  return r;
+}
+
+/** The keys tried for `key` in `lang`, most specific first. */
+function keysFor(lang: string, key: string, count: unknown): string[] {
+  if (typeof count !== "number" || !Number.isFinite(count)) return [key];
+  const category = pluralRules(lang)?.select(count) ?? "other";
+  return category === "other"
+    ? [`${key}_other`, key]
+    : [`${key}_${category}`, `${key}_other`, key];
+}
+
 /** One word (see the module comment). */
 export function translate(
   locales: Registry["locales"],
@@ -46,11 +75,18 @@ export function translate(
   key: string,
   values?: Record<string, unknown>,
 ): string {
+  const count = values?.count;
   for (const lang of fallbacks(locale)) {
-    const word = locales.get(lang)?.get(ns)?.[key];
-    if (word !== undefined) return fill(word, values);
+    const words = locales.get(lang)?.get(ns);
+    if (!words) continue;
+    for (const k of keysFor(lang, key, count)) {
+      if (Object.hasOwn(words, k)) return fill(words[k]!, values);
+    }
   }
-  if (ns === PARTON_NS && key in partonWords)
-    return fill(partonWords[key]!, values);
+  if (ns === PARTON_NS) {
+    for (const k of keysFor("en", key, count)) {
+      if (Object.hasOwn(partonWords, k)) return fill(partonWords[k]!, values);
+    }
+  }
   return fill(key, values);
 }

@@ -1,7 +1,7 @@
 {
   "name": "@parton/ui",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "React client for parton-rs: pages from parton-items, the role's JTD from parton-gqljdt, GraphQL at /graphql.api, login at /auth.api.",
   "license": "MIT",
   "type": "module",

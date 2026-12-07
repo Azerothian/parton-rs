@@ -113,13 +113,32 @@ export interface FieldControlExtension extends Common {
   component: Lazyish<FieldControlProps<any>>;
 }
 
+/** Props a provider gets: what it wraps. */
+export interface ProviderProps {
+  children?: React.ReactNode;
+}
+
+/**
+ * Wraps the app's pages (inside the router, above the routes), e.g. a theme,
+ * tooltip, toast or text provider. Providers nest by `order`, the lowest
+ * outermost; a plain component (not lazy), since every page waits on it.
+ */
+export interface ProviderExtension extends Common {
+  kind: "provider";
+  /** the provider's name (unique per plugin; the key overrides use) */
+  name: string;
+  order?: number;
+  component: React.ComponentType<ProviderProps>;
+}
+
 export type Extension =
   | LayoutExtension
   | SublayoutExtension
   | SlotExtension
   | RouteExtension
   | NavExtension
-  | FieldControlExtension;
+  | FieldControlExtension
+  | ProviderExtension;
 
 export type ExtensionKind = Extension["kind"];
 
@@ -167,6 +186,8 @@ export interface Registry {
   routes: Entry<RouteExtension>[];
   nav: Entry<NavExtension>[];
   fieldControls: Map<string, Entry<FieldControlExtension>>;
+  /** providers, outermost first (by `order`, then id) */
+  providers: Entry<ProviderExtension>[];
   /** language → namespace (plugin id) → words */
   locales: Map<string, Map<string, Record<string, string>>>;
   /** what was refused or dropped, and why */

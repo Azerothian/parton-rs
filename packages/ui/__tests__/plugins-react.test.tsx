@@ -209,6 +209,88 @@ describe("plugins, rendered", () => {
     await waitFor(() => expect(found).toBe(Input));
   });
 
+  it("nests the providers by order around the pages; one that throws is left out", async () => {
+    const Tag = React.createContext<string[]>([]);
+    const provider =
+      (name: string) =>
+      ({ children }: { children?: React.ReactNode }) => {
+        const outer = React.useContext(Tag);
+        return <Tag.Provider value={[...outer, name]}>{children}</Tag.Provider>;
+      };
+    function Broken(): React.ReactNode {
+      throw new Error("provider failed");
+    }
+    function Probe() {
+      return <p>{React.useContext(Tag).join(">")}</p>;
+    }
+    const onError = vi.fn();
+    render(
+      <WithParton
+        config={{
+          onError,
+          plugins: [
+            definePartonPlugin({
+              id: "kit",
+              version: "1.0.0",
+              extensions: [
+                {
+                  kind: "provider",
+                  name: "toast",
+                  order: 2,
+                  component: provider("toast"),
+                },
+                {
+                  kind: "provider",
+                  name: "theme",
+                  order: 1,
+                  component: provider("theme"),
+                },
+                {
+                  kind: "provider",
+                  name: "broken",
+                  order: 3,
+                  component: Broken,
+                },
+              ],
+            }),
+          ],
+        }}
+      >
+        <Probe />
+      </WithParton>,
+    );
+    await screen.findByText("theme>toast");
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "provider failed" }),
+      expect.objectContaining({ extension: "provider:kit/broken" }),
+    );
+  });
+
+  it("renders the Empty and Error controls with their props", async () => {
+    const { Empty, ErrorControl } = await import("../src/index");
+    const retry = vi.fn();
+    render(
+      <WithParton
+        config={{
+          controls: {
+            Empty: (p: Record<string, unknown>) => (
+              <p>none of {String(p.what)}</p>
+            ),
+            Error: (p: { error: Error; retry?: () => void }) => (
+              <button onClick={p.retry}>{p.error.message}</button>
+            ),
+          },
+        }}
+      >
+        <Empty what="notes" />
+        <ErrorControl error={new Error("down")} retry={retry} />
+      </WithParton>,
+    );
+    await screen.findByText("none of notes");
+    screen.getByText("down").click();
+    expect(retry).toHaveBeenCalled();
+  });
+
   it("a page whose layout throws shows the error control, not a blank app", async () => {
     render(
       <WithParton

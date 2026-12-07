@@ -10,6 +10,7 @@ import PartonUIConfigManager, {
 } from "./managers/config";
 import { AuthManager } from "./managers/auth";
 import PartonRoutes from "./managers/routes";
+import PartonProviders from "./controls/providers";
 import type { JtdMinRoot } from "./jtd";
 import type { CurrentUser } from "./logic/user";
 
@@ -162,7 +163,9 @@ export function WithParton(props: WithPartonProps) {
         },
       }),
   );
-  const body = props.children ?? <PartonRoutes />;
+  const body = (
+    <PartonProviders>{props.children ?? <PartonRoutes />}</PartonProviders>
+  );
   return (
     <PartonUIConfigManager
       config={{ locale: "en", ...props.config }}

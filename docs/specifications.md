@@ -2935,6 +2935,7 @@ it starts) or `{url, id?, version?}` (an ES module imported at run time);
 | `route` | `path` (a react-router pattern) | `PartonRoutes` |
 | `nav` | `id` (`parent` names another; `title` is a key in the plugin's words) | `useNav()`: the tree, in the plugin's words |
 | `field-control` | `control`: a JTD type (`st`, `b`, `i32`, ...) or `<plugin>/<name>` (the plugin's own id) | `useFieldControl(control)` |
+| `provider` | `name` (a plain component, not lazy, taking `children`) | `PartonProviders`: wraps the pages inside the router (`BaseManager`, `WithParton`), the lowest `order` outermost; one that throws is left out and reported to `onError` |
 
 - **Requires.** `requires.ui` is a semver range for `PARTON_UI_VERSION`
   (`package.json`'s version); `requires.plugins` maps plugin ids to ranges.
@@ -2961,10 +2962,16 @@ it starts) or `{url, id?, version?}` (an ES module imported at run time);
   default `console.error`; cleared when the page changes) and `Suspense`
   (`controls.Loader`).
 - **Words.** `useT(ns)` translates in namespace `ns` (a plugin id; the
-  package's own is `parton`: `loading`, `notFound`, `error`) in `locale`
-  (default the browser's): the language, its base, `en`, the package's
-  English, then the key; `{name}` is filled from the values. The app's
+  package's own is `parton`: `loading`, `notFound`, `error`, `empty`) in
+  `locale` (default the browser's): the language, its base, `en`, the
+  package's English, then the key; `{name}` is filled from the values. With
+  a numeric `count`, each language is asked for `<key>_<category>` (its
+  `Intl.PluralRules` category), then `<key>_other`, then `<key>`. The app's
   `locales` are `{lang: {namespace: {key: word}}}` over everything.
+- **Controls.** `controls.F404`, `.Loader`, `.Empty` (a list or page with
+  nothing in it) and `.Error` (`{error, retry?}`; the schema's failure
+  passes `retry`) render through `FileNotFound`, `Loader`, `Empty` and
+  `ErrorControl`, each passing its props on.
 
 ### 31.8 Loading plugins at run time
 
