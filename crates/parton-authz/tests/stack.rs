@@ -624,18 +624,30 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         [20],
         "after a rebuild"
     );
+    // a change batch that touches 41 itself (a grant of 41's elsewhere):
+    // the materializer recomputes 41's rows from SpiceDB, which still has
+    // the client 1 membership, so the removal is revoked again and client
+    // 2's access put back for a user who keeps another membership
+    assert!(!visible(&db, "items", "41").await.contains(&3));
     let token = authz
-        .write(&[Update::Touch("item:3#viewer@user:79".parse().unwrap())])
+        .write(&[
+            Update::Touch("item:3#viewer@user:79".parse().unwrap()),
+            Update::Touch("item:3#viewer@user:41".parse().unwrap()),
+        ])
         .await
         .unwrap();
     materializer
         .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
         .await
         .unwrap();
+    assert!(
+        visible(&db, "items", "41").await.contains(&3),
+        "the batch reached 41"
+    );
     assert_eq!(
         visible(&db, "locations", "41").await,
         [20],
-        "after a change batch"
+        "after a change batch touching 41: client 2's, not client 1's"
     );
     assert_eq!(visible(&db, "documents", "41").await, [200]);
     hold.rollback().await.unwrap();
