@@ -55,8 +55,11 @@
 //! 15 min), counted for unknown names too, so a `429` says nothing about
 //! the account; forgot-password requests per address (10 per hour) and
 //! mails per account (3 per hour, silently). The client address is the
-//! peer's (`ConnectInfo`), or the last `X-Forwarded-For` entry with
-//! [`AuthLocalSlice::trust_forwarded_for`].
+//! peer's (`ConnectInfo`); behind a proxy, give its addresses to
+//! [`AuthLocalSlice::trusted_proxies`] (`TRUSTED_PROXIES`, CIDR blocks):
+//! only a peer in them is believed, and the client is the rightmost
+//! `X-Forwarded-For` entry that is not a trusted proxy, so every client
+//! gets its own limit and a client's own header changes nothing.
 //!
 //! **CSRF.** Every `POST` must be `application/json` (anything else is
 //! `415`): a cross-site form cannot send that without a CORS preflight.
@@ -101,11 +104,13 @@ use sha2::{Digest, Sha256};
 pub mod entities;
 pub mod hash;
 mod limit;
+pub mod proxy;
 pub mod workflow;
 
 pub use entities::{password_reset, user_password};
 pub use hash::{HashParams, Hasher, Scheme, Verified};
 pub use limit::RateLimit;
+pub use proxy::{Cidr, CidrError};
 pub use workflow::{AuthLocalActivities, SetPasswordInput, SetPasswordWorkflow};
 
 /// The slice name.
@@ -138,6 +143,7 @@ pub struct AuthLocalSlice {
     forgot_ip_limit: RateLimit,
     forgot_account_limit: RateLimit,
     trust_forwarded_for: bool,
+    trusted_proxies: Vec<proxy::Cidr>,
     queue: String,
     hasher: Hasher,
     limiter: limit::Limiter,
@@ -352,6 +358,7 @@ impl AuthLocalSlice {
             forgot_ip_limit: RateLimit::new(10, Duration::from_secs(3600)),
             forgot_account_limit: RateLimit::new(3, Duration::from_secs(3600)),
             trust_forwarded_for: false,
+            trusted_proxies: Vec::new(),
             queue: CORE_QUEUE.into(),
             hasher: Hasher::default(),
             limiter: limit::Limiter::default(),
@@ -427,10 +434,21 @@ impl AuthLocalSlice {
         self
     }
 
-    /// Take the client address from the last `X-Forwarded-For` entry. Only
-    /// behind a proxy that sets it; otherwise clients choose their address.
+    /// Take the client address from the last `X-Forwarded-For` entry,
+    /// whoever the peer is. Only when every connection comes through a
+    /// proxy that sets it; otherwise clients choose their address. Prefer
+    /// [`AuthLocalSlice::trusted_proxies`].
     pub fn trust_forwarded_for(mut self, on: bool) -> Self {
         self.trust_forwarded_for = on;
+        self
+    }
+
+    /// The proxies (address blocks) whose `X-Forwarded-For` is believed:
+    /// for a peer in them the client is the rightmost entry that is not a
+    /// trusted proxy; any other peer is the client itself (its header is
+    /// ignored). Empty (the default): the peer always.
+    pub fn trusted_proxies(mut self, blocks: Vec<proxy::Cidr>) -> Self {
+        self.trusted_proxies = blocks;
         self
     }
 
@@ -502,6 +520,17 @@ impl AuthLocalSlice {
     }
 
     fn client_ip(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+        if let (false, Some(p)) = (self.trusted_proxies.is_empty(), peer) {
+            let entries: Vec<&str> = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            return proxy::client_from(&self.trusted_proxies, p.ip(), &entries);
+        }
         if self.trust_forwarded_for {
             if let Some(last) = headers
                 .get_all("x-forwarded-for")
@@ -1149,5 +1178,11 @@ mod tests {
         let s = AuthLocalSlice::new().trust_forwarded_for(true);
         assert_eq!(s.client_ip(&h, Some(peer)), "2.2.2.2");
         assert_eq!(s.client_ip(&HeaderMap::new(), None), "unknown");
+        // trusted proxies: only their header counts
+        let s =
+            AuthLocalSlice::new().trusted_proxies(crate::Cidr::parse_list("10.0.0.0/8").unwrap());
+        assert_eq!(s.client_ip(&h, Some(peer)), "2.2.2.2");
+        let outside: SocketAddr = "8.8.8.8:5000".parse().unwrap();
+        assert_eq!(s.client_ip(&h, Some(outside)), "8.8.8.8");
     }
 }

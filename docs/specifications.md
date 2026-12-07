@@ -2911,7 +2911,8 @@ access, so only the system (the owner) reads them.
 | `.min_password_len(n)` | 8 characters (at most `MAX_PASSWORD_BYTES` = 1024 bytes) |
 | `.account_limit(l)` / `.ip_limit(l)` | 5 / 30 failed logins per 15 min |
 | `.forgot_limits(per_ip, per_account)` | 10 requests / 3 mails per hour |
-| `.trust_forwarded_for(b)` | off: the peer address (`ConnectInfo`); on: the last `X-Forwarded-For` entry |
+| `.trusted_proxies(blocks)` | `Vec<Cidr>` (`Cidr::parse_list("10.0.0.0/8, ::1")`, e.g. from `TRUSTED_PROXIES`); default none. A peer (`ConnectInfo`) in a block is a proxy: the client is the rightmost `X-Forwarded-For` entry that is not in a block (all of them in blocks: the leftmost; none: the proxy); any other peer is the client, its header ignored. Every client behind the proxy gets its own per-address limit, and neither a client's own `X-Forwarded-For` (left of what the proxy appended) nor a direct client's header changes its address |
+| `.trust_forwarded_for(b)` | off: the peer address (`ConnectInfo`); on: the last `X-Forwarded-For` entry, from any peer (only when every connection comes through a proxy that sets it; prefer `trusted_proxies`, which wins when set) |
 | `.queue(q)` | `parton.core` (`setPasswordWorkflow`) |
 | `.hash_params(HashParams)` | argon2id 19 MiB, t = 2, p = 1 |
 

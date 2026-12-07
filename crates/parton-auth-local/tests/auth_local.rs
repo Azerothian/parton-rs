@@ -15,7 +15,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use parton_auth_local::{
-    import_hash, password_reset, set_password, user_password, AuthLocalSlice, HashParams,
+    import_hash, password_reset, set_password, user_password, AuthLocalSlice, Cidr, HashParams,
     RateLimit, SetPasswordInput, LOGIN_FAILED, RESET_FAILED,
 };
 use parton_axum::{AxumSlice, MemoryStore, Session, HTTP_ROUTES};
@@ -475,6 +475,91 @@ async fn failed_logins_are_rate_limited_per_account_and_per_address() {
             .await
             .status,
         StatusCode::OK
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+/// A login from `peer` carrying `X-Forwarded-For: forwarded`.
+async fn login_via(
+    app: &Router,
+    name: &str,
+    password: &str,
+    peer: &str,
+    forwarded: &str,
+) -> StatusCode {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/auth.api/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", forwarded)
+        .body(Body::from(
+            json!({"username": name, "password": password}).to_string(),
+        ))
+        .unwrap();
+    let peer: SocketAddr = format!("{peer}:40000").parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(peer));
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn per_client_limits_hold_behind_a_trusted_proxy() {
+    let proxy = "172.20.0.7";
+    let (loaf, app) = app(local()
+        .account_limit(RateLimit::new(100, Duration::from_secs(60)))
+        .ip_limit(RateLimit::new(3, Duration::from_secs(60)))
+        .trusted_proxies(Cidr::parse_list("172.20.0.0/16").unwrap()))
+    .await;
+    // every login comes from the proxy; each client has its own limit
+    for i in 0..3 {
+        let s = login_via(&app, &format!("guess{i}"), "wrong", proxy, "203.0.113.1").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        login_via(&app, "carol", "carol-password", proxy, "203.0.113.1").await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the client behind the proxy is limited"
+    );
+    assert_eq!(
+        login_via(&app, "carol", "carol-password", proxy, "203.0.113.2").await,
+        StatusCode::OK,
+        "another client behind the same proxy is not"
+    );
+    // a client's own header (left of what the proxy appended) changes nothing
+    assert_eq!(
+        login_via(
+            &app,
+            "carol",
+            "carol-password",
+            proxy,
+            "198.51.100.9, 203.0.113.1"
+        )
+        .await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a client cannot pick another address through the proxy"
+    );
+    // an untrusted peer's header is ignored: it is limited as itself
+    for i in 0..3 {
+        let s = login_via(
+            &app,
+            &format!("spoof{i}"),
+            "wrong",
+            "198.51.100.20",
+            &format!("203.0.113.{}", 50 + i),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        login_via(
+            &app,
+            "carol",
+            "carol-password",
+            "198.51.100.20",
+            "203.0.113.99"
+        )
+        .await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a spoofed header from an untrusted peer is ignored"
     );
     loaf.shutdown().await.unwrap();
 }
