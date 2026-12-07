@@ -302,8 +302,9 @@ pub const DEFAULT_GRANTABLE: [(&str, &str); 7] = [
 ];
 
 /// Whether the caller (a request context) can `manage` site `site_id` in
-/// SpiceDB (`site:<id>#manage`, which `parton-items` defines).
-async fn manages(loaf: &Loaf, ctx: &Value, site_id: &str) -> bool {
+/// SpiceDB (`site:<id>#manage`, which `parton-items` defines): what
+/// `assignRole` (and `grant` of a site's role membership) checks.
+pub async fn manages(loaf: &Loaf, ctx: &Value, site_id: &str) -> bool {
     let Some(user) = ctx
         .get("user")
         .and_then(|u| u.get("id"))
