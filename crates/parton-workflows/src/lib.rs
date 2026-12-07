@@ -25,7 +25,9 @@
 //!   (case-insensitive, trimmed) is **linked** to that user instead (its
 //!   `subject` set: same id, role, memberships), if the user has no subject
 //!   yet, is not disabled, holds none of [`EmailLinking::exclude_roles`]
-//!   (default `admin`: a privileged account is linked only explicitly, by
+//!   (default `admin`) and cannot `manage` a site in SpiceDB
+//!   ([`EmailLinking::exclude_site_managers`]: a direct site admin holds no
+//!   role row) (a privileged account is linked only explicitly, by
 //!   [`link_subject`]) and (unless [`EmailLinking::with_password`]) has
 //!   no local password; any other match of an existing user's email
 //!   (unverified, ambiguous, disabled, excluded role, password, linked to
@@ -185,6 +187,18 @@ pub struct EmailLinking {
     /// does not exist, only `users.role_id` is checked.
     #[serde(default = "default_membership_table")]
     pub membership_table: String,
+    /// Never link a user who can `manage` any `site` in SpiceDB (default
+    /// `true`): a site admin by a direct relationship
+    /// (`site:<id>#admin@user:<id>`, which the admin `grant` mutation can
+    /// write) holds no role row, so [`Self::exclude_roles`] cannot see it.
+    /// Checked when the schema has `site#manage` (fully consistent); a
+    /// failed check refuses the link (and is retried).
+    #[serde(default = "default_true")]
+    pub exclude_site_managers: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_password_table() -> String {
@@ -206,6 +220,7 @@ impl Default for EmailLinking {
             password_table: default_password_table(),
             exclude_roles: default_exclude_roles(),
             membership_table: default_membership_table(),
+            exclude_site_managers: true,
         }
     }
 }
@@ -237,6 +252,13 @@ impl EmailLinking {
     /// The row-owned role membership table (`user_id`, `site_role_id`).
     pub fn membership_table(mut self, table: impl Into<String>) -> Self {
         self.membership_table = table.into();
+        self
+    }
+
+    /// Whether a user who can `manage` a site (in SpiceDB) is never linked
+    /// automatically (default `true`).
+    pub fn exclude_site_managers(mut self, on: bool) -> Self {
+        self.exclude_site_managers = on;
         self
     }
 }
@@ -305,6 +327,32 @@ async fn holds_role<C: sea_orm::ConnectionTrait>(
         .await?
         .and_then(|r| r.try_get::<bool>("", "e").ok())
         .unwrap_or(true))
+}
+
+/// Whether user `id` can `manage` any `site` (SpiceDB, fully consistent),
+/// when the schema has that permission.
+async fn manages_a_site(spicedb: &SpiceDbSlice, id: i32) -> Result<bool, ActivityError> {
+    let Ok(schema) = spicedb.schema() else {
+        return Err(transient("the SpiceDB schema is not ready"));
+    };
+    let has = schema
+        .definitions()
+        .iter()
+        .any(|d| d.name == "site" && d.permissions.iter().any(|(p, _)| p == "manage"));
+    if !has {
+        return Ok(false);
+    }
+    let authz = spicedb.authz().map_err(transient)?;
+    let sites = authz
+        .lookup_resources(
+            "site",
+            "manage",
+            &Subject::user(id.to_string()),
+            parton_spicedb::Consistency::Full,
+        )
+        .await
+        .map_err(transient)?;
+    Ok(!sites.is_empty())
 }
 
 /// Why [`link_subject`] refused.
@@ -490,6 +538,7 @@ enum Linked {
 /// empty).
 async fn link_by_email(
     db: &sea_orm::DatabaseConnection,
+    spicedb: Option<&SpiceDbSlice>,
     input: &ProvisionInput,
 ) -> Result<Linked, ActivityError> {
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
@@ -540,6 +589,13 @@ async fn link_by_email(
         return refused(
             "the user holds a role excluded from automatic linking (link it explicitly)",
         );
+    }
+    if policy.exclude_site_managers {
+        if let Some(spicedb) = spicedb {
+            if manages_a_site(spicedb, id).await? {
+                return refused("the user manages a site (link it explicitly)");
+            }
+        }
     }
     if !policy.with_password {
         let t = &policy.password_table;
@@ -756,7 +812,8 @@ impl CoreActivities {
             None if input.link.is_some()
                 && input.email.as_deref().is_some_and(|e| !e.trim().is_empty()) =>
             {
-                match link_by_email(&db, &input).await? {
+                let spicedb = self.loaf.get::<SpiceDbSlice>();
+                match link_by_email(&db, spicedb.as_deref(), &input).await? {
                     Linked::User(id) => id,
                     Linked::Refused(why) => {
                         tracing::warn!(subject = %input.subject, reason = why, "parton-workflows: refused to provision a login");

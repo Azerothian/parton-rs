@@ -1872,7 +1872,12 @@ locked):
   (by `roles.name`, default `["admin"]`: as `users.role_id`, or as a row
   of `EmailLinking::membership_table`, default `user_site_roles`, on any
   site; a membership table name that is not a plain identifier counts as
-  holding one) and has no local password (a row in
+  holding one), cannot `manage` any `site` in SpiceDB
+  (`EmailLinking::exclude_site_managers`, default `true`; a fully
+  consistent `LookupResources`, when the schema has `site#manage`: a site
+  admin by a direct `site:<id>#admin@user:<id>` relationship, which the
+  admin `grant` mutation can write, holds no role row; a failed lookup is
+  retried) and has no local password (a row in
   `EmailLinking::password_table`, default `user_passwords`; none if the
   table does not exist), unless `EmailLinking::with_password(true)`: the
   user's `subject` is set (`WHERE subject IS NULL`), so the login is that

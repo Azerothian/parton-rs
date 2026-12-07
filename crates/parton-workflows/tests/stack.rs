@@ -12,7 +12,7 @@ use parton_data::DataSlice;
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
 use parton_spicedb::{
     AuthzSchema, Command, Definition, MaterializerSlice, PartonAuthzSlice, RlsPolicies,
-    SpiceDbRoles, SpiceDbSlice, TablePolicy, SPICEDB_SCHEMA,
+    SpiceDbRoles, SpiceDbSlice, TablePolicy, Update, SPICEDB_SCHEMA,
 };
 use parton_temporal::{QueueSet, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
@@ -41,6 +41,13 @@ impl Schema {
                 )
                 .permission("view", &["viewer", "parent->view"])
                 .hierarchy("parent"),
+        )
+        // parton-items' site: an admin by a direct relationship holds no
+        // role row
+        .definition(
+            Definition::new("site")
+                .relation("admin", &["user", "site_role#member", "role#member"])
+                .permission("manage", &["admin"]),
         ))
     }
 }
@@ -563,6 +570,38 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
     ))
     .await;
     assert_eq!(subject_of(editor2).await, None);
+    // a site admin by a direct SpiceDB relationship (no role row, as the
+    // admin `grant` mutation writes it): refused too, unless the app says
+    let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
+    let site_admin = user("adm-15", "adm15@example", false, None).await;
+    let direct = format!("site:1#admin@user:{site_admin}");
+    authz
+        .write(&[Update::Touch(direct.parse().unwrap())])
+        .await
+        .unwrap();
+    refused(link(
+        "kc-a15",
+        "adm15@example",
+        true,
+        EmailLinking::default(),
+    ))
+    .await;
+    assert_eq!(subject_of(site_admin).await, None, "a direct site admin");
+    assert_eq!(users_with_subject("kc-a15").await, 0);
+    let id = within(wf.provision_user(link(
+        "kc-a15",
+        "adm15@example",
+        true,
+        EmailLinking::default().exclude_site_managers(false),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(id, site_admin, "the app may link site managers");
+    authz
+        .write(&[Update::Delete(direct.parse().unwrap())])
+        .await
+        .unwrap();
     // the explicit link: the admin's account takes the subject; its next
     // login finds it by subject
     link_subject(&db, admin_own as i32, " kc-a10 ")
