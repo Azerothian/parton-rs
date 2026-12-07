@@ -2864,7 +2864,7 @@ hash, which no password matches; those users reset their password.
 | --- | --- |
 | `email_templates` (`EmailTemplate`) | `id`, `name` (unique), `kind` (`generic`), `subject`, `body` (MJML), `fields` (JSON, `[]` when a create leaves it out), `seeded_hash` (what seeding last wrote; not a GraphQL field) |
 | `email_template_attachments` (`EmailTemplateAttachment`) | `id`, `template_id` → templates (cascade), `name` (file name or content id), `kind` (`attachment` / `inline`), `content_type`, `contents` (text, not sent), `data` (bytes; not a GraphQL field) |
-| `emails` (`Email`) | `id`, `to`, `user_id` → users (set null; the `user` relation), `template_id` → templates (cascade), `data` (JSON), `secret_data` (JSON; not a GraphQL field; cleared when sent or failed), `schedule`, `sent`, `failed`, `attempts`, `error`, `sent_at`, `created_at` |
+| `emails` (`Email`) | `id`, `to`, `user_id` → users (set null; the `user` relation), `template_id` → templates (set null, nullable: deleting a template keeps its emails, as the old foreign key did; an unsent one without a template is marked failed), `data` (JSON), `secret_data` (JSON; not a GraphQL field; cleared when sent or failed), `schedule`, `sent`, `failed`, `attempts`, `error`, `sent_at`, `created_at` |
 
 The models are added to `DATA_MODELS` (unless `.without_models()`), so
 `parton-server` gives them model policies and admin grants like every

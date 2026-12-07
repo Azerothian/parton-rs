@@ -17,7 +17,7 @@ use parton_email::{
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
 use parton_temporal::TemporalSlice;
 use sandwich::{Jam, Loaf};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use serde_json::{json, Value};
 
 fn fixtures() -> PathBuf {
@@ -257,6 +257,41 @@ async fn an_email_has_its_user_and_a_template_defaults_its_fields() {
         .unwrap();
     let kept = row(&loaf, for_bea).await;
     assert_eq!(kept.user_id, None);
+
+    // deleting a template keeps its emails (the history), without their
+    // template (the old SET NULL), and takes its own attachments with it
+    let plain = template(&db, "plain").await;
+    email_template_attachment::ActiveModel {
+        template_id: Set(plain.id),
+        name: Set("a.pdf".into()),
+        kind: Set("attachment".into()),
+        content_type: Set("application/pdf".into()),
+        contents: Set(None),
+        data: Set(Some(b"%PDF".to_vec())),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    email_template::Entity::delete_by_id(plain.id)
+        .exec(&db)
+        .await
+        .unwrap();
+    for id in [for_bea, for_none] {
+        let kept = row(&loaf, id).await;
+        assert_eq!(
+            kept.template_id, None,
+            "email {id} kept, without its template"
+        );
+    }
+    assert_eq!(
+        email_template_attachment::Entity::find()
+            .filter(email_template_attachment::Column::TemplateId.eq(plain.id))
+            .count(&db)
+            .await
+            .unwrap(),
+        0
+    );
     loaf.shutdown().await.unwrap();
 }
 

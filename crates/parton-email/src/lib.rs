@@ -228,7 +228,7 @@ pub async fn insert<C: ConnectionTrait>(conn: &C, email: &NewEmail) -> Result<i6
     let row = email::ActiveModel {
         to: Set(email.to.clone()),
         user_id: Set(user_id),
-        template_id: Set(template.id),
+        template_id: Set(Some(template.id)),
         data: Set(email.data.clone()),
         secret_data: Set(email.secret.clone()),
         schedule: Set(email.schedule),
@@ -554,11 +554,16 @@ impl EmailActivities {
         if row.sent || row.failed {
             return Ok("skipped".into());
         }
-        let template = email_template::Entity::find_by_id(row.template_id)
-            .one(&db)
-            .await
-            .map_err(transient)?
-            .ok_or_else(|| permanent("Parton.Email.Invalid", "the template is gone"))?;
+        let template = match row.template_id {
+            Some(t) => email_template::Entity::find_by_id(t)
+                .one(&db)
+                .await
+                .map_err(transient)?,
+            None => None,
+        };
+        let Some(template) = template else {
+            return Err(record(&db, row, "its template was deleted".into()).await);
+        };
         let attachments = email_template_attachment::Entity::find()
             .filter(email_template_attachment::Column::TemplateId.eq(template.id))
             .order_by_asc(email_template_attachment::Column::Id)
