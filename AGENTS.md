@@ -80,9 +80,12 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `activityQueue`). A slice registers workflows on the workflow queue's
   worker, activities on its activity queue's, and adds its activity queues
   to `TEMPORAL_QUEUES`; apps poll with `TemporalSlice::poll_from_env`
-  (`PARTON_TEMPORAL_QUEUES`, all by default). Workers share one thread and
-  the one client connection (keep `parton-temporal`'s subset and cost
-  tests). temporalize
+  (`PARTON_TEMPORAL_QUEUES`, all by default; `none` for an API-only
+  process). Workers share one thread and the one client connection (keep
+  `parton-temporal`'s subset, cost and queue-warning tests). A workflow a
+  request waits for is bounded by the call timeout
+  (`PARTON_TEMPORAL_CALL_TIMEOUT`, `bounded_start`) and never runs after
+  it; declare the queues your requests wait on in `TEMPORAL_AWAITED`. temporalize
   (github.com/Azerothian/temporalize-rs) is pinned by `rev`; keep it on the
   same ormize rev as gqlize. Fix temporalize behaviour upstream, then bump.
 - Authorization: SpiceDB is the source, Postgres RLS the enforcement

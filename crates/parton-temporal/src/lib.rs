@@ -79,6 +79,21 @@
 //!   so a deployment can split its workers over processes. Work for a queue
 //!   no process polls waits on the server until one does.
 //!
+//! `PARTON_TEMPORAL_QUEUES=none` ([`QueueSet::None`]) polls nothing: an
+//! **API-only** process, whose requests' calls are run by workers in other
+//! processes.
+//!
+//! On `READY` the slice warns about a set that cannot be what was meant: a
+//! pattern that matches no queue, a process that polls no queue at all, and
+//! a process that polls none of the queues its requests wait on (the
+//! [`TEMPORAL_AWAITED`] waterfall: the workflow queue and the queues of the
+//! functions and workflows a request starts and waits for) unless it is
+//! API-only. Such a request does not hang: it waits at most the **call
+//! timeout** ([`TemporalSlice::call_timeout`], `PARTON_TEMPORAL_CALL_TIMEOUT`,
+//! default [`DEFAULT_CALL_TIMEOUT`]) for a worker, then fails with
+//! [`NO_WORKER`], and the work never runs later (the workflow's execution
+//! timeout: [`bounded_start`]).
+//!
 //! A contributed queue no slice registers anything on is skipped. Every
 //! worker shares the slice's one client connection, and the workers share
 //! [`TemporalSlice::worker_threads`] blocking threads (default one: the
@@ -155,6 +170,91 @@ pub const QUEUES_ENV: &str = "PARTON_TEMPORAL_QUEUES";
 /// number of worker threads.
 pub const WORKER_THREADS_ENV: &str = "PARTON_TEMPORAL_WORKER_THREADS";
 
+/// The environment variable [`TemporalSlice::poll_from_env`] reads for the
+/// call timeout ([`parse_duration`]: `30`, `30s`, `500ms`, `2m`).
+pub const CALL_TIMEOUT_ENV: &str = "PARTON_TEMPORAL_CALL_TIMEOUT";
+
+/// How long a request waits for a workflow or function it starts, by
+/// default ([`TemporalSlice::call_timeout`]).
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a request is told when no worker ran its workflow in time.
+pub const NO_WORKER: &str =
+    "no worker was available to finish the call in time; nothing was written, try again";
+
+/// A duration in config: whole seconds (`30`), or a number with `ms`, `s`
+/// or `m` (`500ms`, `30s`, `2m`). Zero is refused.
+pub fn parse_duration(s: &str) -> Result<Duration, Error> {
+    let t = s.trim();
+    let bad = || {
+        Error::msg(format!(
+            "not a duration (`30`, `30s`, `500ms`, `2m`): `{s}`"
+        ))
+    };
+    let (n, unit) = match t.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => (&t[..i], t[i..].trim()),
+        None => (t, "s"),
+    };
+    let n: u64 = n.parse().map_err(|_| bad())?;
+    let d = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n * 60),
+        _ => return Err(bad()),
+    };
+    if d.is_zero() {
+        return Err(bad());
+    }
+    Ok(d)
+}
+
+/// The call timeout of the jam's [`TemporalSlice`] ([`DEFAULT_CALL_TIMEOUT`]
+/// without one).
+pub fn call_timeout(loaf: &Loaf) -> Duration {
+    loaf.get::<TemporalSlice>()
+        .map(|t| t.call_timeout_value())
+        .unwrap_or(DEFAULT_CALL_TIMEOUT)
+}
+
+/// `opts` with the execution timeout `timeout`: a workflow a request starts
+/// and waits for is closed by the server at `timeout` whether or not a
+/// worker took it, so it never runs after the request gave up. Its
+/// [`client::errors::WorkflowGetResultError::TimedOut`] is
+/// [`timed_out`]'s.
+pub fn bounded_start(
+    mut opts: client::WorkflowStartOptions,
+    timeout: Duration,
+) -> client::WorkflowStartOptions {
+    opts.execution_timeout = Some(timeout);
+    opts
+}
+
+/// Whether a result error is the execution timeout of [`bounded_start`]
+/// (or an activity of it that no worker took in time): answer [`NO_WORKER`].
+pub fn timed_out(e: &client::errors::WorkflowGetResultError) -> bool {
+    use client::errors::WorkflowGetResultError as E;
+    match e {
+        E::TimedOut => true,
+        E::Failed(f) => {
+            let mut next = Some(&**f);
+            while let Some(f) = next {
+                if matches!(f, temporalio_common::error::IncomingError::Timeout(_)) {
+                    return true;
+                }
+                next = f.cause();
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Waterfall on `READY`: add the task queues a request of your slice starts
+/// work on and waits for (the workflow queue, a function's queue, an
+/// activity queue of a workflow it waits on). A process that polls none of
+/// them is warned about, unless it is API-only ([`QueueSet::None`]).
+pub const TEMPORAL_AWAITED: Event<Vec<String>> = Event::new("temporal:awaited");
+
 /// Waterfall on `READY`, before the workers start: add the task queues your
 /// slice registers workflows or activities on (its activity queues; the
 /// workflow queue is added for you). A [`QueueSet`] picks which of them
@@ -174,12 +274,17 @@ pub enum QueueSet {
     /// queues it matches out (`*,!snp.imaging`). Only exclusions: every
     /// queue but those.
     Only(Vec<String>),
+    /// None at all, said explicitly (`none`): an API-only process. Its
+    /// requests' calls wait for workers in other processes (up to the call
+    /// timeout); it is not warned about polling none of them.
+    None,
 }
 
 impl QueueSet {
     /// From [`QUEUES_ENV`] (`PARTON_TEMPORAL_QUEUES`): unset, empty, `all`
-    /// or `*`: [`QueueSet::All`]; `listed`: [`QueueSet::Listed`]; else a
-    /// comma-separated list of patterns ([`QueueSet::Only`]).
+    /// or `*`: [`QueueSet::All`]; `listed`: [`QueueSet::Listed`]; `none`:
+    /// [`QueueSet::None`]; else a comma-separated list of patterns
+    /// ([`QueueSet::Only`]).
     pub fn from_env() -> Self {
         Self::parse(std::env::var(QUEUES_ENV).ok().as_deref().unwrap_or(""))
     }
@@ -190,6 +295,7 @@ impl QueueSet {
         match s {
             "" | "all" | "*" => QueueSet::All,
             "listed" => QueueSet::Listed,
+            "none" => QueueSet::None,
             _ => QueueSet::Only(
                 s.split(',')
                     .map(str::trim)
@@ -202,16 +308,14 @@ impl QueueSet {
 
     /// Whether the slices' queues and the workflow queue are candidates.
     pub fn contributed(&self) -> bool {
-        !matches!(self, QueueSet::Listed)
+        !matches!(self, QueueSet::Listed | QueueSet::None)
     }
 
     /// Whether `queue` is polled (of the candidates).
     pub fn matches(&self, queue: &str) -> bool {
-        let m = |p: &str| match p.strip_suffix('*') {
-            Some(prefix) => queue.starts_with(prefix),
-            None => p == queue,
-        };
+        let m = |p: &str| pattern_matches(p, queue);
         match self {
+            QueueSet::None => false,
             QueueSet::Listed | QueueSet::All => true,
             QueueSet::Only(patterns) => {
                 let (out, inc): (Vec<&String>, Vec<&String>) =
@@ -221,6 +325,67 @@ impl QueueSet {
             }
         }
     }
+}
+
+fn pattern_matches(p: &str, queue: &str) -> bool {
+    match p.strip_suffix('*') {
+        Some(prefix) => queue.starts_with(prefix),
+        None => p == queue,
+    }
+}
+
+/// What `READY` warns about (see [Queues](crate#queues)): each pattern of
+/// `set` that matches none of `candidates` (every queue the process could
+/// poll), a process that polls no queue (`started`, the queues whose
+/// workers run), and one that polls none of `awaited` (the queues its
+/// requests wait on), unless `set` is [`QueueSet::None`].
+pub fn queue_warnings(
+    set: &QueueSet,
+    candidates: &[String],
+    started: &[String],
+    awaited: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let QueueSet::Only(patterns) = set {
+        for p in patterns {
+            let bare = p.strip_prefix('!').unwrap_or(p);
+            if !candidates.iter().any(|q| pattern_matches(bare, q)) {
+                out.push(format!(
+                    "{QUEUES_ENV}: `{p}` matches no queue (the queues: {})",
+                    candidates.join(", ")
+                ));
+            }
+        }
+    }
+    if matches!(set, QueueSet::None) {
+        return out;
+    }
+    if started.is_empty() {
+        out.push(format!(
+            "this process polls no task queue: work it starts waits for workers elsewhere \
+             (set {QUEUES_ENV}=none for an API-only process)"
+        ));
+    }
+    let awaited: Vec<&String> =
+        awaited
+            .iter()
+            .filter(|q| !q.is_empty())
+            .fold(Vec::new(), |mut v, q| {
+                if !v.contains(&q) {
+                    v.push(q);
+                }
+                v
+            });
+    if !awaited.is_empty() && !awaited.iter().any(|q| started.contains(q)) {
+        let names: Vec<&str> = awaited.iter().map(|q| q.as_str()).collect();
+        out.push(format!(
+            "this process polls none of the queues its requests wait on ({}): those requests \
+             fail after the call timeout ({CALL_TIMEOUT_ENV}) unless another process polls them \
+             (set {QUEUES_ENV}=none for an API-only process)",
+            names.join(", ")
+        ));
+    }
+    out
 }
 
 /// The workflow queue of the jam's [`TemporalSlice`] ([`WORKFLOW_QUEUE`]
@@ -490,6 +655,7 @@ pub struct TemporalSlice {
     poll: QueueSet,
     worker_threads: usize,
     shutdown_timeout: Duration,
+    call_timeout: Duration,
     client: Mutex<Option<Client>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     workers: Mutex<Vec<RunningWorker>>,
@@ -504,7 +670,8 @@ pub struct TemporalSlice {
         TEMPORAL_WORKER,
         TEMPORAL_WORKERS_STARTED,
         TEMPORAL_SCHEDULES,
-        TEMPORAL_QUEUES
+        TEMPORAL_QUEUES,
+        TEMPORAL_AWAITED
     )
 )]
 impl TemporalSlice {
@@ -518,6 +685,7 @@ impl TemporalSlice {
             poll: QueueSet::Listed,
             worker_threads: 1,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
             client: Mutex::new(None),
             runtime: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
@@ -581,10 +749,32 @@ impl TemporalSlice {
         self
     }
 
-    /// [`QueueSet::from_env`], and the worker thread count from
-    /// [`WORKER_THREADS_ENV`] (`PARTON_TEMPORAL_WORKER_THREADS`) when set.
+    /// How long a request waits for a workflow or function it starts
+    /// (default [`DEFAULT_CALL_TIMEOUT`]): the workflow's execution timeout
+    /// ([`bounded_start`]); past it the request fails with [`NO_WORKER`] and
+    /// the work never runs.
+    pub fn call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// The call timeout (see [`TemporalSlice::call_timeout`]).
+    pub fn call_timeout_value(&self) -> Duration {
+        self.call_timeout
+    }
+
+    /// [`QueueSet::from_env`], the worker thread count from
+    /// [`WORKER_THREADS_ENV`] (`PARTON_TEMPORAL_WORKER_THREADS`) and the
+    /// call timeout from [`CALL_TIMEOUT_ENV`] (`PARTON_TEMPORAL_CALL_TIMEOUT`)
+    /// when set.
     pub fn poll_from_env(mut self) -> Result<Self, Error> {
         self.poll = QueueSet::from_env();
+        if let Ok(t) = std::env::var(CALL_TIMEOUT_ENV) {
+            if !t.trim().is_empty() {
+                self.call_timeout = parse_duration(&t)
+                    .map_err(|e| Error::msg(format!("{CALL_TIMEOUT_ENV}: {e}")))?;
+            }
+        }
         if let Ok(n) = std::env::var(WORKER_THREADS_ENV) {
             let n: usize = n.trim().parse().map_err(|_| {
                 Error::msg(format!(
@@ -735,6 +925,25 @@ impl TemporalSlice {
     /// The queues to poll: the listed ones, then (with a queue set) the
     /// workflow queue and the slices' queues it matches; each once.
     pub async fn queues_to_poll(&self, loaf: &Loaf) -> Result<Vec<String>, Error> {
+        Ok(self.queue_candidates(loaf).await?.1)
+    }
+
+    /// Every queue the process could poll (the listed ones, the workflow
+    /// queue and the slices' when the set takes them), and of those the
+    /// ones to poll.
+    async fn queue_candidates(&self, loaf: &Loaf) -> Result<(Vec<String>, Vec<String>), Error> {
+        let mut candidates: Vec<String> = self.task_queues.clone();
+        if !matches!(self.poll, QueueSet::Listed) {
+            candidates.push(self.workflow_queue.clone());
+            candidates.extend(loaf.execute(TEMPORAL_QUEUES, Vec::new(), ()).await?);
+        }
+        candidates.retain(|q| !q.is_empty());
+        let mut seen = Vec::new();
+        candidates.retain(|q| {
+            let new = !seen.contains(q);
+            seen.push(q.clone());
+            new
+        });
         let mut queues: Vec<String> = Vec::new();
         let push = |q: String, queues: &mut Vec<String>| {
             if !q.is_empty() && !queues.contains(&q) {
@@ -747,21 +956,41 @@ impl TemporalSlice {
             }
         }
         if self.poll.contributed() {
-            let mut added = vec![self.workflow_queue.clone()];
-            added.extend(loaf.execute(TEMPORAL_QUEUES, Vec::new(), ()).await?);
-            for q in added {
-                if self.poll.matches(&q) {
-                    push(q, &mut queues);
+            for q in &candidates {
+                if self.poll.matches(q) {
+                    push(q.clone(), &mut queues);
                 }
             }
         }
-        Ok(queues)
+        Ok((candidates, queues))
+    }
+
+    /// Logs [`queue_warnings`] for the queues started.
+    async fn warn_about_queues(
+        &self,
+        loaf: &Loaf,
+        candidates: &[String],
+        started: &[String],
+    ) -> Result<(), Error> {
+        let mut awaited = vec![self.workflow_queue.clone()];
+        awaited.extend(loaf.execute(TEMPORAL_AWAITED, Vec::new(), ()).await?);
+        let warnings = queue_warnings(&self.poll, candidates, started, &awaited);
+        for w in &warnings {
+            tracing::warn!(queues = ?self.poll, "temporal: {w}");
+        }
+        if matches!(self.poll, QueueSet::None) {
+            tracing::info!(
+                call_timeout = ?self.call_timeout,
+                "temporal: API-only ({QUEUES_ENV}=none): polls no queue; requests wait for workers in other processes"
+            );
+        }
+        Ok(())
     }
 
     async fn start_workers(&self, loaf: &Loaf) -> Result<(), Error> {
-        let queues = self.queues_to_poll(loaf).await?;
+        let (candidates, queues) = self.queue_candidates(loaf).await?;
         if queues.is_empty() {
-            return Ok(());
+            return self.warn_about_queues(loaf, &candidates, &[]).await;
         }
         let client = self.client()?;
         let runtime = self.runtime()?;
@@ -791,6 +1020,7 @@ impl TemporalSlice {
             }
         }
         tracing::info!(task_queues = ?started, threads = n, "temporal: workers running");
+        self.warn_about_queues(loaf, &candidates, &started).await?;
         loaf.emit(TEMPORAL_WORKERS_STARTED, started).await
     }
 
@@ -978,6 +1208,123 @@ mod tests {
         assert!(but.matches("parton.workflows"));
         assert!(!but.matches("snp.imaging"));
         assert!(QueueSet::parse("*").matches("anything"));
+    }
+
+    fn qs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn none_polls_nothing_and_says_so() {
+        assert_eq!(QueueSet::parse(" none "), QueueSet::None);
+        assert!(!QueueSet::None.contributed());
+        assert!(!QueueSet::None.matches("parton.workflows"));
+    }
+
+    #[test]
+    fn a_pattern_matching_no_queue_is_warned_about() {
+        let candidates = qs(&[
+            "parton.workflows",
+            "parton.functions",
+            "parton.User",
+            "snp.imaging",
+        ]);
+        let set = QueueSet::parse("parton.workflow,parton.U*,!snp.imagin,!snp.imaging");
+        let w = queue_warnings(
+            &set,
+            &candidates,
+            &qs(&["parton.User"]),
+            &qs(&["parton.User"]),
+        );
+        assert_eq!(w.len(), 2, "{w:#?}");
+        assert!(
+            w[0].starts_with("PARTON_TEMPORAL_QUEUES: `parton.workflow` matches no queue"),
+            "{}",
+            w[0]
+        );
+        assert!(
+            w[0].contains("parton.workflows, parton.functions"),
+            "{}",
+            w[0]
+        );
+        assert!(
+            w[1].starts_with("PARTON_TEMPORAL_QUEUES: `!snp.imagin` matches no queue"),
+            "{}",
+            w[1]
+        );
+        // every pattern matches: nothing to say
+        let ok = QueueSet::parse("parton.*,!snp.imaging");
+        assert!(queue_warnings(
+            &ok,
+            &candidates,
+            &qs(&["parton.workflows"]),
+            &qs(&["parton.workflows"])
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_process_polling_none_of_the_queues_its_requests_wait_on_is_warned_about() {
+        let candidates = qs(&["parton.workflows", "parton.functions", "snp.imaging"]);
+        let awaited = qs(&["parton.workflows", "parton.functions", "parton.workflows"]);
+        // a set that matches nothing: no queue at all, none awaited
+        let w = queue_warnings(&QueueSet::parse("nothing.here"), &candidates, &[], &awaited);
+        assert_eq!(w.len(), 3, "{w:#?}");
+        assert!(
+            w[1].starts_with("this process polls no task queue"),
+            "{}",
+            w[1]
+        );
+        assert!(
+            w[2].starts_with("this process polls none of the queues its requests wait on (parton.workflows, parton.functions)"),
+            "{}",
+            w[2]
+        );
+        assert!(w[2].contains("PARTON_TEMPORAL_CALL_TIMEOUT"), "{}", w[2]);
+        assert!(w[2].contains("PARTON_TEMPORAL_QUEUES=none"), "{}", w[2]);
+        // polling only the imaging queue: none of the awaited ones
+        let w = queue_warnings(
+            &QueueSet::parse("snp.imaging"),
+            &candidates,
+            &qs(&["snp.imaging"]),
+            &awaited,
+        );
+        assert_eq!(w.len(), 1, "{w:#?}");
+        assert!(
+            w[0].starts_with("this process polls none of the queues"),
+            "{}",
+            w[0]
+        );
+        // one of them is enough (the rest may be another process's)
+        let w = queue_warnings(
+            &QueueSet::All,
+            &candidates,
+            &qs(&["parton.workflows"]),
+            &awaited,
+        );
+        assert!(w.is_empty(), "{w:#?}");
+        // API-only, said explicitly: no warning
+        assert!(queue_warnings(&QueueSet::None, &candidates, &[], &awaited).is_empty());
+        // a client-only process whose requests wait on nothing: only that it polls nothing
+        let w = queue_warnings(&QueueSet::Listed, &[], &[], &[]);
+        assert_eq!(w.len(), 1, "{w:#?}");
+    }
+
+    #[test]
+    fn durations_in_config() {
+        assert_eq!(parse_duration("30").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration(" 45s ").unwrap(), Duration::from_secs(45));
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        for bad in ["", "0", "-1", "1h", "s", "1.5s"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+        let o = bounded_start(
+            client::WorkflowStartOptions::new("q", "id").build(),
+            Duration::from_secs(7),
+        );
+        assert_eq!(o.execution_timeout, Some(Duration::from_secs(7)));
+        assert!(timed_out(&client::errors::WorkflowGetResultError::TimedOut));
     }
 
     #[test]

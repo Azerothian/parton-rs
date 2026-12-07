@@ -555,8 +555,19 @@ against fixation); store `SessionUser {user, expires}` under
   (only run with a queue set other than `Listed`, §6.3).
 - `WORKFLOW_QUEUE` = `"parton.workflows"`; `workflow_queue(&loaf)`: the
   jam's `TemporalSlice` workflow queue (that default without one).
+- `TEMPORAL_AWAITED` = `"temporal:awaited"`: `Event<Vec<String>>` on
+  `READY` after the workers start: each slice adds the queues a request of
+  it starts work on and waits for (temporalize: the functions' queues;
+  parton-workflows: `parton.core`); the workflow queue is added for it.
 - `QUEUES_ENV` = `"PARTON_TEMPORAL_QUEUES"`, `WORKER_THREADS_ENV` =
-  `"PARTON_TEMPORAL_WORKER_THREADS"`.
+  `"PARTON_TEMPORAL_WORKER_THREADS"`, `CALL_TIMEOUT_ENV` =
+  `"PARTON_TEMPORAL_CALL_TIMEOUT"` (`parse_duration`: `30`, `30s`,
+  `500ms`, `2m`), `DEFAULT_CALL_TIMEOUT` = 30 s; `call_timeout(&loaf)`: the
+  jam's slice's (that default without one).
+- `bounded_start(opts, timeout)`: the start options with the execution
+  timeout `timeout`; `timed_out(&WorkflowGetResultError)`: the execution
+  timeout or a timeout in the failure chain; `NO_WORKER`: what the caller
+  is told then.
 
 ### 6.2 Builder
 
@@ -567,8 +578,9 @@ against fixation); store `SessionUser {user, expires}` under
 | `TemporalSlice::from_env()` | Temporal's config loading: `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE`, `temporal.toml`; default `localhost:7233` / `default` |
 | `.worker(queue)` | a listed queue: always polled (when the set matches it); nothing registered on it fails `READY` |
 | `.workflow_queue(q)` | every parton workflow's queue (default `WORKFLOW_QUEUE`) |
-| `.poll(QueueSet)` | `Listed` (default: only `.worker` queues; none → client only), `All` (also the workflow queue and every `TEMPORAL_QUEUES` queue), `Only(patterns)` (of those, the matching ones: a name, `prefix*`, `*`; `!pattern` excludes) |
-| `.poll_from_env()` | `QueueSet::from_env()` (`PARTON_TEMPORAL_QUEUES`: unset / `all` / `*` → `All`, `listed` → `Listed`, else comma-separated patterns) and `.worker_threads(PARTON_TEMPORAL_WORKER_THREADS)` when set |
+| `.poll(QueueSet)` | `Listed` (default: only `.worker` queues; none → client only), `All` (also the workflow queue and every `TEMPORAL_QUEUES` queue), `Only(patterns)` (of those, the matching ones: a name, `prefix*`, `*`; `!pattern` excludes), `None` (nothing: an API-only process) |
+| `.poll_from_env()` | `QueueSet::from_env()` (`PARTON_TEMPORAL_QUEUES`: unset / `all` / `*` → `All`, `listed` → `Listed`, `none` → `None`, else comma-separated patterns), `.worker_threads(PARTON_TEMPORAL_WORKER_THREADS)` and `.call_timeout(PARTON_TEMPORAL_CALL_TIMEOUT)` when set |
+| `.call_timeout(d)` | how long a request waits for a workflow or function it starts (default 30 s; `call_timeout_value()`) |
 | `.worker_threads(n)` | blocking threads the workers share (default 1, at least 1); queues dealt out in turn |
 | `.shutdown_timeout(d)` | default 30 s, for all workers together |
 | `.client()`, `client_from_loaf`, `.task_queues()`, `.workflow_queue_name()`, `.queue_set()`, `.queues_to_poll(&loaf)`, `.running_workers()`, `.running_threads()`, `.stop_workers()` | |
@@ -589,7 +601,24 @@ then (set not `Listed`) the workflow queue and the `TEMPORAL_QUEUES`
 queues it matches, each once. A contributed queue with nothing registered
 here is skipped (`At least one workflow or activity must be registered`);
 a listed one fails `READY`. Work on a queue no process polls waits on the
-server.
+server; a request waiting on it fails after the call timeout (below).
+
+**Warnings** (`queue_warnings`, logged on `READY`): each
+`PARTON_TEMPORAL_QUEUES` pattern (an exclusion too) that matches no
+candidate queue; a process that polls no queue; and one that polls none of
+the queues its requests wait on (`TEMPORAL_AWAITED`), each unless the set
+is `None` (an explicitly API-only process, logged at info). The process
+still starts: another process may poll them.
+
+**Waiting.** A workflow a request starts and waits for (temporalize's
+`call_function`, parton-workflows' `grant` / `assignRole` /
+`provisionUser`, parton-auth-local's `setPassword`) has the call timeout as
+its execution timeout (`bounded_start`): when no worker runs it in time the
+server closes it and the request fails with `NO_WORKER` (temporalize's
+`ErrorType::Unavailable` / `OUT_OF_TIME` for a function), and it never runs
+afterwards. temporalize also bounds a function's activity by what is left
+of that timeout and refuses to commit past the activity's deadline, so a
+caller told it failed never finds it done.
 
 Temporal workers are `!Send`. They run on `worker_threads` blocking
 threads (`tokio::task::spawn_blocking`, each driving its workers with
@@ -2525,7 +2554,7 @@ listed; everything else is builder configuration.
 | `MAILHOG_SMTP`, `MAILHOG_API` | `parton-email` tests | your own MailHog (`host:port`, `http://host:port`) |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` | `parton-server` | OIDC; the redirect enables browser login (`/auth.api/...`) |
 | `CORS_ORIGINS` | `parton-server` | comma-separated origins (credentials on) |
-| `PARTON_TEMPORAL_QUEUES`, `PARTON_TEMPORAL_WORKER_THREADS` | `parton-server` (`TemporalSlice::poll_from_env`) | which queues this process polls (default all; e.g. `parton.workflows`, `parton.*,!parton.email`); worker threads (default 1) |
+| `PARTON_TEMPORAL_QUEUES`, `PARTON_TEMPORAL_WORKER_THREADS`, `PARTON_TEMPORAL_CALL_TIMEOUT` | `parton-server` (`TemporalSlice::poll_from_env`) | which queues this process polls (default all; e.g. `parton.workflows`, `parton.*,!parton.email`; `none`: API-only); worker threads (default 1); how long a request waits for a worker (default 30 s) |
 | `REDIS_URL` | session tests | Redis session tests (feature `redis`) |
 | `FOUNDATION`, `CARGO_WRAPPER`, `SPICEDB_IMAGE`, `RUSTFS_IMAGE` | `test-support/spicedb-stack.sh` | foundation scripts (default `~/dev/billing/test-support/foundation`), cargo runner (default `/var/tmp/parton-cargo.sh`), images |
 
