@@ -84,22 +84,40 @@ impl RoleMembership {
 
     /// The table (idempotent; after parton's own tables exist): one row per
     /// user per site, removed with the user, the site or the site role, and
-    /// a site role of that site only.
+    /// a site role of that site only (a trigger: a unique key on
+    /// `site_roles (id, site_id)` for a composite foreign key would be
+    /// dropped again by the schema sync, which owns `site_roles`).
     pub fn ddl(&self) -> Vec<String> {
         let t = &self.table;
         vec![
-            "CREATE UNIQUE INDEX IF NOT EXISTS site_roles_id_site ON site_roles (id, site_id)".into(),
             format!(
                 "CREATE TABLE IF NOT EXISTS \"{t}\" (
                     user_id integer NOT NULL REFERENCES users (id) ON DELETE CASCADE,
                     site_id integer NOT NULL REFERENCES sites (id) ON DELETE CASCADE,
-                    site_role_id integer NOT NULL,
-                    PRIMARY KEY (user_id, site_id),
-                    FOREIGN KEY (site_role_id, site_id) REFERENCES site_roles (id, site_id) ON DELETE CASCADE
+                    site_role_id integer NOT NULL REFERENCES site_roles (id) ON DELETE CASCADE,
+                    PRIMARY KEY (user_id, site_id)
                 )"
             ),
             format!("CREATE INDEX IF NOT EXISTS \"{t}_site_role\" ON \"{t}\" (site_role_id)"),
             format!("REVOKE ALL ON \"{t}\" FROM PUBLIC"),
+            format!(
+                "CREATE OR REPLACE FUNCTION \"{t}_site_check\"() RETURNS trigger
+                 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
+                 BEGIN
+                   IF NOT EXISTS (SELECT 1 FROM public.site_roles WHERE id = NEW.site_role_id AND site_id = NEW.site_id) THEN
+                     RAISE EXCEPTION 'site role % is not a role of site %', NEW.site_role_id, NEW.site_id
+                       USING ERRCODE = 'foreign_key_violation';
+                   END IF;
+                   RETURN NEW;
+                 END
+                 $f$"
+            ),
+            format!("REVOKE ALL ON FUNCTION \"{t}_site_check\"() FROM PUBLIC"),
+            format!("DROP TRIGGER IF EXISTS \"{t}_site_check\" ON \"{t}\""),
+            format!(
+                "CREATE TRIGGER \"{t}_site_check\" BEFORE INSERT OR UPDATE ON \"{t}\" \
+                 FOR EACH ROW EXECUTE FUNCTION \"{t}_site_check\"()"
+            ),
         ]
     }
 
@@ -232,6 +250,10 @@ mod tests {
             RoleMembership::new("bad name; drop").table(),
             "user_site_roles"
         );
-        assert!(m.ddl()[1].contains("PRIMARY KEY (user_id, site_id)"));
+        assert!(m.ddl()[0].contains("PRIMARY KEY (user_id, site_id)"));
+        assert!(
+            !m.ddl().iter().any(|q| q.contains("UNIQUE INDEX")),
+            "the schema sync owns site_roles"
+        );
     }
 }

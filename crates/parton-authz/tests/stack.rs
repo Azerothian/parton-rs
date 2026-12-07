@@ -835,7 +835,10 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         "the removal is not revoked at its commit"
     );
     assert_eq!(role_of(RowRoles::default()).await, None);
-    assert!(exists(&authz, &member).await, "SpiceDB took the removal early");
+    assert!(
+        exists(&authz, &member).await,
+        "SpiceDB took the removal early"
+    );
     materializer.rebuild(&db, &authz).await.unwrap();
     assert!(
         !visible(&db, "items", &u30s).await.contains(&2),
@@ -852,7 +855,10 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
         .await
         .unwrap();
-    assert!(visible(&db, "items", "31").await.contains(&2), "the batch was not applied");
+    assert!(
+        visible(&db, "items", "31").await.contains(&2),
+        "the batch was not applied"
+    );
     assert!(
         !visible(&db, "items", &u30s).await.contains(&2),
         "a change batch brought the removed membership back"

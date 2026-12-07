@@ -1256,8 +1256,9 @@ changes must take effect at the writer's commit, whatever SpiceDB is
 doing, makes membership a table instead: `RoleMembership::new(table)`
 (default `user_site_roles (user_id, site_id, site_role_id)`, primary key
 `(user_id, site_id)`: one role per user per site; `.ddl()` creates it, the
-site role checked to be the site's by a foreign key to `site_roles (id,
-site_id)`, rows removed with the user, the site or the site role).
+site role checked to be the site's by a trigger (a unique key on
+`site_roles` for a composite foreign key would be dropped by the schema
+sync), rows removed with the user, the site or the site role).
 
 - `.copy()` (`site_role:<site_role_id>#member@user:<user_id>`) goes in the
   authorization file's `copies`: the rows own `site_role#member@user`,
