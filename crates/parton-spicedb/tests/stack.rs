@@ -374,6 +374,11 @@ async fn rls_follows_spicedb() {
         [5],
         "rolled back with the request"
     );
+    // the commit bumps authz_version as the owner: a request role without
+    // the sequence still commits
+    db.execute_unprepared("REVOKE ALL ON SEQUENCE authz_version FROM parton_app")
+        .await
+        .unwrap();
     let txn = as_request("7").await;
     materializer
         .provisional_in_request(&txn, &[rel("item:4#viewer@user:12")])

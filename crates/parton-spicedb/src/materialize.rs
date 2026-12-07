@@ -1176,11 +1176,14 @@ impl Default for MaterializerSlice {
 /// sequence moved at the commit of every transaction that writes
 /// `authz_grant` or `authz_member` (the materializer's batches and
 /// provisional rows alike), so caches of what RLS lets a caller see can key
-/// on it ([`authz_version`]) in every process.
+/// on it ([`authz_version`]) in every process. The bump is a security
+/// definer: a request's transaction that wrote provisional rows
+/// ([`MaterializerSlice::provisional_in_request`]) commits as the request
+/// role, which need not have the sequence.
 const VERSION_DDL: &str = "SELECT pg_advisory_xact_lock(hashtext('parton.authz.ddl'));
 CREATE INDEX IF NOT EXISTS authz_member_user ON authz_member (user_id);
 CREATE SEQUENCE IF NOT EXISTS authz_version;
-CREATE OR REPLACE FUNCTION authz_version_bump() RETURNS trigger LANGUAGE plpgsql
+CREATE OR REPLACE FUNCTION authz_version_bump() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
   SET search_path = pg_catalog, public AS $$ BEGIN PERFORM nextval('authz_version'); RETURN NULL; END $$;
 DROP TRIGGER IF EXISTS authz_grant_version ON authz_grant;
 CREATE CONSTRAINT TRIGGER authz_grant_version AFTER INSERT OR UPDATE OR DELETE ON authz_grant
