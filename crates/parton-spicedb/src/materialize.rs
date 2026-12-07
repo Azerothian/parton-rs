@@ -55,6 +55,7 @@ use sea_orm::{
 use tokio::sync::{oneshot, watch};
 
 use crate::client::{Authz, AuthzError, Consistency, Filter, Object, Rel, Subject, Update};
+use crate::copy::RelationCopy;
 use crate::model::{AuthzSchema, Decomposition, Definition, SubjectType};
 use crate::slice::{SpiceDbSlice, SPICEDB_SCHEMA};
 use crate::store::{
@@ -291,6 +292,19 @@ pub struct MaterializerSlice {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     applied: watch::Sender<u64>,
     gate: Mutex<Option<tokio::sync::mpsc::UnboundedSender<GateMsg>>>,
+    /// The copies whose removals the materializer keeps revoked until
+    /// SpiceDB agrees with their rows ([`MaterializerSlice::follow_rows`]).
+    row_copies: Mutex<Vec<RelationCopy>>,
+}
+
+/// `(type, relation, member_like, direct_perms, arrow_names)`: a row of
+/// `authz_revoke_rule`.
+type RevokeRule = (String, String, Vec<String>, Vec<String>, Vec<String>);
+
+/// A removal a copy's trigger revoked (`authz_copy_pending` rows `ids`).
+struct PendingRemoval {
+    ids: Vec<i64>,
+    rel: Rel,
 }
 
 #[slice(name = "spicedb-materializer", depends(SeaOrmSlice, SpiceDbSlice))]
@@ -311,7 +325,172 @@ impl MaterializerSlice {
             task: Mutex::new(None),
             applied: watch::channel(0).0,
             gate: Mutex::new(None),
+            row_copies: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The rows own these copies' relations: a removal their triggers
+    /// revoked in the writing transaction (`authz_copy_pending`, see
+    /// `copy::install_triggers`) stays revoked through every recompute,
+    /// rebuild and sweep while SpiceDB still has the relationship and no
+    /// row implies it, however long SpiceDB takes (the copy follower
+    /// retries until it accepts); it is cleared once SpiceDB agrees (or a
+    /// row implies it again), and the sets it fed are recomputed. Calls add
+    /// up; `parton-authz` registers its file's copies.
+    pub fn follow_rows(&self, copies: &[RelationCopy]) {
+        let mut have = self.row_copies.lock().unwrap_or_else(|e| e.into_inner());
+        for c in copies {
+            if !have.contains(c) {
+                have.push(c.clone());
+            }
+        }
+    }
+
+    fn row_copies(&self) -> Vec<RelationCopy> {
+        self.row_copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The pending removals (read in `db`, at the moment of the call) split
+    /// into those to keep revoked (SpiceDB at `c` still has the
+    /// relationship and no committed row implies it) and those to clear.
+    /// Rows of copies not registered here are left alone.
+    async fn pending_removals<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        authz: &Authz,
+        c: &Consistency,
+    ) -> Result<(Vec<PendingRemoval>, Vec<PendingRemoval>), Error> {
+        let copies = self.row_copies();
+        if copies.is_empty() || db.get_database_backend() != sea_orm::DbBackend::Postgres {
+            return Ok((vec![], vec![]));
+        }
+        let exists = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT to_regclass('public.authz_copy_pending') IS NOT NULL AS e",
+            ))
+            .await
+            .map_err(db_err)?
+            .and_then(|r| r.try_get::<bool>("", "e").ok())
+            .unwrap_or(false);
+        if !exists {
+            return Ok((vec![], vec![]));
+        }
+        let rows = db
+            .query_all_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT id, copy, resource, subject FROM authz_copy_pending ORDER BY id LIMIT 1000",
+            ))
+            .await
+            .map_err(db_err)?;
+        let mut grouped: BTreeMap<(String, String, String), Vec<i64>> = BTreeMap::new();
+        for r in rows {
+            let id: i64 = r.try_get("", "id").map_err(db_err)?;
+            let copy: String = r.try_get("", "copy").map_err(db_err)?;
+            let resource: String = r.try_get("", "resource").map_err(db_err)?;
+            let subject: String = r.try_get("", "subject").map_err(db_err)?;
+            grouped
+                .entry((copy, resource, subject))
+                .or_default()
+                .push(id);
+        }
+        let (mut keep, mut clear) = (Vec::new(), Vec::new());
+        for ((key, resource, subject), ids) in grouped {
+            let Some(copy) = copies.iter().find(|c| c.owns() == key) else {
+                continue;
+            };
+            let rel = copy.rel(resource.clone(), subject.clone());
+            let filter = Filter::resource(&rel.resource)
+                .relation(rel.relation.clone())
+                .subject(copy.subject_type.clone(), Some(subject));
+            let (found, _) = authz
+                .read(&filter, c.clone())
+                .await
+                .map_err(Error::handler)?;
+            let has = found.iter().any(|r| r == &rel);
+            let implied = copy
+                .expected(db, Some(&resource))
+                .await
+                .map_err(|e| Error::msg(format!("materializer: {e}")))?
+                .contains(&rel);
+            if has && !implied {
+                keep.push(PendingRemoval { ids, rel });
+            } else {
+                clear.push(PendingRemoval { ids, rel });
+            }
+        }
+        Ok((keep, clear))
+    }
+
+    /// In a batch's transaction, after its rows are written: revoke again
+    /// what is still pending (SpiceDB has it, the rows do not), and drop
+    /// the pending rows among `clearable` that are clear now.
+    async fn hold_removals<C: ConnectionTrait>(
+        &self,
+        txn: &C,
+        authz: &Authz,
+        c: &Consistency,
+        clearable: Option<&BTreeSet<i64>>,
+    ) -> Result<(), Error> {
+        let (keep, clear) = self.pending_removals(txn, authz, c).await?;
+        let revoked: Vec<Update> = keep.iter().map(|p| Update::Delete(p.rel.clone())).collect();
+        if !revoked.is_empty() {
+            self.provisional(txn, &revoked).await?;
+        }
+        let done: Vec<i64> = clear
+            .iter()
+            .flat_map(|p| p.ids.iter().copied())
+            .filter(|id| clearable.is_none_or(|c| c.contains(id)))
+            .collect();
+        if !done.is_empty() {
+            txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "DELETE FROM authz_copy_pending WHERE id = ANY($1)",
+                [done.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// The revoke rules the copies' triggers apply in the writing
+    /// transaction, for every relation of the schema: the set kinds it
+    /// feeds (`type:%#name`), the materialized permissions it grants
+    /// directly, and the arrows through it.
+    fn revoke_rules(plan: &Plan, schema: &AuthzSchema) -> Vec<RevokeRule> {
+        let mut out = Vec::new();
+        for d in schema.definitions() {
+            for (r, _) in &d.relations {
+                let changed = BTreeSet::from([(d.name.clone(), r.clone())]);
+                let mut like: Vec<String> = plan
+                    .kinds_touched_by(&changed)
+                    .into_iter()
+                    .map(|(y, n)| format!("{y}:%#{n}"))
+                    .collect();
+                like.sort();
+                like.dedup();
+                let mut direct = Vec::new();
+                let mut arrows = Vec::new();
+                for p in plan.targets.get(&d.name).into_iter().flatten() {
+                    if let Some(dc) = plan.decomps.get(&(d.name.clone(), p.clone())) {
+                        if dc.direct.contains(r) {
+                            direct.push(p.clone());
+                        }
+                        for (a, q) in &dc.arrows {
+                            if a == r && !arrows.contains(q) {
+                                arrows.push(q.clone());
+                            }
+                        }
+                    }
+                }
+                out.push((d.name.clone(), r.clone(), like, direct, arrows));
+            }
+        }
+        out
     }
 
     /// Materialize `permissions` of `ty` (the ones RLS policies check).
@@ -575,6 +754,8 @@ impl MaterializerSlice {
             .map_err(db_err)?;
         insert_grants(&txn, &grants, None).await?;
         insert_members(&txn, &members, None).await?;
+        // what the rows removed and SpiceDB still has stays revoked
+        self.hold_removals(&txn, authz, &c, None).await?;
         let left_behind = record_fences(&txn, &fences).await?;
         self.checkpoint(&txn, Some(token.clone())).await?;
         txn.commit().await.map_err(db_err)?;
@@ -605,8 +786,8 @@ impl MaterializerSlice {
         work: Work,
     ) -> Result<Outcome, Error> {
         let Work {
-            resources,
-            kinds,
+            mut resources,
+            mut kinds,
             mut sets,
             consistency: c,
             revision,
@@ -614,6 +795,27 @@ impl MaterializerSlice {
             fences,
         } = work;
         let plan = self.plan()?;
+        // pending removals SpiceDB now agrees with: what their triggers
+        // over-revoked is recomputed here, then they are cleared
+        let (_, clear) = self.pending_removals(db, authz, &c).await?;
+        let mut clearable = BTreeSet::new();
+        for p in &clear {
+            clearable.extend(p.ids.iter().copied());
+            let r = &p.rel;
+            if plan.targets.contains_key(&r.resource.ty) {
+                resources.insert((r.resource.ty.clone(), r.resource.id.clone()));
+            }
+            let changed = BTreeSet::from([(r.resource.ty.clone(), r.relation.clone())]);
+            for k in plan.kinds_touched_by(&changed) {
+                if !kinds.contains(&k) {
+                    kinds.push(k);
+                }
+            }
+            sets.insert(format!(
+                "{}:{}#{}",
+                r.resource.ty, r.resource.id, r.relation
+            ));
+        }
         let mut delta = Delta {
             resources: resources.clone(),
             ..Default::default()
@@ -719,6 +921,10 @@ impl MaterializerSlice {
             .exec(&txn)
             .await
             .map_err(db_err)?;
+        // a removal the rows made that SpiceDB has not taken yet stays
+        // revoked: what was just read from SpiceDB may still grant it
+        self.hold_removals(&txn, authz, &c, Some(&clearable))
+            .await?;
         record_fences(&txn, &fences).await?;
         if let Some(r) = revision {
             self.checkpoint(&txn, Some(r)).await?;
@@ -801,7 +1007,9 @@ impl MaterializerSlice {
             .all(db)
             .await
             .map_err(db_err)?;
-        if grants.is_empty() && sets.is_empty() {
+        // pending removals are checked by every recompute, this one too
+        let pending = !self.row_copies().is_empty() && pending_exists(db).await?;
+        if grants.is_empty() && sets.is_empty() && !pending {
             return Ok(());
         }
         let work = Work {
@@ -1133,13 +1341,38 @@ impl MaterializerSlice {
         let spicedb = loaf
             .get::<SpiceDbSlice>()
             .ok_or_else(|| Error::missing(crate::slice::NAME))?;
-        let plan = Plan::new(&spicedb.schema()?, &self.targets, &self.user_type)?;
-        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(plan));
+        let schema = spicedb.schema()?;
+        let plan = Arc::new(Plan::new(&schema, &self.targets, &self.user_type)?);
+        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(plan.clone());
         let db = SeaOrmSlice::from_loaf(&loaf)?;
         if db.get_database_backend() == sea_orm::DbBackend::Postgres {
             // one instance at a time: concurrent `CREATE OR REPLACE` collide
             let txn = db.begin().await.map_err(db_err)?;
             txn.execute_unprepared(VERSION_DDL).await.map_err(db_err)?;
+            // the rules the copies' triggers revoke a removal by
+            txn.execute_unprepared(crate::copy::QUEUE_DDL)
+                .await
+                .map_err(db_err)?;
+            txn.execute_unprepared("DELETE FROM authz_revoke_rule")
+                .await
+                .map_err(db_err)?;
+            for (ty, rel, like, direct, arrows) in Self::revoke_rules(&plan, &schema) {
+                txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DbBackend::Postgres,
+                    "INSERT INTO authz_revoke_rule (resource_type, relation, user_type, member_like, direct_perms, arrow_names) \
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                    [
+                        ty.into(),
+                        rel.into(),
+                        self.user_type.clone().into(),
+                        like.into(),
+                        direct.into(),
+                        arrows.into(),
+                    ],
+                ))
+                .await
+                .map_err(db_err)?;
+            }
             txn.commit().await.map_err(db_err)?;
         }
         let authz = spicedb.authz()?;
@@ -1270,6 +1503,31 @@ async fn insert_members<C: ConnectionTrait>(
             .map_err(db_err)?;
     }
     Ok(())
+}
+
+/// Whether a copy's trigger left a removal pending (Postgres).
+async fn pending_exists(db: &DatabaseConnection) -> Result<bool, Error> {
+    if db.get_database_backend() != sea_orm::DbBackend::Postgres {
+        return Ok(false);
+    }
+    let one = |sql: &str| sea_orm::Statement::from_string(sea_orm::DbBackend::Postgres, sql);
+    let exists = db
+        .query_one_raw(one(
+            "SELECT to_regclass('public.authz_copy_pending') IS NOT NULL AS e",
+        ))
+        .await
+        .map_err(db_err)?
+        .and_then(|r| r.try_get::<bool>("", "e").ok())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(false);
+    }
+    Ok(db
+        .query_one_raw(one("SELECT EXISTS (SELECT 1 FROM authz_copy_pending) AS e"))
+        .await
+        .map_err(db_err)?
+        .and_then(|r| r.try_get::<bool>("", "e").ok())
+        .unwrap_or(false))
 }
 
 /// Lock the checkpoint row for this transaction (Postgres) and return its

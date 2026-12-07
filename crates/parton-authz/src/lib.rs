@@ -1583,6 +1583,10 @@ impl AuthzFileSlice {
             .registry()
             .map_err(|e| Error::msg(e.0))?;
         let materializer = loaf.get::<MaterializerSlice>();
+        if let Some(m) = &materializer {
+            // the rows own the copies' relations (removals held revoked)
+            m.follow_rows(&self.file.copies());
+        }
         let targets = materializer.as_ref().map(|m| m.targets().to_vec());
         let mut functions = loaf
             .execute(parton_spicedb::AUTHZ_FUNCTIONS, Vec::new(), ())
@@ -1634,6 +1638,11 @@ impl AuthzFileSlice {
     /// Starts following the copies (once the app is up).
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        // in every process: whichever holds the materializer's lease keeps
+        // the copies' removals revoked until SpiceDB has them
+        if let Some(m) = loaf.get::<MaterializerSlice>() {
+            m.follow_rows(&self.file.copies());
+        }
         let Some(f) = &self.follow else {
             return Ok(());
         };

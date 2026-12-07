@@ -232,6 +232,10 @@ impl CoreActivities {
         changes: Changes,
     ) -> Result<String, ActivityError> {
         let updates = changes.updates()?;
+        if updates.is_empty() {
+            // nothing for SpiceDB (a row-owned role was written as a row)
+            return Ok(String::new());
+        }
         let authz = self
             .loaf
             .get::<SpiceDbSlice>()
@@ -276,6 +280,16 @@ impl CoreActivities {
             ),
             None => None,
         };
+        // row-owned membership (parton_spicedb::membership): the row, as
+        // the system, in one transaction; its copy follows it to SpiceDB
+        if let Some(m) = parton_spicedb::membership::row_membership(&self.loaf) {
+            let txn = db.begin().await.map_err(transient)?;
+            m.assign(&txn, input.user_id, input.site_id, target.map(i64::from))
+                .await
+                .map_err(transient)?;
+            txn.commit().await.map_err(transient)?;
+            return Ok(Changes::default());
+        }
         let user = Subject::user(input.user_id);
         let rel =
             |sr: i32| Rel::new(Object::new("site_role", sr), "member", user.clone()).to_string();

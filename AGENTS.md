@@ -112,7 +112,12 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   (`SpiceDbPermission`), and workflow injection is an ormize mutation plugin
   (`WorkflowMutationsSlice`); temporalize writes directly (`ScopeCx::direct`)
   so it never re-dispatches. Migrations go through ormize's adapter
-  interface, files through S3 (RustFS).
+  interface, files through S3 (RustFS). Role membership may instead be
+  row-owned (`parton_spicedb::membership`: a table, its copy, `RowRoles`,
+  `RoleMembershipSlice`): the committed row is the role, a removal is
+  revoked by the copy trigger in the writing transaction and held revoked
+  by the materializer until SpiceDB agrees (`authz_copy_pending`); keep
+  the `parton-authz` stack test's held-sync demotion case.
 - A deployment's authorization is one YAML file applied by `parton-authz`
   (`AuthzFileSlice` on `INITIALIZE`, or `authz apply [--dry-run]`). It
   only deletes relationships recorded as its own (`authz_file_owned`) and

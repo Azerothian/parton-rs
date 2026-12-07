@@ -496,6 +496,10 @@ pub async fn check_grant(
             rel.resource.id
         ));
     }
+    // row-owned membership: the rows are its source (assignRole)
+    if let Some(refused) = parton_spicedb::membership::refuse_membership_grant(loaf, rel) {
+        return Err(refused);
+    }
     if grantable.iter().any(|(t, r)| t == ty && r == relation) {
         return Ok(());
     }

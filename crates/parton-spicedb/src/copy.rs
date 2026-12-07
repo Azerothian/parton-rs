@@ -185,7 +185,16 @@ impl RelationCopy {
             && rel.subject.relation == self.subject_relation
     }
 
-    fn rel(&self, resource: String, subject: String) -> Rel {
+    /// The subject column a removal is revoked by in the writing
+    /// transaction (a plain subject from a column: a user), if any.
+    pub fn revoke_column(&self) -> Option<&str> {
+        match (&self.subject, &self.subject_relation) {
+            (SubjectSource::Column(c), None) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rel(&self, resource: String, subject: String) -> Rel {
         Rel::new(
             Object::new(self.resource_type.clone(), resource),
             self.relation.clone(),
@@ -346,8 +355,17 @@ impl RelationCopy {
 /// The queue the copy triggers write to (see [`install_triggers`]).
 pub const QUEUE_TABLE: &str = "authz_copy_queue";
 
-/// The queue and the trigger function (idempotent).
-const QUEUE_DDL: &str = r#"
+/// What a copy's trigger leaves for the materializer: a removal it
+/// revoked in the writing transaction, until SpiceDB and the materialized
+/// tables agree with the rows (see [`install_triggers`]).
+pub const PENDING_TABLE: &str = "authz_copy_pending";
+
+/// The queue, the pending removals, the revoke rules and the trigger
+/// function (idempotent). Shared with the materializer, which fills
+/// `authz_revoke_rule` on `READY` (it alone knows which sets a relation
+/// feeds).
+pub(crate) const QUEUE_DDL: &str = r#"
+SELECT pg_advisory_xact_lock(hashtext('parton.copy.ddl'));
 CREATE TABLE IF NOT EXISTS authz_copy_queue (
   id bigserial PRIMARY KEY,
   copy text NOT NULL,
@@ -356,9 +374,27 @@ CREATE TABLE IF NOT EXISTS authz_copy_queue (
 );
 CREATE INDEX IF NOT EXISTS authz_copy_queue_copy ON authz_copy_queue (copy, id);
 REVOKE ALL ON authz_copy_queue FROM PUBLIC;
+CREATE TABLE IF NOT EXISTS authz_copy_pending (
+  id bigserial PRIMARY KEY,
+  copy text NOT NULL,
+  resource text NOT NULL,
+  subject text NOT NULL,
+  queued_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON authz_copy_pending FROM PUBLIC;
+CREATE TABLE IF NOT EXISTS authz_revoke_rule (
+  resource_type text NOT NULL,
+  relation text NOT NULL,
+  user_type text NOT NULL,
+  member_like text[] NOT NULL,
+  direct_perms text[] NOT NULL,
+  arrow_names text[] NOT NULL,
+  PRIMARY KEY (resource_type, relation)
+);
+REVOKE ALL ON authz_revoke_rule FROM PUBLIC;
 CREATE OR REPLACE FUNCTION parton_copy_enqueue() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
-DECLARE o text; n text;
+DECLARE o text; n text; os text; ns text; r record; removed boolean;
 BEGIN
   IF TG_OP <> 'INSERT' THEN o := to_jsonb(OLD) ->> TG_ARGV[1]; END IF;
   IF TG_OP <> 'DELETE' THEN n := to_jsonb(NEW) ->> TG_ARGV[1]; END IF;
@@ -367,6 +403,30 @@ BEGIN
   END IF;
   IF n IS NOT NULL AND n IS DISTINCT FROM o THEN
     INSERT INTO public.authz_copy_queue (copy, resource) VALUES (TG_ARGV[0], n);
+  END IF;
+  -- a removal of a user's relationship fails closed in this transaction:
+  -- the user leaves the sets it feeds and loses its direct grants, and
+  -- the materializer keeps it so (authz_copy_pending) until SpiceDB agrees
+  IF TG_NARGS >= 7 AND TG_ARGV[5] <> '' AND TG_OP <> 'INSERT' AND o IS NOT NULL THEN
+    os := to_jsonb(OLD) ->> TG_ARGV[5];
+    IF TG_OP <> 'DELETE' THEN ns := to_jsonb(NEW) ->> TG_ARGV[5]; END IF;
+    removed := TG_OP = 'DELETE' OR o IS DISTINCT FROM n OR os IS DISTINCT FROM ns
+      OR TG_ARGV[6] = 'filtered';
+    IF os IS NOT NULL AND removed THEN
+      SELECT * INTO r FROM public.authz_revoke_rule
+        WHERE resource_type = TG_ARGV[2] AND relation = TG_ARGV[3] AND user_type = TG_ARGV[4];
+      IF FOUND AND to_regclass('public.authz_member') IS NOT NULL THEN
+        -- after any materializer batch in flight has committed, and before
+        -- the next one reads what is pending (it locks this row for update)
+        PERFORM 1 FROM public.authz_checkpoint WHERE id = 1 FOR SHARE;
+        INSERT INTO public.authz_copy_pending (copy, resource, subject) VALUES (TG_ARGV[0], o, os);
+        DELETE FROM public.authz_member WHERE user_id = os
+          AND (set_id = TG_ARGV[2] || ':' || o || '#' || TG_ARGV[3] OR set_id LIKE ANY (r.member_like));
+        DELETE FROM public.authz_grant WHERE resource_type = TG_ARGV[2] AND resource_id = o
+          AND ((set_id = TG_ARGV[4] || ':' || os AND permission = ANY (r.direct_perms))
+            OR set_id = ANY (ARRAY(SELECT TG_ARGV[4] || ':' || os || '#' || x FROM unnest(r.arrow_names) x)));
+      END IF;
+    END IF;
   END IF;
   RETURN NULL;
 END
@@ -427,6 +487,8 @@ pub async fn install_triggers<C: ConnectionTrait>(
     for c in copies {
         c.check()?;
     }
+    // one string: one implicit transaction, under the advisory lock its
+    // first statement takes (concurrent `CREATE OR REPLACE` collide)
     db.execute_unprepared(QUEUE_DDL)
         .await
         .map_err(|e| failed(&e))?;
@@ -473,10 +535,15 @@ pub async fn install_triggers<C: ConnectionTrait>(
         db.execute_unprepared(&format!(
             "DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\"; \
              CREATE TRIGGER \"{n}\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
-             FOR EACH ROW EXECUTE FUNCTION parton_copy_enqueue('{key}', '{col}')",
+             FOR EACH ROW EXECUTE FUNCTION parton_copy_enqueue('{key}', '{col}', '{rt}', '{rel}', '{st}', '{sc}', '{f}')",
             t = c.table,
             key = c.owns(),
             col = c.resource_column,
+            rt = c.resource_type,
+            rel = c.relation,
+            st = c.subject_type,
+            sc = c.revoke_column().unwrap_or_default(),
+            f = if c.filter.is_some() { "filtered" } else { "plain" },
         ))
         .await
         .map_err(|e| failed(&e))?;

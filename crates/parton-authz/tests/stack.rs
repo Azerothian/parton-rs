@@ -25,8 +25,8 @@ use parton_data::{DataSlice, DATA_MODELS};
 use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice, DB_SCHEMA};
 use parton_spicedb::{
     function_schema, model_schema, Authz, AuthzSchema, Consistency, MaterializerSlice, Object,
-    PartonAuthzSlice, Rel, RelationCopy, SpiceDbRoles, SpiceDbSlice, Subject, Update,
-    AUTHZ_FUNCTIONS, SPICEDB_SCHEMA,
+    PartonAuthzSlice, Rel, RelationCopy, RoleMembership, RoleMembershipSlice, RowRoles,
+    SpiceDbRoles, SpiceDbSlice, Subject, Update, AUTHZ_FUNCTIONS, SPICEDB_SCHEMA,
 };
 use sandwich::{slice, Error, Jam, Loaf};
 use sea_orm::{
@@ -168,6 +168,7 @@ copies:
   - { table: user_clients, resource: client, column: client_id, relation: member, subject: user, subject_column: user_id }
   - { table: clients, resource: client, relation: platform, subject: platform, subject_id: main }
   - { table: locations, resource: location, relation: client, subject: client, subject_column: client_id }
+  - { table: user_site_roles, resource: site_role, column: site_role_id, relation: member, subject: user, subject_column: user_id }
 policies:
   clients:
     resource: client
@@ -386,6 +387,8 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
         .slice(PartonAuthzSlice)
         .slice(App)
+        // role membership owned by rows (user_site_roles and its copy)
+        .slice(RoleMembershipSlice::default())
         .slice(
             file.materialize(MaterializerSlice::new())
                 .lease(Duration::from_secs(3))
@@ -401,6 +404,10 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
     let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
 
+    // the row-owned role membership table
+    for q in RoleMembership::default().ddl() {
+        sql(&db, &q).await;
+    }
     // the app's rows; items as a plain table
     sql(
         &db,
@@ -737,6 +744,148 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         ),
         "{e}"
     );
+
+    // role membership owned by rows: a role given is a row (written in the
+    // writer's transaction), copied to SpiceDB; the resolver reads the row
+    let membership = RoleMembership::default();
+    let u30 = id_of(
+        &db,
+        "INSERT INTO users (user_name, disabled) VALUES ('u30', false) RETURNING id",
+    )
+    .await;
+    let u30s = u30.to_string();
+    let candidates: Vec<(i64, i64)> = db
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!("SELECT id::bigint AS sr, role_id::bigint AS r FROM site_roles WHERE site_id = {main} ORDER BY id"),
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.try_get("", "sr").unwrap(), r.try_get("", "r").unwrap()))
+        .collect();
+    let role_of = |resolver: RowRoles| {
+        let loaf = loaf.clone();
+        let candidates = candidates.clone();
+        async move {
+            let user = parton_core::UserRef {
+                id: u30.into(),
+                user_name: "u30".into(),
+                email: None,
+                role_id: None,
+            };
+            parton_data::RoleResolver::role_for(&resolver, &loaf, &user, main.into(), &candidates)
+                .await
+                .unwrap()
+        }
+    };
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u30.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap());
+        // the same role again changes nothing
+        assert!(!membership
+            .assign(&txn, u30.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(
+        role_of(RowRoles::default()).await,
+        Some(client.into()),
+        "the committed row is the role"
+    );
+    let member = format!("site_role:{sr_client}#member@user:{u30}");
+    eventually("the copy writes the membership", || async {
+        exists(&authz, &member).await
+    })
+    .await;
+    eventually("RLS follows the membership", || async {
+        visible(&db, "items", &u30s).await.contains(&2)
+    })
+    .await;
+    // grant cannot write a row-owned relation
+    let rel: Rel = member.parse().unwrap();
+    assert_eq!(
+        parton_spicedb::membership::refuse_membership_grant(&loaf, &rel).as_deref(),
+        Some(format!("not allowed: {member}: role membership is set with assignRole").as_str())
+    );
+    // a removal fails closed at its commit, and stays so while SpiceDB has
+    // not taken it: the copy's sync is held (its advisory lock), so SpiceDB
+    // still has the membership through a rebuild and a change batch
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('parton.copy.user_site_roles.{}'))",
+        membership.copy().owns()
+    ))
+    .await
+    .unwrap();
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u30.into(), main.into(), None)
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert!(
+        !visible(&db, "items", &u30s).await.contains(&2),
+        "the removal is not revoked at its commit"
+    );
+    assert_eq!(role_of(RowRoles::default()).await, None);
+    assert!(exists(&authz, &member).await, "SpiceDB took the removal early");
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert!(
+        !visible(&db, "items", &u30s).await.contains(&2),
+        "a rebuild brought the removed membership back"
+    );
+    // a change batch recomputing the site role sets (another user's
+    // membership written straight to SpiceDB)
+    let other = format!("site_role:{sr_client}#member@user:31");
+    let token = authz
+        .write(&[Update::Touch(other.parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(visible(&db, "items", "31").await.contains(&2), "the batch was not applied");
+    assert!(
+        !visible(&db, "items", &u30s).await.contains(&2),
+        "a change batch brought the removed membership back"
+    );
+    assert!(
+        id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_pending").await > 0,
+        "the removal is not pending"
+    );
+    // SpiceDB takes it once the sync can run: the pending removal clears
+    hold.rollback().await.unwrap();
+    eventually("the copy removes the membership", || async {
+        !exists(&authz, &member).await && !exists(&authz, &other).await
+    })
+    .await;
+    eventually("the pending removal clears", || async {
+        id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_pending").await == 0
+    })
+    .await;
+    assert!(!visible(&db, "items", &u30s).await.contains(&2));
+    // and back: the role again, visible again
+    {
+        let txn = db.begin().await.unwrap();
+        membership
+            .assign(&txn, u30.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    eventually("RLS follows the role given back", || async {
+        visible(&db, "items", &u30s).await.contains(&2)
+    })
+    .await;
+    agrees(&db, &authz, &users).await;
 
     // from the command line: a dry run of the applied file is a no-op
     let outcome = parton_cli::run(

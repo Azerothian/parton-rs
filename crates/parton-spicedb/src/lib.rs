@@ -48,4 +48,7 @@ pub use structure::{StructureSpec, SyncError};
 pub mod copy;
 
 pub use copy::{CopyFollower, RelationCopy, SubjectSource};
+pub mod membership;
+
+pub use membership::{RoleMembership, RoleMembershipSlice, RowRoles};
 pub use watch::ChangeWatcher;

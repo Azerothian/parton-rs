@@ -1251,6 +1251,36 @@ the datastore's head revision. The writers that record: `parton-workflows`'
 file apply and copies (`RelationCopy` sync). `.fully_consistent()` reads
 `Full` always.
 
+**Row-owned membership (an option, `membership`).** An app whose role
+changes must take effect at the writer's commit, whatever SpiceDB is
+doing, makes membership a table instead: `RoleMembership::new(table)`
+(default `user_site_roles (user_id, site_id, site_role_id)`, primary key
+`(user_id, site_id)`: one role per user per site; `.ddl()` creates it, the
+site role checked to be the site's by a foreign key to `site_roles (id,
+site_id)`, rows removed with the user, the site or the site role).
+
+- `.copy()` (`site_role:<site_role_id>#member@user:<user_id>`) goes in the
+  authorization file's `copies`: the rows own `site_role#member@user`,
+  mirrored to SpiceDB by the trigger queue (retried until SpiceDB accepts,
+  never given up), and a removal is revoked in the writing transaction
+  (§10.12).
+- `RowRoles(membership)` is `DataSlice`'s role resolver: the committed
+  row's site role, read over the owner connection (no SpiceDB read, no
+  token): the gate, the per-role schema and `app.role_id` always have the
+  committed role.
+- `.assign(conn, user, site, site_role)` writes it in the caller's
+  transaction (an upsert, or a delete for none); returns whether it
+  changed. Who may write it is the table's row policies (an app's
+  admins, say), or the system.
+- `RoleMembershipSlice(membership)` in the jam tells parton's writers:
+  `assignRole` writes the row as the system (its `parton.planRole`
+  activity, in one transaction; nothing for SpiceDB), and `grant` refuses
+  `site_role#member` (`not allowed: <rel>: role membership is set with
+  assignRole`).
+
+SpiceDB stays the store for everything granted to a role (model, field,
+function and item grants to `site_role:<id>#member`).
+
 ### 10.9 SpiceDB as ormize's permission plugin (`permission`)
 
 `SpiceDbPermission` (one role) implements ormize's `Permission`:
@@ -1354,6 +1384,29 @@ subject relation): `owns()`, `owns_rel(rel)`.
   write queues its old and its new resource id (once if unchanged) in the
   writing transaction: every writer is covered (GraphQL, temporalize,
   workflows, CSV, plain SQL) and a rolled-back write queues nothing.
+- **A removal fails closed at its commit.** For a copy whose subject is a
+  plain column (a user: `revoke_column()`), a write that removes a row's
+  relationship (a delete, or an update changing its resource or subject;
+  with a `filter`, any update) also revokes it in the writing transaction,
+  by `authz_revoke_rule` (one row per schema relation, written by the
+  materializer on `READY`: the set kinds the relation feeds, the
+  materialized permissions it grants directly, the arrows through it): the
+  user leaves `<type>:<id>#<relation>` and every set of those kinds, and
+  loses its direct grants on the object (the over-revoke of §10.6's
+  provisional rows), and the removal is recorded in `authz_copy_pending
+  (id, copy, resource, subject)`. The trigger first takes the materializer
+  checkpoint row `FOR SHARE`, so a materializer batch in flight commits
+  before it and the next one reads the pending row. The request role reads
+  and writes neither table.
+- **The rows own the relation.** The materializer (given the copies by
+  `MaterializerSlice::follow_rows`; `parton-authz` registers its file's)
+  checks the pending removals in every change batch, rebuild and sweep,
+  inside the batch's transaction after its rows are written: one SpiceDB
+  still has (at the batch's revision) that no committed row implies is
+  revoked again, so no recompute, rebuild or sweep brings it back while
+  SpiceDB is behind (or down); one SpiceDB no longer has, or a row implies
+  again, is cleared, and the sets it fed are recomputed in that batch
+  (restoring the over-revoke).
   Triggers `source` installed for copies it no longer lists are dropped,
   with their queued rows.
 - `drain(db, authz, materializer, copies, limit)`: in one transaction,
@@ -1832,6 +1885,8 @@ Added to the schema of each role named in `admin_roles`:
    `model_field#hide`, `model_field#readonly`, `item#viewer`,
    `item#editor`, `item#private_viewer`.
 2. `site_role:<id>#member` (role membership) only if the caller can `manage`
+   (refused outright when membership is row-owned, §10.8: set it with
+   `assignRole`)
    the site role's site, and `site:<id>#admin` only if the caller can
    `manage` that site: `check(site:<id>, manage, user:<caller>)` at `Full`
    (the `site` definition is `parton-items`'; without it nothing passes).
@@ -2491,6 +2546,12 @@ kept.
     `authz_file_owned` (per source), plus the relations its copies own;
     relationships written by anything else survive apply, revoke and
     re-grant. Re-applying an unchanged file changes nothing.
+23a. A copy's rows own its relation: a removal of a user's relationship
+    is revoked in the writing transaction and stays revoked through every
+    recompute, rebuild and sweep until SpiceDB no longer has it (or a row
+    implies it again); with row-owned role membership (§10.8) a demotion
+    applies to the gate, the schema and RLS at its commit, whatever SpiceDB
+    is doing.
 24. Row conditions (`when`, `filter`, `insert_check`) are trusted SQL from
     code or the deployment's file, never request input; they are checked
     for slips (no `;`, comments or unbalanced parentheses / quotes), and
