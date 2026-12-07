@@ -178,9 +178,10 @@ pub const CALL_TIMEOUT_ENV: &str = "PARTON_TEMPORAL_CALL_TIMEOUT";
 /// default ([`TemporalSlice::call_timeout`]).
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What a request is told when no worker ran its workflow in time.
-pub const NO_WORKER: &str =
-    "no worker was available to finish the call in time; nothing was written, try again";
+/// What a request is told when no worker ran its workflow in time. It
+/// claims nothing about what was written: a workflow's earlier activities
+/// may have finished before its timeout.
+pub const NO_WORKER: &str = "no worker was available to finish the call in time; try again";
 
 /// A duration in config: whole seconds (`30`), or a number with `ms`, `s`
 /// or `m` (`500ms`, `30s`, `2m`). Zero is refused.

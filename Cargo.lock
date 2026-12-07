@@ -5895,7 +5895,7 @@ dependencies = [
 [[package]]
 name = "temporalize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/temporalize-rs?rev=a218ea14f98b6b53a93de4d24f35c94dd4e7a770#a218ea14f98b6b53a93de4d24f35c94dd4e7a770"
+source = "git+https://github.com/Azerothian/temporalize-rs?rev=6584969824282a7f75d3c7f28d2b24c004787bac#6584969824282a7f75d3c7f28d2b24c004787bac"
 dependencies = [
  "anyhow",
  "futures",
@@ -5908,6 +5908,7 @@ dependencies = [
  "temporalio-macros",
  "temporalio-sdk",
  "temporalio-workflow",
+ "tokio",
  "tracing",
  "uuid",
 ]

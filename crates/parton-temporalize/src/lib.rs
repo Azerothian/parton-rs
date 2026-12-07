@@ -448,7 +448,9 @@ impl TemporalizeSlice {
     /// with `kind: Some(ErrorType::Unavailable)` and temporalize's
     /// `OUT_OF_TIME` message, and it never runs afterwards (the workflow's
     /// execution timeout; the function rolls back rather than commit past
-    /// its activity's deadline).
+    /// its activity's deadline). Only a commit already under way at the
+    /// deadline can still land; to know, see
+    /// [`TemporalizeSlice::call_function_as`].
     pub async fn call_function(
         &self,
         loaf: &Loaf,
@@ -456,6 +458,25 @@ impl TemporalizeSlice {
         name: &str,
         input: Value,
         options: Option<ActivityConfig>,
+    ) -> Result<Value, ClientError> {
+        self.call_function_as(loaf, caller, name, input, options, None)
+            .await
+    }
+
+    /// [`TemporalizeSlice::call_function`] under the workflow id
+    /// `workflow_id` (`None`: a fresh `parton-fn-…` one). A caller that
+    /// knows the id can tell, on [`ErrorType::Unavailable`], whether the
+    /// call committed after all: the function records itself in its own
+    /// transaction under `FunctionCx::origin().workflow_id` (a commit
+    /// fence, temporalize's spec §13.7) and the caller checks that record.
+    pub async fn call_function_as(
+        &self,
+        loaf: &Loaf,
+        caller: &Value,
+        name: &str,
+        input: Value,
+        options: Option<ActivityConfig>,
+        workflow_id: Option<String>,
     ) -> Result<Value, ClientError> {
         let fail = |m: String| ClientError {
             kind: None,
@@ -471,7 +492,7 @@ impl TemporalizeSlice {
         TemporalizeClient::new(client, engine.queue_map().clone())
             .workflow_id_prefix("parton-fn-")
             .call_timeout(timeout)
-            .run(Op::Function, request, None)
+            .run(Op::Function, request, workflow_id)
             .await
     }
 
