@@ -2806,7 +2806,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-core` | `role_hex`; context JSON; waterfall; extractor from host and user |
 | `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) unit test; `tests/core_model.rs`: an app entity adds `users.is_booking_target` (core entity still writes the table, the gqlize model reads and writes the field), a missing core column or unknown model fails start; **`getCurrentUser` for a role that may not read `User`**: the caller's own row and role, `null` for anonymous, no `User` list or other field |
 | `parton-authz` | `tests/file.rs`: the parton-server file parses; problems name their place; unknown keys and bad YAML; copies and relationships may not overlap; definitions, policies and materialization |
-| `parton-auth-local` | argon2id / bcrypt (c2's `$2b$05$`) verification and rehash flags; rate limiter windows (in SQLite, seen by a second limiter); over HTTP (SQLite, memory sessions, with `ContextSlice` listed after it): **login cycles the session id, logout flushes** (`GET` 405 and a form 415 leave the session; a JSON request gets `{"redirect": "/"}`), email as name; **rate limits hold across two replicas on one database and across a restart**; **every failure answers the same** (wrong password, unknown, disabled, no password, oversized, non-JSON `415`); **legacy hash rehashed on first login**; **rate limits per account (unknown names too) and per address**; **forgot answers the same for any name, reset token single use and expiring**, stored hashed; disabled after login loses the session; needs sessions |
+| `parton-auth-local` | argon2id / bcrypt (c2's `$2b$05$`) verification and rehash flags; rate limiter windows (in SQLite, seen by a second limiter); over HTTP (SQLite, memory sessions, with `ContextSlice` listed after it): **login cycles the session id, logout flushes** (`GET` 405 and a form 415 leave the session; a JSON request gets `{"redirect": "/"}`), email as name; **rate limits hold across two replicas on one database and across a restart**; **every failure answers the same** (wrong password, unknown, disabled, no password, oversized, non-JSON `415`); **legacy hash rehashed on first login**; **rate limits per account (unknown names too) and per address**; **forgot answers the same for any name, reset token single use and expiring**, stored hashed; disabled after login loses the session; **a reset or `set_password` ends every session of the user (two browsers), not another user's; a login's own rehash keeps its session; the generation only grows**; the reset mail's `name` falls back to the user name; needs sessions |
 | `parton-email` | placeholders escaped / flattened / not rescanned; MJML renders and a value cannot inject markup or leave an attribute; seeding from a directory (idempotent, attachments, bad file fails start); **re-seeding adds missing templates, follows unedited ones (attachments too), and keeps an admin's edit** on every later seed; unknown template and bad recipient refused; queued without Temporal; models hide `secretData` and attachment `data` |
 | `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request and sees the model's registered name however the request spelled it. With `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` (a queue of its own): per-model activities (`user.count`, `site.count`) called by name with the model left out and headers claiming the system: a signed context verified and rebuilt (the member's own role, never the headers'), no context / unsigned / tampered / disabled / expired refused, another model than the activity's refused, and only verified requests reach the waterfall |
 | `parton-gqljdt` | `GQLTDate` → timestamp; gqlize's other scalars → unknown, documents unchanged, no error logged; each role gets only its own document (redirects, CBOR); documents follow a schema rebuild |
@@ -3009,11 +3009,27 @@ clears the account counter, rehashes a legacy or old-parameter hash
 `AuthUser { subject: users.subject or "local:<id>", username, email, name,
 roles: [], source: Session, claims: {sub, preferred_username, email,
 given_name, family_name, amr: ["pwd"], exp, "parton:user_id": id,
-"parton:auth": "local"} }`.
+"parton:auth": "local", "parton:session_generation": g} }`, where `g` is
+the `user_passwords.session_generation` of the row whose hash it
+verified.
+
+**A password change ends every session of the user.** `user_passwords`
+has `session_generation` (bigint, default 0); every write of a password
+(`store_hash`: a reset, `setPassword`'s activity, `set_password`,
+`import_hash`) moves it to the greater of itself + 1 and the clock (unix
+microseconds), so it only grows, even across a row removed and written again;
+a login's own rehash does not move it. Every request's layer (§29.4)
+compares the session's generation (none: 0, a login from before
+generations) with the row's: a different one, or no row, ends the
+session (flushed), as a disabled user's does. The session that changed
+the password ends too (a reset is usually made signed out; an admin who
+sets their own password signs in again). An OIDC session is not affected
+(it never used the password).
 
 Forgot: the first matching user that is enabled, has a local password and
 an email gets, at most `per_account` times an hour, a `password_resets` row
-and an email (`NewEmail` to the user's address: data `firstName`,
+and an email (`NewEmail` to the user's address: data `name` (whom to
+greet: the first name, else the user name), `firstName`,
 `lastName`, `userName`, `email`, `expiresMinutes`; secret `resetUrl`
 (`{reset_url}?token=…`) and `token`). Reset: password rules, then in one
 transaction: find the row by token hash; `UPDATE … SET used_at = now WHERE
@@ -3027,7 +3043,9 @@ On `HTTP_LAYERS`, ordered outside `ContextSlice` (`depends(on(HTTP_LAYERS)
 .optional_before(["parton-context"]))`): a request without `Authorization`
 whose session holds an unexpired `SessionUser` with `parton:auth = "local"`
 gets the user, reloaded by `parton:user_id`, as a `UserRef` extension
-(ContextSlice step 1). A disabled or missing user's session is flushed.
+(ContextSlice step 1). A disabled or missing user's session is flushed,
+and so is one whose `parton:session_generation` is not the user's
+password row's (the password changed or was removed).
 
 ### 29.5 `setPassword` and the API
 

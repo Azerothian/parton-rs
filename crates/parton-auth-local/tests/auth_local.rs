@@ -414,6 +414,9 @@ async fn a_legacy_hash_verifies_once_and_is_replaced_by_argon2id() {
 
     let r = login(&app, "carol", "carol-password", "10.2.0.1").await;
     assert_eq!(r.status, StatusCode::OK);
+    // the rehash is no password change: the login's own session stays
+    let carol = r.cookie.unwrap();
+    assert_eq!(whoami(&app, &carol).await, json!(3));
     let after = user_password::Entity::find_by_id(3)
         .one(&db)
         .await
@@ -434,6 +437,7 @@ async fn a_legacy_hash_verifies_once_and_is_replaced_by_argon2id() {
         login(&app, "carol", "wrong", "10.2.0.3").await.status,
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(whoami(&app, &carol).await, json!(3));
 
     // migrations may only import hashes this crate verifies
     assert!(import_hash(&db, 4, "plaintext").await.is_err());
@@ -680,6 +684,8 @@ async fn reset_tokens_are_single_use_and_expire() {
     let mail = reset_mail(&loaf, 1, 0).await;
     assert_eq!(mail.to, "alice@example.test");
     assert_eq!(mail.data["userName"], json!("alice"));
+    // whom to greet: the first name, else the user name
+    assert_eq!(mail.data["name"], json!("ALICE"));
     assert_eq!(mail.data["expiresMinutes"], json!(60));
     let token = token_of(&mail);
     let url = mail.secret_data.as_ref().unwrap()["resetUrl"]
@@ -756,6 +762,94 @@ async fn reset_tokens_are_single_use_and_expire() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_password_change_ends_every_session_of_the_user() {
+    let (loaf, app) = app(local()).await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let session = |ip: &'static str, name: &'static str, pw: &'static str| {
+        let app = app.clone();
+        async move { login(&app, name, pw, ip).await.cookie.unwrap() }
+    };
+    // two browsers signed in as alice, one as carol
+    let a1 = session("10.7.0.1", "alice", "alice-password").await;
+    let a2 = session("10.7.0.2", "alice", "alice-password").await;
+    let c = session("10.7.0.3", "carol", "carol-password").await;
+    assert_eq!(whoami(&app, &a1).await, json!(1));
+    assert_eq!(whoami(&app, &a2).await, json!(1));
+
+    // a reset (the mailed link, used from a third browser): every alice
+    // session ends, carol's stays
+    call(
+        &app,
+        "POST",
+        "/auth.api/forgot-password",
+        Some(json!({"username": "alice"})),
+        None,
+        "10.7.0.4",
+    )
+    .await;
+    let token = token_of(&reset_mail(&loaf, 1, 0).await);
+    let r = reset(&app, &token, "reset-password-1").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        whoami(&app, &a1).await,
+        Value::Null,
+        "a session survived the reset"
+    );
+    assert_eq!(
+        whoami(&app, &a2).await,
+        Value::Null,
+        "a session survived the reset"
+    );
+    assert_eq!(
+        whoami(&app, &c).await,
+        json!(3),
+        "another user's session ended"
+    );
+    // gone for good: the session was ended, not just refused once
+    assert_eq!(whoami(&app, &a1).await, Value::Null);
+
+    // a new login with the new password works, and lasts until the next
+    // change: a system set_password (what setPassword's workflow stores)
+    let a3 = session("10.7.0.5", "alice", "reset-password-1").await;
+    assert_eq!(whoami(&app, &a3).await, json!(1));
+    let h = parton_auth_local::Hasher::new(fast());
+    set_password(&db, &h, 1, "set-by-the-system").await.unwrap();
+    assert_eq!(
+        whoami(&app, &a3).await,
+        Value::Null,
+        "a session survived set_password"
+    );
+    let a4 = session("10.7.0.6", "alice", "set-by-the-system").await;
+    assert_eq!(whoami(&app, &a4).await, json!(1));
+
+    let row = user_password::Entity::find_by_id(1)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.session_generation > 0);
+    // the generation only grows, even if the row is written again
+    user_password::Entity::delete_by_id(1)
+        .exec(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        whoami(&app, &a4).await,
+        Value::Null,
+        "no password row: the login ends"
+    );
+    set_password(&db, &h, 1, "set-again").await.unwrap();
+    let again = user_password::Entity::find_by_id(1)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(again.session_generation >= row.session_generation);
+    assert_eq!(whoami(&app, &c).await, json!(3));
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_user_disabled_after_login_is_logged_out() {
     let (loaf, app) = app(local()).await;
     let cookie = login(&app, "alice", "alice-password", "10.5.0.1")
@@ -828,11 +922,22 @@ async fn set_password_is_a_system_only_workflow() {
     let app = parton_axum::build_router(&loaf).await.unwrap();
     let slice = loaf.get::<AuthLocalSlice>().unwrap();
 
-    // the system (what the admin mutation runs as) sets it
+    // the system (what the admin mutation runs as) sets it, ending the
+    // user's sessions
+    let before = login(&app, "alice", "alice-password", "10.6.0.9")
+        .await
+        .cookie
+        .unwrap();
+    assert_eq!(whoami(&app, &before).await, json!(1));
     slice
         .admin_set_password(&loaf, 1, "set-by-an-admin")
         .await
         .unwrap();
+    assert_eq!(
+        whoami(&app, &before).await,
+        Value::Null,
+        "a session survived setPassword"
+    );
     assert_eq!(
         login(&app, "alice", "set-by-an-admin", "10.6.0.1")
             .await
