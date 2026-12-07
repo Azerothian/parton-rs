@@ -1847,18 +1847,27 @@ locked):
 
 - no user has it: a new user, as above;
 - exactly one user, the provider asserted `email_verified`, the user has
-  no subject, is not disabled and has no local password (a row in
+  no subject, is not disabled, holds none of `EmailLinking::exclude_roles`
+  (by `roles.name`, default `["admin"]`: as `users.role_id`, or as a row
+  of `EmailLinking::membership_table`, default `user_site_roles`, on any
+  site; a membership table name that is not a plain identifier counts as
+  holding one) and has no local password (a row in
   `EmailLinking::password_table`, default `user_passwords`; none if the
   table does not exist), unless `EmailLinking::with_password(true)`: the
   user's `subject` is set (`WHERE subject IS NULL`), so the login is that
   user (same id, role rows, memberships);
-- otherwise (unverified, more than one user, disabled, a password, another
-  subject's already, linked meanwhile): refused, non-retryably, as
-  `Parton.Refused` `the login was refused`; the reason is logged, never
-  returned.
+- otherwise (unverified, more than one user, disabled, an excluded role, a
+  password, another subject's already, linked meanwhile): refused,
+  non-retryably, as `Parton.Refused` `the login was refused`; the reason
+  is logged, never returned.
 
 Never by user name: a user name another user has is still the conflict
-above.
+above. A privileged account (an excluded role) is linked only explicitly,
+by an admin: `parton_workflows::link_subject(db, user_id, subject)` sets
+the user's subject if it has none and no other user has that subject
+(`LinkError::{NoUser, Linked, SubjectTaken, Invalid}` otherwise; the row
+locked, nothing changed on a refusal). It checks nothing about its caller:
+the app exposes it to admins only (a CLI command, an admin-only function).
 
 ### 12.6 `WorkflowMutationsSlice` (ormize mutation plugin)
 
@@ -2932,7 +2941,7 @@ access, so only the system (the owner) reads them.
 | `.min_password_len(n)` | 8 characters (at most `MAX_PASSWORD_BYTES` = 1024 bytes) |
 | `.account_limit(l)` / `.ip_limit(l)` | 5 / 30 failed logins per 15 min |
 | `.forgot_limits(per_ip, per_account)` | 10 requests / 3 mails per hour |
-| `.trusted_proxies(blocks)` | `Vec<Cidr>` (`Cidr::parse_list("10.0.0.0/8, ::1")`, e.g. from `TRUSTED_PROXIES`); default none. A peer (`ConnectInfo`) in a block is a proxy: the client is the rightmost `X-Forwarded-For` entry that is not in a block (all of them in blocks: the leftmost; none: the proxy); any other peer is the client, its header ignored. Every client behind the proxy gets its own per-address limit, and neither a client's own `X-Forwarded-For` (left of what the proxy appended) nor a direct client's header changes its address |
+| `.trusted_proxies(blocks)` | `Vec<Cidr>` (`Cidr::parse_list("10.0.0.0/8, ::1")`, e.g. from `TRUSTED_PROXIES`); default none. A peer (`ConnectInfo`) in a block is a proxy: the client is the rightmost `X-Forwarded-For` entry that is not in a block (all of them in blocks: the leftmost; none: the proxy); any other peer is the client, its header ignored. Every client behind the proxy gets its own per-address limit, and neither a client's own `X-Forwarded-For` (left of what the proxy appended) nor a direct client's header changes its address. |
 | `.trust_forwarded_for(b)` | off: the peer address (`ConnectInfo`); on: the last `X-Forwarded-For` entry, from any peer (only when every connection comes through a proxy that sets it; prefer `trusted_proxies`, which wins when set) |
 | `.queue(q)` | `parton.core` (`setPasswordWorkflow`) |
 | `.hash_params(HashParams)` | argon2id 19 MiB, t = 2, p = 1 |

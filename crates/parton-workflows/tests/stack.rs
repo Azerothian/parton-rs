@@ -17,7 +17,8 @@ use parton_spicedb::{
 use parton_temporal::{QueueSet, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{
-    Changes, EmailLinking, ProvisionInput, Workflows, WorkflowsSlice, PARTON_USER_ID_CLAIM,
+    link_subject, Changes, EmailLinking, LinkError, ProvisionInput, Workflows, WorkflowsSlice,
+    PARTON_USER_ID_CLAIM,
 };
 use sandwich::{slice, Error, Jam, Loaf};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
@@ -391,7 +392,15 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
                 .expect("a refused link must fail, not retry")
                 .unwrap_err()
                 .to_string();
-            for why in ["verif", "disabled", "password", "more than one", "linked"] {
+            for why in [
+                "verif",
+                "disabled",
+                "password",
+                "more than one",
+                "linked",
+                "role",
+                "excluded",
+            ] {
                 assert!(!e.contains(why), "{subject}: the refusal says why: {e}");
             }
         }
@@ -468,6 +477,128 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
     // already another subject's: refused
     refused(link("kc-l6", "six@example", true, EmailLinking::default())).await;
     assert_eq!(subject_of(other).await.as_deref(), Some("kc-other"));
+    // a privileged account (by default a holder of `admin`, as its own
+    // role or as a membership row on any site): never linked
+    // automatically, nothing changed; an admin links it explicitly
+    sql(
+        &db,
+        // explicit ids: rows made earlier with theirs leave the sequences behind
+        "INSERT INTO roles (id, name, enabled) SELECT (SELECT coalesce(max(id), 0) + 1 FROM roles), 'admin', true \
+           WHERE NOT EXISTS (SELECT 1 FROM roles WHERE name = 'admin'); \
+         INSERT INTO roles (id, name, enabled) SELECT (SELECT coalesce(max(id), 0) + 1 FROM roles), 'editor', true \
+           WHERE NOT EXISTS (SELECT 1 FROM roles WHERE name = 'editor')",
+    )
+    .await;
+    let admin_own = user("adm-10", "adm10@example", false, None).await;
+    sql(
+        &db,
+        &format!("UPDATE users SET role_id = (SELECT id FROM roles WHERE name = 'admin') WHERE id = {admin_own}"),
+    )
+    .await;
+    refused(link(
+        "kc-a10",
+        "adm10@example",
+        true,
+        EmailLinking::default(),
+    ))
+    .await;
+    assert_eq!(
+        subject_of(admin_own).await,
+        None,
+        "an admin is not auto-linked"
+    );
+    assert_eq!(users_with_subject("kc-a10").await, 0, "and no user made");
+    sql(
+        &db,
+        "CREATE TABLE IF NOT EXISTS user_site_roles (user_id int NOT NULL, site_id int NOT NULL, \
+         site_role_id int NOT NULL, PRIMARY KEY (user_id, site_id)); \
+         INSERT INTO sites (id, name, is_default, doc) \
+           SELECT (SELECT coalesce(max(id), 0) + 1 FROM sites), 'link-site', false, '{}'; \
+         INSERT INTO site_roles (id, site_id, role_id, is_default, doc) \
+           SELECT (SELECT coalesce(max(id), 0) FROM site_roles) + row_number() OVER (), s.id, r.id, false, '{}' \
+           FROM sites s, roles r WHERE s.name = 'link-site' AND r.name IN ('admin', 'editor')",
+    )
+    .await;
+    let member_of = |id: i64, role: &str| {
+        format!(
+            "INSERT INTO user_site_roles (user_id, site_id, site_role_id) \
+             SELECT {id}, sr.site_id, sr.id FROM site_roles sr JOIN sites s ON s.id = sr.site_id \
+             JOIN roles r ON r.id = sr.role_id WHERE s.name = 'link-site' AND r.name = '{role}'"
+        )
+    };
+    let admin_row = user("adm-11", "adm11@example", false, None).await;
+    sql(&db, &member_of(admin_row, "admin")).await;
+    refused(link(
+        "kc-a11",
+        "adm11@example",
+        true,
+        EmailLinking::default(),
+    ))
+    .await;
+    assert_eq!(
+        subject_of(admin_row).await,
+        None,
+        "an admin by membership row"
+    );
+    // another role is linked as before; the list is the app's
+    let editor = user("adm-12", "adm12@example", false, None).await;
+    sql(&db, &member_of(editor, "editor")).await;
+    let id = within(wf.provision_user(link(
+        "kc-a12",
+        "adm12@example",
+        true,
+        EmailLinking::default(),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(id, editor);
+    let editor2 = user("adm-13", "adm13@example", false, None).await;
+    sql(&db, &member_of(editor2, "editor")).await;
+    refused(link(
+        "kc-a13",
+        "adm13@example",
+        true,
+        EmailLinking::default().exclude_roles(["editor"]),
+    ))
+    .await;
+    assert_eq!(subject_of(editor2).await, None);
+    // the explicit link: the admin's account takes the subject; its next
+    // login finds it by subject
+    link_subject(&db, admin_own as i32, " kc-a10 ")
+        .await
+        .unwrap();
+    assert_eq!(subject_of(admin_own).await.as_deref(), Some("kc-a10"));
+    let again = within(wf.provision_user(link(
+        "kc-a10",
+        "adm10@example",
+        true,
+        EmailLinking::default(),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(again, admin_own, "the linked admin signs in as themself");
+    // and its refusals: linked already, a subject another user has, no
+    // such user, an empty subject; nothing changed by any
+    assert_eq!(
+        link_subject(&db, admin_own as i32, "kc-other-2").await,
+        Err(LinkError::Linked)
+    );
+    assert_eq!(
+        link_subject(&db, admin_row as i32, "kc-other").await,
+        Err(LinkError::SubjectTaken)
+    );
+    assert_eq!(
+        link_subject(&db, i32::MAX, "kc-a14").await,
+        Err(LinkError::NoUser)
+    );
+    assert_eq!(
+        link_subject(&db, admin_row as i32, "  ").await,
+        Err(LinkError::Invalid)
+    );
+    assert_eq!(subject_of(admin_own).await.as_deref(), Some("kc-a10"));
+    assert_eq!(subject_of(admin_row).await, None);
     // no user has the email: a new user
     let fresh =
         within(wf.provision_user(link("kc-l7", "new@example", true, EmailLinking::default())))

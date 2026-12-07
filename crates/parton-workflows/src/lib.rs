@@ -24,10 +24,12 @@
 //!   asserts `email_verified: true` for an email exactly one user has
 //!   (case-insensitive, trimmed) is **linked** to that user instead (its
 //!   `subject` set: same id, role, memberships), if the user has no subject
-//!   yet, is not disabled and (unless [`EmailLinking::with_password`]) has
+//!   yet, is not disabled, holds none of [`EmailLinking::exclude_roles`]
+//!   (default `admin`: a privileged account is linked only explicitly, by
+//!   [`link_subject`]) and (unless [`EmailLinking::with_password`]) has
 //!   no local password; any other match of an existing user's email
-//!   (unverified, ambiguous, disabled, password, linked to another subject)
-//!   is refused (`Parton.Refused`, saying nothing of why; the reason is
+//!   (unverified, ambiguous, disabled, excluded role, password, linked to
+//!   another subject) is refused (`Parton.Refused`, saying nothing of why; the reason is
 //!   logged). Never by user name alone.
 //! - [`SyncStructureWorkflow`] (`syncStructureWorkflow`): copy a row's
 //!   structural relationship (an item's `parent`) to SpiceDB
@@ -172,10 +174,29 @@ pub struct EmailLinking {
     /// exist, nobody has one.
     #[serde(default = "default_password_table")]
     pub password_table: String,
+    /// Never link a user who holds one of these roles (by `roles.name`):
+    /// as their own `users.role_id`, or as a row of [`Self::membership_table`]
+    /// on any site (the default: `admin`). Such an account is linked only
+    /// by an admin, explicitly ([`link_subject`]).
+    #[serde(default = "default_exclude_roles")]
+    pub exclude_roles: Vec<String>,
+    /// The row-owned role membership table (`user_id`, `site_role_id`;
+    /// default `user_site_roles`, `parton_spicedb::membership`'s); if it
+    /// does not exist, only `users.role_id` is checked.
+    #[serde(default = "default_membership_table")]
+    pub membership_table: String,
 }
 
 fn default_password_table() -> String {
     "user_passwords".into()
+}
+
+fn default_exclude_roles() -> Vec<String> {
+    vec!["admin".into()]
+}
+
+fn default_membership_table() -> String {
+    "user_site_roles".into()
 }
 
 impl Default for EmailLinking {
@@ -183,6 +204,8 @@ impl Default for EmailLinking {
         EmailLinking {
             with_password: false,
             password_table: default_password_table(),
+            exclude_roles: default_exclude_roles(),
+            membership_table: default_membership_table(),
         }
     }
 }
@@ -199,6 +222,185 @@ impl EmailLinking {
         self.password_table = table.into();
         self
     }
+
+    /// The roles (by name) whose holders are never linked automatically
+    /// (default `admin`; empty: none).
+    pub fn exclude_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.exclude_roles = roles.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The row-owned role membership table (`user_id`, `site_role_id`).
+    pub fn membership_table(mut self, table: impl Into<String>) -> Self {
+        self.membership_table = table.into();
+        self
+    }
+}
+
+/// A plain SQL identifier (`[a-z_][a-z0-9_]*`).
+fn plain_ident(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 63
+        && !t.starts_with(|c: char| c.is_ascii_digit())
+        && t.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Whether user `id` holds one of `roles` (by name): `users.role_id`, or a
+/// row of `membership` (if that table exists) on any site.
+async fn holds_role<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    id: i32,
+    roles: &[String],
+    membership: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::{DbBackend, Statement};
+    if roles.is_empty() {
+        return Ok(false);
+    }
+    let pg = |sql: &str, v: Vec<sea_orm::Value>| {
+        Statement::from_sql_and_values(DbBackend::Postgres, sql, v)
+    };
+    let names: Vec<String> = roles.to_vec();
+    let own = db
+        .query_one_raw(pg(
+            "SELECT EXISTS (SELECT 1 FROM users u JOIN roles r ON r.id = u.role_id \
+             WHERE u.id = $1 AND r.name = ANY($2)) AS e",
+            vec![id.into(), names.clone().into()],
+        ))
+        .await?
+        .and_then(|r| r.try_get::<bool>("", "e").ok())
+        .unwrap_or(true);
+    if own {
+        return Ok(true);
+    }
+    // an unusable table name fails closed: the user counts as holding one
+    if !plain_ident(membership) {
+        return Ok(true);
+    }
+    let exists = db
+        .query_one_raw(pg(
+            "SELECT to_regclass($1) IS NOT NULL AS e",
+            vec![format!("public.{membership}").into()],
+        ))
+        .await?
+        .and_then(|r| r.try_get::<bool>("", "e").ok())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(false);
+    }
+    Ok(db
+        .query_one_raw(pg(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM \"{membership}\" m \
+                 JOIN site_roles sr ON sr.id = m.site_role_id JOIN roles r ON r.id = sr.role_id \
+                 WHERE m.user_id = $1 AND r.name = ANY($2)) AS e"
+            ),
+            vec![id.into(), names.into()],
+        ))
+        .await?
+        .and_then(|r| r.try_get::<bool>("", "e").ok())
+        .unwrap_or(true))
+}
+
+/// Why [`link_subject`] refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkError {
+    /// No user has that id.
+    NoUser,
+    /// The user is linked to a subject already (`users.subject`).
+    Linked,
+    /// Another user has that subject.
+    SubjectTaken,
+    /// The subject is empty.
+    Invalid,
+    Db(String),
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LinkError::NoUser => f.write_str("there is no such user"),
+            LinkError::Linked => f.write_str("the user is linked to a login already"),
+            LinkError::SubjectTaken => f.write_str("another user has that login"),
+            LinkError::Invalid => f.write_str("the login's subject is empty"),
+            LinkError::Db(e) => write!(f, "database: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+/// An admin's explicit link: user `id` signs in from now on as the OIDC
+/// subject `subject` (its `sub`), whatever [`EmailLinking`] would decide
+/// (an excluded role, a local password, an unverified email): for the
+/// accounts automatic linking never takes. Only a user with no subject
+/// yet, and a subject no other user has; the user's row locked, its subject
+/// set only while still empty. The caller (a CLI command, an admin-only
+/// function) is the one checked; this checks nothing about it.
+pub async fn link_subject(
+    db: &sea_orm::DatabaseConnection,
+    id: i32,
+    subject: &str,
+) -> Result<(), LinkError> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let subject = subject.trim();
+    if subject.is_empty() {
+        return Err(LinkError::Invalid);
+    }
+    let pg = |sql: &str, v: Vec<sea_orm::Value>| {
+        Statement::from_sql_and_values(DbBackend::Postgres, sql, v)
+    };
+    let dbe = |e: sea_orm::DbErr| LinkError::Db(e.to_string());
+    let txn = db.begin().await.map_err(dbe)?;
+    let row = txn
+        .query_one_raw(pg(
+            "SELECT subject FROM users WHERE id = $1 FOR UPDATE",
+            vec![id.into()],
+        ))
+        .await
+        .map_err(dbe)?
+        .ok_or(LinkError::NoUser)?;
+    let have: Option<String> = row.try_get("", "subject").map_err(dbe)?;
+    if have.is_some() {
+        return Err(LinkError::Linked);
+    }
+    let taken = txn
+        .query_one_raw(pg(
+            "SELECT 1 AS x FROM users WHERE subject = $1",
+            vec![subject.into()],
+        ))
+        .await
+        .map_err(dbe)?
+        .is_some();
+    if taken {
+        return Err(LinkError::SubjectTaken);
+    }
+    let n = txn
+        .execute_raw(pg(
+            "UPDATE users SET subject = $2 WHERE id = $1 AND subject IS NULL",
+            vec![id.into(), subject.into()],
+        ))
+        .await;
+    match n {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => return Err(LinkError::Linked),
+        Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
+            return Err(LinkError::SubjectTaken)
+        }
+        Err(e) => return Err(dbe(e)),
+    }
+    txn.commit().await.map_err(dbe)?;
+    tracing::info!(
+        subject,
+        user = id,
+        "parton-workflows: an admin linked a login to an existing user"
+    );
+    Ok(())
 }
 
 /// A provisioning the email-linking rules refuse (non-retryable, saying
@@ -330,6 +532,14 @@ async fn link_by_email(
     }
     if disabled {
         return refused("the user is disabled");
+    }
+    if holds_role(&txn, id, &policy.exclude_roles, &policy.membership_table)
+        .await
+        .map_err(transient)?
+    {
+        return refused(
+            "the user holds a role excluded from automatic linking (link it explicitly)",
+        );
     }
     if !policy.with_password {
         let t = &policy.password_table;
