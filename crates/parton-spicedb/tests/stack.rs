@@ -92,6 +92,19 @@ async fn visible(db: &DatabaseConnection, user: Option<&str>) -> Vec<i32> {
         .collect()
 }
 
+/// The role a transaction runs as now.
+async fn current_role(txn: &sea_orm::DatabaseTransaction) -> String {
+    txn.query_one_raw(Statement::from_string(
+        DbBackend::Postgres,
+        "SELECT current_user::text AS r",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get::<String>("", "r")
+    .unwrap()
+}
+
 /// Insert an item as `user`; `Err` when the policy refuses.
 async fn insert_as(
     db: &DatabaseConnection,
@@ -315,6 +328,59 @@ async fn rls_follows_spicedb() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(visible(&db, Some("10")).await, [5]);
     agrees_with_spicedb(&db, &authz, &users, &[1, 2, 3, 4, 5, 6]).await;
+
+    // from inside a request's transaction (as parton_app, which may not
+    // write the materialized tables): written as the owner, the request
+    // role put back, and gone with a rollback; kept with a commit
+    let as_request = |user: &'static str| {
+        let db = db.clone();
+        async move {
+            let txn = db.begin().await.unwrap();
+            txn.execute_unprepared("SET LOCAL ROLE parton_app")
+                .await
+                .unwrap();
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT set_config('app.user_id', $1, true)",
+                [user.into()],
+            ))
+            .await
+            .unwrap();
+            txn
+        }
+    };
+    let txn = as_request("7").await;
+    assert!(
+        materializer
+            .provisional(&txn, &[rel("item:4#viewer@user:12")])
+            .await
+            .is_err(),
+        "the request role may not write them itself"
+    );
+    txn.rollback().await.unwrap();
+    let txn = as_request("7").await;
+    materializer
+        .provisional_in_request(&txn, &[rel("item:4#viewer@user:12")])
+        .await
+        .unwrap();
+    assert_eq!(
+        current_role(&txn).await,
+        "parton_app",
+        "the request role is back"
+    );
+    txn.rollback().await.unwrap();
+    assert_eq!(
+        visible(&db, Some("12")).await,
+        [5],
+        "rolled back with the request"
+    );
+    let txn = as_request("7").await;
+    materializer
+        .provisional_in_request(&txn, &[rel("item:4#viewer@user:12")])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(visible(&db, Some("12")).await, [4, 5], "committed with it");
 
     // a change batch read before a rebuild never commits after it: held
     // after reading SpiceDB, released once a rebuild has committed newer

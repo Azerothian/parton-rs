@@ -1080,6 +1080,39 @@ impl MaterializerSlice {
         Ok(())
     }
 
+    /// [`MaterializerSlice::provisional`] from inside a request's
+    /// transaction (Postgres), which runs as the request role (`SET LOCAL
+    /// ROLE parton_app`, which may not write the materialized tables): the
+    /// rows are written as the session's own role (the owner, who keeps
+    /// them), then the request role is put back, all in `db`, so they
+    /// commit or roll back with the request's own rows. For a writer that
+    /// queues its SpiceDB change in its transaction and applies it after
+    /// the commit: its removals fail closed at once (and its additions are
+    /// visible at once) without waiting for the apply.
+    pub async fn provisional_in_request<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        updates: &[Update],
+    ) -> Result<(), Error> {
+        let role = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT current_user::text AS r",
+            ))
+            .await
+            .map_err(db_err)?
+            .and_then(|r| r.try_get::<String>("", "r").ok())
+            .ok_or_else(|| Error::msg("materializer: no current role"))?;
+        db.execute_unprepared("SET LOCAL ROLE NONE")
+            .await
+            .map_err(db_err)?;
+        let out = self.provisional(db, updates).await;
+        let back = format!("SET LOCAL ROLE \"{}\"", role.replace('"', "\"\""));
+        let restored = db.execute_unprepared(&back).await.map_err(db_err);
+        out?;
+        restored.map(|_| ())
+    }
+
     #[on(DB_SCHEMA)]
     async fn schema(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
         Ok(b.register(authz_member::Entity)
