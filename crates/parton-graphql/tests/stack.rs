@@ -593,6 +593,40 @@ async fn each_role_gets_its_schema_at_graphql_api() {
                 "{m}: {r}"
             );
         }
+        // a relationship SpiceDB's schema does not take, or one naming rows
+        // that do not exist, is refused before anything is queued or
+        // written, even of an allowlisted kind (`model#query`), with why
+        for (touch, why) in [
+            ("model:Note#query@user:10", "does not take `user` subjects"),
+            ("model:Note#query@role:2", "does not take `role` subjects"),
+            ("model:Note#query@user:*", "does not take `user:*` subjects"),
+            ("note:1#editor@user:*", "does not take `user:*` subjects"),
+            ("note:1#view@user:10", "has no relation `view`"),
+            ("nothing:1#member@user:10", "there is no type `nothing`"),
+            ("model:Note#query@role:02#member", "is not a role id"),
+            ("model:Note#query@role:999#member", "there is no role 999"),
+            ("note:1#editor@user:99999", "there is no user 99999"),
+        ] {
+            let q = format!("mutation {{ grant(touch: [\"{touch}\"]) }}");
+            let r = gql(&base, Some(9), json!({ "query": q })).await;
+            assert!(r["data"]["grant"].is_null(), "{touch}: {r}");
+            let message = r["errors"][0]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("invalid relationship") && message.contains(why),
+                "{touch}: {r}"
+            );
+        }
+        let (in_spicedb, _) = authz
+            .read(
+                &parton_spicedb::Filter::resource_type("model").relation("query"),
+                parton_spicedb::Consistency::Full,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !in_spicedb.iter().any(|r| r.resource.id == "Note"),
+            "no invalid grant reached SpiceDB: {in_spicedb:?}"
+        );
         let assign = |base: String| async move {
             gql(
                 &base,
