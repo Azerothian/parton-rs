@@ -134,7 +134,7 @@ async fn main() -> Result<(), Error> {
         .slice(TemporalizeSlice::new(
             env("PARTON_SIGNING_KEY")?.into_bytes(),
         ))
-        .slice(WorkflowsSlice)
+        .slice(WorkflowsSlice::new())
         // core models' writes run as workflows (an ormize plugin)
         .slice(WorkflowMutationsSlice::new([
             "Site", "SiteRole", "User", "Role", "Config",

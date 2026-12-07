@@ -116,7 +116,7 @@ async fn pages_follow_folder_grants() {
         .slice(TemporalizeSlice::new(
             b"0123456789abcdef0123456789abcdef".to_vec(),
         ))
-        .slice(WorkflowsSlice)
+        .slice(WorkflowsSlice::new())
         .slice(
             TemporalSlice::connect(&address, namespace)
                 .unwrap()

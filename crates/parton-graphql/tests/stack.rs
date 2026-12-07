@@ -207,7 +207,7 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         .slice(TemporalizeSlice::new(
             b"0123456789abcdef0123456789abcdef".to_vec(),
         ))
-        .slice(WorkflowsSlice)
+        .slice(WorkflowsSlice::new())
         .slice(WorkflowMutationsSlice::new(["Config", "Note"]))
         .slice(Recorder::default())
         .slice(

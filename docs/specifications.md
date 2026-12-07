@@ -1774,7 +1774,7 @@ system-only; and the workflow mutation plugin.
 | `parton.provisional` | `MaterializerSlice::provisional` in its own transaction (no-op without a materializer) |
 | `parton.spicedbWrite` | `Authz::write(updates)`, returns the revision |
 | `parton.planRole` | the site's site roles: touch `site_role:<target>#member@user:<id>`, delete the user from every other site role of the site; a role not mapped to the site → `Parton.Validation` |
-| `parton.provisionUser` | find a user by `subject`; update email / first / last name, or insert (`disabled = false`); empty subject or user name → `Parton.Validation`; an insert that hits a unique constraint re-reads by subject (a concurrent provisioning won: its id) and otherwise fails non-retryably with `Parton.Conflict` `the user name is already taken` |
+| `parton.provisionUser` | find a user by `subject`; update email / first / last name, or (with `link`) link the one user with the verified email (§12.5), or insert (`disabled = false`); empty subject or user name → `Parton.Validation`; an insert that hits a unique constraint re-reads by subject (a concurrent provisioning won: its id) and otherwise fails non-retryably with `Parton.Conflict` `the user name is already taken` |
 | `parton.syncStructure` | `parton_spicedb::structure::sync` (§10.11) with the materializer if loaded; returns how many relationships changed; a bad spec → `Parton.Validation` |
 
 Caller errors are non-retryable `ApplicationFailure`s; everything else is a
@@ -1816,6 +1816,28 @@ subject; first/last name from `given_name` / `family_name`), and records the
 parton user id in the login's claims under `PARTON_USER_ID_CLAIM` =
 `"parton:user_id"`. A failure refuses the login (403); a new subject whose
 user name another user has fails at once (`Parton.Conflict`).
+
+**Linking by verified email** (`WorkflowsSlice::new().link_verified_email(
+EmailLinking::default())`, off by default; the policy and the provider's
+`email_verified` claim, `true` or `"true"`, go into `ProvisionInput.link` /
+`.email_verified`). A subject no user has, with a non-empty email, is
+matched against `lower(btrim(users.email))` in one transaction (rows
+locked):
+
+- no user has it: a new user, as above;
+- exactly one user, the provider asserted `email_verified`, the user has
+  no subject, is not disabled and has no local password (a row in
+  `EmailLinking::password_table`, default `user_passwords`; none if the
+  table does not exist), unless `EmailLinking::with_password(true)`: the
+  user's `subject` is set (`WHERE subject IS NULL`), so the login is that
+  user (same id, role rows, memberships);
+- otherwise (unverified, more than one user, disabled, a password, another
+  subject's already, linked meanwhile): refused, non-retryably, as
+  `Parton.Refused` `the login was refused`; the reason is logged, never
+  returned.
+
+Never by user name: a user name another user has is still the conflict
+above.
 
 ### 12.6 `WorkflowMutationsSlice` (ormize mutation plugin)
 

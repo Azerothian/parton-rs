@@ -19,7 +19,16 @@
 //!   user from an OIDC login, by subject. [`WorkflowsSlice`] runs it on
 //!   `OAUTH_LOGIN` and records the user id in the login's claims
 //!   ([`PARTON_USER_ID_CLAIM`]). A new subject whose user name another user
-//!   already has fails at once (`Parton.Conflict`, not retried).
+//!   already has fails at once (`Parton.Conflict`, not retried). With
+//!   [`WorkflowsSlice::link_verified_email`], a new subject whose provider
+//!   asserts `email_verified: true` for an email exactly one user has
+//!   (case-insensitive, trimmed) is **linked** to that user instead (its
+//!   `subject` set: same id, role, memberships), if the user has no subject
+//!   yet, is not disabled and (unless [`EmailLinking::with_password`]) has
+//!   no local password; any other match of an existing user's email
+//!   (unverified, ambiguous, disabled, password, linked to another subject)
+//!   is refused (`Parton.Refused`, saying nothing of why; the reason is
+//!   logged). Never by user name alone.
 //! - [`SyncStructureWorkflow`] (`syncStructureWorkflow`): copy a row's
 //!   structural relationship (an item's `parent`) to SpiceDB
 //!   ([`parton_spicedb::structure::sync`]): it locks the row, so started
@@ -139,7 +148,62 @@ pub struct ProvisionInput {
     /// it); absent: the workflow's own queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_queue: Option<String>,
+    /// The provider asserted the email verified (`email_verified: true`).
+    #[serde(default)]
+    pub email_verified: bool,
+    /// Link a new subject to an existing user by verified email (see
+    /// [`EmailLinking`]); absent: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<EmailLinking>,
 }
+
+/// Linking a new OIDC subject to an existing user (one with no subject: a
+/// migrated or locally created account) by the provider's verified email.
+/// See the [crate docs](crate).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailLinking {
+    /// Also link a user who has a local password (default `false`: such an
+    /// account is refused, so an identity provider that lets anyone claim
+    /// an address can never take over a password account).
+    #[serde(default)]
+    pub with_password: bool,
+    /// The table whose row for a user (`user_id`) means a local password
+    /// (default `user_passwords`, `parton-auth-local`'s); if it does not
+    /// exist, nobody has one.
+    #[serde(default = "default_password_table")]
+    pub password_table: String,
+}
+
+fn default_password_table() -> String {
+    "user_passwords".into()
+}
+
+impl Default for EmailLinking {
+    fn default() -> Self {
+        EmailLinking {
+            with_password: false,
+            password_table: default_password_table(),
+        }
+    }
+}
+
+impl EmailLinking {
+    /// Link accounts that have a local password too.
+    pub fn with_password(mut self, on: bool) -> Self {
+        self.with_password = on;
+        self
+    }
+
+    /// The table that holds local passwords (`user_id`).
+    pub fn password_table(mut self, table: impl Into<String>) -> Self {
+        self.password_table = table.into();
+        self
+    }
+}
+
+/// A provisioning the email-linking rules refuse (non-retryable, saying
+/// nothing of why).
+const REFUSED: &str = "the login was refused";
 
 /// [`SyncStructureWorkflow`]'s input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +231,152 @@ fn caller(kind: &str, message: impl Into<String>) -> ActivityError {
 /// A transient error: retried.
 fn transient(e: impl std::fmt::Display) -> ActivityError {
     ActivityError::from(ApplicationFailure::builder(anyhow::anyhow!(e.to_string())).build())
+}
+
+/// Insert a user for a new subject (the subject arriving meanwhile is used;
+/// a user name another user has is refused at once).
+async fn insert_user(
+    db: &sea_orm::DatabaseConnection,
+    input: ProvisionInput,
+) -> Result<i32, ActivityError> {
+    let inserted = user::ActiveModel {
+        user_name: Set(input.user_name),
+        subject: Set(Some(input.subject.clone())),
+        email: Set(input.email),
+        first_name: Set(input.first_name),
+        last_name: Set(input.last_name),
+        disabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await;
+    match inserted {
+        Ok(u) => Ok(u.id),
+        Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
+            // the subject arrived meanwhile (use it), or the user name is
+            // another user's: retrying cannot help
+            let found = user::Entity::find()
+                .filter(user::Column::Subject.eq(input.subject.as_str()))
+                .one(db)
+                .await
+                .map_err(transient)?;
+            match found {
+                Some(u) => Ok(u.id),
+                None => {
+                    tracing::warn!(subject = %input.subject, "parton-workflows: the user name is taken");
+                    Err(caller("Parton.Conflict", "the user name is already taken"))
+                }
+            }
+        }
+        Err(e) => Err(transient(e)),
+    }
+}
+
+/// What linking a new subject by email came to.
+enum Linked {
+    /// Linked to this user.
+    User(i32),
+    /// No user has the email: a new user is made.
+    NoMatch,
+    /// Some user has it but may not be linked (the reason, for the log).
+    Refused(&'static str),
+}
+
+/// Link `input.subject` to the one user whose email is `input.email`
+/// (trimmed, case-insensitive), under [`EmailLinking`]'s rules, in one
+/// transaction (the user's row locked; its subject set only while still
+/// empty).
+async fn link_by_email(
+    db: &sea_orm::DatabaseConnection,
+    input: &ProvisionInput,
+) -> Result<Linked, ActivityError> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let Some(policy) = &input.link else {
+        return Ok(Linked::NoMatch);
+    };
+    let email = input
+        .email
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let pg = |sql: &str, v: Vec<sea_orm::Value>| {
+        Statement::from_sql_and_values(DbBackend::Postgres, sql, v)
+    };
+    let txn = db.begin().await.map_err(transient)?;
+    let rows = txn
+        .query_all_raw(pg(
+            "SELECT id, disabled, subject IS NOT NULL AS linked FROM users \
+             WHERE lower(btrim(email)) = $1 ORDER BY id FOR UPDATE",
+            vec![email.into()],
+        ))
+        .await
+        .map_err(transient)?;
+    let refused = |why| Ok(Linked::Refused(why));
+    let (id, disabled, linked): (i32, bool, bool) = match rows.as_slice() {
+        [] => return Ok(Linked::NoMatch),
+        [r] => (
+            r.try_get("", "id").map_err(transient)?,
+            r.try_get("", "disabled").map_err(transient)?,
+            r.try_get("", "linked").map_err(transient)?,
+        ),
+        _ => return refused("the email is more than one user's"),
+    };
+    if !input.email_verified {
+        return refused("the provider did not verify the email");
+    }
+    if linked {
+        return refused("the user is linked to another subject");
+    }
+    if disabled {
+        return refused("the user is disabled");
+    }
+    if !policy.with_password {
+        let t = &policy.password_table;
+        let plain = !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !plain {
+            return refused("the password table is not a plain identifier");
+        }
+        let exists = txn
+            .query_one_raw(pg(
+                "SELECT to_regclass($1) IS NOT NULL AS e",
+                vec![format!("public.{t}").into()],
+            ))
+            .await
+            .map_err(transient)?
+            .and_then(|r| r.try_get::<bool>("", "e").ok())
+            .unwrap_or(false);
+        if exists {
+            let has = txn
+                .query_one_raw(pg(
+                    &format!("SELECT EXISTS (SELECT 1 FROM \"{t}\" WHERE user_id = $1) AS e"),
+                    vec![id.into()],
+                ))
+                .await
+                .map_err(transient)?
+                .and_then(|r| r.try_get::<bool>("", "e").ok())
+                .unwrap_or(true);
+            if has {
+                return refused("the user has a local password");
+            }
+        }
+    }
+    let n = txn
+        .execute_raw(pg(
+            "UPDATE users SET subject = $2 WHERE id = $1 AND subject IS NULL",
+            vec![id.into(), input.subject.clone().into()],
+        ))
+        .await
+        .map_err(transient)?
+        .rows_affected();
+    if n != 1 {
+        return refused("the user was linked meanwhile");
+    }
+    txn.commit().await.map_err(transient)?;
+    tracing::info!(subject = %input.subject, user = id, "parton-workflows: linked a login to an existing user by verified email");
+    Ok(Linked::User(id))
 }
 
 /// The core activities.
@@ -333,42 +543,19 @@ impl CoreActivities {
                 am.update(&db).await.map_err(transient)?;
                 id
             }
-            None => {
-                let inserted = user::ActiveModel {
-                    user_name: Set(input.user_name),
-                    subject: Set(Some(input.subject.clone())),
-                    email: Set(input.email),
-                    first_name: Set(input.first_name),
-                    last_name: Set(input.last_name),
-                    disabled: Set(false),
-                    ..Default::default()
-                }
-                .insert(&db)
-                .await;
-                match inserted {
-                    Ok(u) => u.id,
-                    Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-                        // the subject arrived meanwhile (use it), or the user
-                        // name is another user's: retrying cannot help
-                        let found = user::Entity::find()
-                            .filter(user::Column::Subject.eq(input.subject.as_str()))
-                            .one(&db)
-                            .await
-                            .map_err(transient)?;
-                        match found {
-                            Some(u) => u.id,
-                            None => {
-                                tracing::warn!(subject = %input.subject, "parton-workflows: the user name is taken");
-                                return Err(caller(
-                                    "Parton.Conflict",
-                                    "the user name is already taken",
-                                ));
-                            }
-                        }
+            None if input.link.is_some()
+                && input.email.as_deref().is_some_and(|e| !e.trim().is_empty()) =>
+            {
+                match link_by_email(&db, &input).await? {
+                    Linked::User(id) => id,
+                    Linked::Refused(why) => {
+                        tracing::warn!(subject = %input.subject, reason = why, "parton-workflows: refused to provision a login");
+                        return Err(caller("Parton.Refused", REFUSED));
                     }
-                    Err(e) => return Err(transient(e)),
+                    Linked::NoMatch => insert_user(&db, input).await?,
                 }
             }
+            None => insert_user(&db, input).await?,
         };
         Ok(id.into())
     }
@@ -695,8 +882,24 @@ impl Workflows {
 /// Registers the core workflows on the workflow queue's worker and their
 /// activities on the [`CORE_QUEUE`] worker (adding it to
 /// `TEMPORAL_QUEUES`), and provisions users on `OAUTH_LOGIN`.
-#[derive(Debug, Default)]
-pub struct WorkflowsSlice;
+#[derive(Debug, Default, Clone)]
+pub struct WorkflowsSlice {
+    link: Option<EmailLinking>,
+}
+
+impl WorkflowsSlice {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Link a login's new subject to an existing user by the provider's
+    /// verified email (see the [crate docs](crate) and [`EmailLinking`]).
+    /// Off by default.
+    pub fn link_verified_email(mut self, policy: EmailLinking) -> Self {
+        self.link = Some(policy);
+        self
+    }
+}
 
 #[slice(
     name = "parton-workflows",
@@ -757,6 +960,12 @@ impl WorkflowsSlice {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
+        // `true`, or the string "true" (some providers)
+        let email_verified = match user.claims.get("email_verified") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(v)) => v == "true",
+            _ => false,
+        };
         let input = ProvisionInput {
             context,
             subject: user.subject.clone(),
@@ -765,6 +974,8 @@ impl WorkflowsSlice {
             first_name: claim("given_name"),
             last_name: claim("family_name"),
             activity_queue: None,
+            email_verified,
+            link: self.link.clone(),
         };
         let id = Workflows::from_loaf(&loaf)?.provision_user(input).await?;
         if !user.claims.is_object() {

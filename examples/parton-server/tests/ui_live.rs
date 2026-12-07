@@ -142,7 +142,7 @@ async fn ui_data_layer_against_parton_rs() {
         .slice(TemporalizeSlice::new(
             b"0123456789abcdef0123456789abcdef".to_vec(),
         ))
-        .slice(WorkflowsSlice)
+        .slice(WorkflowsSlice::new())
         .slice(
             TemporalSlice::connect(&address, namespace)
                 .unwrap()
