@@ -14,6 +14,12 @@ pub const NAME: &str = "spicedb";
 /// Definitions of the same name merge.
 pub const SPICEDB_SCHEMA: Event<AuthzSchema> = Event::new("spicedb:schema");
 
+/// Waterfall: the names of the functions a role can be granted
+/// (`function:<service>/<verb>#call`, [`crate::function_schema`]); the
+/// slice serving them adds them (parton-temporalize), and the authorization
+/// file checks its `functions` grants against them.
+pub const AUTHZ_FUNCTIONS: Event<Vec<String>> = Event::new("spicedb:functions");
+
 /// Emitted once connected and the schema is written, inside `INITIALIZE`.
 pub const SPICEDB_READY: Signal = Signal::new("spicedb:ready");
 
@@ -27,7 +33,7 @@ pub struct SpiceDbSlice {
     schema: Mutex<Option<AuthzSchema>>,
 }
 
-#[slice(name = NAME, allow(SPICEDB_SCHEMA, SPICEDB_READY))]
+#[slice(name = NAME, allow(SPICEDB_SCHEMA, SPICEDB_READY, AUTHZ_FUNCTIONS))]
 impl SpiceDbSlice {
     /// `endpoint`: `http://spicedb:50051`.
     pub fn new(endpoint: impl Into<String>, preshared_key: impl Into<String>) -> Self {

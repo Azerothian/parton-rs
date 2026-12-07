@@ -726,8 +726,10 @@ async fn set_password_is_a_system_only_workflow() {
         .slice(Seed)
         .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))
         .slice(
+            // the workflow and its activities on the one queue
             TemporalSlice::connect(&address, namespace)
                 .unwrap()
+                .workflow_queue(queue.clone())
                 .worker(queue.clone()),
         )
         .slice(TemporalizeSlice::new(KEY).permissions(parton_spicedb::SpiceDbPermissions::new()))
@@ -774,6 +776,7 @@ async fn set_password_is_a_system_only_workflow() {
                 context,
                 user_id: 1,
                 hash: hash.clone(),
+                activity_queue: None,
             },
         )
         .await;

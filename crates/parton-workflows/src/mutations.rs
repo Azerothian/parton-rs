@@ -18,8 +18,8 @@
 //! `csvWorkflow` and `<model-service>.csv`, the upload's rows in one
 //! transaction).
 //!
-//! Run a worker on `parton_temporalize::DEFAULT_QUEUE` (or the
-//! `TemporalizeSlice::queue` you set).
+//! The workflows run on the workflow queue (`parton.workflows`), each
+//! activity on its model's queue (`parton.<Model>`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

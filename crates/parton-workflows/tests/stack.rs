@@ -14,11 +14,9 @@ use parton_spicedb::{
     AuthzSchema, Command, Definition, MaterializerSlice, PartonAuthzSlice, RlsPolicies,
     SpiceDbRoles, SpiceDbSlice, TablePolicy, SPICEDB_SCHEMA,
 };
-use parton_temporal::TemporalSlice;
+use parton_temporal::{QueueSet, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
-use parton_workflows::{
-    Changes, ProvisionInput, Workflows, WorkflowsSlice, CORE_QUEUE, PARTON_USER_ID_CLAIM,
-};
+use parton_workflows::{Changes, ProvisionInput, Workflows, WorkflowsSlice, PARTON_USER_ID_CLAIM};
 use sandwich::{slice, Error, Jam, Loaf};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
 use serde_json::{json, Value};
@@ -135,7 +133,9 @@ async fn core_mutations_run_as_workflows() {
         .slice(
             TemporalSlice::connect(&address, namespace)
                 .unwrap()
-                .worker(CORE_QUEUE),
+                // every queue the slices serve: parton.workflows, parton.core,
+                // parton.<Model>
+                .poll(QueueSet::All),
         )
         .load()
         .await
@@ -240,6 +240,7 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         email: Some(email.into()),
         first_name: None,
         last_name: None,
+        activity_queue: None,
     };
     let first = within(wf.provision_user(provision("a@example")))
         .await

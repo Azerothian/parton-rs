@@ -29,6 +29,7 @@ roles:
     models: { Location: [query, read] }
     fields: { email: [hide], User.name: [hidden] }
     items: [{ path: "/a/*", grant: [] }]
+    functions: [notes.archive, Notes.x, nodot, "*"]
 site_roles:
   - { site: main, role: clinet }
   - { site: main, role: client, default: true }
@@ -50,6 +51,8 @@ policies:
         "roles.client.fields.User.name: unknown field rule `hidden` (use hide, readonly)",
         "roles.client.items[0].path: `/a/*` is not a subtree",
         "roles.client.items[0].grant: no relation to grant",
+        "roles.client.functions.Notes.x: a function is `<service>.<verb>` (or `*`)",
+        "roles.client.functions.nodot: a function is `<service>.<verb>` (or `*`)",
         "site_roles[0].role: unknown role `clinet`",
         "site_roles[2]: `main/client` is listed twice",
         "relationships[0]: `not a relationship` is not",

@@ -31,9 +31,9 @@ use parton_spicedb::{
     MaterializerSlice, PartonAuthzSlice, Rel, RlsPolicies, SpiceDbRoles, SpiceDbSlice, Update,
     MODEL_PERMISSIONS,
 };
-use parton_temporal::TemporalSlice;
+use parton_temporal::{QueueSet, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
-use parton_workflows::{WorkflowsSlice, CORE_QUEUE};
+use parton_workflows::WorkflowsSlice;
 use sandwich::{slice, Error, Jam};
 use sea_orm::ConnectionTrait;
 use serde_json::{json, Map, Value};
@@ -146,8 +146,9 @@ async fn ui_data_layer_against_parton_rs() {
         .slice(
             TemporalSlice::connect(&address, namespace)
                 .unwrap()
-                .worker(CORE_QUEUE)
-                .worker(parton_temporalize::DEFAULT_QUEUE),
+                // every queue the slices serve: parton.workflows, parton.core,
+                // parton.<Model>, parton.functions
+                .poll(QueueSet::All),
         )
         // as parton-server: sessions, and local login for the admin role
         .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))

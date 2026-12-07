@@ -28,7 +28,7 @@ pub mod slice;
 pub mod store;
 
 pub use materialize::{authz_version, subject_set, MaterializerSlice, EVERYONE};
-pub use slice::{SpiceDbSlice, SPICEDB_READY, SPICEDB_SCHEMA};
+pub use slice::{SpiceDbSlice, AUTHZ_FUNCTIONS, SPICEDB_READY, SPICEDB_SCHEMA};
 pub mod rls;
 
 pub use rls::{Check, Command, Ids, RlsError, RlsPolicies, TablePolicy, MODEL_PERMISSIONS};
@@ -37,7 +37,10 @@ pub mod roles;
 pub use roles::{base_schema, record_role_writes, role_members, PartonAuthzSlice, SpiceDbRoles};
 pub mod permission;
 
-pub use permission::{model_schema, SpiceDbPermission, SpiceDbPermissions};
+pub use permission::{
+    function_name, function_object_id, function_schema, model_schema, SpiceDbPermission,
+    SpiceDbPermissions,
+};
 pub mod structure;
 pub mod watch;
 

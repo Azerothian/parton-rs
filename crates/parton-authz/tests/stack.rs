@@ -24,8 +24,9 @@ use parton_core::PartonContext;
 use parton_data::{DataSlice, DATA_MODELS};
 use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice, DB_SCHEMA};
 use parton_spicedb::{
-    model_schema, Authz, AuthzSchema, Consistency, MaterializerSlice, Object, PartonAuthzSlice,
-    Rel, RelationCopy, SpiceDbRoles, SpiceDbSlice, Subject, Update, SPICEDB_SCHEMA,
+    function_schema, model_schema, Authz, AuthzSchema, Consistency, MaterializerSlice, Object,
+    PartonAuthzSlice, Rel, RelationCopy, SpiceDbRoles, SpiceDbSlice, Subject, Update,
+    AUTHZ_FUNCTIONS, SPICEDB_SCHEMA,
 };
 use sandwich::{slice, Error, Jam, Loaf};
 use sea_orm::{
@@ -111,7 +112,15 @@ impl App {
 
     #[on(SPICEDB_SCHEMA)]
     async fn schema(self: Arc<Self>, s: AuthzSchema) -> Result<AuthzSchema, Error> {
-        Ok(model_schema(s))
+        Ok(function_schema(model_schema(s)))
+    }
+
+    /// The named functions a role can be granted (as parton-temporalize
+    /// answers for its functions).
+    #[on(AUTHZ_FUNCTIONS)]
+    async fn functions(self: Arc<Self>, mut f: Vec<String>) -> Result<Vec<String>, Error> {
+        f.extend(["notes.archive".to_string(), "notes.restore".to_string()]);
+        Ok(f)
     }
 }
 
@@ -121,8 +130,10 @@ sites:
 roles:
   admin:
     models: { "*": [query, mutate] }
+    functions: ["*"]
   client:
     models: { Client: [query], Location: [query], Document: [query] }
+    functions: [notes.archive]
     fields: { Location.state: [readonly], User.email: [hide] }
     items: [{ path: /portal/**, grant: [viewer] }]
   public:
@@ -462,6 +473,10 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     for r in [
         format!("model:Location#query@role:{client}#member"),
         format!("model:UserClient#mutate@role:{admin}#member"),
+        // function grants: by name, and `*` for every function
+        format!("function:notes/archive#call@role:{client}#member"),
+        format!("function:notes/archive#call@role:{admin}#member"),
+        format!("function:notes/restore#call@role:{admin}#member"),
         format!("model_field:User/email#hide@role:{client}#member"),
         format!("item:2#viewer@site_role:{sr_client}#member"),
         // the default (anonymous) role's pages are everyone's
@@ -696,10 +711,12 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
             "permission: view_published, when: \"state",
             "permission: view_publishd, when: \"state",
         )
-        .replace("subject_column: user_id", "subject_column: person_id");
+        .replace("subject_column: user_id", "subject_column: person_id")
+        .replace("functions: [notes.archive]", "functions: [notes.archiv]");
     let e = apply(&loaf, &bad, false).await.unwrap_err().to_string();
     for want in [
         "roles.client.models.Documnet: unknown model",
+        "roles.client.functions.notes.archiv: unknown function",
         "roles.client.fields.User.mail: `User` has no field `mail`",
         "policies.locations.select: `client` has no `view_publishd`",
         "copies[0]: `user_clients` has no column `person_id`",

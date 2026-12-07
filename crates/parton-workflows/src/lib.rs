@@ -1,6 +1,8 @@
 //! # parton-workflows
 //!
-//! parton's core mutations as Temporal workflows on [`CORE_QUEUE`]. They are
+//! parton's core mutations as Temporal workflows on the workflow queue
+//! (`parton_temporal::workflow_queue`, `parton.workflows`), their
+//! activities on [`CORE_QUEUE`] (`parton.core`). They are
 //! **system-only**: each carries a context signed by `parton-temporalize`'s
 //! signer for the system ([`parton_core::PartonContext::system`]), and the
 //! first activity refuses anything else (non-retryably).
@@ -48,7 +50,7 @@ use parton_sea_orm::SeaOrmSlice;
 use parton_spicedb::{
     MaterializerSlice, Object, Rel, SpiceDbSlice, StructureSpec, Subject, SyncError, Update,
 };
-use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_WORKER};
+use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_WORKER};
 use parton_temporalize::TemporalizeSlice;
 use sandwich::{slice, Error, Loaf, ResultExt};
 use sea_orm::{
@@ -62,7 +64,8 @@ use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::{ActivityOptions, WorkflowContext, WorkflowContextView, WorkflowResult};
 
-/// The task queue the core workflows and activities run on.
+/// The task queue the core activities run on (the workflows run on the
+/// workflow queue).
 pub const CORE_QUEUE: &str = "parton.core";
 
 /// The claim [`WorkflowsSlice`] adds to an `OAUTH_LOGIN` user: the parton
@@ -103,6 +106,10 @@ pub struct GrantInput {
     /// A signed system context.
     pub context: Value,
     pub changes: Changes,
+    /// The queue the workflow runs its activities on ([`Workflows`] sets
+    /// it); absent: the workflow's own queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
 }
 
 /// [`AssignRoleWorkflow`]'s input.
@@ -113,6 +120,10 @@ pub struct AssignRoleInput {
     pub site_id: i64,
     /// `None`: no role on the site (its default applies).
     pub role_id: Option<i64>,
+    /// The queue the workflow runs its activities on ([`Workflows`] sets
+    /// it); absent: the workflow's own queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
 }
 
 /// [`ProvisionUserWorkflow`]'s input.
@@ -124,6 +135,10 @@ pub struct ProvisionInput {
     pub email: Option<String>,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
+    /// The queue the workflow runs its activities on ([`Workflows`] sets
+    /// it); absent: the workflow's own queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
 }
 
 /// [`SyncStructureWorkflow`]'s input.
@@ -133,6 +148,10 @@ pub struct SyncInput {
     pub spec: StructureSpec,
     /// The row's id.
     pub id: i64,
+    /// The queue the workflow runs its activities on ([`Workflows`] sets
+    /// it); absent: the workflow's own queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
 }
 
 /// A caller error: never retried.
@@ -372,8 +391,12 @@ impl CoreActivities {
     }
 }
 
-fn step() -> ActivityOptions {
-    ActivityOptions::start_to_close_timeout(STEP)
+/// One step's options: on `queue` (the input's activity queue), else the
+/// workflow's own.
+fn step(queue: &Option<String>) -> ActivityOptions {
+    let mut o = ActivityOptions::start_to_close_timeout(STEP);
+    o.task_queue = queue.clone();
+    o
 }
 
 /// Touch / delete relationships: provisional rows, then SpiceDB.
@@ -392,12 +415,13 @@ impl GrantWorkflow {
     #[run(name = "grantWorkflow")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
         let input = ctx.state(|s| s.input.clone());
-        ctx.execute_activity(CoreActivities::authorize, input.context, step())
+        let q = input.activity_queue.clone();
+        ctx.execute_activity(CoreActivities::authorize, input.context, step(&q))
             .await?;
-        ctx.execute_activity(CoreActivities::provisional, input.changes.clone(), step())
+        ctx.execute_activity(CoreActivities::provisional, input.changes.clone(), step(&q))
             .await?;
         let token = ctx
-            .execute_activity(CoreActivities::spicedb_write, input.changes, step())
+            .execute_activity(CoreActivities::spicedb_write, input.changes, step(&q))
             .await?;
         Ok(token)
     }
@@ -419,15 +443,16 @@ impl AssignRoleWorkflow {
     #[run(name = "assignRoleWorkflow")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
         let input = ctx.state(|s| s.input.clone());
-        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step())
+        let q = input.activity_queue.clone();
+        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step(&q))
             .await?;
         let changes = ctx
-            .execute_activity(CoreActivities::plan_role, input, step())
+            .execute_activity(CoreActivities::plan_role, input, step(&q))
             .await?;
-        ctx.execute_activity(CoreActivities::provisional, changes.clone(), step())
+        ctx.execute_activity(CoreActivities::provisional, changes.clone(), step(&q))
             .await?;
         let token = ctx
-            .execute_activity(CoreActivities::spicedb_write, changes, step())
+            .execute_activity(CoreActivities::spicedb_write, changes, step(&q))
             .await?;
         Ok(token)
     }
@@ -449,10 +474,11 @@ impl ProvisionUserWorkflow {
     #[run(name = "provisionUserWorkflow")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<i64> {
         let input = ctx.state(|s| s.input.clone());
-        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step())
+        let q = input.activity_queue.clone();
+        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step(&q))
             .await?;
         let id = ctx
-            .execute_activity(CoreActivities::provision_user, input, step())
+            .execute_activity(CoreActivities::provision_user, input, step(&q))
             .await?;
         Ok(id)
     }
@@ -474,20 +500,23 @@ impl SyncStructureWorkflow {
     #[run(name = "syncStructureWorkflow")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<usize> {
         let input = ctx.state(|s| s.input.clone());
-        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step())
+        let q = input.activity_queue.clone();
+        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step(&q))
             .await?;
         let n = ctx
-            .execute_activity(CoreActivities::sync_structure, input, step())
+            .execute_activity(CoreActivities::sync_structure, input, step(&q))
             .await?;
         Ok(n)
     }
 }
 
-/// Starts the core workflows and waits for them.
+/// Starts the core workflows (on the workflow queue, their activities on
+/// [`CORE_QUEUE`]) and waits for them.
 #[derive(Clone)]
 pub struct Workflows {
     client: Client,
     queue: String,
+    activity_queue: String,
 }
 
 fn unique(kind: &str) -> String {
@@ -502,18 +531,31 @@ impl Workflows {
     pub fn new(client: Client) -> Self {
         Workflows {
             client,
-            queue: CORE_QUEUE.into(),
+            queue: parton_temporal::WORKFLOW_QUEUE.into(),
+            activity_queue: CORE_QUEUE.into(),
         }
     }
 
-    /// From the jam's `TemporalSlice` client.
+    /// From the jam's `TemporalSlice` client, on its workflow queue.
     pub fn from_loaf(loaf: &Loaf) -> Result<Self, Error> {
-        Ok(Self::new(TemporalSlice::client_from_loaf(loaf)?))
+        Ok(Self::new(TemporalSlice::client_from_loaf(loaf)?)
+            .queue(parton_temporal::workflow_queue(loaf)))
     }
 
+    /// The queue the workflows start on (default `parton.workflows`).
     pub fn queue(mut self, q: impl Into<String>) -> Self {
         self.queue = q.into();
         self
+    }
+
+    /// The queue their activities run on (default [`CORE_QUEUE`]).
+    pub fn activity_queue(mut self, q: impl Into<String>) -> Self {
+        self.activity_queue = q.into();
+        self
+    }
+
+    fn aq(&self) -> Option<String> {
+        Some(self.activity_queue.clone())
     }
 
     fn opts(&self, id: &str) -> WorkflowStartOptions {
@@ -527,7 +569,11 @@ impl Workflows {
             .client
             .start_workflow(
                 GrantWorkflow::run,
-                GrantInput { context, changes },
+                GrantInput {
+                    context,
+                    changes,
+                    activity_queue: self.aq(),
+                },
                 self.opts(&id),
             )
             .await
@@ -551,6 +597,7 @@ impl Workflows {
             user_id,
             site_id,
             role_id,
+            activity_queue: self.aq(),
         };
         let h = self
             .client
@@ -575,7 +622,12 @@ impl Workflows {
         self.client
             .start_workflow(
                 SyncStructureWorkflow::run,
-                SyncInput { context, spec, id },
+                SyncInput {
+                    context,
+                    spec,
+                    id,
+                    activity_queue: self.aq(),
+                },
                 self.opts(&wid),
             )
             .await
@@ -585,7 +637,8 @@ impl Workflows {
 
     /// Create or update a user by subject; returns the user id. The workflow
     /// id is the subject's, so concurrent logins of one user run it once.
-    pub async fn provision_user(&self, input: ProvisionInput) -> Result<i64, Error> {
+    pub async fn provision_user(&self, mut input: ProvisionInput) -> Result<i64, Error> {
+        input.activity_queue = self.aq();
         let id = format!("parton-provision-{}", input.subject);
         let h = self
             .client
@@ -598,9 +651,9 @@ impl Workflows {
     }
 }
 
-/// Registers the core workflows and activities on the [`CORE_QUEUE`]
-/// worker (run `TemporalSlice::worker(CORE_QUEUE)`), and provisions users on
-/// `OAUTH_LOGIN`.
+/// Registers the core workflows on the workflow queue's worker and their
+/// activities on the [`CORE_QUEUE`] worker (adding it to
+/// `TEMPORAL_QUEUES`), and provisions users on `OAUTH_LOGIN`.
 #[derive(Debug, Default)]
 pub struct WorkflowsSlice;
 
@@ -617,7 +670,9 @@ impl WorkflowsSlice {
         mut opts: WorkerOptions,
     ) -> Result<WorkerOptions, Error> {
         if opts.task_queue == CORE_QUEUE {
-            opts.register_activities(CoreActivities::new(loaf));
+            opts.register_activities(CoreActivities::new(loaf.clone()));
+        }
+        if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
             opts.register_workflow::<GrantWorkflow>().handler_err()?;
             opts.register_workflow::<AssignRoleWorkflow>()
                 .handler_err()?;
@@ -627,6 +682,12 @@ impl WorkflowsSlice {
                 .handler_err()?;
         }
         Ok(opts)
+    }
+
+    #[on(TEMPORAL_QUEUES)]
+    async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        q.push(CORE_QUEUE.into());
+        Ok(q)
     }
 
     /// Provision the user, and record its id in the login's claims.
@@ -654,6 +715,7 @@ impl WorkflowsSlice {
             email: user.email.clone(),
             first_name: claim("given_name"),
             last_name: claim("family_name"),
+            activity_queue: None,
         };
         let id = Workflows::from_loaf(&loaf)?.provision_user(input).await?;
         if !user.claims.is_object() {

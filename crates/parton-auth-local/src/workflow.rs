@@ -29,6 +29,9 @@ pub struct SetPasswordInput {
     pub user_id: i64,
     /// The new password's argon2id PHC string.
     pub hash: String,
+    /// The queue the activities run on; absent: the workflow's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
 }
 
 fn caller(kind: &str, message: impl Into<String>) -> ActivityError {
@@ -119,8 +122,10 @@ impl AuthLocalActivities {
     }
 }
 
-fn step() -> ActivityOptions {
-    ActivityOptions::start_to_close_timeout(Duration::from_secs(30))
+fn step(queue: &Option<String>) -> ActivityOptions {
+    let mut o = ActivityOptions::start_to_close_timeout(Duration::from_secs(30));
+    o.task_queue = queue.clone();
+    o
 }
 
 /// Set a user's password (system-only).
@@ -139,19 +144,21 @@ impl SetPasswordWorkflow {
     #[run(name = "setPasswordWorkflow")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         let input = ctx.state(|s| s.input.clone());
+        let q = input.activity_queue.clone();
         ctx.execute_activity(
             AuthLocalActivities::authorize,
             input.context.clone(),
-            step(),
+            step(&q),
         )
         .await?;
-        ctx.execute_activity(AuthLocalActivities::set_password, input, step())
+        ctx.execute_activity(AuthLocalActivities::set_password, input, step(&q))
             .await?;
         Ok(())
     }
 }
 
-/// Run [`SetPasswordWorkflow`] on `queue` and wait for it.
+/// Run [`SetPasswordWorkflow`] on `queue` (the workflow queue; its
+/// activities on the input's `activity_queue`) and wait for it.
 pub async fn run_set_password(
     client: &Client,
     queue: &str,

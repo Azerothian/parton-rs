@@ -550,6 +550,13 @@ against fixation); store `SessionUser {user, expires}` under
   `Signal<Vec<String>>`.
 - `TEMPORAL_SCHEDULES` = `"temporal:schedules"`: `Event<Vec<ScheduleSpec>>`
   on `READY` after the workers start.
+- `TEMPORAL_QUEUES` = `"temporal:queues"`: `Event<Vec<String>>` on `READY`
+  before the workers start: each slice adds the activity queues it serves
+  (only run with a queue set other than `Listed`, §6.3).
+- `WORKFLOW_QUEUE` = `"parton.workflows"`; `workflow_queue(&loaf)`: the
+  jam's `TemporalSlice` workflow queue (that default without one).
+- `QUEUES_ENV` = `"PARTON_TEMPORAL_QUEUES"`, `WORKER_THREADS_ENV` =
+  `"PARTON_TEMPORAL_WORKER_THREADS"`.
 
 ### 6.2 Builder
 
@@ -558,24 +565,53 @@ against fixation); store `SessionUser {user, expires}` under
 | `TemporalSlice::new(ConnectionOptions, ClientOptions)` | explicit |
 | `TemporalSlice::connect(address, namespace)` | `http://` added when no scheme; only URL errors fail here |
 | `TemporalSlice::from_env()` | Temporal's config loading: `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE`, `temporal.toml`; default `localhost:7233` / `default` |
-| `.worker(queue)` | one worker per distinct queue; none → client only |
-| `.shutdown_timeout(d)` | per worker, default 30 s |
-| `.client()`, `client_from_loaf`, `.task_queues()`, `.running_workers()`, `.stop_workers()` | |
+| `.worker(queue)` | a listed queue: always polled (when the set matches it); nothing registered on it fails `READY` |
+| `.workflow_queue(q)` | every parton workflow's queue (default `WORKFLOW_QUEUE`) |
+| `.poll(QueueSet)` | `Listed` (default: only `.worker` queues; none → client only), `All` (also the workflow queue and every `TEMPORAL_QUEUES` queue), `Only(patterns)` (of those, the matching ones: a name, `prefix*`, `*`; `!pattern` excludes) |
+| `.poll_from_env()` | `QueueSet::from_env()` (`PARTON_TEMPORAL_QUEUES`: unset / `all` / `*` → `All`, `listed` → `Listed`, else comma-separated patterns) and `.worker_threads(PARTON_TEMPORAL_WORKER_THREADS)` when set |
+| `.worker_threads(n)` | blocking threads the workers share (default 1, at least 1); queues dealt out in turn |
+| `.shutdown_timeout(d)` | default 30 s, for all workers together |
+| `.client()`, `client_from_loaf`, `.task_queues()`, `.workflow_queue_name()`, `.queue_set()`, `.queues_to_poll(&loaf)`, `.running_workers()`, `.running_threads()`, `.stop_workers()` | |
 
 Handler parameter `TemporalClient` (`FromCall`), derefs to `Client`.
 
 ### 6.3 Workers
 
-Temporal workers are `!Send`. Each runs on `tokio::task::spawn_blocking`,
-driven by `Handle::current().block_on`, against one SDK `Runtime` per slice
-(created from the current tokio runtime on first use). `spawn_worker` waits
-until the worker is created, so bad options fail `READY`; later errors end
-that worker's task and are logged. The runtime must be multi-threaded.
+**Queues.** Every parton workflow runs on the workflow queue; activities on
+activity queues of their own (`parton.<Model>`, `parton.functions`,
+`parton.core`, `parton.email`, an app's own), named in each workflow's input
+(`activity_queue`) or temporalize's request (`activityQueue`) and scheduled
+with `ActivityOptions::task_queue`. A slice registers its workflows when
+`opts.task_queue == workflow_queue(&loaf)` and its activities on its
+activity queue; the SDK polls only the task types a worker has
+registrations for. `queues_to_poll`: the listed queues the set matches,
+then (set not `Listed`) the workflow queue and the `TEMPORAL_QUEUES`
+queues it matches, each once. A contributed queue with nothing registered
+here is skipped (`At least one workflow or activity must be registered`);
+a listed one fails `READY`. Work on a queue no process polls waits on the
+server.
+
+Temporal workers are `!Send`. They run on `worker_threads` blocking
+threads (`tokio::task::spawn_blocking`, each driving its workers with
+`Handle::current().block_on` and `join_all`), against one SDK `Runtime` per
+slice (created from the current tokio runtime on first use) and the
+slice's one client (one connection). Activities run as tokio tasks on the
+runtime, so one thread carries any number of workers; workflow code is the
+only work on it. `spawn_workers` waits until each worker is created, so bad
+options fail `READY` (the workers already made are stopped); later errors
+end that worker and are logged. The runtime must be multi-threaded.
+
+**Cost** (`tests/cost.rs`, a workflow queue and 20 activity queues in one
+process): one connection to Temporal either way; with the default one
+worker thread the process grows by 22 OS threads (the shared worker thread;
+the rest are the tokio runtime's and the SDK's, the same for any number of
+queues), with a thread per worker by 43. Each worker long-polls with the
+SDK's default pollers (5 per task type it serves) over that connection.
 
 `INITIALIZE` unshifts `temporal:drain` once; it calls `stop_workers()`:
-signal each worker to stop polling, wait up to `shutdown_timeout`, leave a
-slow worker to finish (warning), return the first worker error after
-stopping all. The slice's own `SHUTDOWN` stops workers again and drops the
+signal every worker to stop polling at once, wait up to `shutdown_timeout`
+in all, leave a slow worker to finish (warning), return the first worker
+error after stopping all. The slice's own `SHUTDOWN` stops workers again and drops the
 client.
 
 ### 6.4 Schedules (cron)
@@ -1215,6 +1251,17 @@ the map; `set(role, p)`; `role(id)` (nothing for an unknown role);
 `for_context(&Value)` → `None` (not gated) for the system, else the role's,
 or nothing without a role.
 
+**Functions.** `function_schema` adds `definition function { relation call:
+role#member }`; a function's object id is its name with `.` as `/`
+(`function_object_id`, `function_name`). `load` also looks up
+`function#call` (no `function` definition: none granted);
+`SpiceDbPermission::may_call(name)`, `.call(names)` (by hand);
+`SpiceDbPermissions::may_call(&ctx, name)`: the system always, else the
+context's role's grant, nothing without a role. No model grant implies a
+function grant. `AUTHZ_FUNCTIONS` = `"spicedb:functions"`
+(`Event<Vec<String>>`, allowed by `SpiceDbSlice`): the names a role can be
+granted; the slice serving functions (parton-temporalize) adds them.
+
 ### 10.10 Following SpiceDB (`watch::ChangeWatcher`)
 
 `ChangeWatcher::spawn(authz, types, period, refresh)` follows SpiceDB's
@@ -1313,6 +1360,9 @@ roles:                                   # every role the file names
     fields: { Location.state: [readonly], User.email: [hide] }   # Model.field -> hide / readonly
     items:                               # subtree grants to the role's site role (the default role's: to user:*)
       - { site: main, path: /portal/**, grant: [viewer] }        # site optional with one site
+    functions: [notes.archive]           # named functions it may call (* = every one):
+                                         # function:notes/archive#call@role:<id>#member, owned;
+                                         # a name no slice serves (AUTHZ_FUNCTIONS) is a problem
 site_roles:
   - { site: main, role: public, default: true }   # the anonymous / no-role default
   - { site: main, role: client }
@@ -1437,8 +1487,8 @@ its migrations.
 ## 11. parton-temporalize
 
 **Purpose.** temporalize-rs (Temporal activities and generic workflows over
-ormize) as a slice: every `DATA_MODELS` model on one queue, with signed
-caller contexts.
+ormize) as a slice: every `DATA_MODELS` model's activities on a queue of its
+own, named functions, after-call hooks, signed caller contexts.
 
 ### 11.1 Event and constants
 
@@ -1447,43 +1497,69 @@ caller contexts.
   (queue, workflow type, activity type and Temporal headers), context:
   PartonContext }`. A handler can inspect, rewrite or refuse (return an
   error) every request.
-- `DEFAULT_QUEUE` = `"parton.models"`. Re-exports `temporalize`, `ErrorType`,
-  `Failure`, `Op`, `Origin`, `Request`, `Temporalize`, `Validation`.
+- `TEMPORALIZE_FUNCTIONS` = `"temporalize:functions"`: `Event<Vec<Function>>`
+  on `DB_READY`, before the engine is built: slices add their named
+  functions (`Function::read` / `Function::write(name, handler(..))`,
+  `<service>.<verb>`, a service no model has).
+- `TEMPORALIZE_AFTER` = `"temporalize:after"`: `Signal<CallRecord>`, once
+  per call (refused ones too) after its transaction. `CallRecord { op,
+  function: Option<String>, model, context: Option<Value> (the rebuilt
+  context; `None` when refused before it was rebuilt), user_id:
+  Option<i64> (the rebuilt context's user, else, refused before that, the
+  user of a context whose signature verifies; never an unverified claim),
+  system, mutating, request, origin, outcome }`, `.refused()` (a caller
+  error). A handler's error is logged and changes nothing.
+- `QUEUE_PREFIX` = `"parton"` (model queues `parton.<Model>`,
+  `model_queue(m)`), `FUNCTION_QUEUE` = `"parton.functions"`. Re-exports
+  `temporalize`, `handler`, `CallRecord`, `Completion`, `ErrorType`,
+  `Failure`, `Function`, `FunctionCx`, `Op`, `Origin`, `Request`,
+  `Temporalize`, `Validation`.
 
 ### 11.2 Builder and lifecycle
 
 | Method | Effect |
 | --- | --- |
 | `TemporalizeSlice::new(key)` | HMAC key (≥ 32 random bytes, shared by every process that starts workflows or runs workers) |
-| `.queue(q)` | default `parton.models` |
+| `.queue(q)` | every model and function on this one queue (default: `parton.<Model>` each, functions on `parton.functions`) |
 | `.options(|o| o)` | adjust temporalize options after the slice's own (queue naming, permission resolver, validation hook) |
 | `.permissions(SpiceDbPermissions)` | use these instead of reading SpiceDB (no refreshes) |
 | `.rls(app_role)` | every call under `parton_data::rls_config(app_role)`; **the default is `parton_data::APP_ROLE`** |
 | `.without_rls()` | calls run as the connecting role (tools; apps without policies) |
 | `.max_age(d)` | how long signed contexts are valid (default `DEFAULT_MAX_AGE`, 24 h) |
 | `.refresh_every(d)` | re-read every role's permissions at least this often (default 5 min) |
-| `.signer()`, `.sign(ctx, hostname)`, `.engine()`, `.refresh_roles(&loaf)` | |
+| `.signer()`, `.sign(ctx, hostname)`, `.sign_caller(ctx_json)`, `.engine()`, `.refresh_roles(&loaf)`, `.may_call(ctx, name)` | |
+| `.call_function(&loaf, caller_ctx, name, input, options)` | sign the caller (user and site), run `functionWorkflow` through `TemporalizeClient` (workflow queue; the function's queue for its activity), wait; one attempt and 60 s unless `options` say otherwise; a `ClientError` (`kind` for a caller error) |
 
 - `DB_READY`: build the registry from `DATA_MODELS`, an ormize SeaORM
-  pool, and `Temporalize::new(registry, pool, options)` with every model on
-  the one queue, `resolve_permission` = `SpiceDbPermissions::for_context`,
-  `validate` = the hook below, and the RLS config. Every non-system call then
+  pool, and `Temporalize::new(registry, pool, options)` with queue prefix
+  `parton` without the datasource (`parton.<Model>`), function queue
+  `parton.functions`, workflow queue `workflow_queue(&loaf)`,
+  `resolve_permission` = `SpiceDbPermissions::for_context`,
+  `authorize_function` = `SpiceDbPermissions::may_call` (the system always;
+  a role with `function:<service>/<verb>#call@role:<id>#member`; refused:
+  as an unknown function), `validate` = the hook below, an `after` hook that
+  emits `TEMPORALIZE_AFTER`, and the RLS config; then every
+  `TEMPORALIZE_FUNCTIONS` function is registered (a bad or duplicate name
+  fails `DB_READY`). Every non-system call then
   runs in one transaction as the app role; on a backend other than Postgres
   temporalize opens none.
-- `SPICEDB_SCHEMA`: adds `model_schema`.
+- `SPICEDB_SCHEMA`: adds `model_schema` and `function_schema`
+  (`definition function { relation call: role#member }`).
+- `AUTHZ_FUNCTIONS` (parton-spicedb's): the registered functions' names.
+- `TEMPORAL_QUEUES`: every model and function queue.
 - `READY`: `refresh_roles` (every role from `ROLES`, from SpiceDB), unless
   `.permissions(..)` was given; then a `ChangeWatcher` (§10.10) on
-  `model` / `model_field` runs `refresh_roles` after each change and every
+  `model` / `model_field` / `function` runs `refresh_roles` after each change and every
   `refresh_every`. `parton-graphql`'s `grant` also calls it.
-- `TEMPORAL_WORKER`: on a queue the engine serves,
-  `temporalize::temporal::register(opts, engine, queue, false)`: the
-  generic workflows (`createWorkflow`, `mutateWorkflow`, ...) and every
-  hosted model's **per-model activities** `<model-service>.<op>`
-  (`temporalize::model_service_name`, lowercase kebab-case: `user.count`,
-  `site-role.findAll`, `note.mutate`). With the default one queue that is
-  every model's; models split onto queues of their own
-  (`.options(..)` setting temporalize's `queue_name`) are each served only by their queue's
-  worker, and an activity refuses a model it does not host. A request may
+- `TEMPORAL_WORKER`: on the workflow queue,
+  `temporalize::temporal::register_workflows` (the generic workflows and
+  `functionWorkflow`; each schedules its activity on the request's
+  `activityQueue`, which the client fills from the queue map); on every
+  queue, `register_activities`: the hosted models' **per-model activities**
+  `<model-service>.<op>` (`temporalize::model_service_name`, lowercase
+  kebab-case: `user.count` on `parton.User`, `site-role.findAll` on
+  `parton.SiteRole`) and the hosted functions. An activity refuses a model
+  (or function) its queue does not host. A request may
   leave `model` out (the activity names it); one that names another model
   is refused as `UnknownModel`.
 - `SHUTDOWN`: stop the watcher, drop the engine (its hook holds the loaf).
@@ -1536,9 +1612,9 @@ The validation hook, before every request runs:
 
 ## 12. parton-workflows
 
-**Purpose.** parton's core mutations as Temporal workflows on
-`CORE_QUEUE` = `"parton.core"`, system-only; and the workflow mutation
-plugin.
+**Purpose.** parton's core mutations as Temporal workflows on the
+workflow queue, their activities on `CORE_QUEUE` = `"parton.core"`,
+system-only; and the workflow mutation plugin.
 
 ### 12.1 Inputs
 
@@ -1548,7 +1624,9 @@ plugin.
 - `GrantInput { context, changes }`, `AssignRoleInput { context, user_id,
   site_id, role_id: Option<i64> }`, `ProvisionInput { context, subject,
   user_name, email, first_name, last_name }`, `SyncInput { context, spec:
-  StructureSpec, id }`.
+  StructureSpec, id }`; each also `activity_queue: Option<String>` (the
+  queue its activities run on; absent: the workflow's own; `Workflows`
+  sets `CORE_QUEUE`).
 
 ### 12.2 Activities (`CoreActivities`)
 
@@ -1579,7 +1657,9 @@ succeeds. There is no outbox table.
 
 ### 12.4 Client
 
-`Workflows::new(client)`, `::from_loaf(&loaf)`, `.queue(q)`;
+`Workflows::new(client)`, `::from_loaf(&loaf)` (the jam's workflow queue),
+`.queue(q)` (where workflows start, default `parton.workflows`),
+`.activity_queue(q)` (default `CORE_QUEUE`);
 `grant(context, changes)`, `assign_role(context, user, site, role)` (ids
 `parton-grant-<nanos>` / `parton-assign-role-<nanos>`), `provision_user(input)`
 (id `parton-provision-<subject>`, so concurrent logins of one user run it
@@ -1591,8 +1671,8 @@ activity waits for that transaction's row lock and copies what committed
 
 ### 12.5 `WorkflowsSlice`
 
-`TEMPORAL_WORKER` on `CORE_QUEUE`: registers `CoreActivities` and the four
-workflows. `OAUTH_LOGIN`: signs a system context, runs
+`TEMPORAL_WORKER`: `CoreActivities` on `CORE_QUEUE`, the four workflows on
+the workflow queue; `TEMPORAL_QUEUES` adds `CORE_QUEUE`. `OAUTH_LOGIN`: signs a system context, runs
 `provision_user` (user name = `preferred_username`, else email, else
 subject; first/last name from `given_name` / `family_name`), and records the
 parton user id in the login's claims under `PARTON_USER_ID_CLAIM` =
@@ -2137,15 +2217,15 @@ The TS `apps/server` on these slices. Slices: `SeaOrmSlice`, `DataSlice`
 `ModelSchemaSlice`, `authz.materialize(MaterializerSlice::new()
 .materialize("item", MATERIALIZE))`, `ItemsSlice`, `EventLogSlice`
 (`items`), `AuthzFileSlice` (base policies: items, and files when loaded),
-`TemporalSlice` (workers on
-`parton.core` and `parton.models`), `TemporalizeSlice` (key
+`TemporalSlice` (`poll_from_env`: every queue
+the slices serve unless `PARTON_TEMPORAL_QUEUES` picks a subset), `TemporalizeSlice` (key
 `PARTON_SIGNING_KEY`; RLS as `parton_app`, the default), `WorkflowsSlice`,
 `WorkflowMutationsSlice` for `Site`, `SiteRole`, `User`, `Role`, `Config`,
 `AxumSlice` (memory sessions), `AuthLocalSlice` (admin role `admin`;
 forgot / reset password with `RESET_URL` when email is on), `ContextSlice`,
 `graphql` (admin role `admin`), `GqljdtSlice`, `HealthzSlice`,
 `MetricsSlice`; optionally `EmailSlice` (`SMTP_HOST`; templates from
-`EMAIL_TEMPLATES`; a worker on `parton.email`), `CorsSlice` (`CORS_ORIGINS`, credentials on),
+`EMAIL_TEMPLATES`; its activities on `parton.email`), `CorsSlice` (`CORS_ORIGINS`, credentials on),
 `FilesSlice` (`S3_ENDPOINT` set) and `OAuthSlice` (`OIDC_ISSUER`; prefix
 `/auth.api`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` enables the browser
 login).
@@ -2445,11 +2525,13 @@ listed; everything else is builder configuration.
 | `MAILHOG_SMTP`, `MAILHOG_API` | `parton-email` tests | your own MailHog (`host:port`, `http://host:port`) |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` | `parton-server` | OIDC; the redirect enables browser login (`/auth.api/...`) |
 | `CORS_ORIGINS` | `parton-server` | comma-separated origins (credentials on) |
+| `PARTON_TEMPORAL_QUEUES`, `PARTON_TEMPORAL_WORKER_THREADS` | `parton-server` (`TemporalSlice::poll_from_env`) | which queues this process polls (default all; e.g. `parton.workflows`, `parton.*,!parton.email`); worker threads (default 1) |
 | `REDIS_URL` | session tests | Redis session tests (feature `redis`) |
 | `FOUNDATION`, `CARGO_WRAPPER`, `SPICEDB_IMAGE`, `RUSTFS_IMAGE` | `test-support/spicedb-stack.sh` | foundation scripts (default `~/dev/billing/test-support/foundation`), cargo runner (default `/var/tmp/parton-cargo.sh`), images |
 
-Notable defaults: app role `parton_app`; temporalize queue `parton.models`;
-core queue `parton.core`; session cookie `parton.sid` (24 h inactivity);
+Notable defaults: app role `parton_app`; workflow queue `parton.workflows`;
+model queues `parton.<Model>`, functions `parton.functions`; core queue
+`parton.core`; one shared worker thread; session cookie `parton.sid` (24 h inactivity);
 login TTL 8 h; JWKS refresh 60 s; leeway 30 s; shutdown timeouts 30 s;
 materializer lease 30 s, provisional TTL 10 min; data cache 5 min; items
 page cache 30 s (and a new generation per `authz_version`); permission

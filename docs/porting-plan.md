@@ -91,8 +91,10 @@ Supersedes the role documents of phase 1 (removed in round 4).
   model out), the TS-named generic workflows, `register` and
   `TemporalizeClient`, plus `ModelProxy` for app workflows and request
   hooks (`Options::validate`, with the call's `Origin`).
-- **`parton-temporalize`**: models from `DATA_MODELS`, one queue
-  (`parton.models`), signed contexts (HMAC; only user id, host, system),
+- **`parton-temporalize`**: models from `DATA_MODELS`, a queue per model
+  (`parton.<Model>`) and one workflow queue (`parton.workflows`), named
+  functions granted by SpiceDB (`function#call`) and after-call hooks,
+  signed contexts (HMAC; only user id, host, system),
   rebuilt on the worker from the database, then the `TEMPORALIZE_REQUEST`
   waterfall. gqlize and temporalize are pinned by `rev` on one ormize rev
   (see the workspace `Cargo.toml`).

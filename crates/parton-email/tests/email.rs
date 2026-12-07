@@ -432,6 +432,8 @@ async fn queued_emails_go_out_through_the_workflow() {
         .security(SmtpSecurity::None);
     let temporal = TemporalSlice::connect(&s.temporal.0, s.temporal.1.clone())
         .unwrap()
+        // the workflows and the activities on the one queue
+        .workflow_queue(queue.clone())
         .worker(queue.clone());
     let loaf = app(
         EmailSlice::new()

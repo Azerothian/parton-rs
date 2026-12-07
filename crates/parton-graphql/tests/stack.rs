@@ -19,10 +19,10 @@ use parton_spicedb::{
     AuthzSchema, Command, Definition, MaterializerSlice, PartonAuthzSlice, Rel, RlsPolicies,
     SpiceDbRoles, SpiceDbSlice, TablePolicy, Update, MODEL_PERMISSIONS, SPICEDB_SCHEMA,
 };
-use parton_temporal::TemporalSlice;
+use parton_temporal::{QueueSet, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
 use parton_temporalize::{Op, Request as TzRequest, RequestInfo, TEMPORALIZE_REQUEST};
-use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice, CORE_QUEUE};
+use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice};
 use std::sync::Mutex;
 
 /// One temporalize request a worker ran: the op, the workflow type, the
@@ -213,8 +213,9 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         .slice(
             TemporalSlice::connect(&address, namespace)
                 .unwrap()
-                .worker(CORE_QUEUE)
-                .worker(parton_temporalize::DEFAULT_QUEUE),
+                // every queue the slices serve: parton.workflows, parton.core,
+                // parton.<Model>, parton.functions
+                .poll(QueueSet::All),
         )
         .slice(AxumSlice::bind("127.0.0.1:0"))
         .slice(ContextSlice::new())

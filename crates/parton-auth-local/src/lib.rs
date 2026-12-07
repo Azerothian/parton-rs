@@ -85,7 +85,7 @@ use parton_data::{user, DataSlice};
 use parton_email::{EmailSlice, NewEmail};
 use parton_graphql::GRAPHQL_OPTIONS;
 use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
-use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_WORKER};
+use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_WORKER};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{CORE_QUEUE, PARTON_USER_ID_CLAIM};
 use sandwich::{events, slice, Error, Loaf, ResultExt};
@@ -434,7 +434,8 @@ impl AuthLocalSlice {
         self
     }
 
-    /// The task queue `setPasswordWorkflow` runs on (default `parton.core`).
+    /// The task queue `setPasswordWorkflow`'s activities run on (default
+    /// `parton.core`; the workflow runs on the workflow queue).
     pub fn queue(mut self, q: impl Into<String>) -> Self {
         self.queue = q.into();
         self
@@ -473,11 +474,12 @@ impl AuthLocalSlice {
         let client = TemporalSlice::client_from_loaf(loaf)?;
         workflow::run_set_password(
             &client,
-            &self.queue,
+            &parton_temporal::workflow_queue(loaf),
             SetPasswordInput {
                 context,
                 user_id,
                 hash,
+                activity_queue: Some(self.queue.clone()),
             },
         )
         .await
@@ -1039,11 +1041,19 @@ impl AuthLocalSlice {
         mut opts: WorkerOptions,
     ) -> Result<WorkerOptions, Error> {
         if opts.task_queue == self.queue {
-            opts.register_activities(AuthLocalActivities::new(loaf));
+            opts.register_activities(AuthLocalActivities::new(loaf.clone()));
+        }
+        if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
             opts.register_workflow::<SetPasswordWorkflow>()
                 .handler_err()?;
         }
         Ok(opts)
+    }
+
+    #[on(TEMPORAL_QUEUES)]
+    async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        q.push(self.queue.clone());
+        Ok(q)
     }
 }
 
