@@ -300,6 +300,87 @@ impl RelationCopy {
         Ok(out)
     }
 
+    /// The relationships the committed rows give any of `subjects` (their
+    /// ids), in one query.
+    pub async fn expected_for_subjects<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        subjects: &[String],
+    ) -> Result<BTreeSet<Rel>, SyncError> {
+        self.check()?;
+        let SubjectSource::Column(c) = &self.subject else {
+            return Ok(BTreeSet::new());
+        };
+        if subjects.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let failed = |e: &dyn std::fmt::Display| SyncError::Failed(e.to_string());
+        let t = &self.table;
+        let rc = &self.resource_column;
+        let mut wheres = vec![
+            format!("\"{t}\".\"{rc}\" IS NOT NULL"),
+            format!("\"{t}\".\"{c}\"::text = ANY($1)"),
+        ];
+        if let Some(f) = &self.filter {
+            wheres.push(format!("({f})"));
+        }
+        let sql = format!(
+            "SELECT DISTINCT \"{t}\".\"{rc}\"::text AS r, \"{t}\".\"{c}\"::text AS s FROM \"{t}\" WHERE {}",
+            wheres.join(" AND ")
+        );
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                [subjects.to_vec().into()],
+            ))
+            .await
+            .map_err(|e| failed(&e))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            let r: String = row.try_get("", "r").map_err(|e| failed(&e))?;
+            let s: String = row.try_get("", "s").map_err(|e| failed(&e))?;
+            out.insert(self.rel(r, s));
+        }
+        Ok(out)
+    }
+
+    /// The ids of this copy's pending removals (`authz_copy_pending`) that a
+    /// committed row implies again, in one query (none for a copy whose
+    /// subject is not a column: its triggers leave none).
+    pub(crate) async fn implied_pending_ids<C: ConnectionTrait>(
+        &self,
+        db: &C,
+    ) -> Result<Vec<i64>, SyncError> {
+        self.check()?;
+        let Some(c) = self.revoke_column() else {
+            return Ok(vec![]);
+        };
+        let failed = |e: &dyn std::fmt::Display| SyncError::Failed(e.to_string());
+        let t = &self.table;
+        let rc = &self.resource_column;
+        let filter = match &self.filter {
+            Some(f) => format!(" AND ({f})"),
+            None => String::new(),
+        };
+        let sql = format!(
+            "SELECT p.id FROM authz_copy_pending p WHERE p.copy = $1 AND EXISTS (\
+               SELECT 1 FROM \"{t}\" WHERE \"{t}\".\"{rc}\"::text = p.resource \
+               AND \"{t}\".\"{c}\"::text = p.subject{filter})"
+        );
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                [self.owns().into()],
+            ))
+            .await
+            .map_err(|e| failed(&e))?;
+        rows.iter()
+            .map(|r| r.try_get::<i64>("", "id").map_err(|e| failed(&e)))
+            .collect()
+    }
+
     /// The relationships SpiceDB has that this copy owns (for one resource
     /// id, or all).
     pub async fn current(
@@ -671,6 +752,147 @@ $f$;
 REVOKE ALL ON FUNCTION parton_copy_enqueue() FROM PUBLIC;
 "#;
 
+/// The set forms of `parton_authz_revoke` / `parton_authz_add` (the
+/// materializer's: it re-revokes held removals and writes provisional rows
+/// with one call per batch, not one per relationship). Same rules (this
+/// version's), same rows: `parton_authz_revoke_set(types, ids, relations,
+/// user_type, users)` takes each user out of what their relationship can
+/// derive, all at once (several removals of one user walk their union, so
+/// it revokes at least what the calls one by one would); it returns the
+/// 1-based positions that have no rules (the caller revokes those the
+/// coarse way). `parton_authz_add_set(..., at)` is the provisional
+/// addition. Installed on every start (`CREATE OR REPLACE`, under the DDL
+/// lock): only this version's code calls them, and a version that changes
+/// them names them anew.
+const SET_FUNCTIONS: &str = r#"
+CREATE OR REPLACE FUNCTION parton_authz_revoke_set(rts text[], os text[], rels text[], ut text, us text[]) RETURNS int[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $f$
+DECLARE missing int[]; n bigint;
+BEGIN
+  IF to_regclass('public.authz_member') IS NULL OR to_regclass('public.authz_grant') IS NULL THEN
+    RETURN ARRAY(SELECT generate_subscripts(rts, 1));
+  END IF;
+  DROP TABLE IF EXISTS pg_temp.parton_rv_rule, pg_temp.parton_rv_in, pg_temp.parton_rv_c;
+  CREATE TEMP TABLE parton_rv_rule ON COMMIT DROP AS
+    SELECT k.rt, k.rel,
+      ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.fallback_like) x
+        WHERE r.version = {V} AND r.resource_type = k.rt AND r.relation = k.rel AND r.user_type = ut) AS fb,
+      ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.seed_perms) x
+        WHERE r.version = {V} AND r.resource_type = k.rt AND r.relation = k.rel AND r.user_type = ut) AS sp,
+      ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.direct_perms) x
+        WHERE r.version = {V} AND r.resource_type = k.rt AND r.relation = k.rel AND r.user_type = ut) AS dp,
+      ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.arrow_names) x
+        WHERE r.version = {V} AND r.resource_type = k.rt AND r.relation = k.rel AND r.user_type = ut) AS an
+    FROM (SELECT DISTINCT t.rt, t.rel FROM unnest(rts, rels) AS t(rt, rel)) k
+    WHERE EXISTS (SELECT 1 FROM public.authz_revoke_rules r
+      WHERE r.version = {V} AND r.resource_type = k.rt AND r.relation = k.rel AND r.user_type = ut);
+  CREATE TEMP TABLE parton_rv_in ON COMMIT DROP AS
+    SELECT i.rt, i.o, i.rel, i.u, k.fb, k.sp, k.dp, k.an
+    FROM unnest(rts, os, rels, us) AS i(rt, o, rel, u) JOIN pg_temp.parton_rv_rule k USING (rt, rel);
+  missing := ARRAY(SELECT i.n::int FROM unnest(rts, rels) WITH ORDINALITY AS i(rt, rel, n)
+    WHERE NOT EXISTS (SELECT 1 FROM pg_temp.parton_rv_rule k WHERE k.rt = i.rt AND k.rel = i.rel));
+  -- the grants each relationship gave its user on its object
+  DELETE FROM public.authz_grant g USING pg_temp.parton_rv_in i
+    WHERE g.resource_type = i.rt AND g.resource_id = i.o
+      AND ((g.set_id = ut || ':' || i.u AND g.permission = ANY (i.dp))
+        OR g.set_id IN (SELECT ut || ':' || i.u || '#' || x FROM unnest(i.an) x));
+  -- per user, the sets that can derive from their removals: the objects'
+  -- own, those of kinds the grants cannot follow, and every set (the user
+  -- is in) granted through one
+  CREATE TEMP TABLE parton_rv_c ON COMMIT DROP AS
+  WITH RECURSIVE c(u, s) AS (
+      SELECT seeds.u, seeds.s FROM (
+        SELECT i.u, i.rt || ':' || i.o || '#' || i.rel AS s FROM pg_temp.parton_rv_in i
+        UNION SELECT i.u, i.rt || ':' || i.o || '#' || p FROM pg_temp.parton_rv_in i, unnest(i.sp) p
+        UNION SELECT m.user_id, m.set_id FROM pg_temp.parton_rv_in i
+          JOIN public.authz_member m ON m.user_id = i.u AND m.set_id LIKE ANY (i.fb)
+      ) seeds(u, s)
+    UNION
+      SELECT c.u, g.resource_type || ':' || g.resource_id || '#' || g.permission
+      FROM c JOIN public.authz_grant g ON g.set_id = c.s
+      WHERE EXISTS (SELECT 1 FROM public.authz_member m WHERE m.user_id = c.u
+        AND m.set_id = g.resource_type || ':' || g.resource_id || '#' || g.permission)
+  )
+  SELECT q.u, q.s, q.t, substr(q.s, length(q.t) + 2, length(q.s) - length(q.t) - length(q.p) - 2) AS id,
+    q.p, false AS kept
+  FROM (SELECT DISTINCT c.u, c.s, split_part(c.s, ':', 1) AS t, substring(c.s from '#([^#]*)$') AS p FROM c) q
+  WHERE q.p IS NOT NULL;
+  CREATE INDEX ON pg_temp.parton_rv_c (u, s);
+  ANALYZE pg_temp.parton_rv_c;
+  -- of those, what the remaining grants still give each user
+  LOOP
+    UPDATE pg_temp.parton_rv_c q SET kept = true
+    WHERE NOT q.kept AND EXISTS (
+      SELECT 1 FROM public.authz_grant g
+      WHERE g.resource_type = q.t AND g.resource_id = q.id AND g.permission = q.p
+        AND (g.set_id IN (ut || ':' || q.u, '*')
+          OR (EXISTS (SELECT 1 FROM public.authz_member m WHERE m.set_id = g.set_id AND m.user_id = q.u)
+              AND NOT EXISTS (SELECT 1 FROM pg_temp.parton_rv_c c2
+                WHERE c2.u = q.u AND c2.s = g.set_id AND NOT c2.kept))));
+    GET DIAGNOSTICS n = ROW_COUNT;
+    EXIT WHEN n = 0;
+  END LOOP;
+  DELETE FROM public.authz_member m USING pg_temp.parton_rv_c c
+    WHERE m.user_id = c.u AND m.set_id = c.s AND NOT c.kept;
+  RETURN missing;
+END
+$f$;
+REVOKE ALL ON FUNCTION parton_authz_revoke_set(text[], text[], text[], text, text[]) FROM PUBLIC;
+CREATE OR REPLACE FUNCTION parton_authz_add_set(rts text[], os text[], rels text[], ut text, us text[], at bigint) RETURNS int[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $f$
+DECLARE missing int[];
+BEGIN
+  IF to_regclass('public.authz_member') IS NULL OR to_regclass('public.authz_grant') IS NULL THEN
+    RETURN ARRAY(SELECT generate_subscripts(rts, 1));
+  END IF;
+  DROP TABLE IF EXISTS pg_temp.parton_ad_in;
+  CREATE TEMP TABLE parton_ad_in ON COMMIT DROP AS
+    SELECT i.rt, i.o, i.rel, i.u, k.dp
+    FROM unnest(rts, os, rels, us) AS i(rt, o, rel, u)
+    JOIN (SELECT DISTINCT t.rt, t.rel,
+            ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.direct_perms) x
+              WHERE r.version = {V} AND r.resource_type = t.rt AND r.relation = t.rel AND r.user_type = ut) AS dp
+          FROM unnest(rts, rels) AS t(rt, rel)
+          WHERE EXISTS (SELECT 1 FROM public.authz_revoke_rules r
+            WHERE r.version = {V} AND r.resource_type = t.rt AND r.relation = t.rel AND r.user_type = ut)) k
+      USING (rt, rel);
+  missing := ARRAY(SELECT i.n::int FROM unnest(rts, rels) WITH ORDINALITY AS i(rt, rel, n)
+    WHERE NOT EXISTS (SELECT 1 FROM public.authz_revoke_rules r
+      WHERE r.version = {V} AND r.resource_type = i.rt AND r.relation = i.rel AND r.user_type = ut));
+  INSERT INTO public.authz_member (set_id, user_id, provisional_at)
+    SELECT DISTINCT x.s, x.u, at FROM (
+      SELECT i.rt || ':' || i.o || '#' || i.rel AS s, i.u FROM pg_temp.parton_ad_in i
+      UNION SELECT ut || ':' || i.u, i.u FROM pg_temp.parton_ad_in i) x
+    ON CONFLICT DO NOTHING;
+  INSERT INTO public.authz_grant (resource_type, resource_id, permission, set_id, provisional_at)
+    SELECT DISTINCT i.rt, i.o, p, ut || ':' || i.u, at FROM pg_temp.parton_ad_in i, unnest(i.dp) p
+    ON CONFLICT DO NOTHING;
+  -- every set granted through one each user is now in (that a grant uses)
+  WITH RECURSIVE c(u, s) AS (
+      SELECT seeds.u, seeds.s FROM (
+        SELECT i.u, i.rt || ':' || i.o || '#' || i.rel AS s FROM pg_temp.parton_ad_in i
+        UNION SELECT i.u, i.rt || ':' || i.o || '#' || p FROM pg_temp.parton_ad_in i, unnest(i.dp) p
+      ) seeds(u, s)
+    UNION
+      SELECT c.u, g.resource_type || ':' || g.resource_id || '#' || g.permission
+      FROM c JOIN public.authz_grant g ON g.set_id = c.s
+      WHERE EXISTS (SELECT 1 FROM public.authz_grant g2
+        WHERE g2.set_id = g.resource_type || ':' || g.resource_id || '#' || g.permission)
+  )
+  INSERT INTO public.authz_member (set_id, user_id, provisional_at)
+    SELECT DISTINCT c.s, c.u, at FROM c WHERE EXISTS (SELECT 1 FROM public.authz_grant g3 WHERE g3.set_id = c.s)
+    ON CONFLICT DO NOTHING;
+  RETURN missing;
+END
+$f$;
+REVOKE ALL ON FUNCTION parton_authz_add_set(text[], text[], text[], text, text[], bigint) FROM PUBLIC;
+"#;
+
+/// [`SET_FUNCTIONS`] for this version.
+fn set_functions() -> String {
+    SET_FUNCTIONS.replace("{V}", &COPY_DDL_VERSION.to_string())
+}
+
 /// Install the copy tables (idempotent) and, unless a version at least as
 /// new is installed already, the functions of [`COPY_DDL_VERSION`], in one
 /// transaction (a savepoint inside `db`'s) under an advisory lock (concurrent
@@ -716,6 +938,7 @@ pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
             "copies: a newer version's functions are installed; left as they are"
         );
     }
+    txn.execute_unprepared(&set_functions()).await?;
     txn.commit().await?;
     Ok(install)
 }
@@ -767,6 +990,7 @@ pub async fn repair_queue_functions<C: ConnectionTrait + TransactionTrait>(
             "copies: an older version's functions replaced these (an old process started after the upgrade); reinstalled"
         );
         txn.execute_unprepared(QUEUE_FUNCTIONS).await?;
+        txn.execute_unprepared(&set_functions()).await?;
     }
     txn.commit().await?;
     Ok(repair)

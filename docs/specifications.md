@@ -1431,8 +1431,26 @@ subject relation): `owns()`, `owns_rel(rel)`.
   revoked again, so no recompute, rebuild or sweep brings it back while
   SpiceDB is behind (or down), and what the rows still give that user
   (`RelationCopy::expected_for_subject`) is written again as provisional
-  rows after it, so a revoke never takes a new role away. Every pending
-  removal is read (in pages of 1000, one SpiceDB read per object). One a
+  rows after it, so a revoke never takes a new role away. A batch reads
+  only the pending removals it may clear (a row implies them again: one
+  query per copy; or marked, with a fence applied or carried by the batch)
+  and those of the users it writes a grant or a membership for (from the
+  members and grants it read: the only way a batch can undo a revoke; it
+  otherwise only deletes), first before its transaction, then, under the
+  checkpoint lock, the touched users' removals committed since (no
+  removal commits while the batch holds the lock). Only those of touched
+  users are revoked again, all at once (`parton_authz_revoke_set`, the
+  set form of `parton_authz_revoke`: several removals of one user walk
+  their union, so at least as much is revoked; positions without rules
+  fall back to the kinds' coarse revoke), with what the rows still give
+  them read in one query per copy (`expected_for_subjects`) and put back
+  set-based (`parton_authz_add_set`), and the cleared rows dropped in one
+  `DELETE`; `provisional` itself is set-based the same way. SpiceDB is
+  read once per object, or once per relation when the removals span more
+  than 16 objects of it. A batch that writes no row for a held removal's
+  user does no per-removal work, however many are held
+  (`parton-authz` `held` test: 1,001 and 10,000 held). A rebuild (which
+  rewrites everything) reads and revokes them all, under its lock. One a
   row implies again is cleared. One SpiceDB no longer has is cleared only
   once the copy's own sync has applied it (`applied_at`, set in the sync's
   transaction for the pending rows it read before the rows: it deleted the
@@ -1462,7 +1480,10 @@ subject relation): `owns()`, `owns_rel(rel)`.
   lists are dropped, with their queued rows.
 - **Versions.** `ensure_queue_ddl` (run by `install_triggers` and the
   materializer's `READY`, under an advisory lock) creates the tables
-  idempotently and installs the functions (`parton_copy_enqueue`,
+  idempotently, installs the set forms (`parton_authz_revoke_set`,
+  `parton_authz_add_set`: only this version's materializer calls them;
+  replaced on every start, a version that changes them names them anew),
+  and installs the functions (`parton_copy_enqueue`,
   `parton_authz_revoke`, `parton_authz_add`) only when `authz_copy_ddl`
   records no version or an older one than `COPY_DDL_VERSION` (2): never over
   a newer one, never again over the same one. The functions read only the
@@ -2661,6 +2682,16 @@ kept.
     implies it again); with row-owned role membership (§10.8) a demotion
     applies to the gate, the schema and RLS at its commit, whatever SpiceDB
     is doing.
+23b. Holding removals costs what a batch touches, not how many are held
+    (`tests/held.rs`, 1,001 and 10,000 held, the copies synced by hand):
+    a batch that writes no row for their users runs the same few
+    statements and no SpiceDB read for them at either count; one that
+    writes them all back (a staff change recomputing their sets) revokes
+    them again in a constant number of statements, inside 20 s at 10,000
+    (the app's wait is 60 s); none comes back, and they clear once the
+    sync's fence is applied. A removal marked applied with no usable fence
+    (none, expired, an old format) is given one by the sweep and cleared,
+    never held forever, and stays revoked meanwhile.
 24. Row conditions (`when`, `filter`, `insert_check`) are trusted SQL from
     code or the deployment's file, never request input; they are checked
     for slips (no `;`, comments or unbalanced parentheses / quotes), and
