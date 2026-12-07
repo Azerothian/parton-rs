@@ -738,6 +738,45 @@ async fn login_rejects_bad_callbacks_and_unsafe_redirects() {
     app.loaf.shutdown().await.unwrap();
 }
 
+/// `?return_to=` as the browser sends it (already percent-encoded): only an
+/// on-site path comes back as the callback's `Location`; anything a browser
+/// could turn into another host (a stripped tab / newline / CR, a second
+/// slash or a backslash after decoding, a scheme, a lookalike) falls back to
+/// `after_login`.
+#[tokio::test]
+async fn login_return_to_refuses_every_off_site_form() {
+    let app = app(with_login).await;
+    for (sent, back) in [
+        ("%2Fclients%3Fq%3Da%2520b", "/clients?q=a%20b"),
+        ("%2FZo%25C3%25AB", "/Zo%C3%AB"),
+    ] {
+        let (_, done) = app.login(sent).await;
+        assert_eq!(done.status(), StatusCode::SEE_OTHER, "{sent}");
+        assert_eq!(location(&done), back, "{sent}");
+    }
+    for bad in [
+        "%2F%09%2Fevil.com",          // tab
+        "%2F%0A%2Fevil.com",          // newline
+        "%2F%0D%2Fevil.com",          // carriage return
+        "%2F%20%2Fevil.com",          // space
+        "%2F%252Fevil.com",           // "/%2Fevil.com"
+        "%2F%255Cevil.com",           // "/%5Cevil.com"
+        "%2F%2509%2Fevil.com",        // "/%09/evil.com"
+        "%2F%5Cevil.com",             // a backslash
+        "%2F%2Fevil.com",             // "//evil.com"
+        "https%3A%2F%2Fevil.com",     // a scheme
+        "javascript%3Aalert(1)",      // a script
+        "%2F%EF%BC%8Fevil.com",       // fullwidth solidus
+        "%2F%25EF%25BC%258Fevil.com", // ...encoded
+        "%2F%E2%88%95evil.com",       // division slash
+    ] {
+        let (_, done) = app.login(bad).await;
+        assert_eq!(done.status(), StatusCode::SEE_OTHER, "{bad}");
+        assert_eq!(location(&done), "/", "{bad}");
+    }
+    app.loaf.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn the_login_hook_can_refuse_a_user() {
     let app = app(with_login).await;

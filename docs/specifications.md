@@ -506,8 +506,17 @@ bearer token.
 | `GET <redirect path>` | login on | the callback (below) |
 | `POST {prefix}/logout` | login on | **`POST` only** (a `GET` is `405`: with `SameSite=Lax` the cookie goes with any site's top-level `GET`, so a link or an image could log users out), and only as `application/json` or with a non-empty `X-Requested-With` / `GraphQL-Require-Preflight` header (`is_preflighted_post`; else `415`: an HTML form from another site sends neither). Then `session.flush()` (deletes it from the store) and where to go next: the provider's end-session URL with `client_id` and `post_logout_redirect_uri` (if `after_logout` and the endpoint exist), else `after_logout`, else `/`; as `200 {"redirect": url}` when the request accepts `application/json` (the page then navigates there: RP-initiated logout), else `303` to it (`end_session(session, headers, location)`, shared with `parton-auth-local`) |
 
-`return_to` is accepted only if it starts with `/`, not `//`, and has no
-`\`; otherwise `after_login` is used (no open redirect).
+`return_to` is accepted only if it is `/`, or `/` followed by a character
+that is neither `/` nor `\`, made of printable ASCII only (no space, tab,
+newline, CR or other control character, which browsers strip from a
+`Location`, turning `/\t/evil` into `//evil`; no non-ASCII lookalike such
+as `／`), with no `\` anywhere; and the same holds after each round of
+percent-decoding (until it stops changing; a fourth layer is refused),
+where only an encoded space and non-ASCII letters or digits are allowed
+beyond printable ASCII (`/%2Fevil`, `/%5Cevil`, `/%09/evil` are refused;
+`/Zo%C3%AB` is accepted). Otherwise `after_login` is used (no open
+redirect). `safe_return_to` / `is_safe_return_to` are public, for other
+slices that redirect to a path from input.
 
 Callback steps: the flow is **removed** from the session first (single use);
 missing flow → 400; provider `error` → 401 `login failed` (the provider's
@@ -2309,7 +2318,8 @@ kept.
    `login failed` / `login refused`, never the provider's `error` value;
    reasons are logged (`tests/oauth.rs` checks the callback body).
 9. After login only on-site paths are redirect targets (`return_to`
-   checks; `//evil`, absolute URLs and `\` are refused).
+   checks; `//evil`, absolute URLs, `\`, control characters and
+   whitespace, lookalikes and their percent-encoded forms are refused).
 10. The login flow is single-use, bound to state, nonce and PKCE S256, and
     expires after 10 minutes; the session id is cycled at login; logout
     flushes the session from the store; logins last `session_ttl` and are
