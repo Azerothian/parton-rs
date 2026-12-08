@@ -17,6 +17,7 @@ pub mod proto {
 }
 
 pub mod client;
+mod feed;
 pub mod model;
 
 pub use client::{
@@ -50,5 +51,6 @@ pub mod copy;
 pub use copy::{CopyFollower, RelationCopy, SubjectSource};
 pub mod membership;
 
+pub use feed::{WatchLoss, WatchStats};
 pub use membership::{RoleMembership, RoleMembershipSlice, RowRoles};
 pub use watch::ChangeWatcher;

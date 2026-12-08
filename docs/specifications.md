@@ -946,11 +946,14 @@ options:
 | `AuthzOptions` | Default | Meaning |
 | --- | --- | --- |
 | `connect_timeout` | 5 s | TCP connect; `connect_with` fails after it |
-| `request_timeout` | `Some(10 s)` | one call (a unary call, or a whole streamed answer), retries included; sent as `grpc-timeout`; then `DEADLINE_EXCEEDED`. `watch` has none |
+| `request_timeout` | `Some(10 s)` | one call (a unary call, or a whole streamed answer), retries included; sent as `grpc-timeout`; then `DEADLINE_EXCEEDED`. `watch` only while it opens (the response headers); its stream has none |
 | `keepalive_interval` / `keepalive_timeout` | 20 s / 10 s | HTTP/2 pings while calls or streams are open (not while idle: gRPC servers close connections that ping idle more often than every 5 min); also TCP keepalive |
 | `retries` | 2 | `UNAVAILABLE` (refused, reset, restarting) and `CANCELLED` (SpiceDB closes connections after `--grpc-max-conn-age`, 30 s, cancelling what runs on them) are retried after 100 ms, 200 ms, … while time is left; all calls are idempotent |
 
-The channel reconnects by itself after a lost connection. Calls: `write_schema`, `read_schema` (empty on `NotFound`),
+The channel reconnects by itself after a lost connection; `reconnect()`
+returns an `Authz` with the same server and options over a connection of
+its own (opened on the first call), for a caller that found its connection
+hung without closing. Calls: `write_schema`, `read_schema` (empty on `NotFound`),
 `write(&[Update]) -> revision`, `delete(&Filter)`, `check`,
 `read(&Filter, Consistency) -> (Vec<Rel>, revision)`, `lookup_subjects`
 (wildcards included; sorted, deduplicated), `lookup_resources`,
@@ -1036,6 +1039,9 @@ Builder: `MaterializerSlice::new()`, `.materialize(ty, &[perms])` (the
 permissions RLS policies check; calls for one type add up), `.targets()`,
 `.is_ready()` (the plan is compiled on `READY`), `.user_type(ty)` (default `user`),
 `.lease(d)` (default 30 s), `.provisional_ttl(d)` (default 10 min),
+`.watch_liveness(d)` (default 60 s, below), `.watch_stats()` (a
+`WatchStats { restarts, errors, ends, stalls, overflows, probes, last }`:
+change stream restarts by cause, the probes written, the last cause),
 `.applied()` (a `watch::Receiver<u64>` counting applied batches),
 `.rebuild(db, authz) -> revision`, `.wait_materialized(db, authz,
 revision, timeout)`, `.provisional(conn, &updates)`. On `SPICEDB_SCHEMA` it
@@ -1059,12 +1065,43 @@ instance id is `<pid>-<nanos hex>`.
 
 **Follower loop** (spawned on `READY`): lead → if no revision, `rebuild`
 → `watch` from the revision over all schema types → for each non-empty
-batch, `apply`: recompute the touched target objects' grants and the members
+batch, `apply` (the messages already read are merged into one batch: every
+update, read at the last one's revision, which covers the others):
+recompute the touched target objects' grants and the members
 of every set kind whose `depends_on` includes a changed `(type, relation)`,
 plus new sets with no confirmed members, read `AtExact(through)`; delete and
 reinsert in one transaction (keeping fresh provisional rows), delete members
 of sets no grant references, record the batch's fences, move the
 checkpoint.
+
+**The change stream** (`feed`). A task of its own reads the `Watch` stream
+into a bounded channel (1,024 messages), apart from the loop that applies
+it: a batch, a lease renewal or a sweep that waits behind a long
+transaction (a copy trigger's 10,000-row delete holds the checkpoint's lock
+for over a minute) never stops the stream being read. Before, the loop read
+the stream only between batches, so SpiceDB's watcher fell behind
+(`--watch-buffer-write-timeout`) and the stream died
+(`h2 protocol error: error reading a body from connection`) whenever the
+loop waited that long. The reader ends, and says why (`WatchLoss`), when
+the stream fails (`error`), ends (`ended`: `--grpc-max-conn-age` and the
+like), the channel is full (`overflow`: the loop is too far behind; it
+restarts rather than buffer without bound), or it goes quiet: after
+`watch_liveness / 2` with no message it writes a **probe** (a fence
+relationship, replacing the previous probe in the same write; its change
+must come back through the stream, and applying it also keeps the
+checkpoint fresh), and with nothing within the other half the stream is
+`stalled` (a connection that drops packets without closing, a server that
+stopped sending on it; HTTP/2 keepalive covers a dead connection, not a live
+one whose stream went silent). Every loss is logged at `warn`
+(`materializer: change stream lost; restarting it from the checkpoint`, with
+`cause`, `kind` and `retry_in`), counted in `watch_stats()`, and the loop
+applies what was already read, then restarts the stream from the last
+revision it applied after a backoff (250 ms, doubling to 15 s, back to none
+once a message arrives); the restarted stream replays every change since, so
+nothing missed stays unapplied. A stalled stream, or one that would not open
+within `request_timeout`, restarts over a new connection
+(`Authz::reconnect`), which the loop's reads and probes then use too. A
+failed batch (an error, not a stale checkpoint) backs off the same way.
 
 **Rebuild** (`rebuild(db, authz)`, by the loop or by an app, in any
 process): in one transaction that first locks the checkpoint row (`SELECT …
@@ -1106,7 +1143,8 @@ the stream, so wait for the queue
 (`authz_copy_queue` empty) and then `wait_materialized` before checking
 what RLS shows. Every `lease / 3` it renews the lease (losing it restarts the
 loop) and **sweeps**: rows still provisional after `provisional_ttl` are
-recomputed at `Full` consistency. A stream error with code
+recomputed at `Full` consistency; a removal whose fence never arrived is
+fenced again (`fence_marked`). A stream error with code
 `FailedPrecondition`, `InvalidArgument` or `OutOfRange` (a garbage-collected
 cursor) resets the checkpoint so the next loop rebuilds. `SHUTDOWN` stops the
 task (waits up to 10 s); it runs before the database closes because the
@@ -1349,7 +1387,10 @@ after changes, collecting a burst for 150 ms into one run; after a
 reconnect (it may have missed changes); and every `period` (at least 1 s:
 for what no relationship announces, such as a new role row). `.refresh()`
 runs one now and waits; `.poke()` asks for one soon; refreshes never
-overlap; `.stop()` ends the task (waits up to 10 s; also on drop).
+overlap; `.stop()` ends the task (waits up to 10 s; also on drop). The
+stream is read by a task of its own like the materializer's, so a slow
+refresh never stalls it; silence is normal here (no probe), and the
+periodic refresh covers a stream that died quietly.
 `TemporalizeSlice` and `ContextSlice` use it with `PERMISSION_TYPES` =
 `["model", "model_field"]`.
 
@@ -2900,7 +2941,8 @@ starts an in-memory SpiceDB (random preshared key) and a RustFS container
 `DATABASE_URL`, `SPICEDB_*`, `TEMPORAL_*` and `S3_*` (bucket
 `parton-files`) passed in `PARTON_DOCKER_ARGS`. On exit it tears down only
 the run; the foundation stays up. With no arguments it runs `-p
-parton-spicedb --test stack --test connection`. A run of `parton-spicedb`
+parton-spicedb --test stack --test connection --test copy_ddl --test
+watch`. A run of `parton-spicedb`
 also starts a second SpiceDB of its own (`$RUN_ID-spicedb-restart`) and
 gives the cargo container the Docker socket (`--group-add` its group) with
 `SPICEDB_RESTART_ENDPOINT` / `SPICEDB_RESTART_CONTAINER`, so
@@ -2915,6 +2957,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | Stack test | Covers |
 | --- | --- |
 | `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; **a change batch held after its reads while a rebuild commits is dropped, not committed over the rebuild, and the stream restarts from the rebuild's revision**; **`wait_materialized` returns only once an addition and a removal written straight to SpiceDB are in RLS**, and removes its fence; role per site from `site_role` membership with default fallback; **a role change applies to every following request** (three changes, each followed by 6 s of requests through a fresh `SpiceDbRoles::new()` reading the recorded token, with SpiceDB's default 5 s quantization; `MinimizeLatency` alone is sampled and reported, and does answer the old role); the system is unfiltered |
+| `parton-spicedb` `the_change_stream_survives_drops_and_stalls` | the materializer reaches SpiceDB through an in-process TCP proxy (keepalive off, `watch_liveness` 4 s; writes go straight to SpiceDB): **the connection dropped mid-stream and refused for 2 s**: nothing applied meanwhile, then the restarted stream applies the removal and the additions made during the outage (restarts counted as `errors`); **the open connections stop forwarding but stay open**: a probe, then a `stall`, then a new connection, and the removal and addition made during the stall applied within the liveness bound; a quiet, live stream is probed and never restarted |
 | `parton-spicedb` `calls_recover_after_a_restart_and_time_out_while_hung` | the restartable SpiceDB paused: a call ends `DEADLINE_EXCEEDED` within the timeout, then works once unpaused; restarted: once it serves again the same `Authz` works on its first call (reads and writes) |
 | `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
 | `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow` (activity `config.csv`); every temporalize request comes through its model's own activity (`<model-service>.<op>`); anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **the system models are never writable** (`model:Site#mutate` granted, yet the admin's schema has no `Role` / `Site` / `SiteRole` mutation or create input); **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation, `mutate` on a system model) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |

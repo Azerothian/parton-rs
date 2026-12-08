@@ -48,7 +48,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
 use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
 use sandwich::{events, slice, Error, Loaf};
 use sea_orm::sea_query::{ExprTrait, OnConflict, Query};
@@ -60,6 +59,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::client::{Authz, AuthzError, Consistency, Filter, Object, Rel, Subject, Update};
 use crate::copy::RelationCopy;
+use crate::feed::{Feed, FeedOptions, Probe, WatchLoss, WatchStats};
 use crate::model::{AuthzSchema, Decomposition, Definition, SubjectType};
 use crate::slice::{SpiceDbSlice, SPICEDB_SCHEMA};
 use crate::store::{
@@ -312,6 +312,12 @@ pub struct MaterializerSlice {
     user_type: String,
     lease: Duration,
     provisional_ttl: Duration,
+    /// How long the change stream may be silent, a probe included.
+    watch_liveness: Duration,
+    /// Change stream restarts, by cause.
+    watch_stats: Arc<Mutex<WatchStats>>,
+    /// The last probe's fence id (the next probe deletes it).
+    last_probe: Arc<Mutex<Option<String>>>,
     instance: String,
     plan: Mutex<Option<Arc<Plan>>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
@@ -602,6 +608,9 @@ impl MaterializerSlice {
             user_type: "user".into(),
             lease: Duration::from_secs(30),
             provisional_ttl: Duration::from_secs(600),
+            watch_liveness: Duration::from_secs(60),
+            watch_stats: Arc::default(),
+            last_probe: Arc::default(),
             instance: format!("{}-{nanos:x}", std::process::id()),
             plan: Mutex::new(None),
             stop: Mutex::new(None),
@@ -1121,6 +1130,27 @@ impl MaterializerSlice {
     pub fn provisional_ttl(mut self, d: Duration) -> Self {
         self.provisional_ttl = d;
         self
+    }
+
+    /// How long the change stream may go without a message before it is
+    /// restarted (default 60 s): after half of it, a probe (a fence
+    /// relationship) is written, whose change must come back through the
+    /// stream; nothing within the other half, and the stream is taken for
+    /// dead (a connection that drops packets without closing, a server
+    /// that stopped sending) and restarted from the checkpoint.
+    pub fn watch_liveness(mut self, d: Duration) -> Self {
+        self.watch_liveness = d;
+        self
+    }
+
+    /// How many times the change stream was restarted, and why (an error,
+    /// an end, a stall, the materializer too far behind), and the probes
+    /// written while it was quiet. Each restart is also logged at `warn`.
+    pub fn watch_stats(&self) -> WatchStats {
+        self.watch_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Counts the batches applied (a rebuild, a change batch, a sweep).
@@ -1936,10 +1966,19 @@ impl MaterializerSlice {
 
     /// Lead, catch up, follow the stream; on losing the lease or an error,
     /// start over.
+    ///
+    /// The stream is read by a task of its own ([`Feed`]) into a bounded
+    /// channel: a batch that waits behind a long transaction (a 10,000-row
+    /// delete holds the checkpoint's lock) never stops it being read. Any
+    /// loss (an error, an end, a stall, the consumer too far behind)
+    /// restarts it from the last revision applied, after a backoff that
+    /// grows while losses repeat; the stream from there replays what was
+    /// missed. Messages already read are merged into one batch (a batch
+    /// reads SpiceDB at the newest revision, which covers the others).
     async fn run(
         self: Arc<Self>,
         db: DatabaseConnection,
-        authz: Authz,
+        mut authz: Authz,
         mut stop: oneshot::Receiver<()>,
     ) {
         let plan = match self.plan() {
@@ -1947,7 +1986,14 @@ impl MaterializerSlice {
             Err(_) => return,
         };
         let renew = self.lease / 3;
+        let mut backoff = Duration::ZERO;
         loop {
+            if !backoff.is_zero() {
+                tokio::select! {
+                    _ = &mut stop => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            }
             let led = tokio::select! {
                 _ = &mut stop => return,
                 r = self.lead(&db) => r,
@@ -1985,14 +2031,12 @@ impl MaterializerSlice {
                 }
             };
             let mut cursor = from.clone();
-            let mut stream = match authz.watch(&plan.types, Some(from)).await {
-                Ok(s) => Box::pin(s),
+            let mut feed = match authz.watch(&plan.types, Some(from)).await {
+                Ok(s) => Feed::spawn(s, self.feed_options(&authz)),
                 Err(e) => {
-                    self.on_stream_error(&db, e).await;
-                    tokio::select! {
-                        _ = &mut stop => return,
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
-                    }
+                    self.stream_lost(&db, &mut authz, WatchLoss::Error(e), &mut backoff)
+                        .await;
+                    continue;
                 }
             };
             let mut ticker = tokio::time::interval(renew);
@@ -2008,13 +2052,15 @@ impl MaterializerSlice {
                             tracing::warn!(error = %e, "materializer: sweep");
                         }
                     }
-                    item = stream.next() => match item {
-                        Some(Ok(changes)) => {
-                            if changes.updates.is_empty() {
+                    item = feed.next() => match item {
+                        Ok(first) => {
+                            // the stream is alive: a later loss starts
+                            // the backoff over
+                            backoff = Duration::ZERO;
+                            let Some((updates, through)) = merge(first, &mut feed) else {
                                 continue;
-                            }
-                            let through = changes.through.clone();
-                            match self.apply(&db, &authz, &changes.updates, &cursor, changes.through).await {
+                            };
+                            match self.apply(&db, &authz, &updates, &cursor, through.clone()).await {
                                 Ok(Outcome::Applied) => cursor = through,
                                 // a rebuild (or another instance) moved the
                                 // checkpoint: follow on from there
@@ -2024,34 +2070,99 @@ impl MaterializerSlice {
                                 }
                                 Err(e) => {
                                     tracing::warn!(error = %e, "materializer: apply");
+                                    backoff = next_backoff(backoff);
                                     break;
                                 }
                             }
                         }
-                        Some(Err(e)) => {
-                            self.on_stream_error(&db, e).await;
+                        Err(loss) => {
+                            self.stream_lost(&db, &mut authz, loss, &mut backoff).await;
                             break;
                         }
-                        None => break,
                     }
                 }
             }
         }
     }
 
-    /// A cursor SpiceDB no longer has (garbage collected): rebuild.
-    async fn on_stream_error(&self, db: &DatabaseConnection, e: AuthzError) {
-        tracing::warn!(error = %e, "materializer: change stream");
-        if matches!(
-            e.code,
-            Some(
-                tonic::Code::FailedPrecondition
-                    | tonic::Code::InvalidArgument
-                    | tonic::Code::OutOfRange
-            )
-        ) {
-            if let Err(e) = self.checkpoint(db, None).await {
-                tracing::warn!(error = %e, "materializer: reset checkpoint");
+    /// How the change stream is read: a probe (a fence relationship, which
+    /// comes back through the stream) after half the liveness bound of
+    /// silence, a stall after the other half.
+    fn feed_options(&self, authz: &Authz) -> FeedOptions {
+        let half = (self.watch_liveness / 2).max(Duration::from_millis(100));
+        let authz = authz.clone();
+        let last = self.last_probe.clone();
+        let probe: Probe = Arc::new(move || {
+            let authz = authz.clone();
+            let last = last.clone();
+            Box::pin(async move {
+                // one probe relationship at a time: the new one replaces
+                // the last (across restarts too)
+                let id = new_fence_id();
+                let mut w = vec![Update::Touch(fence_rel(&id))];
+                let prev = last
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(id.clone());
+                if let Some(p) = prev {
+                    w.push(Update::Delete(fence_rel(&p)));
+                }
+                authz.write(&w).await.map(|_| ())
+            })
+        });
+        FeedOptions {
+            capacity: WATCH_CAPACITY,
+            probe_after: half,
+            stall: half,
+            probe: Some(probe),
+            stats: self.watch_stats.clone(),
+        }
+    }
+
+    /// The stream was lost: say why (warn), count it, and back off. A
+    /// stream that stalled (or would not open) goes on over a connection of
+    /// its own, and the materializer's reads and probes with it. A cursor
+    /// SpiceDB no longer has (garbage collected) rebuilds.
+    async fn stream_lost(
+        &self,
+        db: &DatabaseConnection,
+        authz: &mut Authz,
+        loss: WatchLoss,
+        backoff: &mut Duration,
+    ) {
+        *backoff = next_backoff(*backoff);
+        tracing::warn!(cause = %loss, kind = loss.kind(), retry_in = ?*backoff,
+            "materializer: change stream lost; restarting it from the checkpoint");
+        self.watch_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lost(&loss);
+        // a stalled stream's connection (or one a stream would not open
+        // on) may be hung without closing: never wait for keepalive to drop
+        // it (a failed one's channel reconnects by itself)
+        let hung = match &loss {
+            WatchLoss::Stalled(_) => true,
+            WatchLoss::Error(e) => e.code == Some(tonic::Code::DeadlineExceeded),
+            _ => false,
+        };
+        if hung {
+            match authz.reconnect() {
+                Ok(a) => *authz = a,
+                Err(e) => tracing::warn!(error = %e, "materializer: reconnect"),
+            }
+        }
+        if let WatchLoss::Error(e) = &loss {
+            if matches!(
+                e.code,
+                Some(
+                    tonic::Code::FailedPrecondition
+                        | tonic::Code::InvalidArgument
+                        | tonic::Code::OutOfRange
+                )
+            ) {
+                if let Err(e) = self.checkpoint(db, None).await {
+                    tracing::warn!(error = %e, "materializer: reset checkpoint");
+                }
             }
         }
     }
@@ -2641,6 +2752,41 @@ async fn delete_grants<C: ConnectionTrait>(
             .map_err(db_err)?;
     }
     Ok(grants.len())
+}
+
+/// Messages the change stream may read ahead of the batches; past that the
+/// stream is dropped and restarted from what was applied.
+const WATCH_CAPACITY: usize = 1024;
+
+/// Messages merged into one batch, at most, and the updates they may carry.
+const MERGE_MESSAGES: usize = 64;
+const MERGE_UPDATES: usize = 20_000;
+
+/// `first` and the messages already read after it, as one batch: every
+/// update, through the last revision. `None` when none has an update (a
+/// checkpoint only).
+fn merge(first: crate::client::Changes, feed: &mut Feed) -> Option<(Vec<Update>, String)> {
+    let mut updates = first.updates;
+    let mut through = first.through;
+    let mut n = 1;
+    while n < MERGE_MESSAGES && updates.len() < MERGE_UPDATES {
+        let Some(more) = feed.try_next() else { break };
+        n += 1;
+        if !more.updates.is_empty() {
+            updates.extend(more.updates);
+            through = more.through;
+        }
+    }
+    (!updates.is_empty()).then_some((updates, through))
+}
+
+/// The wait before restarting a lost stream: 250 ms, doubling to 15 s.
+fn next_backoff(d: Duration) -> Duration {
+    if d.is_zero() {
+        Duration::from_millis(250)
+    } else {
+        (d * 2).min(Duration::from_secs(15))
+    }
 }
 
 /// Lock the checkpoint row for this transaction (Postgres) and return its

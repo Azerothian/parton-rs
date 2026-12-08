@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
@@ -351,8 +352,8 @@ type Svc = InterceptedService<Channel, Bearer>;
 /// backoff; every call [`Authz`] makes is idempotent (relationship writes
 /// are `TOUCH` / `DELETE`), so a retry is safe. Each call (unary, or a
 /// whole streamed answer) is cut off after `request_timeout` with
-/// `DEADLINE_EXCEEDED`; [`Authz::watch`] is not (its stream stays open),
-/// but it has the keepalive.
+/// `DEADLINE_EXCEEDED`; [`Authz::watch`] only while it opens (its stream
+/// stays open), and it has the keepalive.
 ///
 /// Pings are not sent on an idle connection: gRPC servers (SpiceDB
 /// included) close a connection that pings more often than every 5
@@ -418,6 +419,8 @@ pub struct Authz {
     schema: SchemaServiceClient<Svc>,
     watch: WatchServiceClient<Svc>,
     options: AuthzOptions,
+    /// How to open another connection ([`Authz::reconnect`]).
+    target: Arc<(String, String)>,
 }
 
 /// `msg` as a request carrying the call's deadline (`grpc-timeout`), so
@@ -463,7 +466,7 @@ impl Authz {
             .map_err(|e| {
                 AuthzError::msg(format!("spicedb: cannot connect to `{endpoint}`: {e}"))
             })?;
-        Self::with_channel(channel, preshared_key, options)
+        Self::with_channel(channel, endpoint, preshared_key, options)
     }
 
     /// Like [`Authz::connect_with`], but connects on the first call (and
@@ -474,7 +477,15 @@ impl Authz {
         options: AuthzOptions,
     ) -> Result<Self, AuthzError> {
         let channel = Self::endpoint(endpoint, &options)?.connect_lazy();
-        Self::with_channel(channel, preshared_key, options)
+        Self::with_channel(channel, endpoint, preshared_key, options)
+    }
+
+    /// The same server and options over a connection of its own, opened on
+    /// the first call: for a caller that found this one hung (a stream
+    /// that stopped without the connection closing) and must not wait for
+    /// keepalive to drop it.
+    pub fn reconnect(&self) -> Result<Self, AuthzError> {
+        Self::connect_lazy(&self.target.0, &self.target.1, self.options.clone())
     }
 
     fn endpoint(endpoint: &str, o: &AuthzOptions) -> Result<Endpoint, AuthzError> {
@@ -489,6 +500,7 @@ impl Authz {
 
     fn with_channel(
         channel: Channel,
+        endpoint: &str,
         preshared_key: &str,
         options: AuthzOptions,
     ) -> Result<Self, AuthzError> {
@@ -504,6 +516,7 @@ impl Authz {
             schema: SchemaServiceClient::with_interceptor(channel.clone(), bearer.clone()),
             watch: WatchServiceClient::with_interceptor(channel, bearer),
             options,
+            target: Arc::new((endpoint.to_string(), preshared_key.to_string())),
         })
     }
 
@@ -816,25 +829,37 @@ impl Authz {
 
     /// Changes to relationships of `types` (all types when empty) after
     /// `from` (from now when `None`). Checkpoints with no updates still
-    /// advance the revision. The stream has no request timeout (it stays
-    /// open); a lost connection ends it with an error (keepalive finds a
-    /// silent one), and the caller watches again from its last revision.
+    /// advance the revision. Opening it is bounded by the request timeout;
+    /// the stream is not (it stays open): a lost connection ends it with an
+    /// error (keepalive finds a silent one), and the caller watches again
+    /// from its last revision. A stream can also stop without an error (a
+    /// server that stopped sending on it): the materializer probes a quiet
+    /// stream and restarts it over a new connection
+    /// ([`crate::MaterializerSlice::watch_liveness`]).
     pub async fn watch(
         &self,
         types: &[String],
         from: Option<String>,
     ) -> Result<impl Stream<Item = Result<Changes, AuthzError>> + Send + 'static, AuthzError> {
-        let stream = self
-            .watch
-            .clone()
-            .watch(pb::WatchRequest {
-                optional_object_types: types.to_vec(),
-                optional_start_cursor: from.map(|token| pb::ZedToken { token }),
-                optional_relationship_filters: vec![],
-                optional_update_kinds: vec![],
-            })
-            .await?
-            .into_inner();
+        let mut c = self.watch.clone();
+        let open = c.watch(pb::WatchRequest {
+            optional_object_types: types.to_vec(),
+            optional_start_cursor: from.map(|token| pb::ZedToken { token }),
+            optional_relationship_filters: vec![],
+            optional_update_kinds: vec![],
+        });
+        // opening it (the response headers) is bounded like a call; the
+        // stream itself is not
+        let stream = match self.options.request_timeout {
+            Some(t) => tokio::time::timeout(t, open)
+                .await
+                .map_err(|_| AuthzError {
+                    message: format!("spicedb: Watch did not open within {t:?}"),
+                    code: Some(tonic::Code::DeadlineExceeded),
+                })??,
+            None => open.await?,
+        }
+        .into_inner();
         Ok(stream.map(|item| {
             let r = item?;
             Ok(Changes {
