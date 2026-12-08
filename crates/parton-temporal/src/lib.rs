@@ -5,7 +5,12 @@
 //! workers.
 //!
 //! - **`INITIALIZE`** connects the client, so an unreachable server fails
-//!   `loaf.start()`. Then it emits [`TEMPORAL_CONNECTED`].
+//!   `loaf.start()`. A transient failure (connection refused or reset, a
+//!   broken pipe, `UNAVAILABLE`) is retried with backoff for up to the
+//!   **connect timeout** ([`TemporalSlice::connect_timeout`],
+//!   `PARTON_TEMPORAL_CONNECT_TIMEOUT`, default [`DEFAULT_CONNECT_TIMEOUT`]);
+//!   after it, or on a permanent error (a bad address or credentials), start
+//!   fails with the last error. Then it emits [`TEMPORAL_CONNECTED`].
 //! - **`READY`** builds one worker per task queue it polls (see
 //!   [Queues](#queues)). For each queue it runs the [`TEMPORAL_WORKER`]
 //!   waterfall, where slices register their workflows and activities on the
@@ -173,6 +178,14 @@ pub const WORKER_THREADS_ENV: &str = "PARTON_TEMPORAL_WORKER_THREADS";
 /// The environment variable [`TemporalSlice::poll_from_env`] reads for the
 /// call timeout ([`parse_duration`]: `30`, `30s`, `500ms`, `2m`).
 pub const CALL_TIMEOUT_ENV: &str = "PARTON_TEMPORAL_CALL_TIMEOUT";
+
+/// The environment variable `INITIALIZE` reads for the connect timeout
+/// ([`parse_duration`]) when [`TemporalSlice::connect_timeout`] was not set.
+pub const CONNECT_TIMEOUT_ENV: &str = "PARTON_TEMPORAL_CONNECT_TIMEOUT";
+
+/// How long `INITIALIZE` keeps retrying a transient connection failure, by
+/// default ([`TemporalSlice::connect_timeout`]).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a request waits for a workflow or function it starts, by
 /// default ([`TemporalSlice::call_timeout`]).
@@ -663,6 +676,7 @@ pub struct TemporalSlice {
     worker_threads: usize,
     shutdown_timeout: Duration,
     call_timeout: Duration,
+    connect_timeout: Option<Duration>,
     client: Mutex<Option<Client>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     workers: Mutex<Vec<RunningWorker>>,
@@ -693,6 +707,7 @@ impl TemporalSlice {
             worker_threads: 1,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             call_timeout: DEFAULT_CALL_TIMEOUT,
+            connect_timeout: None,
             client: Mutex::new(None),
             runtime: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
@@ -763,6 +778,31 @@ impl TemporalSlice {
     pub fn call_timeout(mut self, timeout: Duration) -> Self {
         self.call_timeout = timeout;
         self
+    }
+
+    /// How long `INITIALIZE` keeps retrying a transient connection failure
+    /// (connection refused or reset, a broken pipe, `UNAVAILABLE`) before
+    /// start fails. Unset: [`CONNECT_TIMEOUT_ENV`]
+    /// (`PARTON_TEMPORAL_CONNECT_TIMEOUT`) when set, else
+    /// [`DEFAULT_CONNECT_TIMEOUT`].
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// The connect timeout `INITIALIZE` uses (see
+    /// [`TemporalSlice::connect_timeout`]); an unparsable
+    /// `PARTON_TEMPORAL_CONNECT_TIMEOUT` is an error.
+    pub fn connect_timeout_value(&self) -> Result<Duration, Error> {
+        if let Some(t) = self.connect_timeout {
+            return Ok(t);
+        }
+        match std::env::var(CONNECT_TIMEOUT_ENV) {
+            Ok(t) if !t.trim().is_empty() => {
+                parse_duration(&t).map_err(|e| Error::msg(format!("{CONNECT_TIMEOUT_ENV}: {e}")))
+            }
+            _ => Ok(DEFAULT_CONNECT_TIMEOUT),
+        }
     }
 
     /// The call timeout (see [`TemporalSlice::call_timeout`]).
@@ -895,9 +935,8 @@ impl TemporalSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let connection = Connection::connect(self.connection.clone())
-            .await
-            .handler_err()?;
+        let connection =
+            connect_with_retry(&self.connection, self.connect_timeout_value()?).await?;
         let client = Client::new(connection, self.client_options.clone()).handler_err()?;
         *lock(&self.client) = Some(client);
 
@@ -1052,6 +1091,71 @@ impl TemporalSlice {
     }
 }
 
+/// Whether a connection failure may pass by itself (the server starting,
+/// restarting, or a connection dropped on the way) and is worth retrying:
+/// no TCP connection (refused, reset, DNS), `UNAVAILABLE`, or a status
+/// whose cause is the transport (`Unknown: transport error` with a broken
+/// pipe). A bad address, bad credentials or any other answer are final.
+fn transient(e: &client::errors::ClientConnectError) -> bool {
+    use client::errors::ClientConnectError as E;
+    use client::tonic::Code;
+    match e {
+        E::TonicTransportError(_) | E::DnsResolutionError { .. } => true,
+        E::SystemInfoCallError(status) => match status.code() {
+            Code::Unavailable | Code::DeadlineExceeded | Code::Aborted => true,
+            Code::Unknown | Code::Cancelled | Code::Internal => {
+                std::error::Error::source(status).is_some()
+                    || status.message().contains("transport error")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// [`Connection::connect`], retrying a [`transient`] failure with backoff
+/// (100 ms doubling to 2 s) until `timeout` has passed since the first
+/// attempt; each attempt is cut off at the deadline too.
+async fn connect_with_retry(
+    options: &ConnectionOptions,
+    timeout: Duration,
+) -> Result<Connection, Error> {
+    let target = options.target.to_string();
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(100);
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let last = match tokio::time::timeout(left, Connection::connect(options.clone())).await {
+            Ok(Ok(c)) => {
+                if attempts > 1 {
+                    tracing::info!(%target, attempts, "temporal: connected after retrying");
+                }
+                return Ok(c);
+            }
+            Ok(Err(e)) if !transient(&e) => {
+                return Err(Error::msg(format!(
+                    "temporal: cannot connect to {target}: {e}"
+                )));
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the attempt timed out".to_string(),
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::msg(format!(
+                "temporal: cannot connect to {target}: still failing after {timeout:?} \
+                 ({attempts} attempts; {CONNECT_TIMEOUT_ENV} sets how long to retry): {last}"
+            )));
+        }
+        tracing::warn!(%target, attempt = attempts, retry_in = ?backoff.min(left), error = %last,
+            "temporal: connecting failed; retrying");
+        tokio::time::sleep(backoff.min(left)).await;
+        backoff = (backoff * 2).min(Duration::from_secs(2));
+    }
+}
+
 /// The SDK's refusal of a worker with nothing registered.
 const NOTHING_REGISTERED: &str = "At least one workflow or activity must be registered";
 
@@ -1195,6 +1299,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_connect_failures_are_retried_and_others_are_not() {
+        use client::errors::ClientConnectError as E;
+        use client::tonic::{Code, Status};
+        let sys = |code, msg: &str| E::SystemInfoCallError(Status::new(code, msg));
+        assert!(transient(&sys(Code::Unavailable, "connection refused")));
+        assert!(transient(&sys(Code::Unknown, "transport error")));
+        assert!(transient(&sys(Code::DeadlineExceeded, "")));
+        assert!(!transient(&sys(Code::Unknown, "something the server said")));
+        assert!(!transient(&sys(Code::PermissionDenied, "bad api key")));
+        assert!(!transient(&sys(Code::Unauthenticated, "")));
+        assert!(!transient(&sys(Code::InvalidArgument, "")));
+    }
+
+    #[test]
+    fn an_explicit_connect_timeout_wins() {
+        let s = TemporalSlice::connect("localhost:7233", "default")
+            .unwrap()
+            .connect_timeout(Duration::from_secs(5));
+        assert_eq!(s.connect_timeout_value().unwrap(), Duration::from_secs(5));
+    }
 
     #[test]
     fn a_queue_set_picks_queues_by_name_prefix_and_exclusion() {

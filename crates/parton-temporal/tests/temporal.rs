@@ -296,24 +296,127 @@ async fn client_only_without_task_queues() {
     loaf.shutdown().await.unwrap();
 }
 
+/// A TCP proxy to `upstream` on a port of its own: refuses connections for
+/// `closed` (nothing listens), then accepts and drops the first `drop`
+/// connections at once (closed before a byte is read), then
+/// forwards. Returns its address.
+async fn flaky_proxy(upstream: String, closed: Duration, drop: usize) -> String {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    std::mem::drop(probe);
+    tokio::spawn(async move {
+        tokio::time::sleep(closed).await;
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let mut dropped = 0;
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                return;
+            };
+            if dropped < drop {
+                dropped += 1;
+                std::mem::drop(inbound);
+                continue;
+            }
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                if let Ok(mut out) = tokio::net::TcpStream::connect(&upstream).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                }
+            });
+        }
+    });
+    addr.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_retries_a_server_that_refuses_then_drops_connections() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let upstream = address
+        .split_once("://")
+        .map_or(address.as_str(), |(_, a)| a)
+        .trim_end_matches('/')
+        .to_string();
+    // refused for 1 s, then the first three connections dropped
+    let proxy = flaky_proxy(upstream, Duration::from_secs(1), 3).await;
+    let queue = unique("parton-flaky");
+    let greeter = Arc::new(Greeter::new(&queue));
+    let (loaf, report) = Jam::new("t")
+        .slice_arc(greeter.clone())
+        .slice(
+            TemporalSlice::connect(&proxy, &namespace)
+                .unwrap()
+                .connect_timeout(Duration::from_secs(30))
+                .worker(&queue)
+                .shutdown_timeout(Duration::from_secs(20)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let t0 = std::time::Instant::now();
+    loaf.start().await.unwrap();
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t0.elapsed()
+    );
+
+    // the connection works: a workflow runs through the proxy
+    let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+    let handle = client
+        .start_workflow(
+            GreetWorkflow::run,
+            "Flaky".to_string(),
+            WorkflowStartOptions::new(queue.as_str(), unique("wf").as_str()).build(),
+        )
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.get_result(WorkflowGetResultOptions::default()),
+    )
+    .await
+    .expect("workflow finished in time")
+    .unwrap();
+    assert_eq!(result, "Hello, Flaky!");
+    loaf.shutdown().await.unwrap();
+}
+
 // ----- tests without a server -----------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unreachable_server_fails_start() {
-    // nothing listens on port 1
+    // nothing listens on port 1: refused on every attempt, retried for the
+    // connect timeout, then a clear error
     let (loaf, _) = Jam::new("t")
         .slice(
             TemporalSlice::connect("127.0.0.1:1", "default")
                 .unwrap()
+                .connect_timeout(Duration::from_millis(1500))
                 .worker("q"),
         )
         .load()
         .await
         .unwrap();
+    let t0 = std::time::Instant::now();
     let e = loaf.start().await.unwrap_err();
+    let took = t0.elapsed();
     assert!(
         matches!(&e, Error::Handler { slice, event, .. } if slice == "temporal" && *event == "loaf:init"),
         "{e}"
+    );
+    assert!(
+        took >= Duration::from_millis(1400) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    let msg = format!("{e:?}");
+    assert!(
+        msg.contains("cannot connect to http://127.0.0.1:1/")
+            && msg.contains("still failing after 1.5s")
+            && msg.contains("PARTON_TEMPORAL_CONNECT_TIMEOUT"),
+        "{msg}"
     );
     let temporal = loaf.get::<TemporalSlice>().unwrap();
     assert!(matches!(temporal.client(), Err(Error::NotReady(_))));

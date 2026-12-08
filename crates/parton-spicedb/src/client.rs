@@ -23,7 +23,8 @@ use pb::watch_service_client::WatchServiceClient;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthzError {
     pub message: String,
-    /// The gRPC status, when SpiceDB answered.
+    /// The gRPC status, when SpiceDB answered; `UNAVAILABLE` when no
+    /// connection could be made ([`Authz::connect_with`]).
     pub code: Option<tonic::Code>,
 }
 
@@ -32,6 +33,21 @@ impl AuthzError {
         AuthzError {
             message: message.into(),
             code: None,
+        }
+    }
+
+    /// Whether the failure may pass by itself (the server starting or
+    /// restarting, a connection dropped on the way): no connection,
+    /// `UNAVAILABLE`, `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, or
+    /// `UNKNOWN` from the transport (a broken pipe).
+    pub fn is_transient(&self) -> bool {
+        use tonic::Code;
+        match self.code {
+            Some(Code::Unavailable | Code::Cancelled | Code::DeadlineExceeded | Code::Aborted) => {
+                true
+            }
+            Some(Code::Unknown) => self.message.contains("transport error"),
+            _ => false,
         }
     }
 }
@@ -457,14 +473,16 @@ impl Authz {
         let channel = Self::endpoint(endpoint, &options)?;
         let channel = tokio::time::timeout(options.connect_timeout, channel.connect())
             .await
-            .map_err(|_| {
-                AuthzError::msg(format!(
+            .map_err(|_| AuthzError {
+                message: format!(
                     "spicedb: cannot connect to `{endpoint}`: timed out after {:?}",
                     options.connect_timeout
-                ))
+                ),
+                code: Some(tonic::Code::Unavailable),
             })?
-            .map_err(|e| {
-                AuthzError::msg(format!("spicedb: cannot connect to `{endpoint}`: {e}"))
+            .map_err(|e| AuthzError {
+                message: format!("spicedb: cannot connect to `{endpoint}`: {e}"),
+                code: Some(tonic::Code::Unavailable),
             })?;
         Self::with_channel(channel, endpoint, preshared_key, options)
     }

@@ -7,7 +7,12 @@
 //!
 //! 1. connects with the [`ConnectOptions`] it was built with, and emits
 //!    [`DB_CONNECTED`] (what the schema itself needs, such as a database
-//!    extension a column type comes from),
+//!    extension a column type comes from). The driver itself waits out a
+//!    refused connection and a server still starting up (for the pool's
+//!    acquire timeout); a connection reset or dropped while connecting is
+//!    retried with backoff for up to the **connect timeout**
+//!    ([`SeaOrmSlice::connect_timeout`], `PARTON_DB_CONNECT_TIMEOUT`,
+//!    default [`DEFAULT_CONNECT_TIMEOUT`]), then start fails,
 //! 2. runs the [`DB_SCHEMA`] waterfall: every contributing slice registers its
 //!    entities on the [`SchemaBuilder`] and returns it,
 //! 3. applies the collected schema according to its [`SchemaMode`],
@@ -63,6 +68,7 @@
 //! ```
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
 use sea_orm::Database;
@@ -103,11 +109,21 @@ pub enum SchemaMode {
     None,
 }
 
+/// The environment variable `INITIALIZE` reads for the connect timeout
+/// (`30`, `30s`, `500ms`, `2m`) when [`SeaOrmSlice::connect_timeout`] was
+/// not set.
+pub const CONNECT_TIMEOUT_ENV: &str = "PARTON_DB_CONNECT_TIMEOUT";
+
+/// How long `INITIALIZE` keeps retrying a connection dropped while
+/// connecting, by default ([`SeaOrmSlice::connect_timeout`]).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The slice. Build it with [`SeaOrmSlice::new`] or
 /// [`SeaOrmSlice::from_url`] and add it to the `Jam`.
 pub struct SeaOrmSlice {
     opts: ConnectOptions,
     schema: SchemaMode,
+    connect_timeout: Option<Duration>,
     db: Mutex<Option<DatabaseConnection>>,
 }
 
@@ -118,6 +134,7 @@ impl SeaOrmSlice {
         SeaOrmSlice {
             opts: opts.into(),
             schema: SchemaMode::default(),
+            connect_timeout: None,
             db: Mutex::new(None),
         }
     }
@@ -134,6 +151,58 @@ impl SeaOrmSlice {
     pub fn schema_mode(mut self, mode: SchemaMode) -> Self {
         self.schema = mode;
         self
+    }
+
+    /// How long `INITIALIZE` keeps retrying a connection reset or dropped
+    /// while connecting before start fails. Unset: [`CONNECT_TIMEOUT_ENV`]
+    /// (`PARTON_DB_CONNECT_TIMEOUT`) when set, else
+    /// [`DEFAULT_CONNECT_TIMEOUT`].
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// The connect timeout `INITIALIZE` uses (see
+    /// [`SeaOrmSlice::connect_timeout`]); an unparsable
+    /// `PARTON_DB_CONNECT_TIMEOUT` is an error.
+    pub fn connect_timeout_value(&self) -> Result<Duration, Error> {
+        if let Some(t) = self.connect_timeout {
+            return Ok(t);
+        }
+        match std::env::var(CONNECT_TIMEOUT_ENV) {
+            Ok(t) if !t.trim().is_empty() => parse_duration(&t).ok_or_else(|| {
+                Error::msg(format!(
+                    "{CONNECT_TIMEOUT_ENV}: not a duration (`30`, `30s`, `500ms`, `2m`): `{t}`"
+                ))
+            }),
+            _ => Ok(DEFAULT_CONNECT_TIMEOUT),
+        }
+    }
+
+    /// [`Database::connect`], retrying a [`transient`] failure with
+    /// backoff (100 ms doubling to 2 s) until the connect timeout.
+    async fn connect(&self) -> Result<DatabaseConnection, Error> {
+        let timeout = self.connect_timeout_value()?;
+        let deadline = Instant::now() + timeout;
+        let mut backoff = Duration::from_millis(100);
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            let e = match Database::connect(self.opts.clone()).await {
+                Ok(db) => return Ok(db),
+                Err(e) if !transient(&e) => return Err(Error::handler(e)),
+                Err(e) => e,
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::msg(format!(
+                    "sea-orm: cannot connect to the database: still failing after {timeout:?} \
+                     ({attempts} attempts; {CONNECT_TIMEOUT_ENV} sets how long to retry): {e}"
+                )));
+            }
+            tokio::time::sleep(backoff.min(left)).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
     }
 
     /// The connection (a cheap clone of the pool handle), from
@@ -156,7 +225,7 @@ impl SeaOrmSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let db = Database::connect(self.opts.clone()).await.handler_err()?;
+        let db = self.connect().await?;
         // available to DB_CONNECTED handlers; a temporary guard, dropped at
         // the `;`: never held across `.await`
         *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
@@ -214,4 +283,44 @@ impl<A: Send + Sync + 'static> FromCall<A> for Db {
     fn from_call(loaf: &Loaf, _args: &Arc<A>) -> Result<Self, Error> {
         SeaOrmSlice::from_loaf(loaf).map(Db)
     }
+}
+
+/// A connection the server (or something on the way) dropped while
+/// connecting: reset, aborted, a broken pipe, an early end of stream, or
+/// refused (after the driver's own wait). Anything else (bad credentials,
+/// no such database, a bad URL, the pool's own timeout) is final.
+fn transient(e: &sea_orm::DbErr) -> bool {
+    #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+    if let sea_orm::DbErr::Conn(sea_orm::RuntimeErr::SqlxError(e)) = e {
+        if let sea_orm::sqlx::Error::Io(io) = &**e {
+            use std::io::ErrorKind as K;
+            return matches!(
+                io.kind(),
+                K::ConnectionReset
+                    | K::ConnectionAborted
+                    | K::BrokenPipe
+                    | K::UnexpectedEof
+                    | K::ConnectionRefused
+            );
+        }
+    }
+    let _ = e;
+    false
+}
+
+/// `30` (seconds), `30s`, `500ms` or `2m`; zero is refused.
+fn parse_duration(s: &str) -> Option<Duration> {
+    let t = s.trim();
+    let (n, unit) = match t.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => (&t[..i], t[i..].trim()),
+        None => (t, "s"),
+    };
+    let n: u64 = n.parse().ok()?;
+    let d = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n.checked_mul(60)?),
+        _ => return None,
+    };
+    (!d.is_zero()).then_some(d)
 }

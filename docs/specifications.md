@@ -340,6 +340,7 @@ so contribution order does not matter). `DB_READY` = `"sea-orm:ready"`:
 | `SeaOrmSlice::new(opts: impl Into<ConnectOptions>)` | connect with these options |
 | `SeaOrmSlice::from_url(url)` | default pool options, SQL logging off |
 | `.schema_mode(SchemaMode)` | `Apply` (default: create every table; fails if one exists), `Sync` (feature `schema-sync`: diff and add), `None` (leave the schema; `DB_SCHEMA` still runs) |
+| `.connect_timeout(d)` | how long `INITIALIZE` retries a connection reset or dropped while connecting (default 30 s, `DEFAULT_CONNECT_TIMEOUT`; unset: `PARTON_DB_CONNECT_TIMEOUT` when set; `connect_timeout_value()`) |
 | `.db()` | the connection, from `DB_CONNECTED` on; `Error::NotReady` before `INITIALIZE` or after `SHUTDOWN` |
 | `SeaOrmSlice::from_loaf(&loaf)` | `loaf.get::<SeaOrmSlice>()?.db()`; `Error::missing("sea-orm")` without the slice |
 
@@ -347,7 +348,11 @@ so contribution order does not matter). `DB_READY` = `"sea-orm:ready"`:
 `DatabaseConnection`. With no connection the call fails and the handler does
 not run.
 
-**Behaviour.** `INITIALIZE`: connect → store → emit `DB_CONNECTED` →
+**Behaviour.** `INITIALIZE`: connect (sqlx waits out a refused connection
+and a server starting up for the pool's acquire timeout; a connection reset,
+aborted, closed early or a broken pipe is retried with backoff, 100 ms
+doubling to 2 s, until the connect timeout, then start fails with "still
+failing after …" and the last error; anything else fails at once) → store → emit `DB_CONNECTED` →
 `DB_SCHEMA` → apply per mode → emit `DB_READY`. `SHUTDOWN`: take and close the connection. A restart
 after shutdown reconnects.
 
@@ -580,6 +585,7 @@ against fixation); store `SessionUser {user, expires}` under
 | `.workflow_queue(q)` | every parton workflow's queue (default `WORKFLOW_QUEUE`) |
 | `.poll(QueueSet)` | `Listed` (default: only `.worker` queues; none → client only), `All` (also the workflow queue and every `TEMPORAL_QUEUES` queue), `Only(patterns)` (of those, the matching ones: a name, `prefix*`, `*`; `!pattern` excludes), `None` (nothing: an API-only process) |
 | `.poll_from_env()` | `QueueSet::from_env()` (`PARTON_TEMPORAL_QUEUES`: unset / `all` / `*` → `All`, `listed` → `Listed`, `none` → `None`, else comma-separated patterns), `.worker_threads(PARTON_TEMPORAL_WORKER_THREADS)` and `.call_timeout(PARTON_TEMPORAL_CALL_TIMEOUT)` when set |
+| `.connect_timeout(d)` | how long `INITIALIZE` retries a transient connection failure (default 30 s, `DEFAULT_CONNECT_TIMEOUT`; unset: `PARTON_TEMPORAL_CONNECT_TIMEOUT` when set; `connect_timeout_value()`): no TCP connection (refused, reset, DNS), `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `ABORTED`, or `UNKNOWN` / `CANCELLED` / `INTERNAL` caused by the transport (a broken pipe); backoff 100 ms doubling to 2 s, each attempt cut off at the deadline; after it start fails with "still failing after …" and the last error; anything else (a bad address, bad credentials) fails at once |
 | `.call_timeout(d)` | how long a request waits for a workflow or function it starts (default 30 s; `call_timeout_value()`) |
 | `.worker_threads(n)` | blocking threads the workers share (default 1, at least 1); queues dealt out in turn |
 | `.shutdown_timeout(d)` | default 30 s, for all workers together |
@@ -995,9 +1001,17 @@ returns every `(type, relation)` whose changes can move members of
 - `SpiceDbSlice::new(endpoint, preshared_key)`, `::from_env()`
   (`SPICEDB_ENDPOINT`, `SPICEDB_PRESHARED_KEY`), `.write_schema(bool)`
   (default on; off when applied with `zed`), `.options(AuthzOptions)`
-  (§10.1), `.authz()`, `.schema()`.
-- `INITIALIZE`: connect, run `SPICEDB_SCHEMA`, validate, write the zed
-  schema when enabled and non-empty, emit `SPICEDB_READY`. `SHUTDOWN` drops
+  (§10.1), `.connect_timeout(d)` (default 30 s, `DEFAULT_CONNECT_TIMEOUT`;
+  unset: `PARTON_SPICEDB_CONNECT_TIMEOUT` when set), `.authz()`,
+  `.schema()`.
+- `INITIALIZE`: run `SPICEDB_SCHEMA`, validate, then connect and write the
+  zed schema when enabled and non-empty, retrying a transient failure
+  (`AuthzError::is_transient`: no connection, `UNAVAILABLE`, `CANCELLED`,
+  `DEADLINE_EXCEEDED`, `ABORTED`, `UNKNOWN` from the transport) with
+  backoff (100 ms doubling to 2 s) until the connect timeout, then start
+  fails with "still failing after …" and the last error; emit
+  `SPICEDB_READY`. A connect failure's `AuthzError::code` is
+  `UNAVAILABLE`. `SHUTDOWN` drops
   the connection.
 - `Authz` is a `FromCall` handler parameter.
 
@@ -2835,7 +2849,8 @@ and `ui_live` stack tests)
 ## 26. Configuration and environment variables
 
 The crates read environment variables only in the `from_env` constructors
-listed; everything else is builder configuration.
+listed (and the connect timeouts at `INITIALIZE` when the builder set none);
+everything else is builder configuration.
 
 | Variable | Read by | Meaning |
 | --- | --- | --- |
@@ -2851,6 +2866,7 @@ listed; everything else is builder configuration.
 | `MAILHOG_SMTP`, `MAILHOG_API` | `parton-email` tests | your own MailHog (`host:port`, `http://host:port`) |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` | `parton-server` | OIDC; the redirect enables browser login (`/auth.api/...`) |
 | `CORS_ORIGINS` | `parton-server` | comma-separated origins (credentials on) |
+| `PARTON_TEMPORAL_CONNECT_TIMEOUT`, `PARTON_SPICEDB_CONNECT_TIMEOUT`, `PARTON_DB_CONNECT_TIMEOUT` | `TemporalSlice`, `SpiceDbSlice`, `SeaOrmSlice` at `INITIALIZE`, unless set on the builder | how long start retries a transient connection failure (default 30 s each; `30`, `30s`, `500ms`, `2m`) |
 | `PARTON_TEMPORAL_QUEUES`, `PARTON_TEMPORAL_WORKER_THREADS`, `PARTON_TEMPORAL_CALL_TIMEOUT` | `parton-server` (`TemporalSlice::poll_from_env`) | which queues this process polls (default all; e.g. `parton.workflows`, `parton.*,!parton.email`; `none`: API-only); worker threads (default 1); how long a request waits for a worker (default 30 s) |
 | `REDIS_URL` | session tests | Redis session tests (feature `redis`) |
 | `FOUNDATION`, `CARGO_WRAPPER`, `SPICEDB_IMAGE`, `RUSTFS_IMAGE` | `test-support/spicedb-stack.sh` | foundation scripts (default `~/dev/billing/test-support/foundation`), cargo runner (default `/var/tmp/parton-cargo.sh`), images |
