@@ -112,7 +112,11 @@ slice's session, so browser login needs `.sessions(..)` or
 `.redis_sessions(..)` there (`start()` fails without). The session id is
 replaced at login, and logout deletes the session from the store (passing
 `id_token_hint` to `end_session_endpoint` when `.after_logout(..)` is set).
-Logins last 8 h (`.session_ttl`) and aren't refreshed. The crate defaults to
+Logins last 8 h (`.session_ttl`) and optionally enforce an idle timeout
+(`.idle_timeout`), transparently refresh server-side tokens & propagate remote
+logout / back-channel logout (`.refresh_tokens(true)`), fetch `userinfo`
+(`.fetch_userinfo(true)`), customize role extraction (`.role_extractor(..)`),
+and support lazy discovery (`.lazy_discovery(true)`). The crate defaults to
 jsonwebtoken's `aws-lc-rs` backend (feature `aws-lc-rs`; pass
 `--no-default-features --features rust-crypto` for the pure-Rust backend).
 

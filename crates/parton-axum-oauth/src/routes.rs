@@ -3,13 +3,11 @@
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION};
+use axum::http::header::ACCEPT;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use parton_axum::tower_sessions::cookie::time::OffsetDateTime;
 use parton_axum::{Expiry, HttpError, Session};
 use sandwich::Loaf;
@@ -17,7 +15,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::session::{self, Flow, PendingFlows, SessionUser, FLOW_KEY, USER_KEY};
+use crate::provider::apply_client_auth;
+use crate::session::{self, Flow, PendingFlows, SessionTokens, SessionUser, FLOW_KEY, USER_KEY};
 use crate::{AuthSource, AuthUser, OAuthSlice, PublicUser, OAUTH_LOGIN};
 
 /// A login must come back from the provider within 10 minutes.
@@ -73,8 +72,9 @@ async fn login(
     Query(q): Query<LoginParams>,
 ) -> Result<Response, HttpError> {
     let provider = me
-        .provider()
-        .ok_or_else(|| HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "login is not available"))?;
+        .ensure_provider()
+        .await
+        .map_err(|_| HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "login is not available"))?;
     let redirect = me
         .redirect_url
         .as_ref()
@@ -128,6 +128,8 @@ struct CallbackParams {
 struct TokenResponse {
     id_token: Option<String>,
     access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
 }
 
 async fn callback(
@@ -137,8 +139,9 @@ async fn callback(
     Query(q): Query<CallbackParams>,
 ) -> Result<Response, HttpError> {
     let provider = me
-        .provider()
-        .ok_or_else(|| HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "login is not available"))?;
+        .ensure_provider()
+        .await
+        .map_err(|_| HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "login is not available"))?;
     let mut pending: PendingFlows = session
         .get(FLOW_KEY)
         .await
@@ -252,15 +255,42 @@ async fn callback(
         access_claims.as_ref(),
         &me.client_id,
         AuthSource::Session,
+        me.role_extractor.as_ref(),
     )
     .map_err(|e| login_failed(&e.to_string()))?;
-    let expires = session::now() + me.session_ttl.as_secs();
+
+    if me.fetch_userinfo && provider.metadata.userinfo_endpoint.is_some() {
+        if let Some(at) = tokens.access_token.as_deref() {
+            let info = provider
+                .fetch_userinfo(at)
+                .await
+                .map_err(|e| login_failed(&format!("userinfo fetch failed: {e}")))?;
+            // OIDC Core §5.3.4: UserInfo `sub` MUST match the ID token's `sub`.
+            if info.get("sub").and_then(Value::as_str) != Some(user.subject.as_str()) {
+                return Err(login_failed("userinfo subject doesn't match the ID token"));
+            }
+            user.merge_userinfo(&info);
+        }
+    }
+
+    let now = session::now();
+    let expires = now + me.session_ttl.as_secs();
     user.expires_at = Some(expires);
 
     let user = loaf.execute(OAUTH_LOGIN, user, ()).await.map_err(|e| {
         tracing::info!(error = %e, "oauth: a slice refused the login");
         HttpError::new(StatusCode::FORBIDDEN, "login refused")
     })?;
+
+    let session_tokens = if me.refresh_config.is_some() {
+        tokens.access_token.map(|access_token| SessionTokens {
+            access_token,
+            access_expires_at: now.saturating_add(tokens.expires_in.unwrap_or(300)),
+            refresh_token: tokens.refresh_token,
+        })
+    } else {
+        None
+    };
 
     // a new session id at login, so an id planted before it is useless
     session.cycle_id().await.map_err(store_error)?;
@@ -271,6 +301,8 @@ async fn callback(
                 user,
                 expires,
                 id_token: Some(id_token),
+                touched_at: now,
+                tokens: session_tokens,
             },
         )
         .await
@@ -296,7 +328,7 @@ async fn exchange_code(
         .redirect_url
         .as_ref()
         .expect("login routes need a redirect URL");
-    let mut req = provider
+    let req = provider
         .http()
         .post(endpoint)
         .header(ACCEPT, "application/json")
@@ -307,12 +339,7 @@ async fn exchange_code(
             ("code_verifier", verifier),
             ("client_id", me.client_id.as_str()),
         ]);
-    if let Some(secret) = &me.client_secret {
-        // RFC 6749 §2.3.1: form-encode both parts before base64
-        let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-        let basic = STANDARD.encode(format!("{}:{}", enc(&me.client_id), enc(secret)));
-        req = req.header(AUTHORIZATION, format!("Basic {basic}"));
-    }
+    let req = apply_client_auth(req, &me.client_id, me.client_secret.as_deref());
     let res = req.send().await.map_err(|e| {
         tracing::error!(error = %e, "oauth: the token endpoint is unreachable");
         HttpError::new(
@@ -336,19 +363,26 @@ async fn exchange_code(
 }
 
 async fn logout(me: Arc<OAuthSlice>, session: Session) -> Result<Response, HttpError> {
-    let id_token = session
-        .get::<SessionUser>(USER_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.id_token);
+    let stored = session.get::<SessionUser>(USER_KEY).await.ok().flatten();
+    let id_token = stored.as_ref().and_then(|s| s.id_token.clone());
+    let refresh_token = stored
+        .as_ref()
+        .and_then(|s| s.tokens.as_ref())
+        .and_then(|t| t.refresh_token.clone());
     // delete it from the store, not just the cookie: a copy of the cookie
     // stops working too
     session.flush().await.map_err(store_error)?;
+    let provider = me.ensure_provider().await.ok();
+    if let (Some(provider), Some(rt)) = (&provider, refresh_token.as_deref()) {
+        if me.refresh_config.is_some_and(|c| c.backchannel_logout) {
+            provider
+                .backchannel_logout(&me.client_id, me.client_secret.as_deref(), rt)
+                .await;
+        }
+    }
     let location = match (
         &me.after_logout,
-        me.provider()
-            .and_then(|p| p.metadata.end_session_endpoint.clone()),
+        provider.and_then(|p| p.metadata.end_session_endpoint.clone()),
     ) {
         (Some(after), Some(end)) => match Url::parse(&end) {
             Ok(mut url) => {

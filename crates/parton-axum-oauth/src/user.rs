@@ -86,6 +86,10 @@ impl From<AuthUser> for PublicUser {
     }
 }
 
+/// Extracts role names from verified ID/access token claims for `client_id`.
+pub type RoleExtractor =
+    std::sync::Arc<dyn Fn(&Value, Option<&Value>, &str) -> Vec<String> + Send + Sync>;
+
 impl AuthUser {
     /// A view of this user safe to serialize to browser clients (omits raw `claims`).
     pub fn public_view(&self) -> PublicUser {
@@ -99,6 +103,7 @@ impl AuthUser {
             source: self.source,
         }
     }
+
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r == role)
     }
@@ -131,17 +136,14 @@ impl AuthUser {
         extra: Option<&Value>,
         client_id: &str,
         source: AuthSource,
+        role_extractor: Option<&RoleExtractor>,
     ) -> Result<AuthUser, TokenError> {
         let text = |k: &str| claims.get(k).and_then(Value::as_str).map(str::to_owned);
         let subject = text("sub").ok_or_else(|| TokenError::Invalid("missing `sub`".into()))?;
-        let mut roles = roles_in(&claims, client_id);
-        if let Some(extra) = extra {
-            for r in roles_in(extra, client_id) {
-                if !roles.contains(&r) {
-                    roles.push(r);
-                }
-            }
-        }
+        let roles = match role_extractor {
+            Some(f) => f(&claims, extra, client_id),
+            None => default_roles(&claims, extra, client_id),
+        };
         Ok(AuthUser {
             subject,
             name: text("name"),
@@ -153,6 +155,34 @@ impl AuthUser {
             claims,
         })
     }
+
+    /// Merge missing profile fields from an OIDC UserInfo response.
+    pub(crate) fn merge_userinfo(&mut self, info: &Value) {
+        let text = |k: &str| info.get(k).and_then(Value::as_str).map(str::to_owned);
+        if self.name.is_none() {
+            self.name = text("name");
+        }
+        if self.email.is_none() {
+            self.email = text("email");
+        }
+        if self.username.is_none() {
+            self.username = text("preferred_username");
+        }
+    }
+}
+
+/// The default role extractor: reads `roles`, `realm_access.roles`, and
+/// `resource_access.<client_id>.roles` from `claims` and `extra`, deduplicated.
+pub fn default_roles(claims: &Value, extra: Option<&Value>, client_id: &str) -> Vec<String> {
+    let mut roles = roles_in(claims, client_id);
+    if let Some(extra) = extra {
+        for r in roles_in(extra, client_id) {
+            if !roles.contains(&r) {
+                roles.push(r);
+            }
+        }
+    }
+    roles
 }
 
 fn roles_in(claims: &Value, client_id: &str) -> Vec<String> {
@@ -303,7 +333,8 @@ mod tests {
             "resource_access": {"my-app": {"roles": ["c"]}, "other": {"roles": ["x"]}},
         });
         let extra = json!({"realm_access": {"roles": ["d", "b"]}});
-        let u = AuthUser::from_claims(claims, Some(&extra), "my-app", AuthSource::Bearer).unwrap();
+        let u = AuthUser::from_claims(claims, Some(&extra), "my-app", AuthSource::Bearer, None)
+            .unwrap();
         assert_eq!(u.roles, ["a", "b", "c", "d"]);
         assert!(u.has_role("c") && !u.has_role("x"));
         assert_eq!(u.display_name(), "u1");
@@ -315,6 +346,6 @@ mod tests {
 
     #[test]
     fn a_user_needs_a_subject() {
-        assert!(AuthUser::from_claims(json!({}), None, "c", AuthSource::Bearer).is_err());
+        assert!(AuthUser::from_claims(json!({}), None, "c", AuthSource::Bearer, None).is_err());
     }
 }
