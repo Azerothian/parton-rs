@@ -466,8 +466,9 @@ impl TemporalizeSlice {
 
     /// [`TemporalizeSlice::call_function`] under the workflow id
     /// `workflow_id` (`None`: a fresh `parton-fn-…` one). A caller that
-    /// knows the id can tell, on [`ErrorType::Unavailable`], whether the
-    /// call committed after all: the function records itself in its own
+    /// knows the id can tell, on [`ErrorType::Unavailable`] or a lost
+    /// workflow ([`ClientError::lost`]: a start or transport error, the
+    /// outcome unknown), whether the call committed after all: the function records itself in its own
     /// transaction under `FunctionCx::origin().workflow_id` (a commit
     /// fence, temporalize's spec §13.7) and the caller checks that record.
     pub async fn call_function_as(
@@ -479,10 +480,7 @@ impl TemporalizeSlice {
         options: Option<ActivityConfig>,
         workflow_id: Option<String>,
     ) -> Result<Value, ClientError> {
-        let fail = |m: String| ClientError {
-            kind: None,
-            message: m,
-        };
+        let fail = |m: String| ClientError::new(None, m);
         let engine = self.engine().map_err(|e| fail(e.to_string()))?;
         let client = TemporalSlice::client_from_loaf(loaf).map_err(|e| fail(e.to_string()))?;
         let timeout = parton_temporal::call_timeout(loaf);

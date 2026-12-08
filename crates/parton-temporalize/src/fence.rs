@@ -4,13 +4,17 @@
 //! is bounded by the call timeout: the workflow's execution timeout closes
 //! it on the server, its activity is bounded by what is left, and
 //! temporalize never commits within its margin of the activity's deadline.
-//! One case is left: a commit already under way at the deadline can still
-//! land after the caller was told it timed out. So such a write runs under
-//! a workflow id starting [`WRITE_FENCE_PREFIX`], and the engine's commit
+//! Two cases are left: a commit already under way at the deadline can
+//! still land after the caller was told it timed out, and a caller that
+//! lost track of its workflow (starting it or waiting for it failed in the
+//! transport: temporalize's `ClientError::lost`) knows nothing of what it
+//! did, while its activity may commit. So such a write runs under a
+//! workflow id starting [`WRITE_FENCE_PREFIX`], and the engine's commit
 //! fence records it in its own transaction (`parton_write_committed`:
 //! `committed`, with its result and the transaction's user) just before it
-//! commits. A caller whose write timed out takes the same key as
-//! `abandoned` ([`take`]): a commit still in flight makes it wait (up to
+//! commits. A caller whose write failed in any way but a refusal (timed
+//! out, lost, or the workflow's own failure, which an earlier attempt's
+//! commit may still beat) takes the same key as `abandoned` ([`take`]): a commit still in flight makes it wait (up to
 //! [`FENCE_WAIT`]), a committed write is answered with its result, and once
 //! the caller holds the key no late commit of that write can succeed (its
 //! own record is refused, and it rolls back), so "nothing was saved" is
@@ -136,7 +140,8 @@ pub(crate) async fn record(c: FenceCall<'_>) -> Result<(), Failure> {
     }
 }
 
-/// After a fenced write `workflow_id` timed out: take its key as
+/// After a fenced write `workflow_id` timed out or failed (not refused):
+/// take its key as
 /// `abandoned` (waiting up to [`FENCE_WAIT`] for a commit in flight), then
 /// read what the key says. `caller`: the user the write ran as (none: the
 /// system); a record for anyone else is not this write's.

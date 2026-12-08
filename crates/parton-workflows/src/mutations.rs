@@ -26,11 +26,15 @@
 //! workflow's execution timeout, its activity bounded by what is left, and
 //! no commit within temporalize's margin of the activity's deadline, so a
 //! write no worker finished in time never runs later. Each write runs
-//! under a fenced workflow id (`parton_temporalize::fence`): on a timeout
-//! the caller takes the write's fence, so a commit already under way is
-//! waited for and answered as done (with its rows), and otherwise the
-//! answer is `parton_temporal::NO_WORKER` and nothing was saved, then or
-//! later; if the commit cannot be confirmed in time the answer is
+//! under a fenced workflow id (`parton_temporalize::fence`): on any
+//! failure but a refusal (a timeout, a workflow the client lost track of:
+//! a start or transport error, `ClientError::lost`; or the workflow's own
+//! failure) the caller takes the write's fence, so a commit already under
+//! way is waited for and a committed write is answered as done (with its
+//! rows). Otherwise nothing was saved, then or later, and the answer is
+//! `parton_temporal::NO_WORKER` for a timeout or a lost workflow, else the
+//! failure's own answer (an input error keeps its words); if the commit
+//! cannot be confirmed in time the answer is
 //! `parton_temporal::OUTCOME_UNKNOWN`. The models' queues are in
 //! `TEMPORAL_AWAITED` (a process polling none of them is warned about).
 
@@ -187,7 +191,10 @@ impl WorkflowMutations {
         });
         let out = match out {
             Ok(v) => v,
-            Err(e) if e.kind == Some(ErrorType::Unavailable) => {
+            // anything but a refusal (out of time, a workflow the client
+            // lost track of, the workflow's own failure) may have committed
+            // or may still: the fence tells
+            Err(e) if !e.refused() => {
                 let caller = if is_override(&call_context) {
                     None
                 } else {
@@ -198,9 +205,22 @@ impl WorkflowMutations {
                         tracing::warn!(
                             model,
                             op = op.as_str(),
-                            "workflow mutations: a write timed out after it had committed; answered as done"
+                            lost = e.lost(),
+                            error = %e.message,
+                            "workflow mutations: a write's call failed after it had committed; answered as done"
                         );
                         v
+                    }
+                    // provably nothing saved: a lost workflow is answered
+                    // as one no worker finished in time
+                    Fenced::Abandoned if e.lost() => {
+                        tracing::warn!(
+                            model,
+                            op = op.as_str(),
+                            error = %e.message,
+                            "workflow mutations: lost track of a write's workflow; nothing was saved"
+                        );
+                        return Err(OrmError::msg(parton_temporal::NO_WORKER));
                     }
                     Fenced::Abandoned => return Err(failure(&model, op, e)),
                     Fenced::Unknown => {
@@ -208,7 +228,9 @@ impl WorkflowMutations {
                             model,
                             op = op.as_str(),
                             workflow_id,
-                            "workflow mutations: a write timed out and its outcome is unknown"
+                            lost = e.lost(),
+                            error = %e.message,
+                            "workflow mutations: a write's call failed and its outcome is unknown"
                         );
                         return Err(OrmError::msg(parton_temporal::OUTCOME_UNKNOWN));
                     }
@@ -292,15 +314,7 @@ mod tests {
     use parton_temporalize::temporalize::temporal::ClientError;
 
     fn answer(kind: Option<ErrorType>, message: &str) -> String {
-        failure(
-            "SiteRole",
-            Op::Mutate,
-            ClientError {
-                kind,
-                message: message.into(),
-            },
-        )
-        .message
+        failure("SiteRole", Op::Mutate, ClientError::new(kind, message)).message
     }
 
     #[test]
