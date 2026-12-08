@@ -404,12 +404,14 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
             .unwrap();
 
         // SpiceDB takes them (the sync, with its fence): cleared
+        let since = app.m.batch_log().last().map_or(0, |b| b.seq);
         let t = Instant::now();
         app.sync(c, true).await;
         let sync = t.elapsed();
-        // each of the sync's writes (500 relationships) is a batch over
-        // the members SpiceDB still has, all held: revoked again, each
-        // inside the wait; the last one's fence clears them
+        // the sync's writes (500 relationships each) make batches over the
+        // members SpiceDB still has (the materializer merges the writes it
+        // has read by then into one), all held: revoked again, each inside
+        // the wait; the batch with the last one's fence clears them
         let deadline = Instant::now() + MATERIALIZER_WAIT * 3;
         while app
             .count(&format!(
@@ -418,6 +420,25 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
             .await
             != 0
         {
+            if Instant::now() >= deadline {
+                // what the materializer is doing (or waiting for)
+                for r in app
+                    .db
+                    .query_all_raw(sea_orm::Statement::from_string(
+                        sea_orm::DbBackend::Postgres,
+                        "SELECT format('%s %s/%s %s: %s', state, wait_event_type, wait_event, \
+                         now() - query_start, left(query, 300)) AS a \
+                         FROM pg_stat_activity WHERE datname = current_database()",
+                    ))
+                    .await
+                    .unwrap()
+                {
+                    eprintln!(
+                        "PG_ACTIVITY {}",
+                        r.try_get::<String>("", "a").unwrap_or_default()
+                    );
+                }
+            }
             assert!(
                 Instant::now() < deadline,
                 "{n} removals never cleared ({} left): {}",
@@ -433,7 +454,9 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
             .m
             .batch_log()
             .into_iter()
-            .filter(|b| b.elapsed > Duration::from_secs(1))
+            // the sync's batches (a setup batch may wait behind the setup's
+            // inserts, which hold the checkpoint's lock)
+            .filter(|b| b.seq > since && b.elapsed > Duration::from_secs(1))
             .collect();
         eprintln!("{n} held: batches over 1 s: {}", breakdown(&slow));
         assert!(
