@@ -15,6 +15,12 @@
 //! hand) and with SpiceDB down (paused, when the run gives this test a
 //! SpiceDB of its own: `SPICEDB_RESTART_*`). Access comes back only once
 //! the change that gives it back has synced (additions are eventual).
+//!
+//! And none of it comes back from a change still in flight at the removal's
+//! commit: the join's batch (read before the removal, applied after), the
+//! join's copy sync (it read the row before the removal committed), the
+//! sync that lists a location again while it is hidden
+//! (`a_removal_is_never_undone_by_a_join_in_flight`).
 
 use std::process::Command;
 use std::sync::Arc;
@@ -97,6 +103,9 @@ policies:
     foreign_key: client_id
     select: [edit]
 "#;
+
+/// One test at a time (their materializers follow the same SpiceDB).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A database of the test's own, dropped at the end.
 struct Scratch {
@@ -323,6 +332,7 @@ async fn hide_lock_and_move_revoke_members_at_commit() {
     let Some((url, endpoint, key)) = env() else {
         return;
     };
+    let _serial = SERIAL.lock().await;
     // a SpiceDB of the test's own when the run has one (it is paused below)
     let restart = std::env::var("SPICEDB_RESTART_ENDPOINT")
         .ok()
@@ -513,6 +523,217 @@ async fn hide_lock_and_move_revoke_members_at_commit() {
         eprintln!("SpiceDB down: skipped (no SPICEDB_RESTART_ENDPOINT / _CONTAINER)");
     }
     assert_eq!(fx.view("8", &docs).await, staff);
+    fx.stop().await;
+    scratch.drop().await;
+}
+
+/// The outsider's (user 5) view: clients, locations, documents and the
+/// downloads of `docs`.
+async fn outsider(fx: &Fx, docs: &[i32]) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+    let (l, d, down) = fx.view("5", docs).await;
+    (visible(&fx.db, "clients", "5").await, l, d, down)
+}
+
+/// Run `work` (a copy's sync) while `txn` (a removal, revoked in it, not
+/// yet committed) is open: once the sync has finished or waits on a lock
+/// (not the materializer's own checkpoint reads), commit `txn`, then wait
+/// for the sync.
+async fn sync_across<F>(fx: &Fx, txn: sea_orm::DatabaseTransaction, work: F)
+where
+    F: std::future::Future<Output = Result<Vec<Update>, parton_spicedb::SyncError>>
+        + Send
+        + 'static,
+{
+    let task = tokio::spawn(work);
+    let blocked = "SELECT count(*)::int AS id FROM pg_stat_activity \
+        WHERE datname = current_database() AND wait_event_type = 'Lock' \
+        AND query NOT LIKE 'SELECT \"authz_checkpoint\".%'";
+    eventually("the sync waits on the removal (or is done)", || async {
+        task.is_finished() || id_of(&fx.db, blocked).await > 0
+    })
+    .await;
+    txn.commit().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Release every batch the gate holds (one at a time), checking `check`
+/// after each; returns how many.
+async fn release_all<F, Fut>(gate: &parton_spicedb::materialize::ApplyGate, mut check: F) -> usize
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut n = 0;
+    while let Some(b) = gate.hold(Duration::from_secs(3)).await {
+        b.release().await;
+        check().await;
+        n += 1;
+    }
+    n
+}
+
+/// A member removed while their join is still in flight (its batch read
+/// before the removal and applied after it; its copy's sync read the row
+/// before the removal committed and wrote after it) never sees the client
+/// or its documents again from the removal's commit: through every batch,
+/// a rebuild and the sync. Likewise a location hidden while the sync that
+/// lists it is in flight. SNPhotography's shape (`listed_by`,
+/// `released_in`); the copies synced by hand, the batches held at the gate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_is_never_undone_by_a_join_in_flight() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let scratch = Scratch::new(&url, "authz_inflight").await;
+    let fx = start(&scratch.url, &endpoint, &key).await;
+    let docs = [100, 101, 200];
+    let nothing = (vec![], vec![], vec![], vec![]);
+    let member = (vec![1], vec![10], vec![100, 101], vec![100]);
+    let copy = |table: &str, relation: &str| {
+        fx.copies
+            .iter()
+            .find(|c| c.table == table && c.relation == relation)
+            .unwrap()
+            .clone()
+    };
+    let members = copy("user_clients", "member");
+    let listed = copy("locations", "listed_by");
+    let fxr = &fx;
+    let nothing_ref = &nothing;
+    let removed = move |step: &'static str| async move {
+        assert_eq!(
+            &outsider(fxr, &docs).await,
+            nothing_ref,
+            "after the removal: {step}"
+        );
+    };
+
+    // 1. the join's batch, read before the removal, applied after it
+    sql(
+        &fx.db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (5, 1)",
+    )
+    .await;
+    eventually("the outsider joins client 1", || async {
+        outsider(&fx, &docs).await == member
+    })
+    .await;
+    let gate = fx.m.gate_applies();
+    members
+        .sync_resource(&fx.db, &fx.authz, Some(&fx.m), "1")
+        .await
+        .unwrap();
+    let batch = gate
+        .hold(Duration::from_secs(30))
+        .await
+        .expect("the join's batch");
+    sql(&fx.db, "DELETE FROM user_clients WHERE user_id = 5").await;
+    removed("at the removal's commit").await;
+    batch.release().await;
+    removed("the join's batch applied").await;
+    release_all(&gate, || removed("a later batch")).await;
+    drop(gate);
+    fx.m.rebuild(&fx.db, &fx.authz).await.unwrap();
+    removed("a rebuild").await;
+    fx.sync().await;
+    removed("the sync").await;
+    assert_eq!(fx.pending().await, 0, "cleared once SpiceDB agreed");
+
+    // 2. the join's sync read the row before the removal committed (the
+    // removal waits, revoked, in its transaction) and writes after it
+    sql(
+        &fx.db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (5, 1)",
+    )
+    .await;
+    eventually("the outsider joins client 1 again", || async {
+        outsider(&fx, &docs).await == member
+    })
+    .await;
+    let gate = fx.m.gate_applies();
+    let txn = fx.db.begin().await.unwrap();
+    txn.execute_unprepared("DELETE FROM user_clients WHERE user_id = 5")
+        .await
+        .unwrap();
+    let (db, authz, m) = (fx.db.clone(), fx.authz.clone(), fx.m.clone());
+    let c = members.clone();
+    sync_across(&fx, txn, async move {
+        c.sync_resource(&db, &authz, Some(&m), "1").await
+    })
+    .await;
+    removed("the join's late sync committed").await;
+    release_all(&gate, || removed("a later batch")).await;
+    drop(gate);
+    let token = fx
+        .authz
+        .write(&[Update::Touch(
+            "document:200#location@location:20".parse().unwrap(),
+        )])
+        .await
+        .unwrap();
+    fx.m.wait_materialized(&fx.db, &fx.authz, Some(&token), Duration::from_secs(60))
+        .await
+        .unwrap();
+    removed("a later batch").await;
+    fx.m.rebuild(&fx.db, &fx.authz).await.unwrap();
+    removed("a rebuild").await;
+    fx.sync().await;
+    removed("the sync").await;
+    assert_eq!(fx.pending().await, 0, "cleared once SpiceDB agreed");
+
+    // 3. a location hidden while the sync that lists it again is in
+    // flight: its member (7) never sees it from the hide's commit
+    let seven = || async { fx.view("7", &docs).await };
+    sql(
+        &fx.db,
+        "UPDATE locations SET state = 'Hidden' WHERE id = 10",
+    )
+    .await;
+    fx.sync().await;
+    assert_eq!(seven().await, (vec![], vec![], vec![]));
+    sql(
+        &fx.db,
+        "UPDATE locations SET state = 'Visible' WHERE id = 10",
+    )
+    .await;
+    let hidden = move |step: &'static str| async move {
+        assert_eq!(
+            fxr.view("7", &docs).await,
+            (vec![], vec![], vec![]),
+            "after the hide: {step}"
+        );
+    };
+    let gate = fx.m.gate_applies();
+    let txn = fx.db.begin().await.unwrap();
+    txn.execute_unprepared("UPDATE locations SET state = 'Hidden' WHERE id = 10")
+        .await
+        .unwrap();
+    let (db, authz, m) = (fx.db.clone(), fx.authz.clone(), fx.m.clone());
+    let c = listed.clone();
+    sync_across(&fx, txn, async move {
+        c.sync_resource(&db, &authz, Some(&m), "10").await
+    })
+    .await;
+    hidden("the late sync committed").await;
+    release_all(&gate, || hidden("a later batch")).await;
+    drop(gate);
+    fx.m.rebuild(&fx.db, &fx.authz).await.unwrap();
+    hidden("a rebuild").await;
+    fx.sync().await;
+    hidden("the sync").await;
+    assert_eq!(fx.pending().await, 0, "cleared once SpiceDB agreed");
+    // shown again: back once synced
+    sql(
+        &fx.db,
+        "UPDATE locations SET state = 'Visible' WHERE id = 10",
+    )
+    .await;
+    fx.sync().await;
+    eventually("shown again once synced", || async {
+        seven().await == (vec![10], vec![100, 101], vec![100])
+    })
+    .await;
     fx.stop().await;
     scratch.drop().await;
 }

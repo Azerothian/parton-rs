@@ -1125,10 +1125,30 @@ one whose stream went silent). Every loss is logged at `warn`
 applies what was already read, then restarts the stream from the last
 revision it applied after a backoff (250 ms, doubling to 15 s, back to none
 once a message arrives); the restarted stream replays every change since, so
-nothing missed stays unapplied. A stalled stream, or one that would not open
-within `request_timeout`, restarts over a new connection
-(`Authz::reconnect`), which the loop's reads and probes then use too. A
-failed batch (an error, not a stale checkpoint) backs off the same way.
+nothing missed stays unapplied. A stalled stream restarts over a new
+connection (`Authz::reconnect`), which the loop's reads and probes then use
+too. A failed batch (an error, not a stale checkpoint) backs off the same
+way.
+
+**Opening the stream on a quiet system.** SpiceDB sends a `Watch`'s
+response headers with its first message, never earlier, so a stream opened
+from a cursor with nothing changed since (a restart on a quiet system)
+does not even open until the next change. SpiceDB's checkpoints
+(`WATCH_KIND_INCLUDE_CHECKPOINTS`) do not help: the watch service passes
+its heartbeat to the datastore as the checkpoint interval, but the memory
+datastore (v1.57.1) emits a checkpoint only with a change, and Postgres's
+only with new transactions (it polls, silent, otherwise), so they are not
+requested. The loop
+therefore never waits for the open: `Authz::watch_stream(types, from)`
+opens the stream on the reader's first poll, unbounded (an open error is
+its first item, a loss like any other), and the reader times the open as
+it times the stream, so the probe is written after `watch_liveness / 2`
+(its change opens the stream) and a stream that stays silent past the
+probe is `stalled`; the loop's lease renewal and sweep (every `lease / 3`)
+run meanwhile. Before, the loop awaited the open (`Authz::watch`, bounded
+by `request_timeout`): on a quiet start it timed out, restarted and timed
+out again, forever, and neither the probe nor the sweep ran until
+something else changed SpiceDB.
 
 **Rebuild** (`rebuild(db, authz)`, by the loop or by an app, in any
 process): in one transaction that first locks the checkpoint row (`SELECT …
@@ -1455,9 +1475,19 @@ subject relation): `owns()`, `owns_rel(rel)`.
 - `sync_all(db, authz, materializer)` / `sync_resource(.., id)` (Postgres):
   in one transaction, `pg_advisory_xact_lock(hashtext('parton.copy.<table>.<owns>'))`
   (syncs of one copy never interleave), read the rows, diff, write the
-  provisional rows (with a ready materializer), write SpiceDB in chunks of
-  500, commit. Idempotent; returns the updates. The authorization file runs
-  `sync_all` on every apply.
+  deletes' provisional rows (with a ready materializer), write SpiceDB in
+  chunks of 500, commit; then, in a transaction of its own, take the
+  materializer checkpoint row `FOR UPDATE` (the lock a copy's trigger takes
+  `FOR SHARE` before it revokes a removal, held to its commit), read the rows
+  again and write the provisional rows of the touches they still imply.
+  A removal in flight therefore commits first (and its touch is dropped),
+  and one after revokes what the touch wrote. Before, the touches'
+  provisional rows went in the sync's own transaction, from the rows read
+  first: a removal that committed meanwhile had its revoke undone (the
+  sync's insert waited on the removal's deletes and inserted once it
+  committed, or ran after it) until a later batch held the removal again.
+  Idempotent; returns the updates. The authorization file runs `sync_all`
+  on every apply.
 
 **Following the rows at run time.**
 
@@ -1518,7 +1548,13 @@ subject relation): `owns()`, `owns_rel(rel)`.
   members and grants it read: the only way a batch can undo a revoke; it
   otherwise only deletes), first before its transaction, then, under the
   checkpoint lock, the touched users' removals committed since (no
-  removal commits while the batch holds the lock). Only those of touched
+  removal commits while the batch holds the lock), and the removals of
+  every object copy with one pending, which the batch reads again under the
+  lock when it writes anything (every object copy's rows, in the one read
+  of the pending rows: an object's removal is revoked through any
+  user: a location hidden while a batch read SpiceDB, which still lists it,
+  was missed when only the pre-transaction read of the object copies
+  counted). Only those of touched
   users are revoked again, all at once (`parton_authz_revoke_set`, the
   set form of `parton_authz_revoke`: several removals of one user walk
   their union, so at least as much is revoked; positions without rules
@@ -3014,6 +3050,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; **a change batch held after its reads while a rebuild commits is dropped, not committed over the rebuild, and the stream restarts from the rebuild's revision**; **`wait_materialized` returns only once an addition and a removal written straight to SpiceDB are in RLS**, and removes its fence; role per site from `site_role` membership with default fallback; **a role change applies to every following request** (three changes, each followed by 6 s of requests through a fresh `SpiceDbRoles::new()` reading the recorded token, with SpiceDB's default 5 s quantization; `MinimizeLatency` alone is sampled and reported, and does answer the old role); the system is unfiltered |
 | `parton-spicedb` `the_change_stream_survives_drops_and_stalls` | the materializer reaches SpiceDB through an in-process TCP proxy (keepalive off, `watch_liveness` 4 s; writes go straight to SpiceDB): **the connection dropped mid-stream and refused for 2 s**: nothing applied meanwhile, then the restarted stream applies the removal and the additions made during the outage (restarts counted as `errors`); **the open connections stop forwarding but stay open**: a probe, then a `stall`, then a new connection, and the removal and addition made during the stall applied within the liveness bound; a quiet, live stream is probed and never restarted |
 | `parton-spicedb` `merged_batches_overflows_and_old_fences` | straight to SpiceDB, `watch_capacity` 32, `fence_scan` 1 s: **20 changes (a write each) arriving while a batch is held at the gate are applied as one merged batch** (no third batch), the checkpoint the last write's token; **48 changes while a batch is held overflow the read-ahead**: an `overflow` restart from the checkpoint, every change applied, the checkpoint the last write's; **a fence relationship no batch saw** (written while no materializer ran, the checkpoint moved past it), two hours old, **is deleted by the sweep with no rebuild**, and a fresh one stays. Unit tests `merged_batches_keep_order_and_the_right_checkpoint`, `merged_batches_respect_their_caps`, `fence_ids_tell_when_they_were_written` |
+| `parton-spicedb` `a_quiet_start_probes_and_sweeps` | a materializer resumed from its checkpoint with nothing changed in SpiceDB since (lease 2 s, `watch_liveness` 4 s): **within the lease plus the liveness bound the sweep has removed a fence row past its TTL and the probe has been written**, the probe's change opens the stream and moves the checkpoint, no restart |
 | `parton-spicedb` `calls_recover_after_a_restart_and_time_out_while_hung` | the restartable SpiceDB paused: a call ends `DEADLINE_EXCEEDED` within the timeout, then works once unpaused; restarted: once it serves again the same `Authz` works on its first call (reads and writes) |
 | `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
 | `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow` (activity `config.csv`); every temporalize request comes through its model's own activity (`<model-service>.<op>`); anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **the system models are never writable** (`model:Site#mutate` granted, yet the admin's schema has no `Role` / `Site` / `SiteRole` mutation or create input); **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation, `mutate` on a system model) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
@@ -3024,6 +3061,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | `parton-files` `bucket_errors_are_never_a_missing_object` | against RustFS: `check_bucket` passes on the run's bucket and a missing key is `None`; a missing bucket fails `check_bucket` ("does not exist", `NoSuchBucket`), `get_stream`, `get` and `delete` with `NoSuchBucket`; a wrong secret fails `check_bucket` ("refused these credentials", `403 Forbidden (<code>`) and `get_stream` / `delete`, never as missing |
 | `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants (**the default role's to `user:*`, so anonymous callers see its pages**), static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; **copies follow their rows at run time**: memberships created, deleted and moved through GraphQL, and written with plain SQL, reach SpiceDB and RLS with no sync call (the slice's follower drains what the triggers queued), a rolled-back write queues nothing, the queue drains, a full sync afterwards has nothing to do; **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
 | `parton-authz` `hide_lock_and_move_revoke_members_at_commit` | SNPhotography's shape (filtered copies, no follower: synced by hand): **hiding a location, locking a document and moving a location to another client revoke at commit** what every member reached through the removed relationship (`parton_authz_revoke_object`), held through a batch recomputing the object and through a rebuild; **the move is held through a rebuild and an unrelated change batch** while SpiceDB still lists the old client, and the new client's member gets it only once synced; with SpiceDB paused (a SpiceDB of the run's own) the same, and nothing comes back until it is up and synced |
+| `parton-authz` `a_removal_is_never_undone_by_a_join_in_flight` | SNPhotography's shape, the batches held at the gate: **a member removed while the join's batch (read before the removal) is held, then applied**, and **a member removed while the join's copy sync is in flight** (the removal open in its transaction while the sync reads the row, committed while the sync waits on it), and **a location hidden while the sync that lists it again is in flight**: from the removal's commit the user sees neither the client nor its locations, documents or downloads, through every batch, a rebuild and the sync; the pending removals clear once SpiceDB agrees |
 | `parton-event-log` | as §27.3, on the run's Postgres |
 | `parton-server` `ui_live` | `@parton/ui`'s live tests (`packages/ui/__tests__/live`) against these slices: each role's graphql-jtd 4.0 document through the `/gqljdt.api` redirect; pages through `getPage` (layout and sublayouts from values, children, dynamic `rest`, invisible and missing pages `null`); operations the role cannot run are not sent; roles for the admin; `getCurrentUser` in every role's schema (`null` for anonymous, the admin as itself); **local login through `parton-auth-local`** (`POST /auth.api/login`, a wrong password refused the same way, the answer carries the user with email and role, the session cookie): the schema reloads to the user's role (`admin`), `getCurrentUser` is that user, logout ends it (the old cookie no longer works); multipart upload with the preflight header; `text/plain` → 415 and multipart without preflight → 400. Needs `node` in the cargo container (`PARTON_DOCKER_EXTRA`) and `packages/ui/node_modules`; skipped otherwise |
 
