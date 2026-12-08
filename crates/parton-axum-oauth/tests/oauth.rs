@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use axum::extract::{Form, Query, State};
 use axum::http::header::{AUTHORIZATION, COOKIE, LOCATION, SET_COOKIE, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -16,7 +17,11 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use parton_axum::{AxumSlice, HttpError, MemoryStore, HTTP_ROUTES};
-use parton_axum_oauth::{AuthUser, MaybeAuthUser, OAuthSlice, RefreshConfig, OAUTH_LOGIN};
+use parton_axum_oauth::{
+    AuthRejection, AuthSource, AuthUser, BearerVerifier, BoxFuture, ClientConfig, MaybeAuthUser,
+    OAuthError, OAuthSlice, ProviderResolver, RefreshConfig, SessionBackend, SessionHandle,
+    OAUTH_AUTHENTICATE, OAUTH_LOGIN,
+};
 use sandwich::{slice, Error, Jam, Loaf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -92,6 +97,9 @@ struct Grant {
     challenge: String,
     redirect_uri: String,
     person: Person,
+    client_id: String,
+    acr_values: Option<String>,
+    max_age: Option<String>,
 }
 
 struct Idp {
@@ -117,6 +125,10 @@ struct Idp {
     userinfo_sub_override: Mutex<Option<String>>,
     /// Discovery fetch count.
     discovery_count: Mutex<usize>,
+    /// Override `auth_time` in issued ID tokens (for testing stale step-up).
+    auth_time_override: Mutex<Option<u64>>,
+    /// Override `acr` in issued ID tokens (for testing wrong step-up acr).
+    acr_override: Mutex<Option<String>>,
 }
 
 impl Idp {
@@ -145,6 +157,8 @@ impl Idp {
             omit_profile_in_id_token: Mutex::new(false),
             userinfo_sub_override: Mutex::new(None),
             discovery_count: Mutex::new(0),
+            auth_time_override: Mutex::new(None),
+            acr_override: Mutex::new(None),
         });
         let app = Router::new()
             .route(
@@ -242,7 +256,7 @@ async fn authorize(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     assert_eq!(q["response_type"], "code");
-    assert_eq!(q["client_id"], "my-app");
+    assert!(!q["client_id"].is_empty());
     assert_eq!(q["code_challenge_method"], "S256");
     assert!(q["scope"].split(' ').any(|s| s == "openid"));
     let code = random(16);
@@ -253,6 +267,9 @@ async fn authorize(
             challenge: q["code_challenge"].clone(),
             redirect_uri: q["redirect_uri"].clone(),
             person: idp.next.lock().unwrap().clone(),
+            client_id: q["client_id"].clone(),
+            acr_values: q.get("acr_values").cloned(),
+            max_age: q.get("max_age").cloned(),
         },
     );
     let mut to = url::Url::parse(&q["redirect_uri"]).unwrap();
@@ -324,10 +341,23 @@ async fn token(
     let p = grant.person;
     let key = idp.key();
     let mut id_claims = json!({
-        "iss": idp.issuer, "sub": p.sub, "aud": "my-app", "azp": "my-app",
+        "iss": idp.issuer, "sub": p.sub, "aud": grant.client_id, "azp": grant.client_id,
         "exp": now() + 300, "iat": now(), "nonce": grant.nonce,
         "name": p.name, "email": "ada@example.com",
     });
+    if grant.max_age.as_deref() == Some("0") {
+        let auth_time = idp.auth_time_override.lock().unwrap().unwrap_or_else(now);
+        id_claims["auth_time"] = json!(auth_time);
+    }
+    if let Some(acr) = idp
+        .acr_override
+        .lock()
+        .unwrap()
+        .clone()
+        .or(grant.acr_values)
+    {
+        id_claims["acr"] = json!(acr);
+    }
     if *idp.omit_profile_in_id_token.lock().unwrap() {
         let obj = id_claims.as_object_mut().unwrap();
         obj.remove("name");
@@ -1262,4 +1292,522 @@ async fn fetch_userinfo_and_custom_role_extractor() {
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 
     app.loaf.shutdown().await.unwrap();
+}
+
+// ----- extensibility: multi-tenant, step-up, bearer verifier, session backend ------
+
+struct TenantResolver {
+    tenants: HashMap<String, ClientConfig>,
+}
+
+impl ProviderResolver for TenantResolver {
+    fn resolve<'a>(
+        &'a self,
+        parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<ClientConfig, AuthRejection>> {
+        let tenant = parts
+            .headers
+            .get("x-tenant")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Box::pin(async move {
+            let Some(name) = tenant else {
+                return Err(AuthRejection::BadHeader);
+            };
+            self.tenants
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| AuthRejection::Forbidden(format!("unknown tenant {name}")))
+        })
+    }
+}
+
+#[tokio::test]
+async fn multi_tenant_resolver_isolates_issuers_and_sessions() {
+    let idp_a = Idp::start().await;
+    let idp_b = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cb = url::Url::parse(&format!("http://{addr}/auth/callback")).unwrap();
+
+    let mut tenants = HashMap::new();
+    tenants.insert(
+        "acme".into(),
+        ClientConfig::new(&idp_a.issuer, "acme-client")
+            .redirect_url(cb.clone())
+            .tenant("acme"),
+    );
+    tenants.insert(
+        "beta".into(),
+        ClientConfig::new(&idp_b.issuer, "beta-client")
+            .redirect_url(cb)
+            .tenant("beta"),
+    );
+
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener).sessions(MemoryStore::default()))
+        .slice(OAuthSlice::with_resolver(TenantResolver { tenants }).login_path("/auth/callback"))
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Bearer token from idp_a works for tenant acme, fails for tenant beta.
+    let tok_a = idp_a.access_token("acme-client", 300, &["admin"]);
+    let ok = http
+        .get(format!("http://{addr}/private"))
+        .header("x-tenant", "acme")
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let cross = http
+        .get(format!("http://{addr}/private"))
+        .header("x-tenant", "beta")
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::UNAUTHORIZED);
+
+    // Browser login for acme sets a session that cannot be reused at beta.
+    let start = http
+        .get(format!("http://{addr}/auth/login?return_to=/private"))
+        .header("x-tenant", "acme")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let pre_cookie = cookie_pairs(&start);
+    let back = http.get(location(&start)).send().await.unwrap();
+    let done = http
+        .get(location(&back))
+        .header("x-tenant", "acme")
+        .header(COOKIE, &pre_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let acme_cookie = cookie_pairs(&done);
+
+    assert_eq!(
+        http.get(format!("http://{addr}/private"))
+            .header("x-tenant", "acme")
+            .header(COOKIE, &acme_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("http://{addr}/private"))
+            .header("x-tenant", "beta")
+            .header(COOKIE, &acme_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED,
+        "acme session must not be accepted at tenant beta"
+    );
+
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn step_up_mfa_updates_session_acr_and_auth_time() {
+    let app = app(|o, a| with_login(o, a).step_up_acrs(["mfa"])).await;
+
+    // Unauthenticated step-up is 401; disallowed acr is 400.
+    assert_eq!(
+        app.get("/auth/step-up?acr=mfa", &[]).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.get("/auth/step-up?acr=unknown", &[]).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Normal login first.
+    let (_, done) = app.login("/private").await;
+    let cookie = cookie_pairs(&done);
+    let me_before: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(me_before["acr"].is_null());
+
+    // Step-up to `mfa`: preserves session and records fresh `auth_time` + `acr`.
+    let start = app
+        .get(
+            "/auth/step-up?acr=mfa&return_to=/private",
+            &[("cookie", &cookie)],
+        )
+        .await;
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let to_idp = location(&start);
+    assert!(to_idp.contains("max_age=0"), "{to_idp}");
+    assert!(to_idp.contains("acr_values=mfa"), "{to_idp}");
+    let back = app.http.get(&to_idp).send().await.unwrap();
+    let stepped = app.callback(&location(&back), Some(&cookie)).await;
+    assert_eq!(stepped.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&stepped), "/private");
+
+    let me_after: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_after["acr"], "mfa");
+    assert!(me_after["auth_time"].as_u64().is_some());
+    // Original roles from OAUTH_LOGIN are preserved across step-up.
+    assert_eq!(me_after["roles"], json!(["admin", "seen-by-hook"]));
+
+    // Stale `auth_time` is rejected.
+    *app.idp.auth_time_override.lock().unwrap() = Some(100);
+    let start_stale = app
+        .get("/auth/step-up?acr=mfa", &[("cookie", &cookie)])
+        .await;
+    let back_stale = app.http.get(location(&start_stale)).send().await.unwrap();
+    let stale_res = app.callback(&location(&back_stale), Some(&cookie)).await;
+    assert_eq!(stale_res.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong `acr` is rejected.
+    *app.idp.auth_time_override.lock().unwrap() = None;
+    *app.idp.acr_override.lock().unwrap() = Some("aal1".into());
+    let start_wrong = app
+        .get("/auth/step-up?acr=mfa", &[("cookie", &cookie)])
+        .await;
+    let back_wrong = app.http.get(location(&start_wrong)).send().await.unwrap();
+    let wrong_res = app.callback(&location(&back_wrong), Some(&cookie)).await;
+    assert_eq!(wrong_res.status(), StatusCode::UNAUTHORIZED);
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+struct OpaqueVerifier;
+
+impl BearerVerifier for OpaqueVerifier {
+    fn verify<'a>(
+        &'a self,
+        token: &'a str,
+        _parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<Option<AuthUser>, AuthRejection>> {
+        let matched = token == "mwt_service_key_1";
+        Box::pin(async move {
+            if matched {
+                Ok(Some(AuthUser {
+                    subject: "svc-1".into(),
+                    name: Some("Service".into()),
+                    email: None,
+                    username: None,
+                    roles: vec!["admin".into()],
+                    expires_at: None,
+                    auth_time: None,
+                    acr: None,
+                    source: AuthSource::Bearer,
+                    claims: Value::Null,
+                }))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+}
+
+struct LiveAuthz {
+    revoked: Mutex<bool>,
+}
+
+#[slice(name = "live-authz", allow(OAUTH_AUTHENTICATE))]
+impl LiveAuthz {
+    #[on(OAUTH_AUTHENTICATE)]
+    async fn check(self: Arc<Self>, mut user: AuthUser) -> Result<AuthUser, Error> {
+        if *self.revoked.lock().unwrap() {
+            return Err(Error::msg("revoked by live authz"));
+        }
+        user.roles.push("live-checked".into());
+        Ok(user)
+    }
+}
+
+#[tokio::test]
+async fn custom_bearer_verifier_and_per_request_authenticate_hook() {
+    let idp = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let oauth = OAuthSlice::new(&idp.issuer, "my-app")
+        .bearer_verifier(OpaqueVerifier)
+        .disable_jwt_bearer();
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener))
+        .slice(oauth)
+        .slice(Api)
+        .slice(LiveAuthz {
+            revoked: Mutex::new(false),
+        })
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::new();
+
+    // Opaque token accepted and enriched by OAUTH_AUTHENTICATE.
+    let ok = http
+        .get(format!("http://{addr}/private"))
+        .bearer_auth("mwt_service_key_1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        ok.text().await.unwrap(),
+        r#"Service Bearer ["admin", "live-checked"]"#
+    );
+
+    // JWT rejected when disable_jwt_bearer() is set.
+    let jwt = idp.access_token("my-app", 300, &["admin"]);
+    let no_jwt = http
+        .get(format!("http://{addr}/private"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_jwt.status(), StatusCode::UNAUTHORIZED);
+
+    // Live revocation via OAUTH_AUTHENTICATE immediately returns 403.
+    *loaf.get::<LiveAuthz>().unwrap().revoked.lock().unwrap() = true;
+    let revoked = http
+        .get(format!("http://{addr}/private"))
+        .bearer_auth("mwt_service_key_1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+
+    loaf.shutdown().await.unwrap();
+}
+
+struct MapSessionBackend {
+    store: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
+}
+
+struct MapSessionHandle {
+    store: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
+    sid: Mutex<String>,
+    dirty_cookie: Mutex<Option<String>>,
+}
+
+impl SessionHandle for MapSessionHandle {
+    fn id(&self) -> Option<String> {
+        Some(self.sid.lock().unwrap().clone())
+    }
+
+    fn get_value<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Value>, String>> {
+        let sid = self.sid.lock().unwrap().clone();
+        let val = self
+            .store
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .and_then(|m| m.get(key))
+            .cloned();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn set_value<'a>(&'a self, key: &'a str, value: Value) -> BoxFuture<'a, Result<(), String>> {
+        let sid = self.sid.lock().unwrap().clone();
+        self.store
+            .lock()
+            .unwrap()
+            .entry(sid.clone())
+            .or_default()
+            .insert(key.to_owned(), value);
+        *self.dirty_cookie.lock().unwrap() = Some(format!("custom.sid={sid}; Path=/; HttpOnly"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn remove_value<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Value>, String>> {
+        let sid = self.sid.lock().unwrap().clone();
+        let removed = self
+            .store
+            .lock()
+            .unwrap()
+            .get_mut(&sid)
+            .and_then(|m| m.remove(key));
+        Box::pin(async move { Ok(removed) })
+    }
+
+    fn reload<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn save<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cycle_id<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        let mut sid = self.sid.lock().unwrap();
+        let old = self.store.lock().unwrap().remove(&*sid).unwrap_or_default();
+        let new_id = random(12);
+        self.store.lock().unwrap().insert(new_id.clone(), old);
+        *sid = new_id.clone();
+        *self.dirty_cookie.lock().unwrap() = Some(format!("custom.sid={new_id}; Path=/; HttpOnly"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_expiry(&self, _unix_seconds: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn flush<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        let sid = self.sid.lock().unwrap().clone();
+        self.store.lock().unwrap().remove(&sid);
+        *self.dirty_cookie.lock().unwrap() =
+            Some("custom.sid=; Path=/; HttpOnly; Max-Age=0".into());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn apply_to_response(&self, response: &mut Response) {
+        if let Some(cookie) = self.dirty_cookie.lock().unwrap().clone() {
+            response
+                .headers_mut()
+                .append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+        }
+    }
+}
+
+impl SessionBackend for MapSessionBackend {
+    fn resolve<'a>(
+        &'a self,
+        parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<Option<Arc<dyn SessionHandle>>, String>> {
+        let existing = parts
+            .headers
+            .get_all(COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(';'))
+            .filter_map(|p| p.trim().split_once('='))
+            .find(|(k, _)| *k == "custom.sid")
+            .map(|(_, v)| v.to_owned());
+        let sid = existing.unwrap_or_else(|| random(12));
+        let handle = Arc::new(MapSessionHandle {
+            store: self.store.clone(),
+            sid: Mutex::new(sid),
+            dirty_cookie: Mutex::new(None),
+        });
+        Box::pin(async move { Ok(Some(handle as Arc<dyn SessionHandle>)) })
+    }
+}
+
+#[tokio::test]
+async fn custom_session_backend_and_json_error_formatter() {
+    let idp = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let oauth = OAuthSlice::new(&idp.issuer, "my-app")
+        .login(&format!("http://{addr}/auth/callback"))
+        .unwrap()
+        .session_backend(MapSessionBackend {
+            store: Arc::new(Mutex::new(HashMap::new())),
+        })
+        .error_formatter(|err: OAuthError| {
+            (
+                err.status,
+                Json(json!({ "code": err.code, "message": err.message })),
+            )
+                .into_response()
+        });
+
+    // Note: AxumSlice has NO `.sessions(..)` configured — custom SessionBackend handles it.
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener))
+        .slice(oauth)
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Unauthenticated extractor rejection uses the custom JSON error formatter.
+    let unauth = http
+        .get(format!("http://{addr}/private"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = unauth.json().await.unwrap();
+    assert_eq!(body["code"], "unauthenticated");
+
+    // OAuth route error uses the custom JSON error formatter too.
+    let bad_cb = http
+        .get(format!("http://{addr}/auth/callback?code=x&state=y"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cb.status(), StatusCode::BAD_REQUEST);
+    let cb_body: Value = bad_cb.json().await.unwrap();
+    assert_eq!(cb_body["code"], "bad_request");
+
+    // Full login + authenticated request + logout via custom SessionBackend.
+    let start = http
+        .get(format!("http://{addr}/auth/login?return_to=/private"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let pre = cookie_pairs(&start);
+    assert!(pre.starts_with("custom.sid="), "{pre}");
+    let back = http.get(location(&start)).send().await.unwrap();
+    let done = http
+        .get(location(&back))
+        .header(COOKIE, &pre)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let authed = cookie_pairs(&done);
+    assert_ne!(authed, pre);
+
+    let ok = http
+        .get(format!("http://{addr}/private"))
+        .header(COOKIE, &authed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    let out = http
+        .post(format!("http://{addr}/auth/logout"))
+        .header(COOKIE, &authed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        http.get(format!("http://{addr}/private"))
+            .header(COOKIE, &authed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    loaf.shutdown().await.unwrap();
 }

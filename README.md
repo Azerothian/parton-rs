@@ -61,6 +61,7 @@ loaf.shutdown().await?;
 | `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached) |
 | `HTTP_SERVING` | `Signal<SocketAddr>` | axum | the server is accepting connections |
 | `OAUTH_LOGIN` | `Event<AuthUser>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
+| `OAUTH_AUTHENTICATE` | `Event<AuthUser>` | axum-oauth | on every authenticated request (bearer or session): live authz/enrichment, or return an error (`403`) |
 | `TEMPORAL_CONNECTED` | `Signal` | temporal | the client is connected |
 | `TEMPORAL_WORKER` | `Event<WorkerOptions>` | temporal | once per task queue: `register_workflow::<W>()`, `register_activities(..)`; check `opts.task_queue` |
 | `TEMPORAL_WORKERS_STARTED` | `Signal<Vec<String>>` | temporal | the workers are polling |
@@ -116,7 +117,11 @@ Logins last 8 h (`.session_ttl`) and optionally enforce an idle timeout
 (`.idle_timeout`), transparently refresh server-side tokens & propagate remote
 logout / back-channel logout (`.refresh_tokens(true)`), fetch `userinfo`
 (`.fetch_userinfo(true)`), customize role extraction (`.role_extractor(..)`),
-and support lazy discovery (`.lazy_discovery(true)`). The crate defaults to
+support step-up MFA (`.step_up_acrs(..)` / `OAuthSlice::start_step_up`), and
+support lazy discovery (`.lazy_discovery(true)`). For multi-tenant or custom
+auth setups, use `OAuthSlice::with_resolver(..)` (`ProviderResolver`),
+`.bearer_verifier(..)` (`BearerVerifier`), `.session_backend(..)`
+(`SessionBackend`), and `.error_formatter(..)`. The crate defaults to
 jsonwebtoken's `aws-lc-rs` backend (feature `aws-lc-rs`; pass
 `--no-default-features --features rust-crypto` for the pure-Rust backend).
 
