@@ -5,7 +5,7 @@
 # container and a RustFS (S3) container
 # labelled with the run. Everything the run made is removed on exit; the foundation is left up.
 #
-#   test-support/spicedb-stack.sh                         # -p parton-spicedb --test stack --test connection --test copy_ddl
+#   test-support/spicedb-stack.sh                         # -p parton-spicedb --test stack --test connection --test copy_ddl --test watch
 #   test-support/spicedb-stack.sh -p parton-data          # other tests, same environment
 #
 # FOUNDATION: the foundation scripts (default ~/dev/billing/test-support/foundation).
@@ -41,7 +41,7 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 ARGS=("$@")
-[ ${#ARGS[@]} -eq 0 ] && ARGS=(-p parton-spicedb --test stack --test connection --test copy_ddl)
+[ ${#ARGS[@]} -eq 0 ] && ARGS=(-p parton-spicedb --test stack --test connection --test copy_ddl --test watch)
 # parton-spicedb's connection test and parton-authz's objects test pause (and restart) a SpiceDB
 # of their own through the Docker socket (curl to the Engine API): only those runs get the socket.
 RESTART_ARGS=""
