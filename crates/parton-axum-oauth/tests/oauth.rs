@@ -16,7 +16,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use parton_axum::{AxumSlice, HttpError, MemoryStore, HTTP_ROUTES};
-use parton_axum_oauth::{AuthUser, MaybeAuthUser, OAuthSlice, OAUTH_LOGIN};
+use parton_axum_oauth::{AuthUser, MaybeAuthUser, OAuthSlice, RefreshConfig, OAUTH_LOGIN};
 use sandwich::{slice, Error, Jam, Loaf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -103,11 +103,29 @@ struct Idp {
     token_auth: Mutex<Vec<String>>,
     /// Extra audiences to include in ID tokens (and whether to omit `azp`).
     id_token_extra_aud: Mutex<Option<(Vec<String>, bool)>>,
+    /// Active rotating refresh tokens -> subject.
+    refresh_tokens: Mutex<HashMap<String, String>>,
+    /// `expires_in` returned on token responses.
+    access_ttl: Mutex<u64>,
+    /// Number of refresh exchanges completed.
+    refresh_count: Mutex<usize>,
+    /// Tokens revoked via `/revoke`.
+    revoked_tokens: Mutex<Vec<String>>,
+    /// Omit `name`/`email` from the ID token (to test UserInfo fallback).
+    omit_profile_in_id_token: Mutex<bool>,
+    /// Override `sub` returned by `/userinfo`.
+    userinfo_sub_override: Mutex<Option<String>>,
+    /// Discovery fetch count.
+    discovery_count: Mutex<usize>,
 }
 
 impl Idp {
     async fn start() -> Arc<Idp> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(listener).await
+    }
+
+    async fn start_on(listener: tokio::net::TcpListener) -> Arc<Idp> {
         let issuer = format!("http://{}/realms/test", listener.local_addr().unwrap());
         let idp = Arc::new(Idp {
             issuer,
@@ -120,6 +138,13 @@ impl Idp {
             }),
             token_auth: Mutex::new(Vec::new()),
             id_token_extra_aud: Mutex::new(None),
+            refresh_tokens: Mutex::new(HashMap::new()),
+            access_ttl: Mutex::new(300),
+            refresh_count: Mutex::new(0),
+            revoked_tokens: Mutex::new(Vec::new()),
+            omit_profile_in_id_token: Mutex::new(false),
+            userinfo_sub_override: Mutex::new(None),
+            discovery_count: Mutex::new(0),
         });
         let app = Router::new()
             .route(
@@ -129,6 +154,8 @@ impl Idp {
             .route("/realms/test/jwks", get(jwks))
             .route("/realms/test/authorize", get(authorize))
             .route("/realms/test/token", post(token))
+            .route("/realms/test/revoke", post(revoke))
+            .route("/realms/test/userinfo", get(userinfo))
             .with_state(idp.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
         idp
@@ -158,6 +185,7 @@ impl Idp {
 }
 
 async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    *idp.discovery_count.lock().unwrap() += 1;
     let i = &idp.issuer;
     Json(json!({
         "issuer": i,
@@ -165,6 +193,32 @@ async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
         "token_endpoint": format!("{i}/token"),
         "jwks_uri": format!("{i}/jwks"),
         "end_session_endpoint": format!("{i}/logout"),
+        "revocation_endpoint": format!("{i}/revoke"),
+        "userinfo_endpoint": format!("{i}/userinfo"),
+    }))
+}
+
+async fn revoke(State(idp): State<Arc<Idp>>, Form(f): Form<HashMap<String, String>>) -> StatusCode {
+    if let Some(tok) = f.get("token") {
+        idp.refresh_tokens.lock().unwrap().remove(tok);
+        idp.revoked_tokens.lock().unwrap().push(tok.clone());
+    }
+    StatusCode::OK
+}
+
+async fn userinfo(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    let person = idp.next.lock().unwrap().clone();
+    let sub = idp
+        .userinfo_sub_override
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or(person.sub);
+    Json(json!({
+        "sub": sub,
+        "name": person.name,
+        "email": "userinfo@example.com",
+        "preferred_username": "ada-ui",
     }))
 }
 
@@ -218,6 +272,40 @@ async fn token(
         let creds = String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap();
         idp.token_auth.lock().unwrap().push(creds);
     }
+    if f.get("grant_type").map(String::as_str) == Some("refresh_token") {
+        let Some(rt) = f.get("refresh_token") else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_request"})),
+            )
+                .into_response();
+        };
+        // Rotating single-use refresh token: racing refreshes fail with invalid_grant.
+        let Some(sub) = idp.refresh_tokens.lock().unwrap().remove(rt) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_grant"})),
+            )
+                .into_response();
+        };
+        *idp.refresh_count.lock().unwrap() += 1;
+        let new_rt = random(16);
+        idp.refresh_tokens
+            .lock()
+            .unwrap()
+            .insert(new_rt.clone(), sub.clone());
+        let ttl = *idp.access_ttl.lock().unwrap();
+        let access_token = idp.key().sign(&json!({
+            "iss": idp.issuer, "sub": sub, "aud": "account", "exp": now() + ttl,
+        }));
+        return Json(json!({
+            "access_token": access_token,
+            "refresh_token": new_rt,
+            "expires_in": ttl,
+            "token_type": "Bearer",
+        }))
+        .into_response();
+    }
     let Some(grant) = idp.grants.lock().unwrap().remove(&f["code"]) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -240,6 +328,11 @@ async fn token(
         "exp": now() + 300, "iat": now(), "nonce": grant.nonce,
         "name": p.name, "email": "ada@example.com",
     });
+    if *idp.omit_profile_in_id_token.lock().unwrap() {
+        let obj = id_claims.as_object_mut().unwrap();
+        obj.remove("name");
+        obj.remove("email");
+    }
     if let Some((auds, omit_azp)) = idp.id_token_extra_aud.lock().unwrap().clone() {
         id_claims["aud"] = json!(auds);
         if omit_azp {
@@ -247,13 +340,25 @@ async fn token(
         }
     }
     let id_token = key.sign(&id_claims);
+    let ttl = *idp.access_ttl.lock().unwrap();
+    let refresh_token = random(16);
+    idp.refresh_tokens
+        .lock()
+        .unwrap()
+        .insert(refresh_token.clone(), p.sub.clone());
     // like Keycloak: roles only in the access token, whose aud is "account"
     let access_token = key.sign(&json!({
-        "iss": idp.issuer, "sub": p.sub, "aud": "account", "exp": now() + 300,
+        "iss": idp.issuer, "sub": p.sub, "aud": "account", "exp": now() + ttl,
         "realm_access": {"roles": p.roles},
     }));
-    Json(json!({"id_token": id_token, "access_token": access_token, "token_type": "Bearer"}))
-        .into_response()
+    Json(json!({
+        "id_token": id_token,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_in": ttl,
+        "token_type": "Bearer",
+    }))
+    .into_response()
 }
 
 // ----- the app under test ----------------------------------------------------------
@@ -979,4 +1084,182 @@ fn config_is_validated() {
     assert!(OAuthSlice::new("i", "c").login("ftp://x/cb").is_err());
     let s = OAuthSlice::new("i", "c").login("https://app/cb").unwrap();
     assert!(s.login_enabled());
+}
+
+// ----- session lifecycle & discovery -----------------------------------------------
+
+#[tokio::test]
+async fn token_refresh_single_flight_revocation_and_backchannel_logout() {
+    let app = app(|o, a| {
+        with_login(o, a).token_refresh(RefreshConfig {
+            margin: Duration::from_secs(30),
+            backchannel_logout: true,
+        })
+    })
+    .await;
+    // Short access token TTL so the very next request triggers a refresh.
+    *app.idp.access_ttl.lock().unwrap() = 5;
+    let (_, done) = app.login("/").await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let cookie = cookie_pairs(&done);
+
+    // Next refresh returns a longer-lived token; fire 4 concurrent requests to
+    // prove the per-session lock serializes rotating refresh tokens cleanly.
+    *app.idp.access_ttl.lock().unwrap() = 600;
+    let call = || async { app.get("/private", &[("cookie", &cookie)]).await.status() };
+    let (r1, r2, r3, r4) = tokio::join!(call(), call(), call(), call());
+    assert_eq!([r1, r2, r3, r4], [200, 200, 200, 200]);
+    assert_eq!(
+        *app.idp.refresh_count.lock().unwrap(),
+        1,
+        "concurrent requests must share a single refresh exchange"
+    );
+
+    // Back-channel logout revokes the refresh token at the provider.
+    let out = app.post("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        app.idp.revoked_tokens.lock().unwrap().len(),
+        1,
+        "logout should revoke the stored refresh token"
+    );
+
+    // Remote revocation: clear all refresh tokens at the IDP, then expire access.
+    *app.idp.access_ttl.lock().unwrap() = 5;
+    let (_, done2) = app.login("/").await;
+    let cookie2 = cookie_pairs(&done2);
+    app.idp.refresh_tokens.lock().unwrap().clear();
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie2)]).await.status(),
+        401,
+        "revoked refresh token ends the local session"
+    );
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_timeout_expires_inactive_sessions() {
+    let app = app(|o, a| with_login(o, a).idle_timeout(Duration::from_secs(1))).await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        401,
+        "session should expire after idle timeout"
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lazy_discovery_recovers_when_provider_appears_and_refreshes_metadata() {
+    // Pick an unbound port, then drop the listener so initial discovery fails.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let idp_addr = probe.local_addr().unwrap();
+    drop(probe);
+    let issuer = format!("http://{idp_addr}/realms/test");
+
+    let app_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(app_listener))
+        .slice(
+            OAuthSlice::new(&issuer, "my-app")
+                .lazy_discovery(true)
+                .metadata_ttl(Some(Duration::from_millis(50))),
+        )
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    assert!(!loaf.get::<OAuthSlice>().unwrap().is_ready());
+
+    // While IDP is down, requests get 503.
+    let res = reqwest::get(format!("http://{app_addr}/private"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Bring up the IDP on that exact port: lazy discovery now succeeds.
+    let idp_listener = tokio::net::TcpListener::bind(idp_addr).await.unwrap();
+    let idp = Idp::start_on(idp_listener).await;
+    let tok = idp.access_token("my-app", 300, &["admin"]);
+    let http = reqwest::Client::new();
+    let ok = http
+        .get(format!("http://{app_addr}/private"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(loaf.get::<OAuthSlice>().unwrap().is_ready());
+    let first_count = *idp.discovery_count.lock().unwrap();
+    assert!(first_count >= 1);
+
+    // After metadata_ttl elapses, the next request refreshes discovery metadata.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let ok2 = http
+        .get(format!("http://{app_addr}/private"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok2.status(), StatusCode::OK);
+    assert!(
+        *idp.discovery_count.lock().unwrap() > first_count,
+        "metadata_ttl should trigger re-discovery"
+    );
+
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fetch_userinfo_and_custom_role_extractor() {
+    let app = app(|o, a| {
+        with_login(o, a)
+            .fetch_userinfo(true)
+            .role_extractor(|claims, extra, _| {
+                let mut out = Vec::new();
+                for src in [Some(claims), extra].into_iter().flatten() {
+                    if let Some(arr) = src.get("groups").and_then(Value::as_array) {
+                        out.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                }
+                out
+            })
+    })
+    .await;
+    *app.idp.omit_profile_in_id_token.lock().unwrap() = true;
+    let (_, done) = app.login("/").await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let cookie = cookie_pairs(&done);
+    let me: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["name"], "Ada");
+    assert_eq!(me["email"], "userinfo@example.com");
+    assert_eq!(me["username"], "ada-ui");
+
+    // Custom role_extractor picks up `groups` on bearer tokens too.
+    let tok = app.idp.key().sign(&json!({
+        "iss": app.idp.issuer, "sub": "u-groups", "aud": "my-app",
+        "exp": now() + 300, "groups": ["admin", "ops"],
+    }));
+    assert_eq!(app.bearer("/admin", &tok).await.0, 200);
+
+    // Mismatched `sub` from UserInfo must refuse login (OIDC Core §5.3.4).
+    *app.idp.userinfo_sub_override.lock().unwrap() = Some("someone-else".into());
+    let (_, bad) = app.login("/").await;
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    app.loaf.shutdown().await.unwrap();
 }

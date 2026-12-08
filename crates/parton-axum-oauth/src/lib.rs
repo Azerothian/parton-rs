@@ -82,7 +82,8 @@ mod routes;
 mod session;
 mod user;
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use axum::http::header::AUTHORIZATION;
@@ -90,11 +91,14 @@ use axum::http::HeaderMap;
 use axum::Router;
 use parton_axum::{AxumSlice, Session, HTTP_ROUTES};
 use sandwich::{events, slice, Dep, Error, Event, Loaf, ResultExt};
+use serde_json::Value;
 use url::Url;
 
-use provider::Provider;
+use provider::{Provider, RefreshError};
 pub use provider::{ProviderMetadata, TokenError};
-pub use user::{AuthRejection, AuthSource, AuthUser, MaybeAuthUser, PublicUser};
+pub use user::{
+    default_roles, AuthRejection, AuthSource, AuthUser, MaybeAuthUser, PublicUser, RoleExtractor,
+};
 
 /// The slice name.
 pub const NAME: &str = "axum-oauth";
@@ -104,6 +108,25 @@ pub const NAME: &str = "axum-oauth";
 /// it (add roles) or refuse the login by returning an error, which answers
 /// `403`.
 pub const OAUTH_LOGIN: Event<AuthUser> = Event::new("axum-oauth:login");
+
+/// Configuration for server-side token refresh and back-channel logout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshConfig {
+    /// Refresh the access token when it expires within this window (default 30 s).
+    pub margin: Duration,
+    /// Also notify the provider on logout via its revocation or end-session
+    /// endpoint using the stored refresh token (default `true`).
+    pub backchannel_logout: bool,
+}
+
+impl Default for RefreshConfig {
+    fn default() -> Self {
+        RefreshConfig {
+            margin: Duration::from_secs(30),
+            backchannel_logout: true,
+        }
+    }
+}
 
 /// The slice. Build it with [`OAuthSlice::new`]; add
 /// [`OAuthSlice::login`] for the browser login.
@@ -115,6 +138,8 @@ pub struct OAuthSlice {
     audiences: Option<Vec<String>>,
     leeway: Duration,
     jwks_refresh: Duration,
+    metadata_ttl: Option<Duration>,
+    lazy_discovery: bool,
     http: Option<reqwest::Client>,
 
     redirect_url: Option<Url>,
@@ -123,10 +148,17 @@ pub struct OAuthSlice {
     after_login: String,
     after_logout: Option<String>,
     session_ttl: Duration,
+    idle_timeout: Option<Duration>,
+    refresh_config: Option<RefreshConfig>,
+    fetch_userinfo: bool,
+    role_extractor: Option<RoleExtractor>,
     allow_get_logout: bool,
     serve_me: bool,
 
+    http_client: RwLock<Option<reqwest::Client>>,
     provider: RwLock<Option<Arc<Provider>>>,
+    discover_lock: tokio::sync::Mutex<()>,
+    refresh_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 #[slice(name = NAME, depends(AxumSlice), allow(OAUTH_LOGIN))]
@@ -143,6 +175,8 @@ impl OAuthSlice {
             client_secret: None,
             leeway: Duration::from_secs(30),
             jwks_refresh: Duration::from_secs(60),
+            metadata_ttl: Some(Duration::from_secs(600)),
+            lazy_discovery: false,
             http: None,
             redirect_url: None,
             scopes: vec!["openid".into(), "profile".into(), "email".into()],
@@ -150,9 +184,16 @@ impl OAuthSlice {
             after_login: "/".into(),
             after_logout: None,
             session_ttl: Duration::from_secs(8 * 3600),
+            idle_timeout: None,
+            refresh_config: None,
+            fetch_userinfo: false,
+            role_extractor: None,
             allow_get_logout: false,
             serve_me: true,
+            http_client: RwLock::new(None),
             provider: RwLock::new(None),
+            discover_lock: tokio::sync::Mutex::new(()),
+            refresh_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -270,6 +311,64 @@ impl OAuthSlice {
         self
     }
 
+    /// Expire a session after `timeout` without any authenticated request
+    /// (default: no idle timeout, only the absolute [`OAuthSlice::session_ttl`]).
+    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Keep provider access and refresh tokens server-side in the session,
+    /// transparently refresh expiring access tokens, end sessions if the
+    /// provider revokes the refresh token, and send a back-channel logout on
+    /// sign-out.
+    pub fn refresh_tokens(mut self, enable: bool) -> Self {
+        self.refresh_config = enable.then(RefreshConfig::default);
+        self
+    }
+
+    /// Fine-grained configuration for server-side token refresh and
+    /// back-channel logout.
+    pub fn token_refresh(mut self, config: RefreshConfig) -> Self {
+        self.refresh_config = Some(config);
+        self
+    }
+
+    /// When `true`, `INITIALIZE` does not fail if the identity provider is
+    /// unreachable; discovery is retried lazily on incoming requests (returning
+    /// `503` until the provider answers).
+    pub fn lazy_discovery(mut self, lazy: bool) -> Self {
+        self.lazy_discovery = lazy;
+        self
+    }
+
+    /// How long a discovered OpenID configuration is cached before refreshing
+    /// it in the background on next use (default 10 minutes). Pass `None` to
+    /// cache forever (only JWKS refreshes on unknown `kid`).
+    pub fn metadata_ttl(mut self, ttl: Option<Duration>) -> Self {
+        self.metadata_ttl = ttl;
+        self
+    }
+
+    /// Call the provider's `userinfo_endpoint` during login callback to fill in
+    /// missing `name`, `email`, and `preferred_username` fields (default `false`).
+    pub fn fetch_userinfo(mut self, enable: bool) -> Self {
+        self.fetch_userinfo = enable;
+        self
+    }
+
+    /// Override how roles are extracted from verified token claims.
+    ///
+    /// Receives `(primary_claims, extra_access_claims, client_id)`. Default is
+    /// [`default_roles`].
+    pub fn role_extractor<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Value, Option<&Value>, &str) -> Vec<String> + Send + Sync + 'static,
+    {
+        self.role_extractor = Some(Arc::new(f));
+        self
+    }
+
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
@@ -279,7 +378,13 @@ impl OAuthSlice {
         self.redirect_url.is_some()
     }
 
-    /// The provider's discovery document, from `INITIALIZE` on.
+    /// Whether the provider's discovery document has been fetched.
+    pub fn is_ready(&self) -> bool {
+        self.provider().is_some()
+    }
+
+    /// The provider's discovery document, from `INITIALIZE` (or first lazy
+    /// discovery) on.
     pub fn metadata(&self) -> Option<ProviderMetadata> {
         self.provider().map(|p| p.metadata.clone())
     }
@@ -287,12 +392,19 @@ impl OAuthSlice {
     /// Verify a bearer token and return its user.
     pub async fn verify_token(&self, token: &str) -> Result<AuthUser, TokenError> {
         let provider = self
-            .provider()
-            .ok_or_else(|| TokenError::Invalid("the provider is not connected".into()))?;
+            .ensure_provider()
+            .await
+            .map_err(|_| TokenError::Invalid("the provider is not connected".into()))?;
         let claims = provider
             .verify(token, self.audiences.as_deref(), self.leeway.as_secs())
             .await?;
-        AuthUser::from_claims(claims, None, &self.client_id, AuthSource::Bearer)
+        AuthUser::from_claims(
+            claims,
+            None,
+            &self.client_id,
+            AuthSource::Bearer,
+            self.role_extractor.as_ref(),
+        )
     }
 
     /// Authenticate a request: a bearer token if there is an
@@ -304,9 +416,7 @@ impl OAuthSlice {
         headers: &HeaderMap,
         session: Option<&Session>,
     ) -> Result<Option<AuthUser>, AuthRejection> {
-        if self.provider().is_none() {
-            return Err(AuthRejection::Unavailable);
-        }
+        let provider = self.ensure_provider().await?;
         if let Some(h) = headers.get(AUTHORIZATION) {
             let value = h.to_str().map_err(|_| AuthRejection::BadHeader)?;
             let token = match value.split_once(' ') {
@@ -317,11 +427,19 @@ impl OAuthSlice {
                 }
                 _ => return Err(AuthRejection::BadHeader),
             };
-            return self
-                .verify_token(token)
+            let claims = provider
+                .verify(token, self.audiences.as_deref(), self.leeway.as_secs())
                 .await
-                .map(Some)
-                .map_err(AuthRejection::Invalid);
+                .map_err(AuthRejection::Invalid)?;
+            let user = AuthUser::from_claims(
+                claims,
+                None,
+                &self.client_id,
+                AuthSource::Bearer,
+                self.role_extractor.as_ref(),
+            )
+            .map_err(AuthRejection::Invalid)?;
+            return Ok(Some(user));
         }
         if let (true, Some(session)) = (self.login_enabled(), session) {
             let stored = session
@@ -331,10 +449,128 @@ impl OAuthSlice {
                     tracing::error!(error = %e, "oauth: could not read the session");
                     AuthRejection::Unavailable
                 })?;
-            if let Some(s) = stored {
-                if s.expires > session::now() {
-                    return Ok(Some(s.user));
+            if let Some(mut s) = stored {
+                let now = session::now();
+                let idle_expired = self.idle_timeout.is_some_and(|idle| {
+                    s.touched_at > 0 && now.saturating_sub(s.touched_at) >= idle.as_secs()
+                });
+                if s.expires <= now || idle_expired {
+                    let _ = session
+                        .remove::<session::SessionUser>(session::USER_KEY)
+                        .await;
+                    return Ok(None);
                 }
+
+                // Refresh expiring provider access token behind a per-session lock
+                // so concurrent requests don't race a rotating refresh token.
+                if let Some(cfg) = self.refresh_config {
+                    let needs_refresh = s.tokens.as_ref().is_some_and(|t| {
+                        t.access_expires_at <= now.saturating_add(cfg.margin.as_secs())
+                    });
+                    if needs_refresh {
+                        let lock_key = session
+                            .id()
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| s.user.subject.clone());
+                        let lock = self.session_lock(&lock_key);
+                        let _guard = lock.lock().await;
+
+                        // Reload from the backing store inside the lock: another concurrent
+                        // request may already have refreshed and saved the rotating token.
+                        session.load().await.map_err(|e| {
+                            tracing::error!(error = %e, "oauth: could not reload the session");
+                            AuthRejection::Unavailable
+                        })?;
+                        let Some(mut latest) = session
+                            .get::<session::SessionUser>(session::USER_KEY)
+                            .await
+                            .map_err(|e| {
+                                tracing::error!(error = %e, "oauth: could not read the session");
+                                AuthRejection::Unavailable
+                            })?
+                        else {
+                            return Ok(None);
+                        };
+                        let now = session::now();
+                        let still_needs = latest.tokens.as_ref().is_some_and(|t| {
+                            t.access_expires_at <= now.saturating_add(cfg.margin.as_secs())
+                        });
+                        if still_needs {
+                            let refresh_token =
+                                latest.tokens.as_ref().and_then(|t| t.refresh_token.clone());
+                            let Some(rt) = refresh_token else {
+                                let _ = session.flush().await;
+                                return Ok(None);
+                            };
+                            match provider
+                                .exchange_refresh_token(
+                                    &self.client_id,
+                                    self.client_secret.as_deref(),
+                                    &rt,
+                                )
+                                .await
+                            {
+                                Ok(refreshed) => {
+                                    let expires_at =
+                                        now.saturating_add(refreshed.expires_in.unwrap_or(300));
+                                    if let Some(tokens) = latest.tokens.as_mut() {
+                                        tokens.access_token = refreshed.access_token;
+                                        tokens.access_expires_at = expires_at;
+                                        if let Some(new_rt) = refreshed.refresh_token {
+                                            tokens.refresh_token = Some(new_rt);
+                                        }
+                                    }
+                                    if let Some(new_id) = refreshed.id_token {
+                                        latest.id_token = Some(new_id);
+                                    }
+                                    latest.touched_at = now;
+                                    session.insert(session::USER_KEY, &latest).await.map_err(
+                                        |e| {
+                                            tracing::error!(
+                                                error = %e,
+                                                "oauth: could not save refreshed session"
+                                            );
+                                            AuthRejection::Unavailable
+                                        },
+                                    )?;
+                                    session.save().await.map_err(|e| {
+                                        tracing::error!(
+                                            error = %e,
+                                            "oauth: could not persist refreshed session"
+                                        );
+                                        AuthRejection::Unavailable
+                                    })?;
+                                    return Ok(Some(latest.user));
+                                }
+                                Err(RefreshError::Revoked) => {
+                                    tracing::info!(
+                                        subject = %latest.user.subject,
+                                        "oauth: refresh token rejected; ending session"
+                                    );
+                                    let _ = session.flush().await;
+                                    return Ok(None);
+                                }
+                                Err(RefreshError::Unavailable(e)) => {
+                                    tracing::warn!(error = %e, "oauth: token refresh failed");
+                                    return Err(AuthRejection::Unavailable);
+                                }
+                            }
+                        }
+                        s = latest;
+                    }
+                }
+
+                // Touch the session for idle tracking (throttled to avoid writing on every GET).
+                if let Some(idle) = self.idle_timeout {
+                    let throttle = (idle.as_secs() / 4).clamp(1, 60);
+                    if now.saturating_sub(s.touched_at) >= throttle {
+                        s.touched_at = now;
+                        if let Err(e) = session.insert(session::USER_KEY, &s).await {
+                            tracing::warn!(error = %e, "oauth: could not update session activity");
+                        }
+                    }
+                }
+                return Ok(Some(s.user));
             }
         }
         Ok(None)
@@ -357,19 +593,23 @@ impl OAuthSlice {
                 .build()
                 .handler_err()?,
         };
-        let provider = Provider::discover(http, &self.issuer, self.jwks_refresh)
-            .await
-            .map_err(|e| Error::msg(format!("OpenID discovery failed: {e}")))?;
-        if self.login_enabled()
-            && (provider.metadata.authorization_endpoint.is_none()
-                || provider.metadata.token_endpoint.is_none())
-        {
-            return Err(Error::msg(
-                "the provider has no authorization or token endpoint, so login can't work",
-            ));
+        *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = Some(http.clone());
+
+        match self.discover_with(http).await {
+            Ok(provider) => {
+                *self.provider.write().unwrap_or_else(|e| e.into_inner()) = Some(provider);
+                Ok(())
+            }
+            Err(e) if self.lazy_discovery => {
+                tracing::warn!(
+                    error = %e,
+                    issuer = %self.issuer,
+                    "oauth: initial discovery failed; will retry lazily"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        *self.provider.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(provider));
-        Ok(())
     }
 
     #[on(HTTP_ROUTES)]
@@ -383,7 +623,89 @@ impl OAuthSlice {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        self.http_client
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(())
+    }
+
+    async fn discover_with(&self, http: reqwest::Client) -> Result<Arc<Provider>, Error> {
+        let provider = Provider::discover(http, &self.issuer, self.jwks_refresh)
+            .await
+            .map_err(|e| Error::msg(format!("OpenID discovery failed: {e}")))?;
+        if self.login_enabled()
+            && (provider.metadata.authorization_endpoint.is_none()
+                || provider.metadata.token_endpoint.is_none())
+        {
+            return Err(Error::msg(
+                "the provider has no authorization or token endpoint, so login can't work",
+            ));
+        }
+        Ok(Arc::new(provider))
+    }
+
+    pub(crate) async fn ensure_provider(&self) -> Result<Arc<Provider>, AuthRejection> {
+        let cached = self.provider();
+        if let Some(p) = &cached {
+            let fresh = self.metadata_ttl.is_none_or(|ttl| !p.is_stale(ttl));
+            if fresh {
+                return Ok(p.clone());
+            }
+        }
+        let Some(http) = self
+            .http_client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Err(AuthRejection::Unavailable);
+        };
+        let _guard = self.discover_lock.lock().await;
+        // Re-check after acquiring the lock: another task may have refreshed it.
+        let cached = self.provider();
+        if let Some(p) = &cached {
+            let fresh = self.metadata_ttl.is_none_or(|ttl| !p.is_stale(ttl));
+            if fresh {
+                return Ok(p.clone());
+            }
+        }
+        match self.discover_with(http).await {
+            Ok(p) => {
+                *self.provider.write().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+                Ok(p)
+            }
+            Err(e) => {
+                if let Some(stale) = cached {
+                    tracing::warn!(
+                        error = %e,
+                        issuer = %self.issuer,
+                        "oauth: metadata refresh failed; continuing with cached metadata"
+                    );
+                    Ok(stale)
+                } else {
+                    tracing::warn!(error = %e, issuer = %self.issuer, "oauth: discovery failed");
+                    Err(AuthRejection::Unavailable)
+                }
+            }
+        }
+    }
+
+    fn session_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() > 256 {
+            map.retain(|_, v| v.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     fn provider(&self) -> Option<Arc<Provider>> {

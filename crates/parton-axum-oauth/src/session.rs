@@ -55,14 +55,28 @@ impl PendingFlows {
     }
 }
 
+/// Server-side provider tokens kept in the session when token refresh is enabled.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SessionTokens {
+    pub access_token: String,
+    pub access_expires_at: u64,
+    pub refresh_token: Option<String>,
+}
+
 /// The logged-in user, and when the login ends (unix seconds).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SessionUser {
     pub user: AuthUser,
     pub expires: u64,
     /// Raw ID token kept server-side for `id_token_hint` on provider logout.
     #[serde(default)]
     pub id_token: Option<String>,
+    /// Last activity timestamp (unix seconds), used for idle timeouts.
+    #[serde(default)]
+    pub touched_at: u64,
+    /// Server-side access/refresh tokens (never serialized to `/me`).
+    #[serde(default)]
+    pub tokens: Option<SessionTokens>,
 }
 
 /// Compares two strings without short-circuiting on the first differing byte.
