@@ -1653,7 +1653,12 @@ subject relation): `owns()`, `owns_rel(rel)`.
   table does not exist yet.
 - `CopyFollower::new(copies).every(d)` (default 250 ms): `start(db, authz,
   materializer)` drains in a loop (again at once while there is work; after
-  a failure it backs off, doubling up to 30 s, and logs), `stop()` ends it.
+  a failure it backs off, doubling up to 30 s, and logs), `stop()` ends it
+  after a last drain of what is queued (waiting up to 10 s; a failure there
+  is logged and the rows stay queued), so what a process wrote is in
+  SpiceDB when it ends: a command that commits a row and exits within a
+  poll (SNPhotography's `create-admin`) otherwise left it queued until
+  another process drained it.
   With a ready materializer each sync writes provisional rows, so
   row-level security follows as soon as the row is drained; before
   `READY` the materializer's stream picks the change up.
@@ -1788,9 +1793,10 @@ apply writes the schema itself when it differs). Builder: `.source(name)`
 (ledger key, default `authz`), `.model_policies(bool)` (default on),
 `.base_policies(|p| ..)`, `.apply(&loaf, dry_run)`, `.last_report()`,
 `.follow_copies(bool)` (default on: from `READY` to `SHUTDOWN` a
-`CopyFollower` syncs what the copies' triggers queued; apply installs the
-triggers, before the full sync, so no write after it is missed; a dry run
-installs nothing). Provisional rows for copies are written only once the materializer is
+`CopyFollower` syncs what the copies' triggers queued, the last of it at
+`SHUTDOWN`; apply installs the triggers, before the full sync, so no write
+after it is missed; a dry run installs nothing), `.follow_every(d)` (the
+follower's poll, default 250 ms). Provisional rows for copies are written only once the materializer is
 ready; before `READY` its rebuild or stream picks the changes up.
 `AuthzFile::materialize(MaterializerSlice)` adds what the file needs
 materialized (the policies' checks, `materialize`, `model` `query` /
