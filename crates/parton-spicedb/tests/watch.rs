@@ -28,6 +28,11 @@
 //! every role's schema in parton-graphql), and after the recovery one
 //! refresh picks up a change made meanwhile.
 //!
+//! A `ChangeWatcher` whose stream reconnects while its probe still fails
+//! (`a_change_watcher_reprobes_until_answered`): the probe is retried on
+//! its own short timer and the one refresh for the gap runs soon after the
+//! probe is answered, not at the period.
+//!
 //! And, straight to SpiceDB (`merged_batches_overflows_and_old_fences`):
 //! changes arriving while a batch runs are applied as one merged batch,
 //! with the last change's revision as the checkpoint; more than the read
@@ -65,6 +70,9 @@ impl Schema {
                 .permission("manage", &["admin"])
                 .permission("view", &["viewer", "manage"]),
         )
+        // written only by `a_change_watcher_reprobes_until_answered`, so
+        // nothing else's changes reach its watcher
+        .definition(Definition::new("reprobe").relation("viewer", &["user"]))
         .definition(
             Definition::new("item")
                 .relation("site", &["site"])
@@ -1002,6 +1010,140 @@ async fn a_change_watcher_through_an_outage() {
         ])
         .await
         .unwrap();
+    loaf.shutdown().await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+}
+
+/// A [`ChangeWatcher`] whose stream drops and reopens (through one proxy)
+/// while its probe (through another, refusing) fails: no refresh while the
+/// probe fails, then, once the probe is answered again, the one refresh for
+/// the gap within the re-probe backoff (never the hour-long period; before,
+/// a failed probe after the reopen left the gap to the period), and no
+/// more after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_watcher_reprobes_until_answered() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let admin = Database::connect(&url).await.unwrap();
+    let name = format!("authz_reprobe_watcher_{}", std::process::id());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let mut opts = ConnectOptions::new(format!("{base}/{name}"));
+    opts.max_connections(4).sqlx_logging(false);
+    let (loaf, report) = Jam::new("spicedb-reprobe-watcher")
+        .slice(SeaOrmSlice::new(opts).schema_mode(SchemaMode::Apply))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
+        .slice(PartonAuthzSlice)
+        .slice(Schema)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    loaf.ready().await.unwrap();
+    let direct = Authz::connect(&endpoint, &key).await.unwrap();
+    let upstream = endpoint
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let watched = Proxy::start(upstream.clone()).await;
+    let probed = Proxy::start(upstream).await;
+    let client = |p: &Proxy| {
+        let e = p.endpoint();
+        let key = key.clone();
+        async move {
+            Authz::connect_with(
+                &e,
+                &key,
+                AuthzOptions::default().request_timeout(Some(Duration::from_secs(2))),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let through = client(&watched).await;
+    let probe = client(&probed).await;
+    let runs = Arc::new(AtomicU64::new(0));
+    let r = runs.clone();
+    let w = ChangeWatcher::spawn_probed(
+        through,
+        probe,
+        &["reprobe"],
+        Duration::from_secs(3600),
+        move || {
+            let r = r.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        },
+    );
+    // following: a change is refreshed for (written again until one is:
+    // the stream opens in the background, from now)
+    let mut written = Vec::new();
+    for n in 0..20u32 {
+        let r = format!("reprobe:1#viewer@user:{}", 9810 + n);
+        direct.write(&[rel(&r)]).await.unwrap();
+        written.push(r);
+        let t = Instant::now();
+        while runs.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if runs.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert!(runs.load(Ordering::SeqCst) > 0, "no change was followed");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = runs.load(Ordering::SeqCst);
+
+    // the probe fails; the stream drops and reconnects (its proxy forwards)
+    probed.set(Mode::Refuse);
+    probed.kill();
+    let accepted = watched.accepted.load(Ordering::SeqCst);
+    watched.kill();
+    within(
+        "the stream reconnected",
+        Duration::from_secs(10),
+        || async { watched.accepted.load(Ordering::SeqCst) > accepted },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        before,
+        "a refresh ran while the probe failed"
+    );
+
+    // the probe is answered again: the gap's one refresh, within the
+    // re-probe backoff (at most 10 s) plus a probe
+    probed.set(Mode::Forward);
+    let took = within(
+        "the refresh once the probe is answered",
+        Duration::from_secs(20),
+        || async { runs.load(Ordering::SeqCst) > before },
+    )
+    .await;
+    eprintln!("reprobe watcher: refreshed {took:?} after the probe recovered");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        before + 1,
+        "one refresh for the gap"
+    );
+
+    w.stop().await;
+    let undo: Vec<Update> = written.iter().map(|r| unrel(r)).collect();
+    direct.write(&undo).await.unwrap();
     loaf.shutdown().await.unwrap();
     admin
         .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))

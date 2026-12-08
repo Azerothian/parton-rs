@@ -9,7 +9,11 @@
 //! new role row). While SpiceDB is down it reopens the stream with backoff
 //! (1 s doubling to [`RECONNECT_CAP`]) and runs no refresh for the outage
 //! (each one rebuilds its owner's state: every role's schema, say): only
-//! one, when a probe (a schema read) is answered again.
+//! one, when a probe (a schema read) is answered again. A probe that fails
+//! after the stream reopened (the stream may connect while the probe does
+//! not) is retried on its own timer (1 s doubling to [`REPROBE_CAP`]) until
+//! it is answered, then the one refresh runs: the gap never waits for the
+//! period.
 //! [`ChangeWatcher::refresh`] runs one now and waits for it (after a write
 //! of your own). Refreshes never overlap; requests keep using what was
 //! there until a refresh swaps the new state in.
@@ -46,6 +50,10 @@ pub const RECONNECT_CAP: Duration = Duration::from_secs(30);
 /// The first pause after a stream drops.
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
 
+/// The longest pause between probes while a gap waits for SpiceDB to
+/// answer.
+pub const REPROBE_CAP: Duration = Duration::from_secs(10);
+
 /// How long the probe after a gap may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -69,6 +77,23 @@ impl ChangeWatcher {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), String>> + Send + 'static,
     {
+        Self::spawn_probed(authz.clone(), authz, types, period, refresh)
+    }
+
+    /// [`ChangeWatcher::spawn`], with the probe after a gap read through
+    /// `probe` (a client of its own: another connection, other timeouts)
+    /// instead of the watched client.
+    pub fn spawn_probed<F, Fut>(
+        authz: Authz,
+        probe: Authz,
+        types: &[&str],
+        period: Duration,
+        refresh: F,
+    ) -> Arc<Self>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
         let refresh: RefreshFn = Arc::new(move || Box::pin(refresh()));
         let (tx, rx) = oneshot::channel();
         let me = Arc::new(ChangeWatcher {
@@ -79,7 +104,14 @@ impl ChangeWatcher {
             task: Mutex::new(None),
         });
         let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
-        let task = tokio::spawn(Self::run(Arc::downgrade(&me), authz, types, period, rx));
+        let task = tokio::spawn(Self::run(
+            Arc::downgrade(&me),
+            authz,
+            probe,
+            types,
+            period,
+            rx,
+        ));
         *me.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
         me
     }
@@ -110,6 +142,7 @@ impl ChangeWatcher {
     async fn run(
         me: std::sync::Weak<Self>,
         authz: Authz,
+        probe: Authz,
         types: Vec<String>,
         period: Duration,
         mut stop: oneshot::Receiver<()>,
@@ -137,6 +170,10 @@ impl ChangeWatcher {
         // rebuilds the owner's state)
         let mut gap = false;
         let mut backoff = RECONNECT_FIRST;
+        // while a gap waits for a probe to be answered (the stream may be
+        // open meanwhile): when to probe again, and the pause after that
+        let mut reprobe: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let mut reprobe_backoff = RECONNECT_FIRST;
         loop {
             if stream.is_none() {
                 // opened by the feed's reader, not awaited here: SpiceDB
@@ -162,23 +199,18 @@ impl ChangeWatcher {
                     // the new stream follows from now: refresh for what
                     // the gap missed, but only once SpiceDB answers (a
                     // refresh against a SpiceDB that is down rebuilds for
-                    // nothing)
-                    let up = tokio::select! {
-                        _ = &mut stop => return,
-                        up = answering(&authz) => up,
-                    };
-                    if up {
-                        // (the backoff stays until the stream itself
-                        // delivers: a stream dropped again and again while
-                        // SpiceDB answers refreshes less and less often)
-                        gap = false;
-                        refresh(&me).await;
-                    }
+                    // nothing); not answered: probed again on a timer of
+                    // its own, the stream followed meanwhile
+                    reprobe_backoff = RECONNECT_FIRST;
+                    reprobe = Some(Box::pin(tokio::time::sleep(Duration::ZERO)));
                 }
             }
             let Some(s) = stream.as_mut() else { continue };
             let event = tokio::select! {
                 _ = &mut stop => return,
+                _ = async { reprobe.as_mut().expect("guarded").await }, if reprobe.is_some() => {
+                    Event::Probe
+                }
                 _ = tick.tick() => Event::Refresh,
                 _ = poke.notified() => Event::Refresh,
                 item = s.next() => match item {
@@ -192,10 +224,38 @@ impl ChangeWatcher {
             };
             match event {
                 Event::Nothing => backoff = RECONNECT_FIRST,
-                Event::Refresh => refresh(&me).await,
+                Event::Probe => {
+                    let up = tokio::select! {
+                        _ = &mut stop => return,
+                        up = answering(&probe) => up,
+                    };
+                    if !gap {
+                        // a change or the period refreshed meanwhile
+                        reprobe = None;
+                    } else if up {
+                        // (the stream's backoff stays until the stream
+                        // itself delivers: a stream dropped again and
+                        // again while SpiceDB answers refreshes less and
+                        // less often)
+                        reprobe = None;
+                        gap = false;
+                        refresh(&me).await;
+                    } else {
+                        reprobe = Some(Box::pin(tokio::time::sleep(reprobe_backoff)));
+                        reprobe_backoff = (reprobe_backoff * 2).min(REPROBE_CAP);
+                    }
+                }
+                Event::Refresh => {
+                    // covers the gap too
+                    gap = false;
+                    reprobe = None;
+                    refresh(&me).await
+                }
                 Event::Lost => {
                     stream = None;
                     gap = true;
+                    // the reopen probes afresh
+                    reprobe = None;
                     tokio::select! {
                         _ = &mut stop => return,
                         _ = tokio::time::sleep(backoff) => {}
@@ -222,10 +282,12 @@ impl ChangeWatcher {
                         // answered
                         stream = None;
                         gap = true;
+                        reprobe = None;
                     } else {
                         // what came before the change is refreshed for too
                         // (a gap included)
                         gap = false;
+                        reprobe = None;
                         refresh(&me).await;
                     }
                 }
@@ -236,6 +298,7 @@ impl ChangeWatcher {
 
 enum Event {
     Nothing,
+    Probe,
     Refresh,
     Changed,
     Lost,
