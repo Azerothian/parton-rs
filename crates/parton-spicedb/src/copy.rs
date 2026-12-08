@@ -533,7 +533,7 @@ pub const PENDING_TABLE: &str = "authz_copy_pending";
 /// one, so processes of two versions running at once (a rolling deploy)
 /// never replace each other's functions back and forth. The functions read
 /// only the revoke rules of this version (`authz_revoke_rules.version`).
-pub const COPY_DDL_VERSION: i32 = 3;
+pub const COPY_DDL_VERSION: i32 = 4;
 
 /// The tables (idempotent, every version).
 const QUEUE_TABLES: &str = r#"
@@ -704,8 +704,7 @@ $f$;
 REVOKE ALL ON FUNCTION parton_authz_add(text, text, text, text, text, bigint) FROM PUBLIC;
 CREATE OR REPLACE FUNCTION parton_authz_revoke_object(rt text, o text, rel text, st text, s text) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
-DECLARE ut text; fb text[]; sp text[]; an text[]; subs text[]; us text[]; u text;
-  cl text[]; kept text[]; more text[];
+DECLARE ut text; fb text[]; sp text[]; an text[]; subs text[]; us text[];
 BEGIN
   IF to_regclass('public.authz_member') IS NULL OR to_regclass('public.authz_grant') IS NULL THEN
     RETURN false;
@@ -734,41 +733,45 @@ BEGIN
     RETURN true;
   END IF;
   -- each of them leaves what can derive from it, as parton_authz_revoke
-  -- takes a user out (the same walk over the grants, the same fallback)
-  FOREACH u IN ARRAY us LOOP
-    kept := '{}';
-    WITH RECURSIVE c(x) AS (
-        SELECT y FROM (
+  -- takes a user out (the same walk over the grants, the same fallback,
+  -- the same least fixpoint of what the remaining grants still give),
+  -- all of them in one statement: c(u, x) is each user's sets that can
+  -- derive from it, k(u, x) those of them the user keeps
+  WITH RECURSIVE c(u, x) AS (
+      SELECT us.u, seeds.y FROM unnest(us) AS us(u), LATERAL (
           SELECT rt || ':' || o || '#' || rel
           UNION SELECT rt || ':' || o || '#' || p FROM unnest(sp) p
           UNION SELECT m.set_id FROM public.authz_member m
-            WHERE m.user_id = u AND m.set_id LIKE ANY (fb)
+            WHERE m.user_id = us.u AND m.set_id LIKE ANY (fb)
         ) seeds(y)
-      UNION
-        SELECT g.resource_type || ':' || g.resource_id || '#' || g.permission
-        FROM public.authz_grant g JOIN c ON g.set_id = c.x
-        WHERE EXISTS (SELECT 1 FROM public.authz_member m WHERE m.user_id = u
-          AND m.set_id = g.resource_type || ':' || g.resource_id || '#' || g.permission)
-    )
-    SELECT ARRAY(SELECT x FROM c) INTO cl;
-    LOOP
-      more := ARRAY(
-        SELECT q.x FROM (
-          SELECT x, split_part(x, ':', 1) AS t, substring(x from '#([^#]*)$') AS p FROM unnest(cl) x
-        ) q
-        WHERE q.p IS NOT NULL AND NOT (q.x = ANY (kept)) AND EXISTS (
-          SELECT 1 FROM public.authz_grant g
-          WHERE g.resource_type = q.t
-            AND g.resource_id = substr(q.x, length(q.t) + 2, length(q.x) - length(q.t) - length(q.p) - 2)
-            AND g.permission = q.p
-            AND (g.set_id IN (ut || ':' || u, '*')
-              OR (EXISTS (SELECT 1 FROM public.authz_member m WHERE m.set_id = g.set_id AND m.user_id = u)
-                  AND (NOT (g.set_id = ANY (cl)) OR g.set_id = ANY (kept))))));
-      EXIT WHEN cardinality(more) = 0;
-      kept := kept || more;
-    END LOOP;
-    DELETE FROM public.authz_member WHERE user_id = u AND set_id = ANY (cl) AND NOT (set_id = ANY (kept));
-  END LOOP;
+    UNION
+      SELECT c.u, g.resource_type || ':' || g.resource_id || '#' || g.permission
+      FROM public.authz_grant g JOIN c ON g.set_id = c.x
+      WHERE EXISTS (SELECT 1 FROM public.authz_member m WHERE m.user_id = c.u
+        AND m.set_id = g.resource_type || ':' || g.resource_id || '#' || g.permission)
+  ),
+  q(u, x, t, id, p) AS (
+    SELECT c.u, c.x, z.t, substr(c.x, length(z.t) + 2, length(c.x) - length(z.t) - length(z.p) - 2), z.p
+    FROM c, LATERAL (SELECT split_part(c.x, ':', 1) AS t, substring(c.x from '#([^#]*)$') AS p) z
+    WHERE z.p IS NOT NULL
+  ),
+  k(u, x) AS (
+      SELECT q.u, q.x FROM q
+      WHERE EXISTS (
+        SELECT 1 FROM public.authz_grant g
+        WHERE g.resource_type = q.t AND g.resource_id = q.id AND g.permission = q.p
+          AND (g.set_id IN (ut || ':' || q.u, '*')
+            OR (EXISTS (SELECT 1 FROM public.authz_member m WHERE m.set_id = g.set_id AND m.user_id = q.u)
+                AND NOT EXISTS (SELECT 1 FROM c c2 WHERE c2.u = q.u AND c2.x = g.set_id))))
+    UNION
+      SELECT q.u, q.x FROM q
+      JOIN public.authz_grant g ON g.resource_type = q.t AND g.resource_id = q.id AND g.permission = q.p
+      JOIN k ON k.u = q.u AND k.x = g.set_id
+      WHERE EXISTS (SELECT 1 FROM public.authz_member m WHERE m.set_id = g.set_id AND m.user_id = q.u)
+  )
+  DELETE FROM public.authz_member m USING c
+  WHERE m.user_id = c.u AND m.set_id = c.x
+    AND NOT EXISTS (SELECT 1 FROM k WHERE k.u = c.u AND k.x = c.x);
   RETURN true;
 END
 $f$;

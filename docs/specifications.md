@@ -1480,12 +1480,15 @@ subject relation): `owns()`, `owns_rel(rel)`.
   cannot follow, the materialized permissions it feeds and grants directly,
   the arrows through it), and the removal is recorded in
   `authz_copy_pending (id, copy, resource, subject, applied_at,
-  applied_token)`. An object's (copy DDL v3): by
+  applied_token)`. An object's (copy DDL v3; set-based since v4): by
   `parton_authz_revoke_object(type, id, relation, subject_type, subject)`:
   the object's grants through the relationship (its subject's sets
   `<subject>#<name>` for each arrow `relation->name`) go, and every user in
   those sets leaves what derives from it, by the same walk and fallback as
-  `parton_authz_revoke`; recorded pending the same way (keyed by the
+  `parton_authz_revoke` (since copy DDL v4 for all of them in one
+  statement, recursive over `(user, set)` pairs, rather than a walk per
+  user: a large client's thousands of members cost one statement);
+  recorded pending the same way (keyed by the
   object subject), held by the materializer through every batch that
   writes a grant or a membership (and every rebuild) until the copy's sync
   marks it applied. Additions of an object's relationship stay eventual
