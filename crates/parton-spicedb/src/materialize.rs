@@ -502,27 +502,39 @@ async fn read_pending<C: ConnectionTrait>(
         return Ok(vec![]);
     }
     cost.statements += 1;
+    // the object copies' rows only when asked for (the statement is the
+    // same as without them otherwise)
+    let copies = if sel.copies.is_empty() {
+        ""
+    } else {
+        "OR p.copy = ANY($7) "
+    };
+    let mut values: Vec<sea_orm::Value> = vec![
+        sel.all.into(),
+        sel.ids.clone().into(),
+        sel.clearable.into(),
+        sel.fences.clone().into(),
+        sel.subjects.to_vec().into(),
+        sel.except.to_vec().into(),
+    ];
+    if !sel.copies.is_empty() {
+        values.push(sel.copies.to_vec().into());
+    }
     let rows = db
         .query_all_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
-            "SELECT p.id, p.copy, p.resource, p.subject, \
-               p.applied_at IS NOT NULL AS marked, p.applied_fence AS fence, \
-               EXISTS (SELECT 1 FROM authz_fence f WHERE f.id = p.applied_fence) AS seen \
-             FROM authz_copy_pending p \
-             WHERE ($1 OR p.id = ANY($2) OR p.subject = ANY($5) OR p.copy = ANY($7) \
-               OR ($3 AND p.applied_at IS NOT NULL AND (p.applied_fence = ANY($4) \
-                 OR EXISTS (SELECT 1 FROM authz_fence f WHERE f.id = p.applied_fence)))) \
-               AND NOT (p.id = ANY($6)) \
-             ORDER BY p.id",
-            [
-                sel.all.into(),
-                sel.ids.clone().into(),
-                sel.clearable.into(),
-                sel.fences.clone().into(),
-                sel.subjects.to_vec().into(),
-                sel.except.to_vec().into(),
-                sel.copies.to_vec().into(),
-            ],
+            format!(
+                "SELECT p.id, p.copy, p.resource, p.subject, \
+                   p.applied_at IS NOT NULL AS marked, p.applied_fence AS fence, \
+                   EXISTS (SELECT 1 FROM authz_fence f WHERE f.id = p.applied_fence) AS seen \
+                 FROM authz_copy_pending p \
+                 WHERE ($1 OR p.id = ANY($2) OR p.subject = ANY($5) {copies}\
+                   OR ($3 AND p.applied_at IS NOT NULL AND (p.applied_fence = ANY($4) \
+                     OR EXISTS (SELECT 1 FROM authz_fence f WHERE f.id = p.applied_fence)))) \
+                   AND NOT (p.id = ANY($6)) \
+                 ORDER BY p.id"
+            ),
+            values,
         ))
         .await
         .map_err(db_err)?;
@@ -630,6 +642,33 @@ impl MaterializerSlice {
             .iter()
             .filter(|c| c.revoke_column().is_some() && c.subject_type != user_type)
             .map(RelationCopy::owns)
+            .collect()
+    }
+
+    /// Of the [`MaterializerSlice::object_copies`], those with pending
+    /// removals (one statement, only when there are such copies): a batch
+    /// reads their rows; none, nothing more to read.
+    async fn object_pending<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        user_type: &str,
+        cost: &mut BatchStats,
+    ) -> Result<Vec<String>, Error> {
+        let copies = self.object_copies(user_type);
+        if copies.is_empty() {
+            return Ok(copies);
+        }
+        cost.statements += 1;
+        let rows = db
+            .query_all_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "SELECT DISTINCT copy FROM authz_copy_pending WHERE copy = ANY($1)",
+                [copies.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        rows.iter()
+            .map(|r| r.try_get::<String>("", "copy").map_err(db_err))
             .collect()
     }
 
@@ -1481,7 +1520,7 @@ impl MaterializerSlice {
         // an object's held removal can be undone by any grant or membership
         // the batch writes (its users, its object's grants)
         let objects = if following && !(delta.grants.is_empty() && delta.members.is_empty()) {
-            self.object_copies(&plan.user_type)
+            self.object_pending(db, &plan.user_type, &mut cost).await?
         } else {
             Vec::new()
         };
