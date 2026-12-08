@@ -1530,6 +1530,13 @@ impl AuthzFileSlice {
         self
     }
 
+    /// How often the copy follower polls the queue (default 250 ms); it
+    /// also drains it once more at `SHUTDOWN`.
+    pub fn follow_every(mut self, every: std::time::Duration) -> Self {
+        self.follow = self.follow.map(|f| f.every(every));
+        self
+    }
+
     /// Apply on `INITIALIZE` (default on). Off for a command-line jam,
     /// which applies through `authz apply`.
     pub fn on_start(mut self, on: bool) -> Self {
@@ -1658,8 +1665,9 @@ impl AuthzFileSlice {
         Ok(())
     }
 
-    /// Stops following (before the database closes: this slice depends on
-    /// it, so its `SHUTDOWN` runs first).
+    /// Stops following, after a last drain of the queue, so a process's
+    /// writes are in SpiceDB when it ends (before the database closes: this
+    /// slice depends on it, so its `SHUTDOWN` runs first).
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
         if let Some(f) = &self.follow {

@@ -1384,8 +1384,10 @@ pub async fn drain(
 }
 
 /// Follows the copy queue: drains it ([`drain`]) every `every` (default
-/// 250 ms), backing off after a failure (up to 30 s), until stopped. Run
-/// one per app (several instances share the queue safely).
+/// 250 ms), backing off after a failure (up to 30 s), until stopped, and
+/// once more when stopped, so what the process wrote is in SpiceDB when it
+/// ends (a command that writes a row and exits within a poll). Run one per
+/// app (several instances share the queue safely).
 pub struct CopyFollower {
     copies: Vec<RelationCopy>,
     every: std::time::Duration,
@@ -1425,13 +1427,30 @@ impl CopyFollower {
         let task = tokio::spawn(async move {
             let mut wait = every;
             loop {
-                tokio::select! {
-                    _ = &mut rx => return,
-                    _ = tokio::time::sleep(wait) => {}
-                }
+                let stopping = tokio::select! {
+                    _ = &mut rx => true,
+                    _ = tokio::time::sleep(wait) => false,
+                };
                 // before the materializer is ready, its stream picks the
                 // changes up
                 let m = materializer.as_deref().filter(|m| m.is_ready());
+                if stopping {
+                    // what is queued now goes out before the process ends
+                    // (bounded by `stop`'s wait); a failure leaves it
+                    // queued for another instance or the next start
+                    loop {
+                        match drain(&db, &authz, m, &copies, 500).await {
+                            Ok(n) if n > 0 => {}
+                            Ok(_) => break,
+                            Err(e) => {
+                                tracing::warn!(error = %e,
+                                    "copies: syncing queued rows at shutdown failed; they stay queued");
+                                break;
+                            }
+                        }
+                    }
+                    return;
+                }
                 match drain(&db, &authz, m, &copies, 500).await {
                     // more may be waiting: go again at once
                     Ok(n) if n > 0 => wait = std::time::Duration::ZERO,
@@ -1447,7 +1466,8 @@ impl CopyFollower {
         *self.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
     }
 
-    /// Stop following (waits up to 10 s for a drain in progress).
+    /// Stop following, after a last drain of what is queued (waits up to
+    /// 10 s for it).
     pub async fn stop(&self) {
         let stop = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(s) = stop {

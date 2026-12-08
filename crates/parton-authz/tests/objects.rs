@@ -21,6 +21,10 @@
 //! join's copy sync (it read the row before the removal committed), the
 //! sync that lists a location again while it is hidden
 //! (`a_removal_is_never_undone_by_a_join_in_flight`).
+//!
+//! And a process that writes a copied row and ends before the follower's
+//! next poll has it in SpiceDB when it has shut down
+//! (`a_write_just_before_shutdown_reaches_spicedb`).
 
 use std::process::Command;
 use std::sync::Arc;
@@ -735,5 +739,97 @@ async fn a_removal_is_never_undone_by_a_join_in_flight() {
     })
     .await;
     fx.stop().await;
+    scratch.drop().await;
+}
+
+/// A process that writes a copied row and ends before the follower's next
+/// poll (a command such as SNPhotography's `create-admin`) has it in
+/// SpiceDB once it has shut down: the follower drains the queue when it
+/// stops. Its poll is an hour here, so only that drain can sync it
+/// (before: the row stayed queued and SpiceDB never had it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_just_before_shutdown_reaches_spicedb() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let scratch = Scratch::new(&url, "authz_last_drain").await;
+    let (loaf, report) = Jam::new("authz-last-drain")
+        .slice(connect(&scratch.url, SchemaMode::Apply))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
+        .slice(PartonAuthzSlice)
+        .slice(common::App)
+        .slice(
+            AuthzFile::from_yaml(OBJ_FILE)
+                .unwrap()
+                .materialize(MaterializerSlice::new())
+                .lease(Duration::from_secs(3)),
+        )
+        .slice(
+            AuthzFileSlice::new(AuthzFile::from_yaml(OBJ_FILE).unwrap())
+                .on_start(false)
+                .follow_every(Duration::from_secs(3600)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    sql(
+        &db,
+        "ALTER TABLE documents ADD COLUMN released boolean NOT NULL DEFAULT false",
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO sites (name, is_default, doc) VALUES ('main', true, '{}')",
+    )
+    .await;
+    sql(&db, "INSERT INTO clients VALUES (1, 'acme')").await;
+    apply(&loaf, OBJ_FILE, false).await.unwrap();
+    loaf.ready().await.unwrap();
+    let direct = Authz::connect(&endpoint, &key).await.unwrap();
+    let members = parton_spicedb::Filter::resource_type("client").relation("member");
+    let in_spicedb = || async {
+        direct
+            .read(&members, parton_spicedb::Consistency::Full)
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(in_spicedb().await, Vec::<String>::new());
+
+    // the row, committed; the process ends at once
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (7, 1)",
+    )
+    .await;
+    loaf.shutdown().await.unwrap();
+    db.close().await.ok();
+    assert_eq!(
+        in_spicedb().await,
+        ["client:1#member@user:7".to_string()],
+        "synced before the process ended"
+    );
+    let left = Database::connect(scratch.url.as_str()).await.unwrap();
+    assert_eq!(
+        id_of(&left, "SELECT count(*)::int AS id FROM authz_copy_queue").await,
+        0,
+        "nothing left queued"
+    );
+    left.close().await.ok();
+
+    for ty in ["platform", "client", "location", "document", "role"] {
+        direct
+            .delete(&parton_spicedb::Filter::resource_type(ty))
+            .await
+            .unwrap();
+    }
     scratch.drop().await;
 }
