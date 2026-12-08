@@ -428,6 +428,34 @@ async fn hide_lock_and_move_revoke_members_at_commit() {
     sql(&fx.db, "UPDATE locations SET client_id = 2 WHERE id = 10").await;
     assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]));
     assert_eq!(fx.view("9", &docs).await, (vec![20], vec![200], vec![200]));
+    // held until the sync: through a rebuild (SpiceDB still lists location
+    // 10 under client 1) ...
+    assert!(exists(&fx.authz, "location:10#listed_by@client:1").await);
+    fx.m.rebuild(&fx.db, &fx.authz).await.unwrap();
+    assert_eq!(
+        fx.view("7", &docs).await,
+        (vec![], vec![], vec![]),
+        "the move held through a rebuild"
+    );
+    // ... and through a change batch on something else
+    let token = fx
+        .authz
+        .write(&[Update::Touch(
+            "document:200#location@location:20".parse().unwrap(),
+        )])
+        .await
+        .unwrap();
+    fx.m.wait_materialized(&fx.db, &fx.authz, Some(&token), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.view("7", &docs).await,
+        (vec![], vec![], vec![]),
+        "the move held through an unrelated batch"
+    );
+    assert_eq!(fx.view("9", &docs).await, (vec![20], vec![200], vec![200]));
+    assert!(fx.pending().await >= 1, "still pending until the sync");
+    assert!(exists(&fx.authz, "location:10#listed_by@client:1").await);
     fx.sync().await;
     eventually("the new client's member has it once synced", || async {
         fx.view("9", &docs).await == (vec![10, 20], vec![100, 101, 200], vec![100, 200])
