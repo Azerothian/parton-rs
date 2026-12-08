@@ -585,7 +585,7 @@ impl TemporalizeSlice {
         // the write fence (claimed writes that time out are answered
         // truthfully): Postgres only
         if pool.backend() == gqlize::ormize::adapter::Backend::Postgres {
-            fence::install(&SeaOrmSlice::from_loaf(&loaf)?, self.rls.as_deref())
+            fence::install(&SeaOrmSlice::from_loaf(&loaf)?)
                 .await
                 .map_err(|e| Error::msg(format!("temporalize: installing the write fence: {e}")))?;
             options = options.commit_fence(|c| Box::pin(fence::record(c)));

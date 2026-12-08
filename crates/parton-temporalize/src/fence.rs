@@ -16,9 +16,9 @@
 //! own record is refused, and it rolls back), so "nothing was saved" is
 //! true. If the wait runs out the outcome is unknown.
 //!
-//! The table (`parton_write_fences`) is owner only; the request role
-//! reaches it only through `parton_write_committed` (security definer,
-//! which takes only a fenced workflow id). A committed record older than a
+//! The table (`parton_write_fences`) is owner only; every role reaches it
+//! only through `parton_write_committed` (security definer, which takes
+//! only a fenced workflow id and records the transaction's own user). A committed record older than a
 //! day is removed a few at a time by later writes.
 
 use gqlize::ormize::adapter::Stmt;
@@ -53,10 +53,9 @@ pub enum Fenced {
 const ABANDONED: &str = "parton_write_fence: abandoned";
 
 /// The fence's table and function, idempotent (run as the owner, under an
-/// advisory lock so processes starting together do not race). `app_role`:
-/// the request role allowed to record a write.
-pub(crate) fn ddl(app_role: Option<&str>) -> Vec<String> {
-    let mut s = vec![
+/// advisory lock so processes starting together do not race).
+pub(crate) fn ddl() -> Vec<String> {
+    vec![
         "SELECT pg_advisory_xact_lock(hashtext('parton_write_fences'))".to_string(),
         "CREATE TABLE IF NOT EXISTS parton_write_fences (
             workflow_id text PRIMARY KEY,
@@ -89,29 +88,17 @@ pub(crate) fn ddl(app_role: Option<&str>) -> Vec<String> {
              $fn$",
             len = WRITE_FENCE_PREFIX.len()
         ),
-        "REVOKE ALL ON FUNCTION parton_write_committed(text, jsonb) FROM PUBLIC".to_string(),
-    ];
-    if let Some(role) = app_role {
-        let role = role.replace('"', "\"\"");
-        s.push(format!(
-            "DO $do$ BEGIN
-               IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{lit}') THEN
-                 GRANT EXECUTE ON FUNCTION parton_write_committed(text, jsonb) TO \"{role}\";
-               END IF;
-             END $do$",
-            lit = role.replace('\'', "''")
-        ));
-    }
-    s
+        // any role may record a fenced write it runs (the request role is
+        // created by the app, maybe after this): the function takes only a
+        // fenced id and records the caller's own user
+        "GRANT EXECUTE ON FUNCTION parton_write_committed(text, jsonb) TO PUBLIC".to_string(),
+    ]
 }
 
 /// Install the fence (see [`ddl`]) on the system connection.
-pub(crate) async fn install(
-    db: &sea_orm::DatabaseConnection,
-    app_role: Option<&str>,
-) -> Result<(), sea_orm::DbErr> {
+pub(crate) async fn install(db: &sea_orm::DatabaseConnection) -> Result<(), sea_orm::DbErr> {
     let txn = db.begin().await?;
-    for s in ddl(app_role) {
+    for s in ddl() {
         txn.execute_unprepared(&s).await?;
     }
     txn.commit().await
@@ -214,10 +201,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_fence_takes_only_fenced_ids_and_grants_the_request_role() {
-        let all = ddl(Some("parton_app")).join("\n");
+    fn the_fence_takes_only_fenced_ids() {
+        let all = ddl().join("\n");
         assert!(all.contains("left(p_workflow, 13) <> 'parton-write-'"));
-        assert!(all.contains("TO \"parton_app\""));
-        assert!(!ddl(None).join("\n").contains("GRANT"));
+        assert!(all.contains("REVOKE ALL ON parton_write_fences FROM PUBLIC"));
     }
 }

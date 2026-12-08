@@ -1412,7 +1412,16 @@ subject relation): `owns()`, `owns_rel(rel)`.
   cannot follow, the materialized permissions it feeds and grants directly,
   the arrows through it), and the removal is recorded in
   `authz_copy_pending (id, copy, resource, subject, applied_at,
-  applied_token)`. The trigger first takes the materializer
+  applied_token)`. An object's (copy DDL v3): by
+  `parton_authz_revoke_object(type, id, relation, subject_type, subject)`:
+  the object's grants through the relationship (its subject's sets
+  `<subject>#<name>` for each arrow `relation->name`) go, and every user in
+  those sets leaves what derives from it, by the same walk and fallback as
+  `parton_authz_revoke`; recorded pending the same way (keyed by the
+  object subject), held by the materializer through every batch that
+  writes a grant or a membership (and every rebuild) until the copy's sync
+  marks it applied. Additions of an object's relationship stay eventual
+  (nothing provisional: they fail closed). The trigger first takes the materializer
   checkpoint row `FOR SHARE`, so a materializer batch in flight commits
   before it and the next one reads the pending row. The request role reads
   and writes neither table.
@@ -1933,13 +1942,32 @@ A mutation with no entries (gqlize runs a mutation field's JSON lists before
 its CSV uploads, so a CSV-only request brings an empty one) writes nothing
 and starts no workflow; temporalize refuses empty mutations.
 
+**Bounded, truthfully.** The caller waits at most the call timeout
+(`parton_temporal::call_timeout`): the workflow's execution timeout, its
+activity bounded by what is left of it, no commit within temporalize's
+margin of the activity's deadline, and the wait itself capped at the
+timeout plus 5 s. Every write runs under a fenced workflow id
+(`parton-write-<Model>-<op>-…`); temporalize's commit fence
+(`Options::commit_fence`, set by `parton-temporalize` on Postgres) records
+it in the write's own transaction just before it commits
+(`parton_write_committed(id, result)`, security definer: `committed`, the
+rows, the transaction's user, in `parton_write_fences`, owner only; it takes
+only a fenced id, and removes records older than a day eight at a time).
+On a timeout the caller takes the key as `abandoned`
+(`parton_temporalize::fence::take`, waiting up to 15 s for a commit in
+flight): a committed write (by the same caller) is answered as done with
+its rows; otherwise the answer is `parton_temporal::NO_WORKER` and nothing
+was saved, then or later (a late commit's own record is refused, and it
+rolls back); if the wait runs out, `parton_temporal::OUTCOME_UNKNOWN`. The
+claimed models' queues are in `TEMPORAL_AWAITED`.
+
 The write's activity is tried `WRITE_ATTEMPTS` (3) times, 200 ms then
 400 ms apart (`write_activity_options()`, unless the request sets its own
 `activity_options`): the caller waits for the answer, and Temporal's default
 policy would retry a write the database keeps refusing for ever.
 
-Errors: a caller failure becomes `Not permitted: <message>` (the guard's
-wording is kept); a write the caller's input made fail keeps ormize's
+Errors: out of time is answered as above (never as a refusal); a caller
+failure becomes `Not permitted: <message>` (the guard's wording is kept); a write the caller's input made fail keeps ormize's
 wording, as a direct write answers it: a constraint the database refused
 (`Validation error`, `SQLITE_CONSTRAINT: …`) or a required field left out
 (`notNull Violation: <Model>.<field> cannot be null`); any other failure

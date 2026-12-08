@@ -26,8 +26,10 @@
 //! Removals fail closed: on Postgres the user leaves exactly the sets that
 //! can derive from the removed relationship (`parton_authz_revoke`, following
 //! the grants; set kinds the grants cannot follow are revoked whole), else
-//! every set the removed one feeds; the materializer restores what SpiceDB
-//! still grants.
+//! every set the removed one feeds; an object's relationship (a client, a
+//! location as the subject) takes its grants through the object's sets and
+//! every user in them out the same way (`parton_authz_revoke_object`); the
+//! materializer restores what SpiceDB still grants.
 //!
 //! **One revision at a time.** Every batch the materializer writes moves
 //! (or checks) `authz_checkpoint.revision` under a row lock: a rebuild holds
