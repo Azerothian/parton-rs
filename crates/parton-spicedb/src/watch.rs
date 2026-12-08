@@ -3,9 +3,13 @@
 //! [`ChangeWatcher::spawn`] follows SpiceDB's `Watch` stream for some object
 //! types (from now; every process follows its own, so it works on every
 //! instance, not only the materializer's leader) and runs a refresh after
-//! changes, coalescing a burst into one run. It also refreshes after the
-//! stream drops (it may have missed changes) and every `period` (for
-//! anything no relationship announces, such as a new role row).
+//! changes, coalescing a burst into one run. It also refreshes once after
+//! the stream drops and SpiceDB answers again (it may have missed changes),
+//! and every `period` (for anything no relationship announces, such as a
+//! new role row). While SpiceDB is down it reopens the stream with backoff
+//! (1 s doubling to [`RECONNECT_CAP`]) and runs no refresh for the outage
+//! (each one rebuilds its owner's state: every role's schema, say): only
+//! one, when a probe (a schema read) is answered again.
 //! [`ChangeWatcher::refresh`] runs one now and waits for it (after a write
 //! of your own). Refreshes never overlap; requests keep using what was
 //! there until a refresh swaps the new state in.
@@ -35,6 +39,27 @@ pub struct ChangeWatcher {
 
 /// How long a burst of changes is collected before refreshing.
 const SETTLE: Duration = Duration::from_millis(150);
+
+/// The longest pause between attempts to reopen a dropped stream.
+pub const RECONNECT_CAP: Duration = Duration::from_secs(30);
+
+/// The first pause after a stream drops.
+const RECONNECT_FIRST: Duration = Duration::from_secs(1);
+
+/// How long the probe after a gap may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Is SpiceDB answering? A schema read; an answer that is an error status
+/// of its own (no schema written yet) counts: the server is there. No
+/// connection, a transient status or no answer within [`PROBE_TIMEOUT`]
+/// does not.
+async fn answering(authz: &Authz) -> bool {
+    match tokio::time::timeout(PROBE_TIMEOUT, authz.read_schema()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => e.code.is_some() && !e.is_transient(),
+        Err(_) => false,
+    }
+}
 
 impl ChangeWatcher {
     /// Follow changes to `types` and run `refresh` after them, and every
@@ -106,9 +131,12 @@ impl ChangeWatcher {
         let mut tick = tokio::time::interval(period.max(Duration::from_secs(1)));
         tick.tick().await;
         let mut stream = None;
-        // the owner refreshed just before spawning: only a reconnect may have
-        // missed changes
-        let mut connected_before = false;
+        // the owner refreshed just before spawning: only a stream lost
+        // since may have missed changes (`gap`), refreshed for once SpiceDB
+        // answers again (never once per failed reopen: each refresh
+        // rebuilds the owner's state)
+        let mut gap = false;
+        let mut backoff = RECONNECT_FIRST;
         loop {
             if stream.is_none() {
                 // opened by the feed's reader, not awaited here: SpiceDB
@@ -117,9 +145,9 @@ impl ChangeWatcher {
                 // and opened it again, and a change in between was missed,
                 // with the periodic refresh not running either. An error
                 // opening it is the stream's first item (lost: reopened
-                // after a pause, then refreshed). Read apart from the
-                // refreshes (a slow one must not stall the stream); silence
-                // is normal here, the periodic refresh covers a dead stream
+                // after a pause). Read apart from the refreshes (a slow one
+                // must not stall the stream); silence is normal here, the
+                // periodic refresh covers a dead stream
                 stream = Some(Feed::spawn(
                     authz.watch_stream(&types, None),
                     FeedOptions {
@@ -130,10 +158,23 @@ impl ChangeWatcher {
                         stats: Default::default(),
                     },
                 ));
-                if connected_before {
-                    refresh(&me).await;
+                if gap {
+                    // the new stream follows from now: refresh for what
+                    // the gap missed, but only once SpiceDB answers (a
+                    // refresh against a SpiceDB that is down rebuilds for
+                    // nothing)
+                    let up = tokio::select! {
+                        _ = &mut stop => return,
+                        up = answering(&authz) => up,
+                    };
+                    if up {
+                        // (the backoff stays until the stream itself
+                        // delivers: a stream dropped again and again while
+                        // SpiceDB answers refreshes less and less often)
+                        gap = false;
+                        refresh(&me).await;
+                    }
                 }
-                connected_before = true;
             }
             let Some(s) = stream.as_mut() else { continue };
             let event = tokio::select! {
@@ -150,16 +191,19 @@ impl ChangeWatcher {
                 }
             };
             match event {
-                Event::Nothing => {}
+                Event::Nothing => backoff = RECONNECT_FIRST,
                 Event::Refresh => refresh(&me).await,
                 Event::Lost => {
                     stream = None;
+                    gap = true;
                     tokio::select! {
                         _ = &mut stop => return,
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = tokio::time::sleep(backoff) => {}
                     }
+                    backoff = (backoff * 2).min(RECONNECT_CAP);
                 }
                 Event::Changed => {
+                    backoff = RECONNECT_FIRST;
                     // collect the rest of the burst
                     let mut lost = false;
                     let deadline = tokio::time::sleep(SETTLE);
@@ -174,8 +218,14 @@ impl ChangeWatcher {
                         }
                     }
                     if lost {
+                        // refreshed once the reopened stream's probe is
+                        // answered
                         stream = None;
+                        gap = true;
                     } else {
+                        // what came before the change is refreshed for too
+                        // (a gap included)
+                        gap = false;
                         refresh(&me).await;
                     }
                 }

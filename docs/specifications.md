@@ -1443,7 +1443,14 @@ by that reader (`Authz::watch_stream`), not awaited: SpiceDB answers a
 an awaited open timed out (the request timeout) and was opened again a
 second later, the period never ran, and a change in between was missed (a
 model grant one process never followed). A lost stream is opened again
-after a second, then refreshed. A watch from now starts at SpiceDB's
+with backoff (1 s, doubling to `RECONNECT_CAP`, 30 s; back to 1 s once the
+stream delivers again), and refreshed for only once, when a probe (a schema
+read, 5 s at most) is answered after the gap: never once per failed reopen,
+as each refresh rebuilds the owner's state (every role's GraphQL schema,
+temporalize's permissions), so a SpiceDB outage runs no refreshes beyond
+the period and its recovery exactly one, which picks up what changed
+meanwhile. A stream lost while a burst is collected is refreshed for the
+same way. A watch from now starts at SpiceDB's
 quantized revision, so it may replay the last few seconds' changes (an extra
 refresh, nothing missed).
 `TemporalizeSlice` and `ContextSlice` use it with `PERMISSION_TYPES` =

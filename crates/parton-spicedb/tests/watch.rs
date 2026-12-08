@@ -22,6 +22,12 @@
 //! its period runs before anything changes, and a first change at any
 //! moment after a quiet start is followed at once.
 //!
+//! A `ChangeWatcher` through a SpiceDB outage
+//! (`a_change_watcher_through_an_outage`): with SpiceDB unreachable for
+//! 10 s it runs at most two refreshes (none is expected; each one rebuilds
+//! every role's schema in parton-graphql), and after the recovery one
+//! refresh picks up a change made meanwhile.
+//!
 //! And, straight to SpiceDB (`merged_batches_overflows_and_old_fences`):
 //! changes arriving while a batch runs are applied as one merged batch,
 //! with the last change's revision as the checkpoint; more than the read
@@ -859,6 +865,143 @@ async fn a_change_watcher_on_a_quiet_system() {
 
     let gone: Vec<Update> = written.iter().map(|r| unrel(r)).collect();
     direct.write(&gone).await.unwrap();
+    loaf.shutdown().await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+}
+
+/// A [`ChangeWatcher`] whose SpiceDB is unreachable for 10 s (the proxy
+/// drops its connections and refuses new ones): it reopens the stream with
+/// backoff and runs no refresh per failed attempt (before: one a second,
+/// each rebuilding every role's GraphQL schema and temporalize's
+/// permissions); after the recovery one refresh sees a relationship
+/// written meanwhile (straight to SpiceDB, past the proxy), and no storm
+/// follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_watcher_through_an_outage() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let admin = Database::connect(&url).await.unwrap();
+    let name = format!("authz_outage_watcher_{}", std::process::id());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let mut opts = ConnectOptions::new(format!("{base}/{name}"));
+    opts.max_connections(4).sqlx_logging(false);
+    let (loaf, report) = Jam::new("spicedb-outage-watcher")
+        .slice(SeaOrmSlice::new(opts).schema_mode(SchemaMode::Apply))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
+        .slice(PartonAuthzSlice)
+        .slice(Schema)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    loaf.ready().await.unwrap();
+    let direct = Authz::connect(&endpoint, &key).await.unwrap();
+    let upstream = endpoint
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let proxy = Proxy::start(upstream).await;
+    let through = Authz::connect_with(
+        &proxy.endpoint(),
+        &key,
+        AuthzOptions::default().request_timeout(Some(Duration::from_secs(2))),
+    )
+    .await
+    .unwrap();
+
+    // each refresh reads `site:9800`'s viewers through the proxy (as the
+    // owners' refreshes read SpiceDB): how many ran, and whether the last
+    // answered one saw the relationship written during the outage
+    let runs = Arc::new(AtomicU64::new(0));
+    let saw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (r, sw, reader) = (runs.clone(), saw.clone(), through.clone());
+    let w = ChangeWatcher::spawn(
+        through.clone(),
+        &["site"],
+        Duration::from_secs(3600),
+        move || {
+            let (r, sw, reader) = (r.clone(), sw.clone(), reader.clone());
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                let (rels, _) = reader
+                    .read(
+                        &Filter::resource(&parton_spicedb::Object::new("site", 9800)),
+                        parton_spicedb::Consistency::Full,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sw.store(!rels.is_empty(), Ordering::SeqCst);
+                Ok(())
+            }
+        },
+    );
+    // following: a change is refreshed for
+    direct
+        .write(&[rel("site:9801#viewer@user:9801")])
+        .await
+        .unwrap();
+    within("the first change", Duration::from_secs(10), || async {
+        runs.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = runs.load(Ordering::SeqCst);
+
+    // SpiceDB unreachable for 10 s; a relationship written meanwhile
+    proxy.set(Mode::Refuse);
+    proxy.kill();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    direct
+        .write(&[rel("site:9800#viewer@user:9800")])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let during = runs.load(Ordering::SeqCst) - before;
+    eprintln!("outage watcher: {during} refreshes in the 10 s outage");
+    assert!(
+        during <= 2,
+        "{during} refreshes while SpiceDB was down (a storm)"
+    );
+
+    // back: one refresh, which sees the change made meanwhile (the reopen
+    // waits out its backoff: at most 16 s after a 10 s outage)
+    proxy.set(Mode::Forward);
+    let took = within(
+        "the refresh after the recovery",
+        Duration::from_secs(30),
+        || async { saw.load(Ordering::SeqCst) },
+    )
+    .await;
+    eprintln!("outage watcher: recovered, refreshed in {took:?}");
+    let at_recovery = runs.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let after = runs.load(Ordering::SeqCst);
+    assert!(
+        after - before - during <= 2,
+        "{} refreshes around the recovery",
+        after - before - during
+    );
+    assert_eq!(after, at_recovery, "no refreshes after the recovery's");
+
+    w.stop().await;
+    direct
+        .write(&[
+            unrel("site:9800#viewer@user:9800"),
+            unrel("site:9801#viewer@user:9801"),
+        ])
+        .await
+        .unwrap();
     loaf.shutdown().await.unwrap();
     admin
         .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
