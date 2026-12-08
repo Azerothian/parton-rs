@@ -1037,7 +1037,7 @@ returns every `(type, relation)` whose changes can move members of
 | `authz_member` | `(set_id, user_id)` | `provisional_at: Option<i64>` | members of each subject set: `role:3#member` → user ids; `user:7` → `7`; `*` → `*` |
 | `authz_grant` | `(resource_type, resource_id, permission, set_id)` | `provisional_at` | which sets hold a permission on an object |
 | `authz_checkpoint` | `id` (always 1) | `revision`, `owner`, `heartbeat_at` | the stream position and the lease |
-| `authz_fence` | `id` | `seen_at` | fences a rebuild or batch has applied (`wait_materialized`); rows older than an hour are swept |
+| `authz_fence` | `id` | `seen_at` | fences a rebuild or batch has applied (`wait_materialized`); rows older than an hour are swept with their relationships, and so are fence relationships written more than an hour ago that no row tracks (`.fence_scan`) |
 | `authz_role_token` | `user_id` | `token`, `written_at` | the ZedToken of the user's last role-membership write (§10.8) |
 
 On Postgres, `READY` also (in one transaction under
@@ -1057,7 +1057,12 @@ Builder: `MaterializerSlice::new()`, `.materialize(ty, &[perms])` (the
 permissions RLS policies check; calls for one type add up), `.targets()`,
 `.is_ready()` (the plan is compiled on `READY`), `.user_type(ty)` (default `user`),
 `.lease(d)` (default 30 s), `.provisional_ttl(d)` (default 10 min),
-`.watch_liveness(d)` (default 60 s, below), `.watch_stats()` (a
+`.watch_liveness(d)` (default 60 s, below), `.watch_capacity(n)` (default
+1,024 messages read ahead, below), `.fence_scan(d)` (default 5 min: how
+often the sweep reads SpiceDB's fence relationships and deletes those
+written more than an hour ago, whether or not a batch ever saw them: a
+probe written while the stream was dead that the next probe could not
+delete, one left by a process that stopped), `.watch_stats()` (a
 `WatchStats { restarts, errors, ends, stalls, overflows, probes, last }`:
 change stream restarts by cause, the probes written, the last cause),
 `.applied()` (a `watch::Receiver<u64>` counting applied batches),
@@ -1084,16 +1089,20 @@ instance id is `<pid>-<nanos hex>`.
 **Follower loop** (spawned on `READY`): lead → if no revision, `rebuild`
 → `watch` from the revision over all schema types → for each non-empty
 batch, `apply` (the messages already read are merged into one batch: every
-update, read at the last one's revision, which covers the others):
+update in order, read at the last revision that brought one, which covers
+the others; at most 64 messages, and no further message once it holds
+20,000 updates; a message is never split, and checkpoint-only messages
+merged in move nothing):
 recompute the touched target objects' grants and the members
 of every set kind whose `depends_on` includes a changed `(type, relation)`,
 plus new sets with no confirmed members, read `AtExact(through)`; delete and
 reinsert in one transaction (keeping fresh provisional rows), delete members
-of sets no grant references, record the batch's fences, move the
-checkpoint.
+of sets no grant references, record the batch's fences (one written more
+than an hour ago gets no row and its relationship is deleted, as a rebuild
+does), move the checkpoint.
 
 **The change stream** (`feed`). A task of its own reads the `Watch` stream
-into a bounded channel (1,024 messages), apart from the loop that applies
+into a bounded channel (1,024 messages; `.watch_capacity(n)`), apart from the loop that applies
 it: a batch, a lease renewal or a sweep that waits behind a long
 transaction (a copy trigger's 10,000-row delete holds the checkpoint's lock
 for over a minute) never stops the stream being read. Before, the loop read
@@ -3001,6 +3010,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | --- | --- |
 | `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; **a change batch held after its reads while a rebuild commits is dropped, not committed over the rebuild, and the stream restarts from the rebuild's revision**; **`wait_materialized` returns only once an addition and a removal written straight to SpiceDB are in RLS**, and removes its fence; role per site from `site_role` membership with default fallback; **a role change applies to every following request** (three changes, each followed by 6 s of requests through a fresh `SpiceDbRoles::new()` reading the recorded token, with SpiceDB's default 5 s quantization; `MinimizeLatency` alone is sampled and reported, and does answer the old role); the system is unfiltered |
 | `parton-spicedb` `the_change_stream_survives_drops_and_stalls` | the materializer reaches SpiceDB through an in-process TCP proxy (keepalive off, `watch_liveness` 4 s; writes go straight to SpiceDB): **the connection dropped mid-stream and refused for 2 s**: nothing applied meanwhile, then the restarted stream applies the removal and the additions made during the outage (restarts counted as `errors`); **the open connections stop forwarding but stay open**: a probe, then a `stall`, then a new connection, and the removal and addition made during the stall applied within the liveness bound; a quiet, live stream is probed and never restarted |
+| `parton-spicedb` `merged_batches_overflows_and_old_fences` | straight to SpiceDB, `watch_capacity` 32, `fence_scan` 1 s: **20 changes (a write each) arriving while a batch is held at the gate are applied as one merged batch** (no third batch), the checkpoint the last write's token; **48 changes while a batch is held overflow the read-ahead**: an `overflow` restart from the checkpoint, every change applied, the checkpoint the last write's; **a fence relationship no batch saw** (written while no materializer ran, the checkpoint moved past it), two hours old, **is deleted by the sweep with no rebuild**, and a fresh one stays. Unit tests `merged_batches_keep_order_and_the_right_checkpoint`, `merged_batches_respect_their_caps`, `fence_ids_tell_when_they_were_written` |
 | `parton-spicedb` `calls_recover_after_a_restart_and_time_out_while_hung` | the restartable SpiceDB paused: a call ends `DEADLINE_EXCEEDED` within the timeout, then works once unpaused; restarted: once it serves again the same `Authz` works on its first call (reads and writes) |
 | `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
 | `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow` (activity `config.csv`); every temporalize request comes through its model's own activity (`<model-service>.<op>`); anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **the system models are never writable** (`model:Site#mutate` granted, yet the admin's schema has no `Role` / `Site` / `SiteRole` mutation or create input); **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation, `mutate` on a system model) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |

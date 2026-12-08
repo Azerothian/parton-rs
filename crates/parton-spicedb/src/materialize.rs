@@ -318,6 +318,12 @@ pub struct MaterializerSlice {
     watch_stats: Arc<Mutex<WatchStats>>,
     /// The last probe's fence id (the next probe deletes it).
     last_probe: Arc<Mutex<Option<String>>>,
+    /// Messages the change stream may read ahead of the batches.
+    watch_capacity: usize,
+    /// How often the sweep looks for fence relationships left behind.
+    fence_scan: Duration,
+    /// When the sweep last did.
+    fence_scanned: Mutex<Option<tokio::time::Instant>>,
     instance: String,
     plan: Mutex<Option<Arc<Plan>>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
@@ -611,6 +617,9 @@ impl MaterializerSlice {
             watch_liveness: Duration::from_secs(60),
             watch_stats: Arc::default(),
             last_probe: Arc::default(),
+            watch_capacity: WATCH_CAPACITY,
+            fence_scan: FENCE_SCAN,
+            fence_scanned: Mutex::new(None),
             instance: format!("{}-{nanos:x}", std::process::id()),
             plan: Mutex::new(None),
             stop: Mutex::new(None),
@@ -1140,6 +1149,25 @@ impl MaterializerSlice {
     /// that stopped sending) and restarted from the checkpoint.
     pub fn watch_liveness(mut self, d: Duration) -> Self {
         self.watch_liveness = d;
+        self
+    }
+
+    /// How many messages the change stream may read ahead of the batches
+    /// (default 1024): past that the materializer is too far behind, and
+    /// the stream is dropped and restarted from what was applied
+    /// (`WatchStats::overflows`). At least 1.
+    pub fn watch_capacity(mut self, n: usize) -> Self {
+        self.watch_capacity = n.max(1);
+        self
+    }
+
+    /// How often the sweep reads SpiceDB's fence relationships to remove
+    /// those older than the fence TTL (an hour) that no row tracks: a
+    /// probe whose change never came back (the stream was dead) and that
+    /// the next probe could not delete, or one left by a process that
+    /// stopped (default 5 minutes; the first sweep always does).
+    pub fn fence_scan(mut self, d: Duration) -> Self {
+        self.fence_scan = d;
         self
     }
 
@@ -1689,13 +1717,25 @@ impl MaterializerSlice {
                 .await?;
         }
         clock.stop(&mut cost);
-        record_fences(&txn, &fences).await?;
+        let left_behind = record_fences(&txn, &fences).await?;
         if let Some(r) = revision {
             self.checkpoint(&txn, Some(r)).await?;
         }
         txn.commit().await.map_err(db_err)?;
         self.applied.send_modify(|n| *n += 1);
         self.record(cost, started);
+        // fences older than the TTL (a probe seen only on a replay long
+        // after it was written) get no row: remove them now, as a rebuild
+        // does
+        if !left_behind.is_empty() {
+            let gone: Vec<Update> = left_behind
+                .iter()
+                .map(|id| Update::Delete(fence_rel(id)))
+                .collect();
+            if let Err(e) = authz.write(&gone).await {
+                tracing::debug!(error = %e, "materializer: removing old fences");
+            }
+        }
         Ok(Outcome::Applied)
     }
 
@@ -1740,9 +1780,61 @@ impl MaterializerSlice {
         self.recompute(db, authz, work).await
     }
 
+    /// Every [`MaterializerSlice::fence_scan`]: delete the fence
+    /// relationships SpiceDB still has that were written more than the
+    /// fence TTL ago. The rows' expiry below removes the relationships of
+    /// the fences a batch recorded; this finds the ones no batch ever saw
+    /// (a probe written while the stream was dead whose deletion by the
+    /// next probe failed, a probe or waiter's fence left by a process that
+    /// stopped), which only a rebuild found before. Best effort.
+    async fn sweep_fence_relationships(&self, authz: &Authz) {
+        let now = tokio::time::Instant::now();
+        {
+            let mut at = self.fence_scanned.lock().unwrap_or_else(|e| e.into_inner());
+            if at.is_some_and(|t| now.duration_since(t) < self.fence_scan) {
+                return;
+            }
+            *at = Some(now);
+        }
+        let rels = match authz
+            .read(
+                &Filter::resource_type(FENCE_TYPE),
+                Consistency::MinimizeLatency,
+            )
+            .await
+        {
+            Ok((rels, _)) => rels,
+            Err(e) => {
+                tracing::debug!(error = %e, "materializer: reading fences to sweep");
+                return;
+            }
+        };
+        let cutoff = now_secs() - FENCE_TTL;
+        let old: Vec<Update> = rels
+            .into_iter()
+            .filter(|r| fence_written(&r.resource.id).is_some_and(|t| t < cutoff))
+            .map(Update::Delete)
+            .collect();
+        if old.is_empty() {
+            return;
+        }
+        tracing::info!(
+            fences = old.len(),
+            "materializer: removing fence relationships no batch saw"
+        );
+        for chunk in old.chunks(500) {
+            if let Err(e) = authz.write(chunk).await {
+                tracing::debug!(error = %e, "materializer: removing old fence relationships");
+                return;
+            }
+        }
+    }
+
     /// Recompute what is still provisional after the TTL, and drop old
-    /// fence rows.
+    /// fence rows and the old fence relationships no row tracks
+    /// ([`MaterializerSlice::fence_scan`]).
     async fn sweep(&self, db: &DatabaseConnection, authz: &Authz) -> Result<(), Error> {
+        self.sweep_fence_relationships(authz).await;
         let old: Vec<String> = authz_fence::Entity::find()
             .select_only()
             .column(authz_fence::Column::Id)
@@ -2111,7 +2203,7 @@ impl MaterializerSlice {
             })
         });
         FeedOptions {
-            capacity: WATCH_CAPACITY,
+            capacity: self.watch_capacity,
             probe_after: half,
             stall: half,
             probe: Some(probe),
@@ -2755,8 +2847,21 @@ async fn delete_grants<C: ConnectionTrait>(
 }
 
 /// Messages the change stream may read ahead of the batches; past that the
-/// stream is dropped and restarted from what was applied.
+/// stream is dropped and restarted from what was applied (by default;
+/// [`MaterializerSlice::watch_capacity`]).
 const WATCH_CAPACITY: usize = 1024;
+
+/// How often the sweep looks for old fence relationships, by default
+/// ([`MaterializerSlice::fence_scan`]).
+const FENCE_SCAN: Duration = Duration::from_secs(300);
+
+/// When fence `id` (`<unix seconds>-<hex>`) was written; `None` for an id
+/// of another form (`parton_revision_probe`).
+fn fence_written(id: &str) -> Option<i64> {
+    let (t, rest) = id.split_once('-')?;
+    (!rest.is_empty()).then_some(())?;
+    t.parse().ok()
+}
 
 /// Messages merged into one batch, at most, and the updates they may carry.
 const MERGE_MESSAGES: usize = 64;
@@ -2871,6 +2976,124 @@ fn rand_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `n` updates (`item:<tag>-<i>#viewer@user:<i>`) through revision
+    /// `through`.
+    fn changes(tag: &str, n: usize, through: &str) -> crate::client::Changes {
+        crate::client::Changes {
+            updates: (0..n)
+                .map(|i| Update::Touch(format!("item:{tag}-{i}#viewer@user:{i}").parse().unwrap()))
+                .collect(),
+            through: through.into(),
+        }
+    }
+
+    /// A feed holding `messages`, all read (the stream then ended).
+    async fn feed(messages: Vec<crate::client::Changes>) -> Feed {
+        let n = messages.len();
+        let stream = futures::stream::iter(messages.into_iter().map(Ok));
+        let feed = Feed::spawn(
+            stream,
+            FeedOptions {
+                capacity: n.max(1) + 1,
+                probe_after: Duration::from_secs(60),
+                stall: Duration::from_secs(60),
+                probe: None,
+                stats: Arc::default(),
+            },
+        );
+        // let the reader take them all
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        feed
+    }
+
+    fn ids(updates: &[Update]) -> Vec<String> {
+        updates
+            .iter()
+            .map(|u| u.rel().resource.id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn merged_batches_keep_order_and_the_right_checkpoint() {
+        // updates concatenated in order; the checkpoint is the last
+        // message with updates, a checkpoint-only message after it is
+        // taken but moves nothing
+        let mut f = feed(vec![
+            changes("b", 2, "r2"),
+            changes("c", 0, "r3"),
+            changes("d", 1, "r4"),
+            changes("e", 0, "r5"),
+        ])
+        .await;
+        let (updates, through) = merge(changes("a", 1, "r1"), &mut f).unwrap();
+        assert_eq!(ids(&updates), ["a-0", "b-0", "b-1", "d-0"]);
+        assert_eq!(through, "r4");
+        assert!(f.try_next().is_none(), "every message read was taken");
+
+        // a first message with no updates: the checkpoint is a later one's
+        let mut f = feed(vec![changes("b", 1, "r2"), changes("c", 0, "r3")]).await;
+        let (updates, through) = merge(changes("a", 0, "r1"), &mut f).unwrap();
+        assert_eq!(
+            (ids(&updates), through.as_str()),
+            (vec!["b-0".to_string()], "r2")
+        );
+
+        // checkpoints only: nothing to apply
+        let mut f = feed(vec![changes("b", 0, "r2")]).await;
+        assert!(merge(changes("a", 0, "r1"), &mut f).is_none());
+        // nothing read ahead: the first alone
+        let mut f = feed(vec![]).await;
+        let (updates, through) = merge(changes("a", 3, "r1"), &mut f).unwrap();
+        assert_eq!((updates.len(), through.as_str()), (3, "r1"));
+    }
+
+    #[tokio::test]
+    async fn merged_batches_respect_their_caps() {
+        // at most MERGE_MESSAGES messages (the first included): the rest
+        // stay for the next batch, in order
+        let more: Vec<_> = (1..MERGE_MESSAGES + 10)
+            .map(|i| changes(&format!("m{i}"), 1, &format!("r{i}")))
+            .collect();
+        let mut f = feed(more).await;
+        let (updates, through) = merge(changes("m0", 1, "r0"), &mut f).unwrap();
+        assert_eq!(updates.len(), MERGE_MESSAGES);
+        assert_eq!(through, format!("r{}", MERGE_MESSAGES - 1));
+        let next = f.try_next().unwrap();
+        assert_eq!(next.through, format!("r{MERGE_MESSAGES}"));
+
+        // MERGE_UPDATES: no message is merged once the batch holds that
+        // many (a message is never split)
+        let per = MERGE_UPDATES / 4;
+        let mut f = feed(
+            (1..8)
+                .map(|i| changes(&format!("u{i}"), per, &format!("r{i}")))
+                .collect(),
+        )
+        .await;
+        let (updates, through) = merge(changes("u0", per, "r0"), &mut f).unwrap();
+        assert_eq!(updates.len(), MERGE_UPDATES);
+        assert_eq!(through, "r3");
+        assert_eq!(f.try_next().unwrap().through, "r4");
+        // one message over the cap is a batch of its own
+        let mut f = feed(vec![changes("y", 1, "r1")]).await;
+        let (updates, through) = merge(changes("x", MERGE_UPDATES + 1, "r0"), &mut f).unwrap();
+        assert_eq!((updates.len(), through.as_str()), (MERGE_UPDATES + 1, "r0"));
+        assert_eq!(f.try_next().unwrap().through, "r1");
+    }
+
+    #[test]
+    fn fence_ids_tell_when_they_were_written() {
+        assert_eq!(fence_written("1700000000-ab12"), Some(1_700_000_000));
+        let id = new_fence_id();
+        assert!(
+            fence_written(&id).is_some_and(|t| (t - now_secs()).abs() < 5),
+            "{id}"
+        );
+        assert_eq!(fence_written("parton_revision_probe"), None);
+        assert_eq!(fence_written("1700000000-"), None);
+        assert_eq!(fence_written("x-1"), None);
+    }
 
     /// SNP's shape: site roles feed the platform's staff, which every
     /// client's sets reach by an arrow; a nested group is not followable.
