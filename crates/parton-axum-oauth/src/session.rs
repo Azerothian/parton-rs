@@ -8,13 +8,15 @@ use sha2::{Digest, Sha256};
 
 use crate::AuthUser;
 
-/// Session key of a login in progress, between `/login` and the callback.
+/// Session key of logins in progress, between `/login` and the callback.
 pub(crate) const FLOW_KEY: &str = "parton.oauth.flow";
 /// Session key of the logged-in user.
 pub(crate) const USER_KEY: &str = "parton.oauth.user";
+/// Maximum concurrent login flows kept in a single browser session (multi-tab login).
+pub(crate) const MAX_PENDING_FLOWS: usize = 4;
 
 /// A login in progress.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Flow {
     pub state: String,
     pub nonce: String,
@@ -23,11 +25,57 @@ pub(crate) struct Flow {
     pub created: u64,
 }
 
+/// Pending login flows in a browser session (bounded so multiple tabs can start
+/// a login without overwriting each other).
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PendingFlows {
+    pub flows: Vec<Flow>,
+}
+
+impl PendingFlows {
+    /// Drop expired entries and add `flow`, keeping at most `MAX_PENDING_FLOWS`.
+    pub fn push(&mut self, flow: Flow, now: u64, ttl: u64) {
+        self.flows.retain(|f| now.saturating_sub(f.created) <= ttl);
+        if self.flows.len() >= MAX_PENDING_FLOWS {
+            let drop_count = self.flows.len() + 1 - MAX_PENDING_FLOWS;
+            self.flows.drain(..drop_count);
+        }
+        self.flows.push(flow);
+    }
+
+    /// Remove and return the flow whose `state` matches (in constant time).
+    pub fn take_by_state(&mut self, state: &str) -> Option<Flow> {
+        let mut matched = None;
+        for (i, flow) in self.flows.iter().enumerate() {
+            if constant_time_eq(&flow.state, state) && matched.is_none() {
+                matched = Some(i);
+            }
+        }
+        matched.map(|i| self.flows.remove(i))
+    }
+}
+
 /// The logged-in user, and when the login ends (unix seconds).
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct SessionUser {
     pub user: AuthUser,
     pub expires: u64,
+    /// Raw ID token kept server-side for `id_token_hint` on provider logout.
+    #[serde(default)]
+    pub id_token: Option<String>,
+}
+
+/// Compares two strings without short-circuiting on the first differing byte.
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// `n` random bytes, base64url without padding.

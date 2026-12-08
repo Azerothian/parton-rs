@@ -6,7 +6,7 @@ use axum::extract::{Query, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -17,22 +17,32 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::session::{self, Flow, SessionUser, FLOW_KEY, USER_KEY};
-use crate::{AuthSource, AuthUser, OAuthSlice, OAUTH_LOGIN};
+use crate::session::{self, Flow, PendingFlows, SessionUser, FLOW_KEY, USER_KEY};
+use crate::{AuthSource, AuthUser, OAuthSlice, PublicUser, OAUTH_LOGIN};
 
 /// A login must come back from the provider within 10 minutes.
 const FLOW_TTL: u64 = 600;
 
 pub(crate) fn add(me: Arc<OAuthSlice>, r: Router<Loaf>) -> Router<Loaf> {
     let p = me.prefix.clone();
-    let r = r.route(&format!("{p}/me"), get(current_user));
+    let r = if me.serve_me {
+        r.route(&format!("{p}/me"), get(current_user))
+    } else {
+        r
+    };
     let Some(redirect) = me.redirect_url.clone() else {
         return r;
     };
     let login_me = me.clone();
     let callback_me = me.clone();
     let logout_me = me.clone();
-    let logout_me2 = me;
+    let logout_handler = if me.allow_get_logout {
+        let logout_get_me = me.clone();
+        post(move |s: Session| logout(logout_me.clone(), s))
+            .get(move |s: Session| logout(logout_get_me.clone(), s))
+    } else {
+        post(move |s: Session| logout(logout_me.clone(), s))
+    };
     r.route(
         &format!("{p}/login"),
         get(move |s: Session, q: Query<LoginParams>| login(login_me.clone(), s, q)),
@@ -45,15 +55,11 @@ pub(crate) fn add(me: Arc<OAuthSlice>, r: Router<Loaf>) -> Router<Loaf> {
             },
         ),
     )
-    .route(
-        &format!("{p}/logout"),
-        get(move |s: Session| logout(logout_me.clone(), s))
-            .post(move |s: Session| logout(logout_me2.clone(), s)),
-    )
+    .route(&format!("{p}/logout"), logout_handler)
 }
 
-async fn current_user(user: AuthUser) -> Json<AuthUser> {
-    Json(user)
+async fn current_user(user: AuthUser) -> Json<PublicUser> {
+    Json(user.into())
 }
 
 #[derive(Deserialize)]
@@ -98,7 +104,16 @@ async fn login(
         .append_pair("code_challenge", &session::pkce_challenge(&flow.verifier))
         .append_pair("code_challenge_method", "S256");
 
-    session.insert(FLOW_KEY, &flow).await.map_err(store_error)?;
+    let mut pending: PendingFlows = session
+        .get(FLOW_KEY)
+        .await
+        .map_err(store_error)?
+        .unwrap_or_default();
+    pending.push(flow, session::now(), FLOW_TTL);
+    session
+        .insert(FLOW_KEY, &pending)
+        .await
+        .map_err(store_error)?;
     Ok(Redirect::to(url.as_str()).into_response())
 }
 
@@ -124,25 +139,69 @@ async fn callback(
     let provider = me
         .provider()
         .ok_or_else(|| HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "login is not available"))?;
-    // the login in progress is single-use: taken out whatever happens next
-    let flow: Flow = session
-        .remove(FLOW_KEY)
+    let mut pending: PendingFlows = session
+        .get(FLOW_KEY)
         .await
         .map_err(store_error)?
         .ok_or_else(|| {
             HttpError::bad_request("the login expired or was started in another browser; try again")
         })?;
+    if pending.flows.is_empty() {
+        return Err(HttpError::bad_request(
+            "the login expired or was started in another browser; try again",
+        ));
+    }
     if let Some(error) = q.error {
+        if let Some(st) = q.state.as_deref() {
+            if pending.take_by_state(st).is_some() && !pending.flows.is_empty() {
+                session
+                    .insert(FLOW_KEY, &pending)
+                    .await
+                    .map_err(store_error)?;
+            } else {
+                session
+                    .remove::<PendingFlows>(FLOW_KEY)
+                    .await
+                    .map_err(store_error)?;
+            }
+        } else {
+            session
+                .remove::<PendingFlows>(FLOW_KEY)
+                .await
+                .map_err(store_error)?;
+        }
         return Err(HttpError::new(
             StatusCode::UNAUTHORIZED,
             format!("login failed: {error}"),
         ));
     }
-    if q.state.as_deref() != Some(flow.state.as_str()) {
-        return Err(HttpError::bad_request(
-            "the login state doesn't match; try again",
-        ));
-    }
+    // Single-use: match by state (so concurrent tabs work). If the state is
+    // missing or forged, invalidate all pending flows in this session.
+    let flow = match q.state.as_deref().and_then(|st| pending.take_by_state(st)) {
+        Some(flow) => {
+            if pending.flows.is_empty() {
+                session
+                    .remove::<PendingFlows>(FLOW_KEY)
+                    .await
+                    .map_err(store_error)?;
+            } else {
+                session
+                    .insert(FLOW_KEY, &pending)
+                    .await
+                    .map_err(store_error)?;
+            }
+            flow
+        }
+        None => {
+            session
+                .remove::<PendingFlows>(FLOW_KEY)
+                .await
+                .map_err(store_error)?;
+            return Err(HttpError::bad_request(
+                "the login state doesn't match; try again",
+            ));
+        }
+    };
     if session::now().saturating_sub(flow.created) > FLOW_TTL {
         return Err(HttpError::bad_request("the login expired; try again"));
     }
@@ -161,18 +220,31 @@ async fn callback(
         .verify(&id_token, Some(&audience), leeway)
         .await
         .map_err(|e| login_failed(&format!("the ID token is not valid: {e}")))?;
-    if claims.get("nonce").and_then(Value::as_str) != Some(flow.nonce.as_str()) {
-        return Err(login_failed("the ID token's nonce doesn't match"));
+    match claims.get("nonce").and_then(Value::as_str) {
+        Some(n) if session::constant_time_eq(n, &flow.nonce) => {}
+        _ => return Err(login_failed("the ID token's nonce doesn't match")),
     }
-    if let Some(azp) = claims.get("azp").and_then(Value::as_str) {
-        if azp != me.client_id {
+    // OIDC Core §3.1.3.7: if `aud` has multiple audiences, `azp` MUST be
+    // present; whenever `azp` is present, it MUST equal `client_id`.
+    let multi_aud = claims
+        .get("aud")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.len() > 1);
+    match claims.get("azp").and_then(Value::as_str) {
+        Some(azp) if azp != me.client_id => {
             return Err(login_failed("the ID token was issued to another client"));
         }
+        None if multi_aud => {
+            return Err(login_failed(
+                "the ID token has multiple audiences but no `azp`",
+            ));
+        }
+        _ => {}
     }
     // roles often live only in the access token; take them if it is a JWT
-    // from the same provider
+    // verifiable with our cached keys (never trigger a JWKS refetch for it)
     let access_claims = match &tokens.access_token {
-        Some(at) => provider.verify(at, None, leeway).await.ok(),
+        Some(at) => provider.verify_without_refresh(at, None, leeway).ok(),
         None => None,
     };
     let mut user = AuthUser::from_claims(
@@ -193,7 +265,14 @@ async fn callback(
     // a new session id at login, so an id planted before it is useless
     session.cycle_id().await.map_err(store_error)?;
     session
-        .insert(USER_KEY, SessionUser { user, expires })
+        .insert(
+            USER_KEY,
+            SessionUser {
+                user,
+                expires,
+                id_token: Some(id_token),
+            },
+        )
         .await
         .map_err(store_error)?;
     let at = OffsetDateTime::from_unix_timestamp(expires as i64)
@@ -257,6 +336,12 @@ async fn exchange_code(
 }
 
 async fn logout(me: Arc<OAuthSlice>, session: Session) -> Result<Response, HttpError> {
+    let id_token = session
+        .get::<SessionUser>(USER_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.id_token);
     // delete it from the store, not just the cookie: a copy of the cookie
     // stops working too
     session.flush().await.map_err(store_error)?;
@@ -267,9 +352,15 @@ async fn logout(me: Arc<OAuthSlice>, session: Session) -> Result<Response, HttpE
     ) {
         (Some(after), Some(end)) => match Url::parse(&end) {
             Ok(mut url) => {
-                url.query_pairs_mut()
-                    .append_pair("client_id", &me.client_id)
-                    .append_pair("post_logout_redirect_uri", after);
+                {
+                    let mut pairs = url.query_pairs_mut();
+                    pairs
+                        .append_pair("client_id", &me.client_id)
+                        .append_pair("post_logout_redirect_uri", after);
+                    if let Some(hint) = id_token.as_deref() {
+                        pairs.append_pair("id_token_hint", hint);
+                    }
+                }
                 url.to_string()
             }
             Err(_) => after.clone(),

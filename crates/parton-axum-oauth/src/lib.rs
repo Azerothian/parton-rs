@@ -9,12 +9,13 @@
 //! - **Browsers:** `GET {prefix}/login` starts an authorization-code login
 //!   with PKCE, the callback verifies the ID token, and the user is kept in
 //!   the axum slice's server-side session ([`AxumSlice::sessions`] or
-//!   `redis_sessions`, which login needs). `{prefix}/logout` deletes the
-//!   session (and ends the provider's session, if
+//!   `redis_sessions`, which login needs). `POST {prefix}/logout` deletes the
+//!   session (and ends the provider's session with `id_token_hint`, if
 //!   [`OAuthSlice::after_logout`] is set).
 //!
 //! Handlers take an [`AuthUser`] (or [`MaybeAuthUser`]) and get the caller
-//! from either source. `GET {prefix}/me` returns it as JSON.
+//! from either source. `GET {prefix}/me` returns a [`PublicUser`] JSON view
+//! (omitting raw protocol claims; disable with [`OAuthSlice::disable_me`]).
 //!
 //! ```no_run
 //! use axum::{routing::get, Router};
@@ -93,7 +94,7 @@ use url::Url;
 
 use provider::Provider;
 pub use provider::{ProviderMetadata, TokenError};
-pub use user::{AuthRejection, AuthSource, AuthUser, MaybeAuthUser};
+pub use user::{AuthRejection, AuthSource, AuthUser, MaybeAuthUser, PublicUser};
 
 /// The slice name.
 pub const NAME: &str = "axum-oauth";
@@ -122,6 +123,8 @@ pub struct OAuthSlice {
     after_login: String,
     after_logout: Option<String>,
     session_ttl: Duration,
+    allow_get_logout: bool,
+    serve_me: bool,
 
     provider: RwLock<Option<Arc<Provider>>>,
 }
@@ -147,6 +150,8 @@ impl OAuthSlice {
             after_login: "/".into(),
             after_logout: None,
             session_ttl: Duration::from_secs(8 * 3600),
+            allow_get_logout: false,
+            serve_me: true,
             provider: RwLock::new(None),
         }
     }
@@ -218,7 +223,28 @@ impl OAuthSlice {
 
     /// Where `login`, `logout` and `me` are served (default `/auth`).
     pub fn route_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = prefix.into().trim_end_matches('/').to_owned();
+        let p = prefix.into();
+        let trimmed = p.trim_end_matches('/');
+        self.prefix = if trimmed.is_empty() {
+            String::new()
+        } else if trimmed.starts_with('/') {
+            trimmed.to_owned()
+        } else {
+            format!("/{trimmed}")
+        };
+        self
+    }
+
+    /// Also accept `GET` on `{prefix}/logout` (default `false`: `POST`-only to
+    /// prevent cross-site logout CSRF under `SameSite=Lax`).
+    pub fn allow_get_logout(mut self, allow: bool) -> Self {
+        self.allow_get_logout = allow;
+        self
+    }
+
+    /// Do not register `GET {prefix}/me` (for apps providing their own endpoint).
+    pub fn disable_me(mut self) -> Self {
+        self.serve_me = false;
         self
     }
 
@@ -316,6 +342,7 @@ impl OAuthSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, axum: Dep<AxumSlice>) -> Result<(), Error> {
+        provider::ensure_crypto_provider();
         if self.login_enabled() && !axum.sessions_enabled() {
             return Err(Error::msg(
                 "browser login needs sessions: configure the axum slice with \
@@ -325,6 +352,7 @@ impl OAuthSlice {
         let http = match &self.http {
             Some(c) => c.clone(),
             None => reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(10))
                 .build()
                 .handler_err()?,

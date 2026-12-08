@@ -53,6 +53,13 @@ impl SigningKey {
     }
 
     fn sign(&self, claims: &Value) -> String {
+        #[cfg(all(feature = "aws-lc-rs", feature = "rust-crypto"))]
+        {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| {
+                let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+            });
+        }
         let mut h = Header::new(Algorithm::ES256);
         h.kid = Some(self.kid.clone());
         jsonwebtoken::encode(&h, claims, &self.encoding).unwrap()
@@ -94,6 +101,8 @@ struct Idp {
     next: Mutex<Person>,
     /// Basic-auth credentials seen by the token endpoint.
     token_auth: Mutex<Vec<String>>,
+    /// Extra audiences to include in ID tokens (and whether to omit `azp`).
+    id_token_extra_aud: Mutex<Option<(Vec<String>, bool)>>,
 }
 
 impl Idp {
@@ -110,6 +119,7 @@ impl Idp {
                 roles: vec!["admin".into()],
             }),
             token_auth: Mutex::new(Vec::new()),
+            id_token_extra_aud: Mutex::new(None),
         });
         let app = Router::new()
             .route(
@@ -225,11 +235,18 @@ async fn token(
     }
     let p = grant.person;
     let key = idp.key();
-    let id_token = key.sign(&json!({
+    let mut id_claims = json!({
         "iss": idp.issuer, "sub": p.sub, "aud": "my-app", "azp": "my-app",
         "exp": now() + 300, "iat": now(), "nonce": grant.nonce,
         "name": p.name, "email": "ada@example.com",
-    }));
+    });
+    if let Some((auds, omit_azp)) = idp.id_token_extra_aud.lock().unwrap().clone() {
+        id_claims["aud"] = json!(auds);
+        if omit_azp {
+            id_claims.as_object_mut().unwrap().remove("azp");
+        }
+    }
+    let id_token = key.sign(&id_claims);
     // like Keycloak: roles only in the access token, whose aud is "account"
     let access_token = key.sign(&json!({
         "iss": idp.issuer, "sub": p.sub, "aud": "account", "exp": now() + 300,
@@ -340,6 +357,14 @@ impl App {
         req.send().await.unwrap()
     }
 
+    async fn post(&self, path: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut req = self.http.post(self.url(path));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send().await.unwrap()
+    }
+
     async fn bearer(&self, path: &str, token: &str) -> (u16, String) {
         let res = self
             .get(path, &[("authorization", &format!("Bearer {token}"))])
@@ -347,15 +372,24 @@ impl App {
         (res.status().as_u16(), res.text().await.unwrap())
     }
 
-    /// Start a login: (the session cookie holding the login in progress,
-    /// the callback URL the provider sends the browser to).
-    async fn start_login(&self, return_to: &str) -> (String, String) {
+    /// Start a login, optionally reusing an existing browser session cookie.
+    async fn start_login_with_cookie(
+        &self,
+        return_to: &str,
+        cookie: Option<&str>,
+    ) -> (String, String) {
+        let headers: Vec<(&str, &str)> = cookie.into_iter().map(|c| ("cookie", c)).collect();
         let start = self
-            .get(&format!("/auth/login?return_to={return_to}"), &[])
+            .get(&format!("/auth/login?return_to={return_to}"), &headers)
             .await;
         assert_eq!(start.status(), StatusCode::SEE_OTHER);
-        let cookie = cookie_pairs(&start);
-        assert!(cookie.starts_with("parton.sid="), "{cookie}");
+        let new_cookie = cookie_pairs(&start);
+        let effective_cookie = if new_cookie.is_empty() {
+            cookie.unwrap().to_owned()
+        } else {
+            assert!(new_cookie.starts_with("parton.sid="), "{new_cookie}");
+            new_cookie
+        };
         let to_idp = location(&start);
         assert!(
             to_idp.starts_with(&format!("{}/authorize?", self.idp.issuer)),
@@ -367,7 +401,13 @@ impl App {
             callback.starts_with(&self.url("/auth/callback?")),
             "{callback}"
         );
-        (cookie, callback)
+        (effective_cookie, callback)
+    }
+
+    /// Start a login: (the session cookie holding the login in progress,
+    /// the callback URL the provider sends the browser to).
+    async fn start_login(&self, return_to: &str) -> (String, String) {
+        self.start_login_with_cookie(return_to, None).await
     }
 
     async fn callback(&self, url: &str, cookie: Option<&str>) -> reqwest::Response {
@@ -603,8 +643,20 @@ async fn browser_login_sets_a_session_and_logout_ends_it() {
     assert_eq!(me["subject"], "user-1");
     assert_eq!(me["email"], "ada@example.com");
     assert!(me["expires_at"].as_u64().unwrap() > now() + 8 * 3600 - 60);
+    assert!(
+        me.get("claims").is_none(),
+        "raw protocol claims must not leak on /auth/me: {me}"
+    );
 
-    let out = app.get("/auth/logout", &[("cookie", &cookie)]).await;
+    // GET /auth/logout is refused by default (CSRF protection)
+    assert_eq!(
+        app.get("/auth/logout", &[("cookie", &cookie)])
+            .await
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let out = app.post("/auth/logout", &[("cookie", &cookie)]).await;
     assert_eq!(out.status(), StatusCode::SEE_OTHER);
     assert_eq!(location(&out), "/");
     let cleared = out.headers()[SET_COOKIE].to_str().unwrap();
@@ -624,7 +676,9 @@ async fn browser_login_sets_a_session_and_logout_ends_it() {
 #[tokio::test]
 async fn logout_ends_the_provider_session_when_configured() {
     let app = app(|o, a| with_login(o, a).after_logout("http://app.example/bye")).await;
-    let out = app.get("/auth/logout", &[]).await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    let out = app.post("/auth/logout", &[("cookie", &cookie)]).await;
     let to = url::Url::parse(&location(&out)).unwrap();
     assert_eq!(
         to.as_str().split('?').next().unwrap(),
@@ -633,6 +687,58 @@ async fn logout_ends_the_provider_session_when_configured() {
     let q: HashMap<_, _> = to.query_pairs().into_owned().collect();
     assert_eq!(q["client_id"], "my-app");
     assert_eq!(q["post_logout_redirect_uri"], "http://app.example/bye");
+    assert!(
+        q.get("id_token_hint").is_some_and(|h| !h.is_empty()),
+        "logged-in logout should include id_token_hint: {q:?}"
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn allow_get_logout_and_disable_me_options() {
+    let app = app(|o, a| with_login(o, a).allow_get_logout(true).disable_me()).await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    assert_eq!(
+        app.get("/auth/me", &[("cookie", &cookie)]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let out = app.get("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        401
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_tab_login_and_multi_audience_azp_validation() {
+    let app = app(with_login).await;
+
+    // Two tabs start login concurrently in the same browser session; both callbacks succeed.
+    let (cookie, cb_a) = app.start_login_with_cookie("/private", None).await;
+    let (cookie_b, cb_b) = app.start_login_with_cookie("/admin", Some(&cookie)).await;
+    assert_eq!(cookie, cookie_b);
+    let res_a = app.callback(&cb_a, Some(&cookie)).await;
+    assert_eq!(res_a.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&res_a), "/private");
+    let res_b = app.callback(&cb_b, Some(&cookie_pairs(&res_a))).await;
+    assert_eq!(res_b.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&res_b), "/admin");
+
+    // Multi-audience ID token without `azp` is rejected (OIDC Core §3.1.3.7).
+    *app.idp.id_token_extra_aud.lock().unwrap() =
+        Some((vec!["my-app".into(), "other-app".into()], true));
+    let (_, refused) = app.login("/").await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    // Multi-audience ID token with matching `azp` succeeds.
+    *app.idp.id_token_extra_aud.lock().unwrap() =
+        Some((vec!["my-app".into(), "other-app".into()], false));
+    let (_, ok) = app.login("/").await;
+    assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+
     app.loaf.shutdown().await.unwrap();
 }
 
@@ -777,7 +883,7 @@ async fn a_redis_session_survives_an_app_restart() {
         r#"Ada Session ["admin", "seen-by-hook"]"#
     );
     // logout deletes it from Redis
-    second.get("/auth/logout", &[("cookie", &cookie)]).await;
+    second.post("/auth/logout", &[("cookie", &cookie)]).await;
     assert_eq!(
         second
             .get("/private", &[("cookie", &cookie)])
@@ -814,6 +920,28 @@ async fn discovery_problems_fail_start() {
         .unwrap();
     let e = loaf.start().await.unwrap_err();
     assert!(e.to_string().contains("issuer"), "{e}");
+    loaf.shutdown().await.unwrap();
+
+    // the default HTTP client does not follow redirects on discovery
+    let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_issuer = format!("http://{}/realms/r", redir_listener.local_addr().unwrap());
+    let target = format!("{}/.well-known/openid-configuration", idp.issuer);
+    let redir_app = Router::new().route(
+        "/realms/r/.well-known/openid-configuration",
+        get(move || {
+            let target = target.clone();
+            async move { Redirect::temporary(&target) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(redir_listener, redir_app).await });
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(OAuthSlice::new(redir_issuer, "my-app"))
+        .load()
+        .await
+        .unwrap();
+    let e = loaf.start().await.unwrap_err();
+    assert!(e.to_string().contains("OpenID discovery failed"), "{e}");
     loaf.shutdown().await.unwrap();
 }
 

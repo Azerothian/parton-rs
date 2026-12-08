@@ -101,17 +101,20 @@ async fn admin(user: AuthUser) -> Result<String, HttpError> {
 ```
 
 Routes: `GET /auth/login?return_to=/path`, the callback (the redirect URL's
-path), `GET|POST /auth/logout`, and `GET /auth/me` (the caller as JSON).
+path), `POST /auth/logout` (opt in to `GET` with `.allow_get_logout(true)`),
+and `GET /auth/me` (a `PublicUser` JSON view without raw token claims; disable
+with `.disable_me()`).
 Bearer tokens must name the client id in `aud`; Keycloak access tokens need
 an audience mapper for that, or use `.audiences([..])` / `.any_audience()`.
 Roles come from `roles`, `realm_access.roles` and
 `resource_access.<client>.roles`. A login keeps the user in the axum
 slice's session, so browser login needs `.sessions(..)` or
 `.redis_sessions(..)` there (`start()` fails without). The session id is
-replaced at login, and logout deletes the session from the store. Logins
-last 8 h (`.session_ttl`) and aren't refreshed. The crate enables jsonwebtoken's `rust_crypto` backend; an
-app that also turns on `aws_lc_rs` must install a jsonwebtoken
-`CryptoProvider` itself.
+replaced at login, and logout deletes the session from the store (passing
+`id_token_hint` to `end_session_endpoint` when `.after_logout(..)` is set).
+Logins last 8 h (`.session_ttl`) and aren't refreshed. The crate defaults to
+jsonwebtoken's `aws-lc-rs` backend (feature `aws-lc-rs`; pass
+`--no-default-features --features rust-crypto` for the pure-Rust backend).
 
 ### Temporal workflows and activities
 
