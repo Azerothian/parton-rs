@@ -18,6 +18,10 @@
 //! from its checkpoint must not wait for the stream to open before it
 //! probes and sweeps: both run within the liveness bound.
 //!
+//! A `ChangeWatcher` on a quiet system (`a_change_watcher_on_a_quiet_system`):
+//! its period runs before anything changes, and a first change at any
+//! moment after a quiet start is followed at once.
+//!
 //! And, straight to SpiceDB (`merged_batches_overflows_and_old_fences`):
 //! changes arriving while a batch runs are applied as one merged batch,
 //! with the last change's revision as the checkpoint; more than the read
@@ -31,8 +35,8 @@ use std::time::{Duration, Instant};
 use parton_data::DataSlice;
 use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice};
 use parton_spicedb::{
-    Authz, AuthzOptions, AuthzSchema, Definition, Filter, MaterializerSlice, PartonAuthzSlice,
-    SpiceDbRoles, SpiceDbSlice, Update, SPICEDB_SCHEMA,
+    Authz, AuthzOptions, AuthzSchema, ChangeWatcher, Definition, Filter, MaterializerSlice,
+    PartonAuthzSlice, SpiceDbRoles, SpiceDbSlice, Update, SPICEDB_SCHEMA,
 };
 use sandwich::{slice, Error, Jam};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
@@ -746,6 +750,116 @@ async fn a_quiet_start_probes_and_sweeps() {
         direct.delete(&Filter::resource_type(ty)).await.unwrap();
     }
     db.close().await.ok();
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+}
+
+/// A [`ChangeWatcher`] on a quiet SpiceDB (nothing written to its types):
+/// SpiceDB answers its `Watch` with nothing, headers included, until the
+/// first change. The watcher still refreshes every period, and a first
+/// change at any moment is followed (before: the open was awaited, bounded
+/// by the request timeout, and opened again a second later, so the period
+/// never ran and a change in between was missed: SNPhotography's split
+/// test, a model grant one process never followed).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_watcher_on_a_quiet_system() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    // the schema (the `site` definition), through a jam of the test's own
+    let admin = Database::connect(&url).await.unwrap();
+    let name = format!("authz_quiet_watcher_{}", std::process::id());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let mut opts = ConnectOptions::new(format!("{base}/{name}"));
+    opts.max_connections(4).sqlx_logging(false);
+    let (loaf, report) = Jam::new("spicedb-quiet-watcher")
+        .slice(SeaOrmSlice::new(opts).schema_mode(SchemaMode::Apply))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
+        .slice(PartonAuthzSlice)
+        .slice(Schema)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    loaf.ready().await.unwrap();
+    let direct = Authz::connect(&endpoint, &key).await.unwrap();
+    // a short request timeout: the old open timed out every second
+    let quick = || {
+        Authz::connect_with(
+            &endpoint,
+            &key,
+            AuthzOptions::default().request_timeout(Some(Duration::from_secs(1))),
+        )
+    };
+    let counter = || {
+        let n = Arc::new(AtomicU64::new(0));
+        let m = n.clone();
+        (n, move || {
+            let m = m.clone();
+            async move {
+                m.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+    };
+
+    // the period runs with nothing to watch
+    let (periodic, refresh) = counter();
+    let w = ChangeWatcher::spawn(
+        quick().await.unwrap(),
+        &["site"],
+        Duration::from_secs(1),
+        refresh,
+    );
+    within("two periodic refreshes", Duration::from_secs(5), || async {
+        periodic.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    w.stop().await;
+
+    // a first change, at several moments after a quiet start (no period
+    // to fall back on): each is followed at once. A watch from now starts
+    // at SpiceDB's quantized revision (up to 5 s old), so each trial waits
+    // that out after the last one's write: a quiet start again
+    let mut written = Vec::new();
+    for i in 0..5u64 {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
+        let (changes, refresh) = counter();
+        let w = ChangeWatcher::spawn(
+            quick().await.unwrap(),
+            &["site"],
+            Duration::from_secs(3600),
+            refresh,
+        );
+        tokio::time::sleep(Duration::from_millis(1200 + 400 * i)).await;
+        assert_eq!(changes.load(Ordering::SeqCst), 0, "nothing changed yet");
+        let r = format!("site:{}#viewer@user:{}", 9700 + i, 9700 + i);
+        direct.write(&[rel(&r)]).await.unwrap();
+        written.push(r);
+        let took = within(
+            &format!("the first change after {} ms", 1200 + 400 * i),
+            Duration::from_secs(2),
+            || async { changes.load(Ordering::SeqCst) >= 1 },
+        )
+        .await;
+        eprintln!("quiet watcher {i}: followed in {took:?}");
+        w.stop().await;
+    }
+
+    let gone: Vec<Update> = written.iter().map(|r| unrel(r)).collect();
+    direct.write(&gone).await.unwrap();
+    loaf.shutdown().await.unwrap();
     admin
         .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .await

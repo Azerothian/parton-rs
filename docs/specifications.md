@@ -1437,7 +1437,15 @@ runs one now and waits; `.poke()` asks for one soon; refreshes never
 overlap; `.stop()` ends the task (waits up to 10 s; also on drop). The
 stream is read by a task of its own like the materializer's, so a slow
 refresh never stalls it; silence is normal here (no probe), and the
-periodic refresh covers a stream that died quietly.
+periodic refresh covers a stream that died quietly. The stream is opened
+by that reader (`Authz::watch_stream`), not awaited: SpiceDB answers a
+`Watch`, headers included, only with its first change, so on a quiet system
+an awaited open timed out (the request timeout) and was opened again a
+second later, the period never ran, and a change in between was missed (a
+model grant one process never followed). A lost stream is opened again
+after a second, then refreshed. A watch from now starts at SpiceDB's
+quantized revision, so it may replay the last few seconds' changes (an extra
+refresh, nothing missed).
 `TemporalizeSlice` and `ContextSlice` use it with `PERMISSION_TYPES` =
 `["model", "model_field"]`.
 
