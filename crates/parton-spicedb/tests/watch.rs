@@ -12,6 +12,12 @@
 //!   own liveness check can find it): the stall is found and the stream
 //!   restarted over a new connection within the liveness bound.
 //!
+//! A restart on a quiet system (`a_quiet_start_probes_and_sweeps`): SpiceDB
+//! answers a `Watch` with nothing (not even its response headers) until
+//! the first change after the cursor, so a fresh materializer resuming
+//! from its checkpoint must not wait for the stream to open before it
+//! probes and sweeps: both run within the liveness bound.
+//!
 //! And, straight to SpiceDB (`merged_batches_overflows_and_old_fences`):
 //! changes arriving while a batch runs are applied as one merged batch,
 //! with the last change's revision as the checkpoint; more than the read
@@ -628,6 +634,118 @@ async fn merged_batches_overflows_and_old_fences() {
     for ty in ["item", parton_spicedb::materialize::FENCE_TYPE] {
         direct.delete(&Filter::resource_type(ty)).await.unwrap();
     }
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_start_probes_and_sweeps() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "parton_spicedb=debug".into()),
+        )
+        .with_test_writer()
+        .try_init();
+    let admin = Database::connect(&url).await.unwrap();
+    let name = format!("authz_quiet_{}", std::process::id());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let lease = Duration::from_secs(2);
+    let jam = |mode: SchemaMode, liveness: Duration| {
+        let mut opts = ConnectOptions::new(format!("{base}/{name}"));
+        opts.max_connections(4).sqlx_logging(false);
+        Jam::new("spicedb-quiet")
+            .slice(SeaOrmSlice::new(opts).schema_mode(mode))
+            .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+            .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
+            .slice(PartonAuthzSlice)
+            .slice(Schema)
+            .slice(
+                MaterializerSlice::new()
+                    .materialize("item", &["view", "edit"])
+                    .lease(lease)
+                    .watch_liveness(liveness),
+            )
+    };
+    // the first run rebuilds (a checkpoint to resume from) and stops before
+    // it would probe: nothing changes in SpiceDB after the checkpoint
+    let (loaf, report) = jam(SchemaMode::Apply, Duration::from_secs(600))
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    loaf.ready().await.unwrap();
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    within("a checkpoint", Duration::from_secs(30), || async {
+        checkpoint(&db).await.is_some()
+    })
+    .await;
+    let resumed = checkpoint(&db).await;
+    loaf.shutdown().await.unwrap();
+    db.close().await.ok();
+
+    // restarted on the quiet system, with a fence row past its TTL that
+    // only the sweep removes
+    let liveness = Duration::from_secs(4);
+    let (loaf, report) = jam(SchemaMode::None, liveness).load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    db.execute_unprepared(&format!(
+        "INSERT INTO authz_fence (id, seen_at) VALUES ('1-quiet', {})",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            - 7200
+    ))
+    .await
+    .unwrap();
+    let t = Instant::now();
+    loaf.ready().await.unwrap();
+    let m = loaf.get::<MaterializerSlice>().unwrap();
+    // the lease the first run held expires, then the probe (half the
+    // bound) and a sweep (every third of the lease)
+    let bound = lease + liveness + Duration::from_secs(2);
+    within("the sweep on a quiet start", bound, || async {
+        count(&db, "SELECT 1 FROM authz_fence WHERE id = '1-quiet'").await == 0
+    })
+    .await;
+    within(
+        "a probe on a quiet start",
+        bound.saturating_sub(t.elapsed()),
+        || async { m.watch_stats().probes >= 1 },
+    )
+    .await;
+    // the probe came back through the stream: a batch moved the checkpoint
+    within("the probe's batch", liveness, || async {
+        checkpoint(&db).await != resumed
+    })
+    .await;
+    let stats = m.watch_stats();
+    eprintln!(
+        "quiet start: probed and swept within {:?}: {stats:?}",
+        t.elapsed()
+    );
+    assert_eq!(stats.restarts, 0, "the stream opened once: {stats:?}");
+
+    loaf.shutdown().await.unwrap();
+    let direct = Authz::connect(&endpoint, &key).await.unwrap();
+    for ty in ["item", parton_spicedb::materialize::FENCE_TYPE] {
+        direct.delete(&Filter::resource_type(ty)).await.unwrap();
+    }
+    db.close().await.ok();
     admin
         .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .await

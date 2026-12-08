@@ -947,13 +947,46 @@ impl Authz {
             None => open.await?,
         }
         .into_inner();
-        Ok(stream.map(|item| {
-            let r = item?;
-            Ok(Changes {
-                updates: r.updates.into_iter().filter_map(Update::from_pb).collect(),
-                through: r.changes_through.map(|t| t.token).unwrap_or_default(),
+        Ok(stream.map(|item| Ok(changes(item?))))
+    }
+
+    /// [`Authz::watch`], opened by the stream's first poll and unbounded:
+    /// SpiceDB sends a `Watch`'s response headers with its first message
+    /// (it never sends them early, and sends no checkpoints on a quiet
+    /// system), so after a restart with nothing changed since the cursor
+    /// opening it waits for the next change. The reader times the open as
+    /// it times the stream (the materializer probes it, and takes it for
+    /// stalled when the probe does not come back), rather than failing it
+    /// after the request timeout and opening it again, forever, while
+    /// nothing changes. An error opening it is the stream's first item.
+    pub fn watch_stream(
+        &self,
+        types: &[String],
+        from: Option<String>,
+    ) -> impl Stream<Item = Result<Changes, AuthzError>> + Send + 'static {
+        let mut c = self.watch.clone();
+        let req = pb::WatchRequest {
+            optional_object_types: types.to_vec(),
+            optional_start_cursor: from.map(|token| pb::ZedToken { token }),
+            optional_relationship_filters: vec![],
+            optional_update_kinds: vec![],
+        };
+        futures::stream::once(async move { c.watch(req).await })
+            .map(|opened| match opened {
+                Ok(r) => r.into_inner().map(|item| Ok(changes(item?))).left_stream(),
+                Err(e) => {
+                    futures::stream::once(async move { Err(AuthzError::from(e)) }).right_stream()
+                }
             })
-        }))
+            .flatten()
+    }
+}
+
+/// A `Watch` response as [`Changes`].
+fn changes(r: pb::WatchResponse) -> Changes {
+    Changes {
+        updates: r.updates.into_iter().filter_map(Update::from_pb).collect(),
+        through: r.changes_through.map(|t| t.token).unwrap_or_default(),
     }
 }
 

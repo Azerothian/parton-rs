@@ -2134,14 +2134,13 @@ impl MaterializerSlice {
                 }
             };
             let mut cursor = from.clone();
-            let mut feed = match authz.watch(&plan.types, Some(from)).await {
-                Ok(s) => Feed::spawn(s, self.feed_options(&authz)),
-                Err(e) => {
-                    self.stream_lost(&db, &mut authz, WatchLoss::Error(e), &mut backoff)
-                        .await;
-                    continue;
-                }
-            };
+            // opened by the feed's reader, which times it (a quiet SpiceDB
+            // answers nothing, headers included, until the next change):
+            // the lease, the sweep and the probe never wait for it
+            let mut feed = Feed::spawn(
+                authz.watch_stream(&plan.types, Some(from)),
+                self.feed_options(&authz),
+            );
             let mut ticker = tokio::time::interval(renew);
             ticker.tick().await;
             loop {
