@@ -1449,7 +1449,13 @@ read, 5 s at most) is answered after the gap: never once per failed reopen,
 as each refresh rebuilds the owner's state (every role's GraphQL schema,
 temporalize's permissions), so a SpiceDB outage runs no refreshes beyond
 the period and its recovery exactly one, which picks up what changed
-meanwhile. A stream lost while a burst is collected is refreshed for the
+meanwhile. A probe that is not answered after the stream reopened (the
+stream can connect while the probe cannot) is retried on a timer of its
+own (1 s, doubling to `REPROBE_CAP`, 10 s) while the stream is followed,
+until it is answered: then the one refresh runs (a change or the period
+refreshing meanwhile covers the gap too), so a gap never waits for the
+period. `ChangeWatcher::spawn_probed(authz, probe, ..)` reads the probe
+through a client of its own. A stream lost while a burst is collected is refreshed for the
 same way. A watch from now starts at SpiceDB's
 quantized revision, so it may replay the last few seconds' changes (an extra
 refresh, nothing missed).
@@ -2406,6 +2412,11 @@ storage (RustFS; path-style URLs).
     and any other failure are errors naming the status and code
     (`object store: get answered 404 Not Found (NoSuchBucket: …)`): a
     configuration error to fix or retry, never "missing";
+  - `probe_bucket()`: `check_bucket` with a typed error, `BucketError
+    { kind, message }`: `BucketErrorKind::Unreachable` (the request
+    failed), `Missing` (`NoSuchBucket`), `Denied` (`401` / `403`) or
+    `Other`; `kind.is_configuration()` for `Missing` / `Denied` (a worker
+    waiting for its store stops at once on those, retries the others);
   - `check_bucket()`: one listing of at most one key; for workers at
     startup. Fails with `object store: the bucket `<b>` does not exist at
     <url> (…NoSuchBucket…); create it, or fix S3_BUCKET / S3_ENDPOINT`,
@@ -2916,7 +2927,10 @@ kept.
     fails closed (`503`).
 29. Its `POST`s accept only `application/json` (`415` otherwise).
 30. Forgot-password answers `200 {"ok": true}` before doing anything that
-    depends on the account. Reset tokens are 256 random bits, stored as
+    depends on the account. A user without a local password gets a link
+    (setting their first) only as `reset_sets_first_password` allows; one
+    with an SSO subject under `UnlessSso` never does (the SSO mail, if a
+    template is set; the reset re-checks the policy). Reset tokens are 256 random bits, stored as
     SHA-256, expire (1 h), are used up by one conditional update, and a
     reset drops the user's other pending tokens.
 31. Passwords are stored as argon2id; legacy bcrypt is only verified, then
@@ -3070,6 +3084,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | --- | --- |
 | `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; **a change batch held after its reads while a rebuild commits is dropped, not committed over the rebuild, and the stream restarts from the rebuild's revision**; **`wait_materialized` returns only once an addition and a removal written straight to SpiceDB are in RLS**, and removes its fence; role per site from `site_role` membership with default fallback; **a role change applies to every following request** (three changes, each followed by 6 s of requests through a fresh `SpiceDbRoles::new()` reading the recorded token, with SpiceDB's default 5 s quantization; `MinimizeLatency` alone is sampled and reported, and does answer the old role); the system is unfiltered |
 | `parton-spicedb` `the_change_stream_survives_drops_and_stalls` | the materializer reaches SpiceDB through an in-process TCP proxy (keepalive off, `watch_liveness` 4 s; writes go straight to SpiceDB): **the connection dropped mid-stream and refused for 2 s**: nothing applied meanwhile, then the restarted stream applies the removal and the additions made during the outage (restarts counted as `errors`); **the open connections stop forwarding but stay open**: a probe, then a `stall`, then a new connection, and the removal and addition made during the stall applied within the liveness bound; a quiet, live stream is probed and never restarted |
+| `parton-spicedb` `a_change_watcher_reprobes_until_answered` | a `ChangeWatcher` (`spawn_probed`) whose stream (one proxy) drops and reconnects while its probe (another proxy, refusing) fails: no refresh for 5 s while the probe fails; once the probe is answered, exactly one refresh within the re-probe backoff (the period is an hour) |
 | `parton-spicedb` `merged_batches_overflows_and_old_fences` | straight to SpiceDB, `watch_capacity` 32, `fence_scan` 1 s: **20 changes (a write each) arriving while a batch is held at the gate are applied as one merged batch** (no third batch), the checkpoint the last write's token; **48 changes while a batch is held overflow the read-ahead**: an `overflow` restart from the checkpoint, every change applied, the checkpoint the last write's; **a fence relationship no batch saw** (written while no materializer ran, the checkpoint moved past it), two hours old, **is deleted by the sweep with no rebuild**, and a fresh one stays. Unit tests `merged_batches_keep_order_and_the_right_checkpoint`, `merged_batches_respect_their_caps`, `fence_ids_tell_when_they_were_written` |
 | `parton-spicedb` `a_quiet_start_probes_and_sweeps` | a materializer resumed from its checkpoint with nothing changed in SpiceDB since (lease 2 s, `watch_liveness` 4 s): **within the lease plus the liveness bound the sweep has removed a fence row past its TTL and the probe has been written**, the probe's change opens the stream and moves the checkpoint, no restart |
 | `parton-spicedb` `calls_recover_after_a_restart_and_time_out_while_hung` | the restartable SpiceDB paused: a call ends `DEADLINE_EXCEEDED` within the timeout, then works once unpaused; restarted: once it serves again the same `Authz` works on its first call (reads and writes) |
@@ -3079,7 +3094,8 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`**; **re-import with `ImportMode::Sync`**: new paths added with their structure, a changed item updated in place (same id, template dropped), missing items kept without `remove_missing`, the file's grants written and another grant kept; the same file again changes nothing; with `remove_missing` the missing rows and their SpiceDB relationships are gone; the reader sees the synced page |
 | `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
 | `parton-files` `presigns_lists_streams_and_deletes_by_prefix` | list by prefix (pages, sizes); a 3 MiB object streams in several chunks; a missing object is `None`; presigned GET with content-disposition / content-type overrides, a tampered URL and an expired one are 403; a stable presigned URL is the same twice, works though signed at its bucket's start (also 14 minutes back) and is 403 once its expiry passed; presigned PUT refuses another content type and stores the signed one; expiry bounds and header injection refused; delete by prefix removes only under it and refuses the empty prefix |
-| `parton-files` `bucket_errors_are_never_a_missing_object` | against RustFS: `check_bucket` passes on the run's bucket and a missing key is `None`; a missing bucket fails `check_bucket` ("does not exist", `NoSuchBucket`), `get_stream`, `get` and `delete` with `NoSuchBucket`; a wrong secret fails `check_bucket` ("refused these credentials", `403 Forbidden (<code>`) and `get_stream` / `delete`, never as missing |
+| `parton-files` `bucket_errors_are_never_a_missing_object` | against RustFS: `check_bucket` passes on the run's bucket and a missing key is `None`; a missing bucket fails `check_bucket` ("does not exist", `NoSuchBucket`), `get_stream`, `get` and `delete` with `NoSuchBucket`; a wrong secret fails `check_bucket` ("refused these credentials", `403 Forbidden (<code>`) and `get_stream` / `delete`, never as missing; `probe_bucket`'s kind is `Missing` / `Denied` (unit: `Other` for a `503`, `Unreachable` with nothing listening) |
+| `parton-auth-local` `a_first_password_by_mail_unless_the_user_signs_in_with_sso`, `no_first_password_by_default`, `forgot_password_is_rate_limited_per_address_and_per_account` | under `UnlessSso`: a user without a password or subject is mailed a first-password link (`firstPassword: true`), resets and logs in; an SSO user gets the SSO template (no token, no link row, no password); same answers for both and for nobody; a link mailed before the user was linked to SSO is refused; `GET /auth.api/password` answers `{local, sso, reset}` signed in, `401` signed out; by default neither gets a mail; 10 forgot requests per address then `429` (`forgot:i:<ip>` row), 3 mails per account then silently none (`forgot:a:<id>` row), cleared by a reset |
 | `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants (**the default role's to `user:*`, so anonymous callers see its pages**), static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; **copies follow their rows at run time**: memberships created, deleted and moved through GraphQL, and written with plain SQL, reach SpiceDB and RLS with no sync call (the slice's follower drains what the triggers queued), a rolled-back write queues nothing, the queue drains, a full sync afterwards has nothing to do; **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
 | `parton-authz` `hide_lock_and_move_revoke_members_at_commit` | SNPhotography's shape (filtered copies, no follower: synced by hand): **hiding a location, locking a document and moving a location to another client revoke at commit** what every member reached through the removed relationship (`parton_authz_revoke_object`), held through a batch recomputing the object and through a rebuild; **the move is held through a rebuild and an unrelated change batch** while SpiceDB still lists the old client, and the new client's member gets it only once synced; with SpiceDB paused (a SpiceDB of the run's own) the same, and nothing comes back until it is up and synced |
 | `parton-authz` `a_removal_is_never_undone_by_a_join_in_flight` | SNPhotography's shape, the batches held at the gate: **a member removed while the join's batch (read before the removal) is held, then applied**, and **a member removed while the join's copy sync is in flight** (the removal open in its transaction while the sync reads the row, committed while the sync waits on it), and **a location hidden while the sync that lists it again is in flight**: from the removal's commit the user sees neither the client nor its locations, documents or downloads, through every batch, a rebuild and the sync; the pending removals clear once SpiceDB agrees |
@@ -3175,7 +3191,9 @@ access, so only the system (the owner) reads them.
 | `.route_prefix(p)` | `/auth.api` |
 | `.session_ttl(d)` | 8 h (not refreshed) |
 | `.reset_url(url)` | off; enables forgot / reset (needs `EmailSlice`) |
-| `.reset_template(name)` / `.reset_ttl(d)` | `forgot-password` / 1 h |
+| `.reset_template(name)` / `.reset_ttl(d)` | `forgot-password` / 1 h (data: `name`, `firstName`, `lastName`, `userName`, `email`, `expiresMinutes`, `firstPassword`; secret: `resetUrl`, `token`, kept in `emails.secret_data` until sent) |
+| `.reset_sets_first_password(FirstPassword)` | `Never`: only users with a local password get a link; `UnlessSso`: also users without one whose `users.subject` is empty (the link sets their first password; the mail to their address is the proof they own it); `Always`: any enabled user with an email |
+| `.sso_reset_template(name)` | none; under `UnlessSso`, the mail a user with an SSO subject and no local password gets instead of a link ("sign in with SSO"; no token) |
 | `.admin_roles([..])` | none (`setPassword` in their GraphQL schema) |
 | `.min_password_len(n)` | 8 characters (at most `MAX_PASSWORD_BYTES` = 1024 bytes) |
 | `.account_limit(l)` / `.ip_limit(l)` | 5 / 30 failed logins per 15 min |
@@ -3194,7 +3212,8 @@ access, so only the system (the owner) reads them.
 | `POST {prefix}/login` | `application/json` `{"username" (or "userName" / "email"), "password"}` | `200 {"id", "userName", "firstName", "lastName", "email", "disabled", "role": {"id", "name"} \| null}` (the role `CONTEXT_CREATE` gives the user on the request's host) and the session; `401 {"error": "Invalid username or password"}`; `429 {"error": "Too many attempts; try again later"}` with `Retry-After`; `415` for another content type |
 | `POST {prefix}/logout` | `application/json`, or a non-empty `X-Requested-With` / `GraphQL-Require-Preflight` header | `GET` → `405`, another form → `415` (no other site can log a user out); `session.flush()`, then `303` to `/`, or `200 {"redirect": "/"}` to `Accept: application/json` (`parton_axum_oauth::end_session`); not served when `OAuthSlice` has login on the same prefix (its logout does the same, with the provider's end-session URL) |
 | `POST {prefix}/forgot-password` | `{"username"}` (user name or email) | always `200 {"ok": true}` (`429` per address); the mail is queued after the answer |
-| `POST {prefix}/reset-password` | `{"token", "password"}` | `200 {"ok": true}`; `400 {"error": "<password rule>"}`; `400 {"error": "The reset link is invalid or has expired"}` |
+| `POST {prefix}/reset-password` | `{"token", "password"}` | `200 {"ok": true}`; `400 {"error": "<password rule>"}`; `400 {"error": "The reset link is invalid or has expired"}` (also a first password the policy no longer allows) |
+| `GET {prefix}/password` | the session (local or OIDC login) | `200 {"local", "sso", "reset"}` for the signed-in user's own account (has a local password; has an SSO subject; a forgot-password request would mail them a link); `401` signed out |
 
 **Rate limits** live in `auth_rate_limits`, so every replica counts
 together and a restart forgets nothing: each count is one atomic upsert
