@@ -183,6 +183,12 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// may have finished before its timeout.
 pub const NO_WORKER: &str = "no worker was available to finish the call in time; try again";
 
+/// What a request is told when its call timed out and whether it committed
+/// could not be confirmed in time (a write's fence,
+/// `parton_temporalize::fence`).
+pub const OUTCOME_UNKNOWN: &str =
+    "the call took too long to confirm, so it may or may not have been saved; check before trying again";
+
 /// A duration in config: whole seconds (`30`), or a number with `ms`, `s`
 /// or `m` (`500ms`, `30s`, `2m`). Zero is refused.
 pub fn parse_duration(s: &str) -> Result<Duration, Error> {

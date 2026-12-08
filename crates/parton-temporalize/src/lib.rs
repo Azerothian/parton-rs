@@ -99,6 +99,7 @@ pub use temporalize::{
     Temporalize, Validation, OUT_OF_TIME,
 };
 
+pub mod fence;
 mod signer;
 
 pub use signer::{Caller, ContextSigner, Untrusted, DEFAULT_MAX_AGE};
@@ -580,6 +581,14 @@ impl TemporalizeSlice {
         }
         if let Some(role) = &self.rls {
             options = options.rls(parton_data::rls_config(role));
+        }
+        // the write fence (claimed writes that time out are answered
+        // truthfully): Postgres only
+        if pool.backend() == gqlize::ormize::adapter::Backend::Postgres {
+            fence::install(&SeaOrmSlice::from_loaf(&loaf)?, self.rls.as_deref())
+                .await
+                .map_err(|e| Error::msg(format!("temporalize: installing the write fence: {e}")))?;
+            options = options.commit_fence(|c| Box::pin(fence::record(c)));
         }
         if let Some(f) = &self.configure {
             options = f(options);

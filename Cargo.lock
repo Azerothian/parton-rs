@@ -5895,7 +5895,7 @@ dependencies = [
 [[package]]
 name = "temporalize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/temporalize-rs?rev=6584969824282a7f75d3c7f28d2b24c004787bac#6584969824282a7f75d3c7f28d2b24c004787bac"
+source = "git+https://github.com/Azerothian/temporalize-rs?rev=a79de60f4525c2e52a7c12f815b1792024464324#a79de60f4525c2e52a7c12f815b1792024464324"
 dependencies = [
  "anyhow",
  "futures",

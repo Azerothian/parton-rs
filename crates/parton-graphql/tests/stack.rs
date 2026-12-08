@@ -184,14 +184,21 @@ async fn gql(base: &str, user: Option<i64>, body: Value) -> Value {
     res.json().await.unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn each_role_gets_its_schema_at_graphql_api() {
-    let Some([url, endpoint, key, address, namespace]) = env() else {
-        return;
-    };
+/// The test's jam: `poll` the queues this process works (`QueueSet::All`:
+/// every queue the slices serve, parton.workflows, parton.core,
+/// parton.<Model>, parton.functions), `call_timeout` how long a request
+/// waits for them.
+fn jam(env: &[String; 5], poll: QueueSet, call_timeout: Option<Duration>) -> Jam {
+    let [url, endpoint, key, address, namespace] = env.clone();
     let mut opts = ConnectOptions::new(url);
     opts.max_connections(4).sqlx_logging(false);
-    let (loaf, report) = Jam::new("graphql-stack")
+    let mut temporal = TemporalSlice::connect(&address, namespace)
+        .unwrap()
+        .poll(poll);
+    if let Some(t) = call_timeout {
+        temporal = temporal.call_timeout(t);
+    }
+    Jam::new("graphql-stack")
         .slice(SeaOrmSlice::new(opts))
         .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
         .slice(SpiceDbSlice::new(endpoint, key))
@@ -210,13 +217,7 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         .slice(WorkflowsSlice::new())
         .slice(WorkflowMutationsSlice::new(["Config", "Note"]))
         .slice(Recorder::default())
-        .slice(
-            TemporalSlice::connect(&address, namespace)
-                .unwrap()
-                // every queue the slices serve: parton.workflows, parton.core,
-                // parton.<Model>, parton.functions
-                .poll(QueueSet::All),
-        )
+        .slice(temporal)
         .slice(AxumSlice::bind("127.0.0.1:0"))
         .slice(ContextSlice::new())
         .slice(TestAuth)
@@ -225,9 +226,15 @@ async fn each_role_gets_its_schema_at_graphql_api() {
             csv: Some(Default::default()),
             ..Default::default()
         }))
-        .load()
-        .await
-        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_role_gets_its_schema_at_graphql_api() {
+    let Some([url, endpoint, key, address, namespace]) = env() else {
+        return;
+    };
+    let env = [url, endpoint, key, address, namespace];
+    let (loaf, report) = jam(&env, QueueSet::All, None).load().await.unwrap();
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     loaf.initialize().await.unwrap();
     let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
@@ -705,6 +712,112 @@ async fn each_role_gets_its_schema_at_graphql_api() {
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
+    no_worker_writes_fail_in_time_and_never_apply(&env, &db).await;
+}
+
+/// A claimed write (`Config`) from an API-only process with no worker
+/// anywhere fails within the call timeout with `NO_WORKER`, and is never
+/// applied, even once a worker polls its queues; its fence is taken as
+/// abandoned. A fenced write a caller abandoned can no longer record its
+/// commit (so it rolls back), and one that committed is the caller's
+/// answer.
+async fn no_worker_writes_fail_in_time_and_never_apply(
+    env: &[String; 5],
+    db: &sea_orm::DatabaseConnection,
+) {
+    use parton_temporalize::fence::{take, Fenced};
+    let timeout = Duration::from_secs(3);
+    let (api, report) = jam(env, QueueSet::None, Some(timeout))
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    api.initialize().await.unwrap();
+    api.ready().await.unwrap();
+    let addr = api.get::<AxumSlice>().unwrap().local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let (api2, db2) = (api.clone(), db.clone());
+    let outcome = tokio::spawn(async move {
+        let (api, db) = (api2, db2);
+        let t0 = std::time::Instant::now();
+        let r = gql(
+            &base,
+            Some(9),
+            json!({"query": "mutation { models { Config(create: [{ kind: \"no-worker\", config: {} }]) { kind } } }"}),
+        )
+        .await;
+        let took = t0.elapsed();
+        assert_eq!(r["errors"][0]["message"], json!(parton_temporal::NO_WORKER), "{r}");
+        // the timeout, the server's answer and the fence: well within the
+        // timeout and the wait's grace
+        assert!(took < timeout + Duration::from_secs(8), "{took:?}");
+        // its fence was taken as abandoned
+        let fences = scalar(
+            &db,
+            "SELECT to_jsonb(array_agg(state)) AS v FROM parton_write_fences WHERE workflow_id LIKE 'parton-write-Config-%'",
+        )
+        .await;
+        assert_eq!(fences, json!(["abandoned"]));
+
+        // the fence itself, as the request role records it
+        let record = |id: &str| {
+            format!("SELECT parton_write_committed('{id}', '[{{\"kind\": \"x\"}}]'::jsonb)")
+        };
+        let as_app = |q: String| {
+            let db = db.clone();
+            async move {
+                let txn = sea_orm::TransactionTrait::begin(&db).await.unwrap();
+                txn.execute_unprepared("SET LOCAL ROLE parton_app").await.unwrap();
+                txn.execute_unprepared("SELECT set_config('app.user_id', '9', true)")
+                    .await
+                    .unwrap();
+                let out = txn.execute_unprepared(&q).await.map(|_| ());
+                if out.is_ok() {
+                    txn.commit().await.unwrap();
+                }
+                out
+            }
+        };
+        db.execute_unprepared(
+            "INSERT INTO parton_write_fences (workflow_id, state) VALUES ('parton-write-late', 'abandoned')",
+        )
+        .await
+        .unwrap();
+        let late = as_app(record("parton-write-late")).await;
+        assert!(
+            late.as_ref()
+                .is_err_and(|e| e.to_string().contains("parton_write_fence: abandoned")),
+            "{late:?}"
+        );
+        assert!(as_app(record("temporalize-x")).await.is_err(), "only fenced ids");
+        as_app(record("parton-write-done")).await.unwrap();
+        assert_eq!(
+            take(&api, "parton-write-done", Some(9)).await,
+            Fenced::Committed(json!([{"kind": "x"}]))
+        );
+        // someone else's record is not this caller's answer
+        assert_eq!(take(&api, "parton-write-done", Some(10)).await, Fenced::Unknown);
+        assert_eq!(take(&api, "parton-write-late", Some(9)).await, Fenced::Abandoned);
+        assert_eq!(take(&api, "parton-write-new", None).await, Fenced::Abandoned);
+    })
+    .await;
+    shutdown(&api).await;
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    // a worker now polls every queue: the write never runs
+    let (worker, report) = jam(env, QueueSet::All, None).load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    worker.initialize().await.unwrap();
+    worker.ready().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let applied = scalar(
+        db,
+        "SELECT to_jsonb(count(*)) AS v FROM configs WHERE kind = 'no-worker'",
+    )
+    .await;
+    shutdown(&worker).await;
+    assert_eq!(applied, json!(0), "never applied");
 }
 
 async fn shutdown(loaf: &Loaf) {

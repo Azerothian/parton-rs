@@ -20,6 +20,19 @@
 //!
 //! The workflows run on the workflow queue (`parton.workflows`), each
 //! activity on its model's queue (`parton.<Model>`).
+//!
+//! **Bounded, truthfully.** The caller waits at most the call timeout
+//! (`parton_temporal::call_timeout`, `PARTON_TEMPORAL_CALL_TIMEOUT`): the
+//! workflow's execution timeout, its activity bounded by what is left, and
+//! no commit within temporalize's margin of the activity's deadline, so a
+//! write no worker finished in time never runs later. Each write runs
+//! under a fenced workflow id (`parton_temporalize::fence`): on a timeout
+//! the caller takes the write's fence, so a commit already under way is
+//! waited for and answered as done (with its rows), and otherwise the
+//! answer is `parton_temporal::NO_WORKER` and nothing was saved, then or
+//! later; if the commit cannot be confirmed in time the answer is
+//! `parton_temporal::OUTCOME_UNKNOWN`. The models' queues are in
+//! `TEMPORAL_AWAITED` (a process polling none of them is warned about).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -33,6 +46,8 @@ use gqlize::Models;
 use parton_core::{is_override, PartonContext, UserRef};
 use parton_data::DATA_MODELS;
 use parton_temporal::TemporalSlice;
+use parton_temporalize::fence::{self, Fenced, WRITE_FENCE_PREFIX};
+use parton_temporalize::temporalize::names::ErrorType;
 use parton_temporalize::temporalize::names::{ActivityConfig, RetryConfig};
 use parton_temporalize::temporalize::temporal::TemporalizeClient;
 use parton_temporalize::temporalize::CsvUpload;
@@ -157,16 +172,75 @@ impl WorkflowMutations {
         if request.activity_options.is_none() {
             request.activity_options = Some(write_activity_options());
         }
-        let t = TemporalizeClient::new(client, engine.queue_map().clone());
-        let out = t
-            .run(op, request, None)
-            .await
-            .map_err(|e| failure(&model, op, e))?;
+        let timeout = parton_temporal::call_timeout(&loaf);
+        let t = TemporalizeClient::new(client, engine.queue_map().clone()).call_timeout(timeout);
+        let workflow_id = fenced_id(&model, op);
+        // the server closes the workflow at the timeout; the wait itself is
+        // capped too (an unreachable server), and the fence tells the rest
+        let out = tokio::time::timeout(
+            timeout + WAIT_GRACE,
+            t.run(op, request, Some(workflow_id.clone())),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(parton_temporalize::temporalize::temporal::ClientError::out_of_time())
+        });
+        let out = match out {
+            Ok(v) => v,
+            Err(e) if e.kind == Some(ErrorType::Unavailable) => {
+                let caller = if is_override(&call_context) {
+                    None
+                } else {
+                    id_of(&call_context, "user")
+                };
+                match fence::take(&loaf, &workflow_id, caller).await {
+                    Fenced::Committed(v) => {
+                        tracing::warn!(
+                            model,
+                            op = op.as_str(),
+                            "workflow mutations: a write timed out after it had committed; answered as done"
+                        );
+                        v
+                    }
+                    Fenced::Abandoned => return Err(failure(&model, op, e)),
+                    Fenced::Unknown => {
+                        tracing::error!(
+                            model,
+                            op = op.as_str(),
+                            workflow_id,
+                            "workflow mutations: a write timed out and its outcome is unknown"
+                        );
+                        return Err(OrmError::msg(parton_temporal::OUTCOME_UNKNOWN));
+                    }
+                }
+            }
+            Err(e) => return Err(failure(&model, op, e)),
+        };
         Ok(out
             .as_array()
             .map(|rows| rows.iter().filter_map(|r| r.as_object().cloned()).collect())
             .unwrap_or_default())
     }
+}
+
+/// How long past the call timeout a caller waits for the server's answer
+/// before taking the write's fence itself.
+const WAIT_GRACE: Duration = Duration::from_secs(5);
+
+/// A fenced workflow id for one write (`parton-write-<Model>-<op>-…`).
+fn fenced_id(model: &str, op: Op) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!(
+        "{WRITE_FENCE_PREFIX}{model}-{}-{nanos:x}-{:x}-{:x}",
+        op.as_str(),
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// The caller's answer for a failed workflow; the server log has the cause.
@@ -177,6 +251,16 @@ fn failure(
 ) -> OrmError {
     let op = op.as_str();
     match e.kind {
+        // out of time (no worker, or it would have committed too late): the
+        // fence has shown nothing was saved
+        Some(ErrorType::Unavailable) => {
+            tracing::warn!(
+                model,
+                op,
+                "workflow mutations: no worker finished the write in time"
+            );
+            OrmError::msg(parton_temporal::NO_WORKER)
+        }
         // a caller error keeps its message (the guards' wording)
         Some(kind) => {
             tracing::info!(model, op, kind = ?kind, error = %e.message, "workflow mutations: refused");
@@ -205,7 +289,6 @@ fn failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parton_temporalize::temporalize::names::ErrorType;
     use parton_temporalize::temporalize::temporal::ClientError;
 
     fn answer(kind: Option<ErrorType>, message: &str) -> String {
@@ -237,6 +320,18 @@ mod tests {
             ),
             "the mutation's workflow failed"
         );
+        // out of time is never a refusal
+        assert_eq!(
+            answer(Some(ErrorType::Unavailable), "temporalize: no worker"),
+            parton_temporal::NO_WORKER
+        );
+    }
+
+    #[test]
+    fn every_write_has_a_fenced_id_of_its_own() {
+        let a = fenced_id("Config", Op::Mutate);
+        assert!(a.starts_with("parton-write-Config-mutate-"), "{a}");
+        assert_ne!(a, fenced_id("Config", Op::Mutate));
     }
 }
 
@@ -271,6 +366,28 @@ impl WorkflowMutationsSlice {
         WorkflowMutationsSlice {
             models: models.into_iter().map(Into::into).collect(),
         }
+    }
+
+    /// A request writing a claimed model waits on the model's queue (the
+    /// workflow queue is the temporal slice's own).
+    #[on(parton_temporal::TEMPORAL_AWAITED)]
+    async fn awaited(
+        self: Arc<Self>,
+        loaf: Loaf,
+        mut q: Vec<String>,
+    ) -> Result<Vec<String>, Error> {
+        let engine = loaf
+            .get::<TemporalizeSlice>()
+            .ok_or_else(|| Error::missing("temporalize"))?
+            .engine()?;
+        for m in &self.models {
+            if let Some(queue) = engine.queue_map().queue_for(m) {
+                if !q.iter().any(|x| x == queue) {
+                    q.push(queue.to_string());
+                }
+            }
+        }
+        Ok(q)
     }
 
     #[on(DATA_MODELS)]
