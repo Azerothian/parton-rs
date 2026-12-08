@@ -13,9 +13,11 @@
 //! the table (deleting the relationships no row implies, touching the
 //! missing ones); [`RelationCopy::sync_resource`] does the same for one
 //! resource object, after a change to its rows. Both take a per-copy
-//! advisory lock, read the committed rows, write the provisional rows the
-//! change implies (with a materializer) and SpiceDB, then commit, so they
-//! can be retried and syncs of one copy never interleave. Postgres only.
+//! advisory lock, read the committed rows, write the deletes' provisional
+//! rows (with a materializer) and SpiceDB, then commit, so they can be
+//! retried and syncs of one copy never interleave; the touches'
+//! provisional rows follow under the lock the copies' triggers take, for
+//! the rows that still imply them. Postgres only.
 //!
 //! **Following the rows at run time.** [`install_triggers`] puts a row
 //! trigger on each copy's table that queues the old and new resource id of
@@ -478,8 +480,16 @@ impl RelationCopy {
             txn.rollback().await.ok();
             return Ok(updates);
         }
+        // the deletes' provisional rows now (a revoke never gives anything);
+        // the touches' only after the commit, under the lock the copies'
+        // triggers take, for the rows that still imply them
+        // (`provisional_touches`)
+        let (deletes, touches): (Vec<Update>, Vec<Update>) = updates
+            .iter()
+            .cloned()
+            .partition(|u| matches!(u, Update::Delete(_)));
         if let Some(m) = materializer {
-            m.provisional(&txn, &updates)
+            m.provisional(&txn, &deletes)
                 .await
                 .map_err(|e| failed(&e))?;
         }
@@ -514,7 +524,60 @@ impl RelationCopy {
             .map_err(|e| failed(&e))?;
         }
         txn.commit().await.map_err(|e| failed(&e))?;
+        if let Some(m) = materializer {
+            if let Err(e) = self.provisional_touches(db, m, resource, &touches).await {
+                // best effort: the materializer applies the touches from
+                // SpiceDB's change stream
+                tracing::warn!(copy = %self.owns(), error = %e,
+                    "copies: the provisional rows of a sync's touches");
+            }
+        }
         Ok(updates)
+    }
+
+    /// The provisional rows of a sync's touches, in a transaction of their
+    /// own after the sync's commit: under the checkpoint row's lock, which
+    /// a copy's trigger takes (`FOR SHARE`) before it revokes a removal and
+    /// holds until its commit, so a removal in flight commits first and the
+    /// next one revokes after this; then only the touches the committed rows
+    /// still imply. Written in the sync's own transaction (before its
+    /// SpiceDB write, from the rows it read first), a touch whose row a
+    /// removal deleted meanwhile came back after the removal's commit had
+    /// revoked it (the insert waits on the removal's deletes, then inserts
+    /// once it commits) and stayed until a batch held the removal again.
+    async fn provisional_touches(
+        &self,
+        db: &DatabaseConnection,
+        m: &MaterializerSlice,
+        resource: Option<&str>,
+        touches: &[Update],
+    ) -> Result<(), SyncError> {
+        if touches.is_empty() {
+            return Ok(());
+        }
+        let failed = |e: &dyn std::fmt::Display| SyncError::Failed(e.to_string());
+        let txn = db.begin().await.map_err(|e| failed(&e))?;
+        txn.execute_unprepared(
+            "DO $$ BEGIN IF to_regclass('public.authz_checkpoint') IS NOT NULL THEN \
+               PERFORM 1 FROM public.authz_checkpoint WHERE id = 1 FOR UPDATE; \
+             END IF; END $$",
+        )
+        .await
+        .map_err(|e| failed(&e))?;
+        let still = self.expected(&txn, resource).await?;
+        let touches: Vec<Update> = touches
+            .iter()
+            .filter(|u| still.contains(u.rel()))
+            .cloned()
+            .collect();
+        if touches.is_empty() {
+            txn.rollback().await.ok();
+            return Ok(());
+        }
+        m.provisional(&txn, &touches)
+            .await
+            .map_err(|e| failed(&e))?;
+        txn.commit().await.map_err(|e| failed(&e))
     }
 }
 

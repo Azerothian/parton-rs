@@ -1620,11 +1620,22 @@ impl MaterializerSlice {
         // revoked: what was just read from SpiceDB may still grant it. The
         // removals committed since the reads above (the copy trigger waits
         // for this lock, so none commits from here on): of the touched
-        // users only, held if SpiceDB at `c` has them (implied or not:
-        // revoking one a row implies again is put back below)
+        // users, and of the object copies (any user), held if SpiceDB at
+        // `c` has them (implied or not: revoking one a row implies again is
+        // put back below)
         let clock = PendingClock::start(&cost);
         let mut keep: Vec<PendingRemoval> = Vec::new();
         if following {
+            // the object copies with pending removals read again: one that
+            // committed since the reads above (a location hidden while this
+            // batch read SpiceDB, which still lists it) is revoked through
+            // any user, so a batch that writes anything holds it too
+            let objects = if delta.grants.is_empty() && delta.members.is_empty() {
+                objects
+            } else {
+                self.object_pending(&txn, &plan.user_type, &mut cost)
+                    .await?
+            };
             if !(touched.is_empty() && objects.is_empty()) {
                 let rows = read_pending(
                     &txn,

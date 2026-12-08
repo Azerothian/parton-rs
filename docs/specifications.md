@@ -1455,9 +1455,19 @@ subject relation): `owns()`, `owns_rel(rel)`.
 - `sync_all(db, authz, materializer)` / `sync_resource(.., id)` (Postgres):
   in one transaction, `pg_advisory_xact_lock(hashtext('parton.copy.<table>.<owns>'))`
   (syncs of one copy never interleave), read the rows, diff, write the
-  provisional rows (with a ready materializer), write SpiceDB in chunks of
-  500, commit. Idempotent; returns the updates. The authorization file runs
-  `sync_all` on every apply.
+  deletes' provisional rows (with a ready materializer), write SpiceDB in
+  chunks of 500, commit; then, in a transaction of its own, take the
+  materializer checkpoint row `FOR UPDATE` (the lock a copy's trigger takes
+  `FOR SHARE` before it revokes a removal, held to its commit), read the rows
+  again and write the provisional rows of the touches they still imply.
+  A removal in flight therefore commits first (and its touch is dropped),
+  and one after revokes what the touch wrote. Before, the touches'
+  provisional rows went in the sync's own transaction, from the rows read
+  first: a removal that committed meanwhile had its revoke undone (the
+  sync's insert waited on the removal's deletes and inserted once it
+  committed, or ran after it) until a later batch held the removal again.
+  Idempotent; returns the updates. The authorization file runs `sync_all`
+  on every apply.
 
 **Following the rows at run time.**
 
@@ -1518,7 +1528,12 @@ subject relation): `owns()`, `owns_rel(rel)`.
   members and grants it read: the only way a batch can undo a revoke; it
   otherwise only deletes), first before its transaction, then, under the
   checkpoint lock, the touched users' removals committed since (no
-  removal commits while the batch holds the lock). Only those of touched
+  removal commits while the batch holds the lock), and the removals of
+  every object copy with one pending, which the batch reads again under the
+  lock when it writes anything (an object's removal is revoked through any
+  user: a location hidden while a batch read SpiceDB, which still lists it,
+  was missed when only the pre-transaction read of the object copies
+  counted). Only those of touched
   users are revoked again, all at once (`parton_authz_revoke_set`, the
   set form of `parton_authz_revoke`: several removals of one user walk
   their union, so at least as much is revoked; positions without rules
@@ -3024,6 +3039,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | `parton-files` `bucket_errors_are_never_a_missing_object` | against RustFS: `check_bucket` passes on the run's bucket and a missing key is `None`; a missing bucket fails `check_bucket` ("does not exist", `NoSuchBucket`), `get_stream`, `get` and `delete` with `NoSuchBucket`; a wrong secret fails `check_bucket` ("refused these credentials", `403 Forbidden (<code>`) and `get_stream` / `delete`, never as missing |
 | `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants (**the default role's to `user:*`, so anonymous callers see its pages**), static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; **copies follow their rows at run time**: memberships created, deleted and moved through GraphQL, and written with plain SQL, reach SpiceDB and RLS with no sync call (the slice's follower drains what the triggers queued), a rolled-back write queues nothing, the queue drains, a full sync afterwards has nothing to do; **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
 | `parton-authz` `hide_lock_and_move_revoke_members_at_commit` | SNPhotography's shape (filtered copies, no follower: synced by hand): **hiding a location, locking a document and moving a location to another client revoke at commit** what every member reached through the removed relationship (`parton_authz_revoke_object`), held through a batch recomputing the object and through a rebuild; **the move is held through a rebuild and an unrelated change batch** while SpiceDB still lists the old client, and the new client's member gets it only once synced; with SpiceDB paused (a SpiceDB of the run's own) the same, and nothing comes back until it is up and synced |
+| `parton-authz` `a_removal_is_never_undone_by_a_join_in_flight` | SNPhotography's shape, the batches held at the gate: **a member removed while the join's batch (read before the removal) is held, then applied**, and **a member removed while the join's copy sync is in flight** (the removal open in its transaction while the sync reads the row, committed while the sync waits on it), and **a location hidden while the sync that lists it again is in flight**: from the removal's commit the user sees neither the client nor its locations, documents or downloads, through every batch, a rebuild and the sync; the pending removals clear once SpiceDB agrees |
 | `parton-event-log` | as §27.3, on the run's Postgres |
 | `parton-server` `ui_live` | `@parton/ui`'s live tests (`packages/ui/__tests__/live`) against these slices: each role's graphql-jtd 4.0 document through the `/gqljdt.api` redirect; pages through `getPage` (layout and sublayouts from values, children, dynamic `rest`, invisible and missing pages `null`); operations the role cannot run are not sent; roles for the admin; `getCurrentUser` in every role's schema (`null` for anonymous, the admin as itself); **local login through `parton-auth-local`** (`POST /auth.api/login`, a wrong password refused the same way, the answer carries the user with email and role, the session cookie): the schema reloads to the user's role (`admin`), `getCurrentUser` is that user, logout ends it (the old cookie no longer works); multipart upload with the preflight header; `text/plain` → 415 and multipart without preflight → 400. Needs `node` in the cargo container (`PARTON_DOCKER_EXTRA`) and `packages/ui/node_modules`; skipped otherwise |
 
