@@ -111,34 +111,29 @@ impl ChangeWatcher {
         let mut connected_before = false;
         loop {
             if stream.is_none() {
-                match authz.watch(&types, None).await {
-                    Ok(s) => {
-                        // read apart from the refreshes (a slow one must
-                        // not stall the stream); silence is normal here,
-                        // the periodic refresh covers a dead stream
-                        stream = Some(Feed::spawn(
-                            s,
-                            FeedOptions {
-                                capacity: 1024,
-                                probe_after: Duration::from_secs(86_400),
-                                stall: Duration::from_secs(86_400),
-                                probe: None,
-                                stats: Default::default(),
-                            },
-                        ));
-                        if connected_before {
-                            refresh(&me).await;
-                        }
-                        connected_before = true;
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, "spicedb: watch for refreshes");
-                        tokio::select! {
-                            _ = &mut stop => return,
-                            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
-                        }
-                    }
+                // opened by the feed's reader, not awaited here: SpiceDB
+                // answers a `Watch` (headers included) only with its first
+                // change, so on a quiet system awaiting the open timed out
+                // and opened it again, and a change in between was missed,
+                // with the periodic refresh not running either. An error
+                // opening it is the stream's first item (lost: reopened
+                // after a pause, then refreshed). Read apart from the
+                // refreshes (a slow one must not stall the stream); silence
+                // is normal here, the periodic refresh covers a dead stream
+                stream = Some(Feed::spawn(
+                    authz.watch_stream(&types, None),
+                    FeedOptions {
+                        capacity: 1024,
+                        probe_after: Duration::from_secs(86_400),
+                        stall: Duration::from_secs(86_400),
+                        probe: None,
+                        stats: Default::default(),
+                    },
+                ));
+                if connected_before {
+                    refresh(&me).await;
                 }
+                connected_before = true;
             }
             let Some(s) = stream.as_mut() else { continue };
             let event = tokio::select! {
@@ -157,7 +152,13 @@ impl ChangeWatcher {
             match event {
                 Event::Nothing => {}
                 Event::Refresh => refresh(&me).await,
-                Event::Lost => stream = None,
+                Event::Lost => {
+                    stream = None;
+                    tokio::select! {
+                        _ = &mut stop => return,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
                 Event::Changed => {
                     // collect the rest of the burst
                     let mut lost = false;
