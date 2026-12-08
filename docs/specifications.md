@@ -340,6 +340,7 @@ so contribution order does not matter). `DB_READY` = `"sea-orm:ready"`:
 | `SeaOrmSlice::new(opts: impl Into<ConnectOptions>)` | connect with these options |
 | `SeaOrmSlice::from_url(url)` | default pool options, SQL logging off |
 | `.schema_mode(SchemaMode)` | `Apply` (default: create every table; fails if one exists), `Sync` (feature `schema-sync`: diff and add), `None` (leave the schema; `DB_SCHEMA` still runs) |
+| `.connect_timeout(d)` | how long `INITIALIZE` retries a connection reset or dropped while connecting (default 30 s, `DEFAULT_CONNECT_TIMEOUT`; unset: `PARTON_DB_CONNECT_TIMEOUT` when set; `connect_timeout_value()`) |
 | `.db()` | the connection, from `DB_CONNECTED` on; `Error::NotReady` before `INITIALIZE` or after `SHUTDOWN` |
 | `SeaOrmSlice::from_loaf(&loaf)` | `loaf.get::<SeaOrmSlice>()?.db()`; `Error::missing("sea-orm")` without the slice |
 
@@ -347,7 +348,13 @@ so contribution order does not matter). `DB_READY` = `"sea-orm:ready"`:
 `DatabaseConnection`. With no connection the call fails and the handler does
 not run.
 
-**Behaviour.** `INITIALIZE`: connect → store → emit `DB_CONNECTED` →
+**Behaviour.** `INITIALIZE`: connect (sqlx waits out a refused connection
+and a server starting up for the pool's acquire timeout; a connection reset,
+aborted, closed early or a broken pipe is retried with backoff, 100 ms
+doubling to 2 s, until the connect timeout, then start fails with "still
+failing after …" and the last error; anything else fails at once, a TLS or
+certificate failure included: sqlx's `Tls` error, or an I/O error whose
+chain is a certificate refused or a failed handshake) → store → emit `DB_CONNECTED` →
 `DB_SCHEMA` → apply per mode → emit `DB_READY`. `SHUTDOWN`: take and close the connection. A restart
 after shutdown reconnects.
 
@@ -506,8 +513,17 @@ bearer token.
 | `GET <redirect path>` | login on | the callback (below) |
 | `POST {prefix}/logout` | login on | **`POST` only** (a `GET` is `405`: with `SameSite=Lax` the cookie goes with any site's top-level `GET`, so a link or an image could log users out), and only as `application/json` or with a non-empty `X-Requested-With` / `GraphQL-Require-Preflight` header (`is_preflighted_post`; else `415`: an HTML form from another site sends neither). Then `session.flush()` (deletes it from the store) and where to go next: the provider's end-session URL with `client_id` and `post_logout_redirect_uri` (if `after_logout` and the endpoint exist), else `after_logout`, else `/`; as `200 {"redirect": url}` when the request accepts `application/json` (the page then navigates there: RP-initiated logout), else `303` to it (`end_session(session, headers, location)`, shared with `parton-auth-local`) |
 
-`return_to` is accepted only if it starts with `/`, not `//`, and has no
-`\`; otherwise `after_login` is used (no open redirect).
+`return_to` is accepted only if it is `/`, or `/` followed by a character
+that is neither `/` nor `\`, made of printable ASCII only (no space, tab,
+newline, CR or other control character, which browsers strip from a
+`Location`, turning `/\t/evil` into `//evil`; no non-ASCII lookalike such
+as `／`), with no `\` anywhere; and the same holds after each round of
+percent-decoding (until it stops changing; a fourth layer is refused),
+where only an encoded space and non-ASCII letters or digits are allowed
+beyond printable ASCII (`/%2Fevil`, `/%5Cevil`, `/%09/evil` are refused;
+`/Zo%C3%AB` is accepted). Otherwise `after_login` is used (no open
+redirect). `safe_return_to` / `is_safe_return_to` are public, for other
+slices that redirect to a path from input.
 
 Callback steps: the flow is **removed** from the session first (single use);
 missing flow → 400; provider `error` → 401 `login failed` (the provider's
@@ -541,6 +557,24 @@ against fixation); store `SessionUser {user, expires}` under
   `Signal<Vec<String>>`.
 - `TEMPORAL_SCHEDULES` = `"temporal:schedules"`: `Event<Vec<ScheduleSpec>>`
   on `READY` after the workers start.
+- `TEMPORAL_QUEUES` = `"temporal:queues"`: `Event<Vec<String>>` on `READY`
+  before the workers start: each slice adds the activity queues it serves
+  (only run with a queue set other than `Listed`, §6.3).
+- `WORKFLOW_QUEUE` = `"parton.workflows"`; `workflow_queue(&loaf)`: the
+  jam's `TemporalSlice` workflow queue (that default without one).
+- `TEMPORAL_AWAITED` = `"temporal:awaited"`: `Event<Vec<String>>` on
+  `READY` after the workers start: each slice adds the queues a request of
+  it starts work on and waits for (temporalize: the functions' queues;
+  parton-workflows: `parton.core`); the workflow queue is added for it.
+- `QUEUES_ENV` = `"PARTON_TEMPORAL_QUEUES"`, `WORKER_THREADS_ENV` =
+  `"PARTON_TEMPORAL_WORKER_THREADS"`, `CALL_TIMEOUT_ENV` =
+  `"PARTON_TEMPORAL_CALL_TIMEOUT"` (`parse_duration`: `30`, `30s`,
+  `500ms`, `2m`), `DEFAULT_CALL_TIMEOUT` = 30 s; `call_timeout(&loaf)`: the
+  jam's slice's (that default without one).
+- `bounded_start(opts, timeout)`: the start options with the execution
+  timeout `timeout`; `timed_out(&WorkflowGetResultError)`: the execution
+  timeout or a timeout in the failure chain; `NO_WORKER`: what the caller
+  is told then.
 
 ### 6.2 Builder
 
@@ -549,24 +583,72 @@ against fixation); store `SessionUser {user, expires}` under
 | `TemporalSlice::new(ConnectionOptions, ClientOptions)` | explicit |
 | `TemporalSlice::connect(address, namespace)` | `http://` added when no scheme; only URL errors fail here |
 | `TemporalSlice::from_env()` | Temporal's config loading: `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE`, `temporal.toml`; default `localhost:7233` / `default` |
-| `.worker(queue)` | one worker per distinct queue; none → client only |
-| `.shutdown_timeout(d)` | per worker, default 30 s |
-| `.client()`, `client_from_loaf`, `.task_queues()`, `.running_workers()`, `.stop_workers()` | |
+| `.worker(queue)` | a listed queue: always polled (when the set matches it); nothing registered on it fails `READY` |
+| `.workflow_queue(q)` | every parton workflow's queue (default `WORKFLOW_QUEUE`) |
+| `.poll(QueueSet)` | `Listed` (default: only `.worker` queues; none → client only), `All` (also the workflow queue and every `TEMPORAL_QUEUES` queue), `Only(patterns)` (of those, the matching ones: a name, `prefix*`, `*`; `!pattern` excludes), `None` (nothing: an API-only process) |
+| `.poll_from_env()` | `QueueSet::from_env()` (`PARTON_TEMPORAL_QUEUES`: unset / `all` / `*` → `All`, `listed` → `Listed`, `none` → `None`, else comma-separated patterns), `.worker_threads(PARTON_TEMPORAL_WORKER_THREADS)` and `.call_timeout(PARTON_TEMPORAL_CALL_TIMEOUT)` when set |
+| `.connect_timeout(d)` | how long `INITIALIZE` retries a transient connection failure (default 30 s, `DEFAULT_CONNECT_TIMEOUT`; unset: `PARTON_TEMPORAL_CONNECT_TIMEOUT` when set; `connect_timeout_value()`): no TCP connection (refused, reset, dropped mid-handshake, DNS), `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `ABORTED`, or `UNKNOWN` / `CANCELLED` / `INTERNAL` caused by the transport (a broken pipe); backoff 100 ms doubling to 2 s, each attempt cut off at the deadline; after it start fails with "still failing after …" and the last error; anything else (a bad address, bad credentials, and a TLS or certificate failure anywhere in the error's source chain: a certificate refused, a handshake failed on garbage, TLS asked of a client without it) fails at once |
+| `.call_timeout(d)` | how long a request waits for a workflow or function it starts (default 30 s; `call_timeout_value()`) |
+| `.worker_threads(n)` | blocking threads the workers share (default 1, at least 1); queues dealt out in turn |
+| `.shutdown_timeout(d)` | default 30 s, for all workers together |
+| `.client()`, `client_from_loaf`, `.task_queues()`, `.workflow_queue_name()`, `.queue_set()`, `.queues_to_poll(&loaf)`, `.running_workers()`, `.running_threads()`, `.stop_workers()` | |
 
 Handler parameter `TemporalClient` (`FromCall`), derefs to `Client`.
 
 ### 6.3 Workers
 
-Temporal workers are `!Send`. Each runs on `tokio::task::spawn_blocking`,
-driven by `Handle::current().block_on`, against one SDK `Runtime` per slice
-(created from the current tokio runtime on first use). `spawn_worker` waits
-until the worker is created, so bad options fail `READY`; later errors end
-that worker's task and are logged. The runtime must be multi-threaded.
+**Queues.** Every parton workflow runs on the workflow queue; activities on
+activity queues of their own (`parton.<Model>`, `parton.functions`,
+`parton.core`, `parton.email`, an app's own), named in each workflow's input
+(`activity_queue`) or temporalize's request (`activityQueue`) and scheduled
+with `ActivityOptions::task_queue`. A slice registers its workflows when
+`opts.task_queue == workflow_queue(&loaf)` and its activities on its
+activity queue; the SDK polls only the task types a worker has
+registrations for. `queues_to_poll`: the listed queues the set matches,
+then (set not `Listed`) the workflow queue and the `TEMPORAL_QUEUES`
+queues it matches, each once. A contributed queue with nothing registered
+here is skipped (`At least one workflow or activity must be registered`);
+a listed one fails `READY`. Work on a queue no process polls waits on the
+server; a request waiting on it fails after the call timeout (below).
+
+**Warnings** (`queue_warnings`, logged on `READY`): each
+`PARTON_TEMPORAL_QUEUES` pattern (an exclusion too) that matches no
+candidate queue; a process that polls no queue; and one that polls none of
+the queues its requests wait on (`TEMPORAL_AWAITED`), each unless the set
+is `None` (an explicitly API-only process, logged at info). The process
+still starts: another process may poll them.
+
+**Waiting.** A workflow a request starts and waits for (temporalize's
+`call_function`, parton-workflows' `grant` / `assignRole` /
+`provisionUser`, parton-auth-local's `setPassword`) has the call timeout as
+its execution timeout (`bounded_start`): when no worker runs it in time the
+server closes it and the request fails with `NO_WORKER` (temporalize's
+`ErrorType::Unavailable` / `OUT_OF_TIME` for a function), and it never runs
+afterwards. temporalize also bounds a function's activity by what is left
+of that timeout and refuses to commit past the activity's deadline, so a
+caller told it failed never finds it done.
+
+Temporal workers are `!Send`. They run on `worker_threads` blocking
+threads (`tokio::task::spawn_blocking`, each driving its workers with
+`Handle::current().block_on` and `join_all`), against one SDK `Runtime` per
+slice (created from the current tokio runtime on first use) and the
+slice's one client (one connection). Activities run as tokio tasks on the
+runtime, so one thread carries any number of workers; workflow code is the
+only work on it. `spawn_workers` waits until each worker is created, so bad
+options fail `READY` (the workers already made are stopped); later errors
+end that worker and are logged. The runtime must be multi-threaded.
+
+**Cost** (`tests/cost.rs`, a workflow queue and 20 activity queues in one
+process): one connection to Temporal either way; with the default one
+worker thread the process grows by 22 OS threads (the shared worker thread;
+the rest are the tokio runtime's and the SDK's, the same for any number of
+queues), with a thread per worker by 43. Each worker long-polls with the
+SDK's default pollers (5 per task type it serves) over that connection.
 
 `INITIALIZE` unshifts `temporal:drain` once; it calls `stop_workers()`:
-signal each worker to stop polling, wait up to `shutdown_timeout`, leave a
-slow worker to finish (warning), return the first worker error after
-stopping all. The slice's own `SHUTDOWN` stops workers again and drops the
+signal every worker to stop polling at once, wait up to `shutdown_timeout`
+in all, leave a slow worker to finish (warning), return the first worker
+error after stopping all. The slice's own `SHUTDOWN` stops workers again and drops the
 client.
 
 ### 6.4 Schedules (cron)
@@ -872,11 +954,14 @@ options:
 | `AuthzOptions` | Default | Meaning |
 | --- | --- | --- |
 | `connect_timeout` | 5 s | TCP connect; `connect_with` fails after it |
-| `request_timeout` | `Some(10 s)` | one call (a unary call, or a whole streamed answer), retries included; sent as `grpc-timeout`; then `DEADLINE_EXCEEDED`. `watch` has none |
+| `request_timeout` | `Some(10 s)` | one call (a unary call, or a whole streamed answer), retries included; sent as `grpc-timeout`; then `DEADLINE_EXCEEDED`. `watch` only while it opens (the response headers); its stream has none |
 | `keepalive_interval` / `keepalive_timeout` | 20 s / 10 s | HTTP/2 pings while calls or streams are open (not while idle: gRPC servers close connections that ping idle more often than every 5 min); also TCP keepalive |
 | `retries` | 2 | `UNAVAILABLE` (refused, reset, restarting) and `CANCELLED` (SpiceDB closes connections after `--grpc-max-conn-age`, 30 s, cancelling what runs on them) are retried after 100 ms, 200 ms, … while time is left; all calls are idempotent |
 
-The channel reconnects by itself after a lost connection. Calls: `write_schema`, `read_schema` (empty on `NotFound`),
+The channel reconnects by itself after a lost connection; `reconnect()`
+returns an `Authz` with the same server and options over a connection of
+its own (opened on the first call), for a caller that found its connection
+hung without closing. Calls: `write_schema`, `read_schema` (empty on `NotFound`),
 `write(&[Update]) -> revision`, `delete(&Filter)`, `check`,
 `read(&Filter, Consistency) -> (Vec<Rel>, revision)`, `lookup_subjects`
 (wildcards included; sorted, deduplicated), `lookup_resources`,
@@ -918,9 +1003,19 @@ returns every `(type, relation)` whose changes can move members of
 - `SpiceDbSlice::new(endpoint, preshared_key)`, `::from_env()`
   (`SPICEDB_ENDPOINT`, `SPICEDB_PRESHARED_KEY`), `.write_schema(bool)`
   (default on; off when applied with `zed`), `.options(AuthzOptions)`
-  (§10.1), `.authz()`, `.schema()`.
-- `INITIALIZE`: connect, run `SPICEDB_SCHEMA`, validate, write the zed
-  schema when enabled and non-empty, emit `SPICEDB_READY`. `SHUTDOWN` drops
+  (§10.1), `.connect_timeout(d)` (default 30 s, `DEFAULT_CONNECT_TIMEOUT`;
+  unset: `PARTON_SPICEDB_CONNECT_TIMEOUT` when set), `.authz()`,
+  `.schema()`.
+- `INITIALIZE`: run `SPICEDB_SCHEMA`, validate, then connect and write the
+  zed schema when enabled and non-empty, retrying a transient failure
+  (`AuthzError::is_transient`: no connection, `UNAVAILABLE`, `CANCELLED`,
+  `DEADLINE_EXCEEDED`, `ABORTED`, `UNKNOWN` from the transport; never a
+  TLS or certificate failure anywhere in the error's source chain, which
+  has no code and fails at once, here and on every call) with
+  backoff (100 ms doubling to 2 s) until the connect timeout, then start
+  fails with "still failing after …" and the last error; emit
+  `SPICEDB_READY`. A connect failure's `AuthzError::code` is
+  `UNAVAILABLE`. `SHUTDOWN` drops
   the connection.
 - `Authz` is a `FromCall` handler parameter.
 
@@ -942,7 +1037,7 @@ returns every `(type, relation)` whose changes can move members of
 | `authz_member` | `(set_id, user_id)` | `provisional_at: Option<i64>` | members of each subject set: `role:3#member` → user ids; `user:7` → `7`; `*` → `*` |
 | `authz_grant` | `(resource_type, resource_id, permission, set_id)` | `provisional_at` | which sets hold a permission on an object |
 | `authz_checkpoint` | `id` (always 1) | `revision`, `owner`, `heartbeat_at` | the stream position and the lease |
-| `authz_fence` | `id` | `seen_at` | fences a rebuild or batch has applied (`wait_materialized`); rows older than an hour are swept |
+| `authz_fence` | `id` | `seen_at` | fences a rebuild or batch has applied (`wait_materialized`); rows older than an hour are swept with their relationships, and so are fence relationships written more than an hour ago that no row tracks (`.fence_scan`) |
 | `authz_role_token` | `user_id` | `token`, `written_at` | the ZedToken of the user's last role-membership write (§10.8) |
 
 On Postgres, `READY` also (in one transaction under
@@ -962,6 +1057,14 @@ Builder: `MaterializerSlice::new()`, `.materialize(ty, &[perms])` (the
 permissions RLS policies check; calls for one type add up), `.targets()`,
 `.is_ready()` (the plan is compiled on `READY`), `.user_type(ty)` (default `user`),
 `.lease(d)` (default 30 s), `.provisional_ttl(d)` (default 10 min),
+`.watch_liveness(d)` (default 60 s, below), `.watch_capacity(n)` (default
+1,024 messages read ahead, below), `.fence_scan(d)` (default 5 min: how
+often the sweep reads SpiceDB's fence relationships and deletes those
+written more than an hour ago, whether or not a batch ever saw them: a
+probe written while the stream was dead that the next probe could not
+delete, one left by a process that stopped), `.watch_stats()` (a
+`WatchStats { restarts, errors, ends, stalls, overflows, probes, last }`:
+change stream restarts by cause, the probes written, the last cause),
 `.applied()` (a `watch::Receiver<u64>` counting applied batches),
 `.rebuild(db, authz) -> revision`, `.wait_materialized(db, authz,
 revision, timeout)`, `.provisional(conn, &updates)`. On `SPICEDB_SCHEMA` it
@@ -985,12 +1088,47 @@ instance id is `<pid>-<nanos hex>`.
 
 **Follower loop** (spawned on `READY`): lead → if no revision, `rebuild`
 → `watch` from the revision over all schema types → for each non-empty
-batch, `apply`: recompute the touched target objects' grants and the members
+batch, `apply` (the messages already read are merged into one batch: every
+update in order, read at the last revision that brought one, which covers
+the others; at most 64 messages, and no further message once it holds
+20,000 updates; a message is never split, and checkpoint-only messages
+merged in move nothing):
+recompute the touched target objects' grants and the members
 of every set kind whose `depends_on` includes a changed `(type, relation)`,
 plus new sets with no confirmed members, read `AtExact(through)`; delete and
 reinsert in one transaction (keeping fresh provisional rows), delete members
-of sets no grant references, record the batch's fences, move the
-checkpoint.
+of sets no grant references, record the batch's fences (one written more
+than an hour ago gets no row and its relationship is deleted, as a rebuild
+does), move the checkpoint.
+
+**The change stream** (`feed`). A task of its own reads the `Watch` stream
+into a bounded channel (1,024 messages; `.watch_capacity(n)`), apart from the loop that applies
+it: a batch, a lease renewal or a sweep that waits behind a long
+transaction (a copy trigger's 10,000-row delete holds the checkpoint's lock
+for over a minute) never stops the stream being read. Before, the loop read
+the stream only between batches, so SpiceDB's watcher fell behind
+(`--watch-buffer-write-timeout`) and the stream died
+(`h2 protocol error: error reading a body from connection`) whenever the
+loop waited that long. The reader ends, and says why (`WatchLoss`), when
+the stream fails (`error`), ends (`ended`: `--grpc-max-conn-age` and the
+like), the channel is full (`overflow`: the loop is too far behind; it
+restarts rather than buffer without bound), or it goes quiet: after
+`watch_liveness / 2` with no message it writes a **probe** (a fence
+relationship, replacing the previous probe in the same write; its change
+must come back through the stream, and applying it also keeps the
+checkpoint fresh), and with nothing within the other half the stream is
+`stalled` (a connection that drops packets without closing, a server that
+stopped sending on it; HTTP/2 keepalive covers a dead connection, not a live
+one whose stream went silent). Every loss is logged at `warn`
+(`materializer: change stream lost; restarting it from the checkpoint`, with
+`cause`, `kind` and `retry_in`), counted in `watch_stats()`, and the loop
+applies what was already read, then restarts the stream from the last
+revision it applied after a backoff (250 ms, doubling to 15 s, back to none
+once a message arrives); the restarted stream replays every change since, so
+nothing missed stays unapplied. A stalled stream, or one that would not open
+within `request_timeout`, restarts over a new connection
+(`Authz::reconnect`), which the loop's reads and probes then use too. A
+failed batch (an error, not a stale checkpoint) backs off the same way.
 
 **Rebuild** (`rebuild(db, authz)`, by the loop or by an app, in any
 process): in one transaction that first locks the checkpoint row (`SELECT …
@@ -1026,12 +1164,14 @@ until the lease holder's batch containing it, or a rebuild that read it,
 has committed; then deletes its fence row and relationship. Times out with
 `materializer: not caught up with SpiceDB within …` (no materializer
 running, or the fence type missing from the schema). A copy sync's
-provisional rows are visible before the stream applies its change; its
-over-revoke is restored only by the stream, so wait for the queue
+provisional rows are visible before the stream applies its change; a set it
+revoked that SpiceDB still grants through another path is restored only by
+the stream, so wait for the queue
 (`authz_copy_queue` empty) and then `wait_materialized` before checking
 what RLS shows. Every `lease / 3` it renews the lease (losing it restarts the
 loop) and **sweeps**: rows still provisional after `provisional_ttl` are
-recomputed at `Full` consistency. A stream error with code
+recomputed at `Full` consistency; a removal whose fence never arrived is
+fenced again (`fence_marked`). A stream error with code
 `FailedPrecondition`, `InvalidArgument` or `OutOfRange` (a garbage-collected
 cursor) resets the checkpoint so the next loop rebuilds. `SHUTDOWN` stops the
 task (waits up to 10 s); it runs before the database closes because the
@@ -1045,11 +1185,28 @@ transaction, the rows the updates imply, ahead of SpiceDB:
 - a touch inserts its grants and, for a user subject, the memberships
   `user:<id>` and `<resource>:<id>#<relation>` for that user, with
   `provisional_at = now` (`ON CONFLICT DO NOTHING`: a provisional insert
-  never overrides a confirmed row);
-- a delete removes its grants and, for a user subject, removes the user from
-  that set and from every set of a kind the changed relation feeds (an
-  **over-revoke**: fail closed); the materializer restores whatever SpiceDB
-  still grants;
+  never overrides a confirmed row); on Postgres also every set granted
+  through that set, transitively (`parton_authz_add`, below), so what the
+  relationship gives is visible at once;
+- a delete removes its grants and, for a user subject, revokes the user's
+  sets that derive from it. On Postgres this is precise
+  (`parton_authz_revoke`, with the rules the materializer writes on `READY`,
+  `authz_revoke_rules`): the user loses its direct grants on the object and
+  leaves `<resource>:<id>#<relation>`, the object's sets of the
+  materialized permissions the relation feeds (directly or by an arrow
+  through it), and every set granted through one of those that the user is
+  in, transitively (the edges are `authz_grant` rows: a materialized
+  permission's members are the union of its grants' sets); set kinds the
+  grants cannot follow (a relation with nested subject sets, a permission
+  with a hierarchy arrow, a permission not materialized) are revoked whole
+  for that user (every set of the kind it is in: the old over-revoke, fail
+  closed). Of those sets, the ones the remaining grants still give the user
+  (a least fixpoint over the same edges) are kept; no other set is touched,
+  so a member of two clients removed from one keeps the other, and a role
+  change keeps what the user's other relationships give. Elsewhere (SQLite,
+  or before the rules exist) the user leaves every set of every kind the
+  relation feeds (an **over-revoke**: fail closed). Either way the
+  materializer restores whatever SpiceDB still grants;
 - confirmed inserts (`provisional_at = NULL`) update `provisional_at`, so the
   truth confirms a provisional row;
 - recomputes keep provisional rows younger than `provisional_ttl` (they may
@@ -1177,6 +1334,37 @@ the datastore's head revision. The writers that record: `parton-workflows`'
 file apply and copies (`RelationCopy` sync). `.fully_consistent()` reads
 `Full` always.
 
+**Row-owned membership (an option, `membership`).** An app whose role
+changes must take effect at the writer's commit, whatever SpiceDB is
+doing, makes membership a table instead: `RoleMembership::new(table)`
+(default `user_site_roles (user_id, site_id, site_role_id)`, primary key
+`(user_id, site_id)`: one role per user per site; `.ddl()` creates it, the
+site role checked to be the site's by a trigger (a unique key on
+`site_roles` for a composite foreign key would be dropped by the schema
+sync), rows removed with the user, the site or the site role).
+
+- `.copy()` (`site_role:<site_role_id>#member@user:<user_id>`) goes in the
+  authorization file's `copies`: the rows own `site_role#member@user`,
+  mirrored to SpiceDB by the trigger queue (retried until SpiceDB accepts,
+  never given up), and a removal is revoked in the writing transaction
+  (§10.12).
+- `RowRoles(membership)` is `DataSlice`'s role resolver: the committed
+  row's site role, read over the owner connection (no SpiceDB read, no
+  token): the gate, the per-role schema and `app.role_id` always have the
+  committed role.
+- `.assign(conn, user, site, site_role)` writes it in the caller's
+  transaction (an upsert, or a delete for none); returns whether it
+  changed. Who may write it is the table's row policies (an app's
+  admins, say), or the system.
+- `RoleMembershipSlice(membership)` in the jam tells parton's writers:
+  `assignRole` writes the row as the system (its `parton.planRole`
+  activity, in one transaction; nothing for SpiceDB), and `grant` refuses
+  `site_role#member` (`not allowed: <rel>: role membership is set with
+  assignRole`).
+
+SpiceDB stays the store for everything granted to a role (model, field,
+function and item grants to `site_role:<id>#member`).
+
 ### 10.9 SpiceDB as ormize's permission plugin (`permission`)
 
 `SpiceDbPermission` (one role) implements ormize's `Permission`:
@@ -1206,6 +1394,17 @@ the map; `set(role, p)`; `role(id)` (nothing for an unknown role);
 `for_context(&Value)` → `None` (not gated) for the system, else the role's,
 or nothing without a role.
 
+**Functions.** `function_schema` adds `definition function { relation call:
+role#member }`; a function's object id is its name with `.` as `/`
+(`function_object_id`, `function_name`). `load` also looks up
+`function#call` (no `function` definition: none granted);
+`SpiceDbPermission::may_call(name)`, `.call(names)` (by hand);
+`SpiceDbPermissions::may_call(&ctx, name)`: the system always, else the
+context's role's grant, nothing without a role. No model grant implies a
+function grant. `AUTHZ_FUNCTIONS` = `"spicedb:functions"`
+(`Event<Vec<String>>`, allowed by `SpiceDbSlice`): the names a role can be
+granted; the slice serving functions (parton-temporalize) adds them.
+
 ### 10.10 Following SpiceDB (`watch::ChangeWatcher`)
 
 `ChangeWatcher::spawn(authz, types, period, refresh)` follows SpiceDB's
@@ -1215,7 +1414,10 @@ after changes, collecting a burst for 150 ms into one run; after a
 reconnect (it may have missed changes); and every `period` (at least 1 s:
 for what no relationship announces, such as a new role row). `.refresh()`
 runs one now and waits; `.poke()` asks for one soon; refreshes never
-overlap; `.stop()` ends the task (waits up to 10 s; also on drop).
+overlap; `.stop()` ends the task (waits up to 10 s; also on drop). The
+stream is read by a task of its own like the materializer's, so a slow
+refresh never stalls it; silence is normal here (no probe), and the
+periodic refresh covers a stream that died quietly.
 `TemporalizeSlice` and `ContextSlice` use it with `PERMISSION_TYPES` =
 `["model", "model_field"]`.
 
@@ -1269,8 +1471,136 @@ subject relation): `owns()`, `owns_rel(rel)`.
   write queues its old and its new resource id (once if unchanged) in the
   writing transaction: every writer is covered (GraphQL, temporalize,
   workflows, CSV, plain SQL) and a rolled-back write queues nothing.
-  Triggers `source` installed for copies it no longer lists are dropped,
-  with their queued rows.
+- **A removal fails closed at its commit.** For a copy whose subject is a
+  plain column (a user: `revoke_column()`), a write that removes a row's
+  relationship (a delete, or an update changing its resource or subject;
+  with a `filter`, any update) also revokes it in the writing transaction,
+  by `parton_authz_revoke` (the precise revoke of §10.6's provisional rows,
+  with `authz_revoke_rules`: per schema relation, the set kinds the grants
+  cannot follow, the materialized permissions it feeds and grants directly,
+  the arrows through it), and the removal is recorded in
+  `authz_copy_pending (id, copy, resource, subject, applied_at,
+  applied_token)`. An object's (copy DDL v3; set-based since v4): by
+  `parton_authz_revoke_object(type, id, relation, subject_type, subject)`:
+  the object's grants through the relationship (its subject's sets
+  `<subject>#<name>` for each arrow `relation->name`) go, and every user in
+  those sets leaves what derives from it, by the same walk and fallback as
+  `parton_authz_revoke` (since copy DDL v4 for all of them in one
+  statement, recursive over `(user, set)` pairs, rather than a walk per
+  user: a large client's thousands of members cost one statement);
+  recorded pending the same way (keyed by the
+  object subject), held by the materializer through every batch that
+  writes a grant or a membership (and every rebuild) until the copy's sync
+  marks it applied. Additions of an object's relationship stay eventual
+  (nothing provisional: they fail closed). The trigger first takes the materializer
+  checkpoint row `FOR SHARE`, so a materializer batch in flight commits
+  before it and the next one reads the pending row. The request role reads
+  and writes neither table.
+- **An addition is visible at its commit.** A plain copy (no `filter`)
+  whose subject is a user also writes, after any revoke, the row's
+  relationship as provisional rows in the writing transaction
+  (`parton_authz_add`: the user in `<type>:<id>#<relation>` and `user:<id>`,
+  its direct grants, and every set granted through them), which the
+  materializer confirms from SpiceDB or the sweep drops; a role changed
+  (one row updated) is therefore revoked and given in one commit.
+- **The rows own the relation.** The materializer (given the copies by
+  `MaterializerSlice::follow_rows`; `parton-authz` registers its file's)
+  checks the pending removals in every change batch, rebuild and sweep,
+  inside the batch's transaction after its rows are written: one SpiceDB
+  still has (at the batch's revision) that no committed row implies is
+  revoked again, so no recompute, rebuild or sweep brings it back while
+  SpiceDB is behind (or down), and what the rows still give that user
+  (`RelationCopy::expected_for_subject`) is written again as provisional
+  rows after it, so a revoke never takes a new role away. A batch reads
+  only the pending removals it may clear (a row implies them again: one
+  query per copy; or marked, with a fence applied or carried by the batch)
+  and those of the users it writes a grant or a membership for (from the
+  members and grants it read: the only way a batch can undo a revoke; it
+  otherwise only deletes), first before its transaction, then, under the
+  checkpoint lock, the touched users' removals committed since (no
+  removal commits while the batch holds the lock). Only those of touched
+  users are revoked again, all at once (`parton_authz_revoke_set`, the
+  set form of `parton_authz_revoke`: several removals of one user walk
+  their union, so at least as much is revoked; positions without rules
+  fall back to the kinds' coarse revoke), with what the rows still give
+  them read in one query per copy (`expected_for_subjects`) and put back
+  set-based (`parton_authz_add_set`), and the cleared rows dropped in one
+  `DELETE`; `provisional` itself is set-based the same way. The touched
+  users' held removals are read before the batch writes its rows, so it
+  leaves out the memberships their revoke would take at once (each
+  removal's own set and the sets of the permissions its relation feeds on
+  the object) instead of writing them for the revoke to delete; of those,
+  the ones another grant still gives the user (to everyone, to the user,
+  or through a set they are in, not counting the grants the revoke itself
+  deletes) are written first, set-based to a fixpoint, so the revoke
+  decides on the same rows as before and keeps them (`parton-authz`
+  `held` test: a held member who is also staff keeps the client). The
+  revoke deletes the removed relationships' direct and arrow grants by
+  key, never scanning an object's grants per removal (an object can have
+  one grant per user). `BatchStats` (a test hook) splits what a batch
+  spent on held removals into their SQL, the SpiceDB reads and the
+  revoke. SpiceDB is
+  read once per object, or once per relation when the removals span more
+  than 16 objects of it. A batch that writes no row for a held removal's
+  user does no per-removal work, however many are held
+  (`parton-authz` `held` test: 1,001 and 10,000 held). A rebuild (which
+  rewrites everything) reads and revokes them all, under its lock. One a
+  row implies again is cleared. One SpiceDB no longer has is cleared only
+  once the copy's own sync has applied it (`applied_at`, set in the sync's
+  transaction for the pending rows it read before the rows: it deleted the
+  relationship, or found it absent; no later sync of the copy can write it
+  again, as syncs of one copy run one at a time and read the rows after it)
+  **and** the batch's revision provably includes that sync. ZedTokens
+  cannot be compared, so the proof is a fence: the sync writes a fence
+  relationship (`parton_fence:<id>`, recorded as `applied_fence`) in the
+  same SpiceDB write as its last deletes (or alone), so at the same
+  revision, and a removal clears only in a batch that carries that fence or
+  after one has (`authz_fence`); a rebuild clears the marks it read before
+  taking its revision (the checkpoint moves there, so no older batch
+  follows). `applied_token` (the write's ZedToken) is kept for diagnosis
+  only. A change batch from before the sync (another, older removal of the
+  same relationship: remove, re-add, remove again) therefore clears
+  nothing, and the re-add's batch finds the second removal pending and
+  revokes it again until the second sync's batch. A marked removal with no
+  fence the materializer can see (marked without a materializer, or by an
+  older version, or whose fence was not recorded within the fence TTL) is
+  given one by the sweep, written then. A batch that read SpiceDB before
+  a stale write of the relationship (a sync that read the row before its
+  delete) likewise clears nothing, and the write's own batch finds it
+  pending and revokes it again. A cleared removal's sets are recomputed in
+  that batch. The materializer follows one copy per relation owned,
+  registered once a file's apply succeeded (a file that fails its checks
+  never reaches it). Triggers `source` installed for copies it no longer
+  lists are dropped, with their queued rows.
+- **Versions.** `ensure_queue_ddl` (run by `install_triggers` and the
+  materializer's `READY`, under an advisory lock) creates the tables
+  idempotently, installs the set forms (`parton_authz_revoke_set`,
+  `parton_authz_add_set`: only this version's materializer calls them;
+  replaced on every start, a version that changes them names them anew),
+  and installs the functions (`parton_copy_enqueue`,
+  `parton_authz_revoke`, `parton_authz_add`) only when `authz_copy_ddl`
+  records no version or an older one than `COPY_DDL_VERSION` (2): never over
+  a newer one, never again over the same one. The functions read only the
+  rules of their version (`authz_revoke_rules.version`). The materializer
+  writes its rule set (`authz_revoke_rule_sets`, keyed by a digest of the
+  rules and the user type) once: a start that finds its digest only moves
+  `seen_at` (every instance refreshes it hourly while it runs). Two schemas
+  running at once (a rolling deploy) keep both rule sets, and the functions
+  revoke by their union (at least what either would), so nothing is
+  rewritten back and forth; the lease holder's sweep drops a set no process
+  refreshed for 24 hours (`drop_stale_rule_sets`, which takes the time so a
+  test can move the clock); the functions grant and revoke exactly the
+  union of the live sets of their version, no more (`tests/copy_ddl.rs`).
+  The first deploy of version 2 replaces the version-1 table
+  `authz_revoke_rule`; a version-1 process (from before the version table:
+  it rewrote its rules and functions on every start, with no check) must
+  not run after the upgrade. If one starts anyway, it replaces the trigger
+  function: version 2's carries a marker (`-- parton-copy-ddl 2`), and
+  `repair_queue_functions` (the lease holder's sweep, and every
+  `ensure_queue_ddl` at the same version) finds it missing and reinstalls
+  version 2's functions, logging an error; until then that process's
+  trigger revokes nothing (its rule table is gone), so stop it. A version
+  newer than this one is never repaired over.
 - `drain(db, authz, materializer, copies, limit)`: in one transaction,
   takes up to `limit` queue rows of these copies (`FOR UPDATE SKIP LOCKED`:
   several instances share the queue), runs `sync_resource` once per
@@ -1304,6 +1634,9 @@ roles:                                   # every role the file names
     fields: { Location.state: [readonly], User.email: [hide] }   # Model.field -> hide / readonly
     items:                               # subtree grants to the role's site role (the default role's: to user:*)
       - { site: main, path: /portal/**, grant: [viewer] }        # site optional with one site
+    functions: [notes.archive]           # named functions it may call (* = every one):
+                                         # function:notes/archive#call@role:<id>#member, owned;
+                                         # a name no slice serves (AUTHZ_FUNCTIONS) is a problem
 site_roles:
   - { site: main, role: public, default: true }   # the anonymous / no-role default
   - { site: main, role: client }
@@ -1428,8 +1761,8 @@ its migrations.
 ## 11. parton-temporalize
 
 **Purpose.** temporalize-rs (Temporal activities and generic workflows over
-ormize) as a slice: every `DATA_MODELS` model on one queue, with signed
-caller contexts.
+ormize) as a slice: every `DATA_MODELS` model's activities on a queue of its
+own, named functions, after-call hooks, signed caller contexts.
 
 ### 11.1 Event and constants
 
@@ -1438,43 +1771,69 @@ caller contexts.
   (queue, workflow type, activity type and Temporal headers), context:
   PartonContext }`. A handler can inspect, rewrite or refuse (return an
   error) every request.
-- `DEFAULT_QUEUE` = `"parton.models"`. Re-exports `temporalize`, `ErrorType`,
-  `Failure`, `Op`, `Origin`, `Request`, `Temporalize`, `Validation`.
+- `TEMPORALIZE_FUNCTIONS` = `"temporalize:functions"`: `Event<Vec<Function>>`
+  on `DB_READY`, before the engine is built: slices add their named
+  functions (`Function::read` / `Function::write(name, handler(..))`,
+  `<service>.<verb>`, a service no model has).
+- `TEMPORALIZE_AFTER` = `"temporalize:after"`: `Signal<CallRecord>`, once
+  per call (refused ones too) after its transaction. `CallRecord { op,
+  function: Option<String>, model, context: Option<Value> (the rebuilt
+  context; `None` when refused before it was rebuilt), user_id:
+  Option<i64> (the rebuilt context's user, else, refused before that, the
+  user of a context whose signature verifies; never an unverified claim),
+  system, mutating, request, origin, outcome }`, `.refused()` (a caller
+  error). A handler's error is logged and changes nothing.
+- `QUEUE_PREFIX` = `"parton"` (model queues `parton.<Model>`,
+  `model_queue(m)`), `FUNCTION_QUEUE` = `"parton.functions"`. Re-exports
+  `temporalize`, `handler`, `CallRecord`, `Completion`, `ErrorType`,
+  `Failure`, `Function`, `FunctionCx`, `Op`, `Origin`, `Request`,
+  `Temporalize`, `Validation`.
 
 ### 11.2 Builder and lifecycle
 
 | Method | Effect |
 | --- | --- |
 | `TemporalizeSlice::new(key)` | HMAC key (≥ 32 random bytes, shared by every process that starts workflows or runs workers) |
-| `.queue(q)` | default `parton.models` |
+| `.queue(q)` | every model and function on this one queue (default: `parton.<Model>` each, functions on `parton.functions`) |
 | `.options(|o| o)` | adjust temporalize options after the slice's own (queue naming, permission resolver, validation hook) |
 | `.permissions(SpiceDbPermissions)` | use these instead of reading SpiceDB (no refreshes) |
 | `.rls(app_role)` | every call under `parton_data::rls_config(app_role)`; **the default is `parton_data::APP_ROLE`** |
 | `.without_rls()` | calls run as the connecting role (tools; apps without policies) |
 | `.max_age(d)` | how long signed contexts are valid (default `DEFAULT_MAX_AGE`, 24 h) |
 | `.refresh_every(d)` | re-read every role's permissions at least this often (default 5 min) |
-| `.signer()`, `.sign(ctx, hostname)`, `.engine()`, `.refresh_roles(&loaf)` | |
+| `.signer()`, `.sign(ctx, hostname)`, `.sign_caller(ctx_json)`, `.engine()`, `.refresh_roles(&loaf)`, `.may_call(ctx, name)` | |
+| `.call_function(&loaf, caller_ctx, name, input, options)` | sign the caller (user and site), run `functionWorkflow` through `TemporalizeClient` (workflow queue; the function's queue for its activity), wait; one attempt and 60 s unless `options` say otherwise; a `ClientError` (`kind` for a caller error) |
 
 - `DB_READY`: build the registry from `DATA_MODELS`, an ormize SeaORM
-  pool, and `Temporalize::new(registry, pool, options)` with every model on
-  the one queue, `resolve_permission` = `SpiceDbPermissions::for_context`,
-  `validate` = the hook below, and the RLS config. Every non-system call then
+  pool, and `Temporalize::new(registry, pool, options)` with queue prefix
+  `parton` without the datasource (`parton.<Model>`), function queue
+  `parton.functions`, workflow queue `workflow_queue(&loaf)`,
+  `resolve_permission` = `SpiceDbPermissions::for_context`,
+  `authorize_function` = `SpiceDbPermissions::may_call` (the system always;
+  a role with `function:<service>/<verb>#call@role:<id>#member`; refused:
+  as an unknown function), `validate` = the hook below, an `after` hook that
+  emits `TEMPORALIZE_AFTER`, and the RLS config; then every
+  `TEMPORALIZE_FUNCTIONS` function is registered (a bad or duplicate name
+  fails `DB_READY`). Every non-system call then
   runs in one transaction as the app role; on a backend other than Postgres
   temporalize opens none.
-- `SPICEDB_SCHEMA`: adds `model_schema`.
+- `SPICEDB_SCHEMA`: adds `model_schema` and `function_schema`
+  (`definition function { relation call: role#member }`).
+- `AUTHZ_FUNCTIONS` (parton-spicedb's): the registered functions' names.
+- `TEMPORAL_QUEUES`: every model and function queue.
 - `READY`: `refresh_roles` (every role from `ROLES`, from SpiceDB), unless
   `.permissions(..)` was given; then a `ChangeWatcher` (§10.10) on
-  `model` / `model_field` runs `refresh_roles` after each change and every
+  `model` / `model_field` / `function` runs `refresh_roles` after each change and every
   `refresh_every`. `parton-graphql`'s `grant` also calls it.
-- `TEMPORAL_WORKER`: on a queue the engine serves,
-  `temporalize::temporal::register(opts, engine, queue, false)`: the
-  generic workflows (`createWorkflow`, `mutateWorkflow`, ...) and every
-  hosted model's **per-model activities** `<model-service>.<op>`
-  (`temporalize::model_service_name`, lowercase kebab-case: `user.count`,
-  `site-role.findAll`, `note.mutate`). With the default one queue that is
-  every model's; models split onto queues of their own
-  (`.options(..)` setting temporalize's `queue_name`) are each served only by their queue's
-  worker, and an activity refuses a model it does not host. A request may
+- `TEMPORAL_WORKER`: on the workflow queue,
+  `temporalize::temporal::register_workflows` (the generic workflows and
+  `functionWorkflow`; each schedules its activity on the request's
+  `activityQueue`, which the client fills from the queue map); on every
+  queue, `register_activities`: the hosted models' **per-model activities**
+  `<model-service>.<op>` (`temporalize::model_service_name`, lowercase
+  kebab-case: `user.count` on `parton.User`, `site-role.findAll` on
+  `parton.SiteRole`) and the hosted functions. An activity refuses a model
+  (or function) its queue does not host. A request may
   leave `model` out (the activity names it); one that names another model
   is refused as `UnknownModel`.
 - `SHUTDOWN`: stop the watcher, drop the engine (its hook holds the loaf).
@@ -1527,9 +1886,9 @@ The validation hook, before every request runs:
 
 ## 12. parton-workflows
 
-**Purpose.** parton's core mutations as Temporal workflows on
-`CORE_QUEUE` = `"parton.core"`, system-only; and the workflow mutation
-plugin.
+**Purpose.** parton's core mutations as Temporal workflows on the
+workflow queue, their activities on `CORE_QUEUE` = `"parton.core"`,
+system-only; and the workflow mutation plugin.
 
 ### 12.1 Inputs
 
@@ -1539,7 +1898,9 @@ plugin.
 - `GrantInput { context, changes }`, `AssignRoleInput { context, user_id,
   site_id, role_id: Option<i64> }`, `ProvisionInput { context, subject,
   user_name, email, first_name, last_name }`, `SyncInput { context, spec:
-  StructureSpec, id }`.
+  StructureSpec, id }`; each also `activity_queue: Option<String>` (the
+  queue its activities run on; absent: the workflow's own; `Workflows`
+  sets `CORE_QUEUE`).
 
 ### 12.2 Activities (`CoreActivities`)
 
@@ -1549,7 +1910,7 @@ plugin.
 | `parton.provisional` | `MaterializerSlice::provisional` in its own transaction (no-op without a materializer) |
 | `parton.spicedbWrite` | `Authz::write(updates)`, returns the revision |
 | `parton.planRole` | the site's site roles: touch `site_role:<target>#member@user:<id>`, delete the user from every other site role of the site; a role not mapped to the site → `Parton.Validation` |
-| `parton.provisionUser` | find a user by `subject`; update email / first / last name, or insert (`disabled = false`); empty subject or user name → `Parton.Validation`; an insert that hits a unique constraint re-reads by subject (a concurrent provisioning won: its id) and otherwise fails non-retryably with `Parton.Conflict` `the user name is already taken` |
+| `parton.provisionUser` | find a user by `subject`; update email / first / last name, or (with `link`) link the one user with the verified email (§12.5), or insert (`disabled = false`); empty subject or user name → `Parton.Validation`; an insert that hits a unique constraint re-reads by subject (a concurrent provisioning won: its id) and otherwise fails non-retryably with `Parton.Conflict` `the user name is already taken` |
 | `parton.syncStructure` | `parton_spicedb::structure::sync` (§10.11) with the materializer if loaded; returns how many relationships changed; a bad spec → `Parton.Validation` |
 
 Caller errors are non-retryable `ApplicationFailure`s; everything else is a
@@ -1570,7 +1931,9 @@ succeeds. There is no outbox table.
 
 ### 12.4 Client
 
-`Workflows::new(client)`, `::from_loaf(&loaf)`, `.queue(q)`;
+`Workflows::new(client)`, `::from_loaf(&loaf)` (the jam's workflow queue),
+`.queue(q)` (where workflows start, default `parton.workflows`),
+`.activity_queue(q)` (default `CORE_QUEUE`);
 `grant(context, changes)`, `assign_role(context, user, site, role)` (ids
 `parton-grant-<nanos>` / `parton-assign-role-<nanos>`), `provision_user(input)`
 (id `parton-provision-<subject>`, so concurrent logins of one user run it
@@ -1582,13 +1945,49 @@ activity waits for that transaction's row lock and copies what committed
 
 ### 12.5 `WorkflowsSlice`
 
-`TEMPORAL_WORKER` on `CORE_QUEUE`: registers `CoreActivities` and the four
-workflows. `OAUTH_LOGIN`: signs a system context, runs
+`TEMPORAL_WORKER`: `CoreActivities` on `CORE_QUEUE`, the four workflows on
+the workflow queue; `TEMPORAL_QUEUES` adds `CORE_QUEUE`. `OAUTH_LOGIN`: signs a system context, runs
 `provision_user` (user name = `preferred_username`, else email, else
 subject; first/last name from `given_name` / `family_name`), and records the
 parton user id in the login's claims under `PARTON_USER_ID_CLAIM` =
 `"parton:user_id"`. A failure refuses the login (403); a new subject whose
 user name another user has fails at once (`Parton.Conflict`).
+
+**Linking by verified email** (`WorkflowsSlice::new().link_verified_email(
+EmailLinking::default())`, off by default; the policy and the provider's
+`email_verified` claim, `true` or `"true"`, go into `ProvisionInput.link` /
+`.email_verified`). A subject no user has, with a non-empty email, is
+matched against `lower(btrim(users.email))` in one transaction (rows
+locked):
+
+- no user has it: a new user, as above;
+- exactly one user, the provider asserted `email_verified`, the user has
+  no subject, is not disabled, holds none of `EmailLinking::exclude_roles`
+  (by `roles.name`, default `["admin"]`: as `users.role_id`, or as a row
+  of `EmailLinking::membership_table`, default `user_site_roles`, on any
+  site; a membership table name that is not a plain identifier counts as
+  holding one), cannot `manage` any `site` in SpiceDB
+  (`EmailLinking::exclude_site_managers`, default `true`; a fully
+  consistent `LookupResources`, when the schema has `site#manage`: a site
+  admin by a direct `site:<id>#admin@user:<id>` relationship, which the
+  admin `grant` mutation can write, holds no role row; a failed lookup is
+  retried) and has no local password (a row in
+  `EmailLinking::password_table`, default `user_passwords`; none if the
+  table does not exist), unless `EmailLinking::with_password(true)`: the
+  user's `subject` is set (`WHERE subject IS NULL`), so the login is that
+  user (same id, role rows, memberships);
+- otherwise (unverified, more than one user, disabled, an excluded role, a
+  password, another subject's already, linked meanwhile): refused,
+  non-retryably, as `Parton.Refused` `the login was refused`; the reason
+  is logged, never returned.
+
+Never by user name: a user name another user has is still the conflict
+above. A privileged account (an excluded role) is linked only explicitly,
+by an admin: `parton_workflows::link_subject(db, user_id, subject)` sets
+the user's subject if it has none and no other user has that subject
+(`LinkError::{NoUser, Linked, SubjectTaken, Invalid}` otherwise; the row
+locked, nothing changed on a refusal). It checks nothing about its caller:
+the app exposes it to admins only (a CLI command, an admin-only function).
 
 ### 12.6 `WorkflowMutationsSlice` (ormize mutation plugin)
 
@@ -1614,13 +2013,38 @@ A mutation with no entries (gqlize runs a mutation field's JSON lists before
 its CSV uploads, so a CSV-only request brings an empty one) writes nothing
 and starts no workflow; temporalize refuses empty mutations.
 
+**Bounded, truthfully.** The caller waits at most the call timeout
+(`parton_temporal::call_timeout`): the workflow's execution timeout, its
+activity bounded by what is left of it, no commit within temporalize's
+margin of the activity's deadline, and the wait itself capped at the
+timeout plus 5 s. Every write runs under a fenced workflow id
+(`parton-write-<Model>-<op>-…`); temporalize's commit fence
+(`Options::commit_fence`, set by `parton-temporalize` on Postgres) records
+it in the write's own transaction just before it commits
+(`parton_write_committed(id, result)`, security definer: `committed`, the
+rows, the transaction's user, in `parton_write_fences`, owner only; it takes
+only a fenced id, and removes records older than a day eight at a time).
+On any failure but a refusal (`!ClientError::refused()`: a timeout; a
+workflow the client lost track of, `ClientError::lost()`, i.e. a start
+error, whose workflow may have started, or a transport or server error
+while waiting; or the workflow's own failure, which an earlier attempt's
+commit may still beat) the caller takes the key as `abandoned`
+(`parton_temporalize::fence::take`, waiting up to 15 s for a commit in
+flight): a committed write (by the same caller) is answered as done with
+its rows; otherwise nothing was saved, then or later (a late commit's own
+record is refused, and it rolls back), and the answer is
+`parton_temporal::NO_WORKER` for a timeout or a lost workflow, else the
+failure's own answer below; if the wait runs out,
+`parton_temporal::OUTCOME_UNKNOWN`. The
+claimed models' queues are in `TEMPORAL_AWAITED`.
+
 The write's activity is tried `WRITE_ATTEMPTS` (3) times, 200 ms then
 400 ms apart (`write_activity_options()`, unless the request sets its own
 `activity_options`): the caller waits for the answer, and Temporal's default
 policy would retry a write the database keeps refusing for ever.
 
-Errors: a caller failure becomes `Not permitted: <message>` (the guard's
-wording is kept); a write the caller's input made fail keeps ormize's
+Errors: out of time is answered as above (never as a refusal); a caller
+failure becomes `Not permitted: <message>` (the guard's wording is kept); a write the caller's input made fail keeps ormize's
 wording, as a direct write answers it: a constraint the database refused
 (`Validation error`, `SQLITE_CONSTRAINT: …`) or a required field left out
 (`notNull Violation: <Model>.<field> cannot be null`); any other failure
@@ -1714,6 +2138,8 @@ Added to the schema of each role named in `admin_roles`:
    `model_field#hide`, `model_field#readonly`, `item#viewer`,
    `item#editor`, `item#private_viewer`.
 2. `site_role:<id>#member` (role membership) only if the caller can `manage`
+   (refused outright when membership is row-owned, §10.8: set it with
+   `assignRole`)
    the site role's site, and `site:<id>#admin` only if the caller can
    `manage` that site: `check(site:<id>, manage, user:<caller>)` at `Full`
    (the `site` definition is `parton-items`'; without it nothing passes).
@@ -1896,18 +2322,41 @@ storage (RustFS; path-style URLs).
   its item's (apply them only when the `files` table exists, i.e. with
   `FilesSlice`).
 - `S3Config { endpoint, bucket, access_key, secret_key, region,
-  public_endpoint }`, `from_env()` (`S3_ENDPOINT`, `S3_BUCKET`,
+  public_endpoint, timeouts }`, `from_env()` (`S3_ENDPOINT`, `S3_BUCKET`,
   `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` default
-  `us-east-1`, `S3_PUBLIC_ENDPOINT` optional); `Debug` hides the keys.
-  `Store` uses presigned requests (60 s) over reqwest (rusty-s3).
+  `us-east-1`, `S3_PUBLIC_ENDPOINT` optional, `StoreTimeouts::from_env`);
+  `Debug` hides the keys. `Store` uses presigned requests (60 s) over
+  reqwest (rusty-s3), bounded by `StoreTimeouts { connect, read, request }`
+  (10 s / 30 s per read / 120 s): connecting, each read (the headers, then
+  every body chunk: an idle timeout, so `get` / `get_stream` downloads are
+  never cut off while they move), and each request answered whole (put,
+  delete, list, the bucket checks). Unit test
+  `a_store_that_never_answers_fails_within_the_bounds` (a stub server
+  that never answers, or stalls half-way through a body).
 - `Store` (from `FilesSlice::store()` or `Store::new(&config)`), for apps
   and workers:
   - `put(key, content_type, body)`, `get(key)` (a `reqwest::Response`),
-    `delete(key)` (missing is done), `ensure_bucket()`;
+    `delete(key)` (a missing object is done), `ensure_bucket()`;
   - `get_stream(key) -> Option<ObjectStream { content_type,
     content_length, stream }>`: the body as a `Stream` of `Bytes` chunks,
     never buffered whole (`None`: no such object; `.collect()` for small
     ones);
+  - errors read S3's XML error body (`S3Error { status, code, message }`,
+    `S3Error::parse`): only a `404` whose code is `NoSuchKey`, or that has
+    none, is "no such object" (`None` from `get_stream`, done for
+    `delete`); a missing bucket (`404 NoSuchBucket`), refused credentials
+    (`403`: `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`)
+    and any other failure are errors naming the status and code
+    (`object store: get answered 404 Not Found (NoSuchBucket: …)`): a
+    configuration error to fix or retry, never "missing";
+  - `check_bucket()`: one listing of at most one key; for workers at
+    startup. Fails with `object store: the bucket `<b>` does not exist at
+    <url> (…NoSuchBucket…); create it, or fix S3_BUCKET / S3_ENDPOINT`,
+    `object store: the bucket `<b>` at <url> refused these credentials
+    (403 Forbidden (<code>: …)); check S3_ACCESS_KEY_ID /
+    S3_SECRET_ACCESS_KEY and the bucket's policy`, `object store: checking
+    the bucket `<b>` at <url> answered <status> (<code>: …)`, or `object
+    store: cannot reach <url> to check the bucket `<b>`: <error>`;
   - `presign_get(key, expires_in, &GetOptions { content_disposition,
     content_type })` and `presign_put(key, expires_in, &PutOptions {
     content_type, content_disposition }) -> Presigned { url, headers,
@@ -2128,15 +2577,15 @@ The TS `apps/server` on these slices. Slices: `SeaOrmSlice`, `DataSlice`
 `ModelSchemaSlice`, `authz.materialize(MaterializerSlice::new()
 .materialize("item", MATERIALIZE))`, `ItemsSlice`, `EventLogSlice`
 (`items`), `AuthzFileSlice` (base policies: items, and files when loaded),
-`TemporalSlice` (workers on
-`parton.core` and `parton.models`), `TemporalizeSlice` (key
+`TemporalSlice` (`poll_from_env`: every queue
+the slices serve unless `PARTON_TEMPORAL_QUEUES` picks a subset), `TemporalizeSlice` (key
 `PARTON_SIGNING_KEY`; RLS as `parton_app`, the default), `WorkflowsSlice`,
 `WorkflowMutationsSlice` for `Site`, `SiteRole`, `User`, `Role`, `Config`,
 `AxumSlice` (memory sessions), `AuthLocalSlice` (admin role `admin`;
 forgot / reset password with `RESET_URL` when email is on), `ContextSlice`,
 `graphql` (admin role `admin`), `GqljdtSlice`, `HealthzSlice`,
 `MetricsSlice`; optionally `EmailSlice` (`SMTP_HOST`; templates from
-`EMAIL_TEMPLATES`; a worker on `parton.email`), `CorsSlice` (`CORS_ORIGINS`, credentials on),
+`EMAIL_TEMPLATES`; its activities on `parton.email`), `CorsSlice` (`CORS_ORIGINS`, credentials on),
 `FilesSlice` (`S3_ENDPOINT` set) and `OAuthSlice` (`OIDC_ISSUER`; prefix
 `/auth.api`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` enables the browser
 login).
@@ -2241,8 +2690,9 @@ Temporal). The rules:
 - a provisional row SpiceDB never confirms is dropped by the sweep after
   `provisional_ttl`;
 - **removals fail closed and apply before additions**: a removed member
-  leaves every set the changed relation feeds, and the materializer restores
-  what SpiceDB still grants;
+  leaves the sets that derive from the removed relationship (precisely on
+  Postgres, every set of the kinds it feeds elsewhere; see "Provisional
+  rows"), and the materializer restores what SpiceDB still grants;
 - confirmed rows are never downgraded to provisional.
 
 ### 24.6 Signed contexts in Temporal
@@ -2309,7 +2759,8 @@ kept.
    `login failed` / `login refused`, never the provider's `error` value;
    reasons are logged (`tests/oauth.rs` checks the callback body).
 9. After login only on-site paths are redirect targets (`return_to`
-   checks; `//evil`, absolute URLs and `\` are refused).
+   checks; `//evil`, absolute URLs, `\`, control characters and
+   whitespace, lookalikes and their percent-encoded forms are refused).
 10. The login flow is single-use, bound to state, nonce and PKCE S256, and
     expires after 10 minutes; the session id is cycled at login; logout
     flushes the session from the store; logins last `session_ttl` and are
@@ -2365,6 +2816,22 @@ kept.
     `authz_file_owned` (per source), plus the relations its copies own;
     relationships written by anything else survive apply, revoke and
     re-grant. Re-applying an unchanged file changes nothing.
+23a. A copy's rows own its relation: a removal of a user's relationship
+    is revoked in the writing transaction and stays revoked through every
+    recompute, rebuild and sweep until SpiceDB no longer has it (or a row
+    implies it again); with row-owned role membership (§10.8) a demotion
+    applies to the gate, the schema and RLS at its commit, whatever SpiceDB
+    is doing.
+23b. Holding removals costs what a batch touches, not how many are held
+    (`tests/held.rs`, 1,001 and 10,000 held, the copies synced by hand):
+    a batch that writes no row for their users runs the same few
+    statements and no SpiceDB read for them at either count; one that
+    writes them all back (a staff change recomputing their sets) revokes
+    them again in a constant number of statements, inside 20 s at 10,000
+    (the app's wait is 60 s); none comes back, and they clear once the
+    sync's fence is applied. A removal marked applied with no usable fence
+    (none, expired, an old format) is given one by the sweep and cleared,
+    never held forever, and stays revoked meanwhile.
 24. Row conditions (`when`, `filter`, `insert_check`) are trusted SQL from
     code or the deployment's file, never request input; they are checked
     for slips (no `;`, comments or unbalanced parentheses / quotes), and
@@ -2420,13 +2887,15 @@ and `ui_live` stack tests)
 ## 26. Configuration and environment variables
 
 The crates read environment variables only in the `from_env` constructors
-listed; everything else is builder configuration.
+listed (and the connect timeouts at `INITIALIZE` when the builder set none);
+everything else is builder configuration.
 
 | Variable | Read by | Meaning |
 | --- | --- | --- |
 | `SPICEDB_ENDPOINT`, `SPICEDB_PRESHARED_KEY` | `SpiceDbSlice::from_env` | gRPC endpoint (`http://host:50051`) and key; both required |
 | `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE` | `TemporalSlice::from_env` (Temporal's config loader; also `temporal.toml`) | default `localhost:7233`, `default` |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_PUBLIC_ENDPOINT` | `S3Config::from_env` | region defaults to `us-east-1`; the public endpoint (optional) is the host presigned URLs name |
+| `S3_CONNECT_TIMEOUT`, `S3_READ_TIMEOUT`, `S3_REQUEST_TIMEOUT` | `StoreTimeouts::from_env` | 10 s to connect; 30 s per read (headers, then each body chunk: an idle timeout, so streamed downloads are never cut off while they move); 120 s for a whole non-streamed request |
 | `AUTHZ_FILE` | `parton-server` | the authorization file (default: the built-in `authz.yaml`) |
 | `ADDR`, `DATABASE_URL` | examples | listen address; database (`todo-api`, `greetings`, `library-graphql` default to `sqlite::memory:`; `parton-server` requires it) |
 | `PARTON_SIGNING_KEY` | `parton-server` | the `TemporalizeSlice` HMAC key (≥ 32 random bytes) |
@@ -2435,11 +2904,14 @@ listed; everything else is builder configuration.
 | `MAILHOG_SMTP`, `MAILHOG_API` | `parton-email` tests | your own MailHog (`host:port`, `http://host:port`) |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT` | `parton-server` | OIDC; the redirect enables browser login (`/auth.api/...`) |
 | `CORS_ORIGINS` | `parton-server` | comma-separated origins (credentials on) |
+| `PARTON_TEMPORAL_CONNECT_TIMEOUT`, `PARTON_SPICEDB_CONNECT_TIMEOUT`, `PARTON_DB_CONNECT_TIMEOUT` | `TemporalSlice`, `SpiceDbSlice`, `SeaOrmSlice` at `INITIALIZE`, unless set on the builder | how long start retries a transient connection failure (default 30 s each; `30`, `30s`, `500ms`, `2m`) |
+| `PARTON_TEMPORAL_QUEUES`, `PARTON_TEMPORAL_WORKER_THREADS`, `PARTON_TEMPORAL_CALL_TIMEOUT` | `parton-server` (`TemporalSlice::poll_from_env`) | which queues this process polls (default all; e.g. `parton.workflows`, `parton.*,!parton.email`; `none`: API-only); worker threads (default 1); how long a request waits for a worker (default 30 s) |
 | `REDIS_URL` | session tests | Redis session tests (feature `redis`) |
 | `FOUNDATION`, `CARGO_WRAPPER`, `SPICEDB_IMAGE`, `RUSTFS_IMAGE` | `test-support/spicedb-stack.sh` | foundation scripts (default `~/dev/billing/test-support/foundation`), cargo runner (default `/var/tmp/parton-cargo.sh`), images |
 
-Notable defaults: app role `parton_app`; temporalize queue `parton.models`;
-core queue `parton.core`; session cookie `parton.sid` (24 h inactivity);
+Notable defaults: app role `parton_app`; workflow queue `parton.workflows`;
+model queues `parton.<Model>`, functions `parton.functions`; core queue
+`parton.core`; one shared worker thread; session cookie `parton.sid` (24 h inactivity);
 login TTL 8 h; JWKS refresh 60 s; leeway 30 s; shutdown timeouts 30 s;
 materializer lease 30 s, provisional TTL 10 min; data cache 5 min; items
 page cache 30 s (and a new generation per `authz_version`); permission
@@ -2476,7 +2948,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-core` | `role_hex`; context JSON; waterfall; extractor from host and user |
 | `parton-data` | roles from the database; anonymous default site/role; own and explicit roles; disabled role falls back; role upsert once; site by id; field hash on gqlize writes; `rls_config` (with `app.role_id`) unit test; `tests/core_model.rs`: an app entity adds `users.is_booking_target` (core entity still writes the table, the gqlize model reads and writes the field), a missing core column or unknown model fails start; **`getCurrentUser` for a role that may not read `User`**: the caller's own row and role, `null` for anonymous, no `User` list or other field |
 | `parton-authz` | `tests/file.rs`: the parton-server file parses; problems name their place; unknown keys and bad YAML; copies and relationships may not overlap; definitions, policies and materialization |
-| `parton-auth-local` | argon2id / bcrypt (c2's `$2b$05$`) verification and rehash flags; rate limiter windows (in SQLite, seen by a second limiter); over HTTP (SQLite, memory sessions, with `ContextSlice` listed after it): **login cycles the session id, logout flushes** (`GET` 405 and a form 415 leave the session; a JSON request gets `{"redirect": "/"}`), email as name; **rate limits hold across two replicas on one database and across a restart**; **every failure answers the same** (wrong password, unknown, disabled, no password, oversized, non-JSON `415`); **legacy hash rehashed on first login**; **rate limits per account (unknown names too) and per address**; **forgot answers the same for any name, reset token single use and expiring**, stored hashed; disabled after login loses the session; needs sessions |
+| `parton-auth-local` | argon2id / bcrypt (c2's `$2b$05$`) verification and rehash flags; rate limiter windows (in SQLite, seen by a second limiter); over HTTP (SQLite, memory sessions, with `ContextSlice` listed after it): **login cycles the session id, logout flushes** (`GET` 405 and a form 415 leave the session; a JSON request gets `{"redirect": "/"}`), email as name; **rate limits hold across two replicas on one database and across a restart**; **every failure answers the same** (wrong password, unknown, disabled, no password, oversized, non-JSON `415`); **legacy hash rehashed on first login**; **rate limits per account (unknown names too) and per address**; **forgot answers the same for any name, reset token single use and expiring**, stored hashed; disabled after login loses the session; **a reset or `set_password` ends every session of the user (two browsers), not another user's; a login's own rehash keeps its session; the generation only grows**; the reset mail's `name` falls back to the user name; needs sessions |
 | `parton-email` | placeholders escaped / flattened / not rescanned; MJML renders and a value cannot inject markup or leave an attribute; seeding from a directory (idempotent, attachments, bad file fails start); **re-seeding adds missing templates, follows unedited ones (attachments too), and keeps an admin's edit** on every later seed; unknown template and bad recipient refused; queued without Temporal; models hide `secretData` and attachment `data` |
 | `parton-temporalize` | in-process engine (no Temporal server): signed context rebuilt from the database; **unsigned, tampered, other-key, expired (or expiry-extended) and disabled contexts refused**; `TEMPORALIZE_REQUEST` validates every request and sees the model's registered name however the request spelled it. With `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` (a queue of its own): per-model activities (`user.count`, `site.count`) called by name with the model left out and headers claiming the system: a signed context verified and rebuilt (the member's own role, never the headers'), no context / unsigned / tampered / disabled / expired refused, another model than the activity's refused, and only verified requests reach the waterfall |
 | `parton-gqljdt` | `GQLTDate` → timestamp; gqlize's other scalars → unknown, documents unchanged, no error logged; each role gets only its own document (redirects, CBOR); documents follow a schema rebuild |
@@ -2485,6 +2957,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-spicedb` (unit) | zed rendering, decomposition, dependencies, merging, bad schemas; RLS DDL for hierarchies, model tables, OR-ed checks with conditions, foreign keys, other types and fixed objects, identifier and condition checks; permission plugin fields and roles; relationship parsing; structure specs; copies (checks, ownership, diff order) |
 | `parton-items` (unit) | subtree globs; dynamic prefixes; schema valid |
 | `parton-spicedb` `tests/connection.rs` | a server that accepts and never answers: unary and streamed calls end `DEADLINE_EXCEEDED` after the request timeout; connecting to nothing fails fast |
+| `parton-files` (unit) `s3_error_bodies_tell_a_missing_object_from_a_missing_bucket`, `only_a_missing_key_reads_as_missing` | S3 error bodies parsed (code, message, entities); only `NoSuchKey` or a code-less 404 is missing; `NoSuchBucket`, `403` codes and others are errors naming the code; against a stub server: `get_stream` / `delete` / `check_bucket` on `NoSuchKey`, `NoSuchBucket`, `403 AccessDenied`, `200` |
 | `parton-files` (unit) | stable presigning: the same URL within a bucket, a new one in the next, other keys / options differ, `expires_at` from the bucket's start; bucket and expiry checked |
 | examples | `todo-api` CRUD; `library-graphql` over HTTP; `greetings` (needs Temporal) |
 | `packages/ui` (vitest, `pnpm test`) | the JTD cleaner on graphql-jtd 4.0 shapes (lists, unions, interfaces, enums, fragments, unused variables); the client's wire (JSON POST, multipart with `GraphQL-Require-Preflight`, login / logout, forgot / reset password, CBOR and JSON schemas, errors); the managers (schema then page, layouts and placeholders, 404, schema reload on login / logout, redirect to `to`); contract tests on fixtures parton-rs served (§31.6) |
@@ -2523,7 +2996,8 @@ starts an in-memory SpiceDB (random preshared key) and a RustFS container
 `DATABASE_URL`, `SPICEDB_*`, `TEMPORAL_*` and `S3_*` (bucket
 `parton-files`) passed in `PARTON_DOCKER_ARGS`. On exit it tears down only
 the run; the foundation stays up. With no arguments it runs `-p
-parton-spicedb --test stack --test connection`. A run of `parton-spicedb`
+parton-spicedb --test stack --test connection --test copy_ddl --test
+watch`. A run of `parton-spicedb`
 also starts a second SpiceDB of its own (`$RUN_ID-spicedb-restart`) and
 gives the cargo container the Docker socket (`--group-add` its group) with
 `SPICEDB_RESTART_ENDPOINT` / `SPICEDB_RESTART_CONTAINER`, so
@@ -2538,13 +3012,18 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | Stack test | Covers |
 | --- | --- |
 | `parton-spicedb` `rls_follows_spicedb` | rebuild then stream; every user's visible items **agree with SpiceDB's own `check`**; incremental role join and grant removal; inserts checked against ancestors; **provisional grant visible at once and dropped when never confirmed; provisional removal fails closed and stays removed**; **a change batch held after its reads while a rebuild commits is dropped, not committed over the rebuild, and the stream restarts from the rebuild's revision**; **`wait_materialized` returns only once an addition and a removal written straight to SpiceDB are in RLS**, and removes its fence; role per site from `site_role` membership with default fallback; **a role change applies to every following request** (three changes, each followed by 6 s of requests through a fresh `SpiceDbRoles::new()` reading the recorded token, with SpiceDB's default 5 s quantization; `MinimizeLatency` alone is sampled and reported, and does answer the old role); the system is unfiltered |
+| `parton-spicedb` `the_change_stream_survives_drops_and_stalls` | the materializer reaches SpiceDB through an in-process TCP proxy (keepalive off, `watch_liveness` 4 s; writes go straight to SpiceDB): **the connection dropped mid-stream and refused for 2 s**: nothing applied meanwhile, then the restarted stream applies the removal and the additions made during the outage (restarts counted as `errors`); **the open connections stop forwarding but stay open**: a probe, then a `stall`, then a new connection, and the removal and addition made during the stall applied within the liveness bound; a quiet, live stream is probed and never restarted |
+| `parton-spicedb` `merged_batches_overflows_and_old_fences` | straight to SpiceDB, `watch_capacity` 32, `fence_scan` 1 s: **20 changes (a write each) arriving while a batch is held at the gate are applied as one merged batch** (no third batch), the checkpoint the last write's token; **48 changes while a batch is held overflow the read-ahead**: an `overflow` restart from the checkpoint, every change applied, the checkpoint the last write's; **a fence relationship no batch saw** (written while no materializer ran, the checkpoint moved past it), two hours old, **is deleted by the sweep with no rebuild**, and a fresh one stays. Unit tests `merged_batches_keep_order_and_the_right_checkpoint`, `merged_batches_respect_their_caps`, `fence_ids_tell_when_they_were_written` |
 | `parton-spicedb` `calls_recover_after_a_restart_and_time_out_while_hung` | the restartable SpiceDB paused: a call ends `DEADLINE_EXCEEDED` within the timeout, then works once unpaused; restarted: once it serves again the same `Authz` works on its first call (reads and writes) |
 | `parton-workflows` `core_mutations_run_as_workflows` | grant and assign role visible to RLS when the workflow returns; **a user's context is refused (`Parton.Forbidden`)**; removing the role removes access; provisioning idempotent by subject and updates the profile; **a taken user name fails at once and creates nothing**; `OAUTH_LOGIN` records `parton:user_id` |
 | `parton-graphql` `each_role_gets_its_schema_at_graphql_api` | with the model policies and the materializer: **rows through `/graphql.api` follow RLS** (a note model with row grants: each caller sees only its rows); **temporalize writes follow RLS** (an invisible or view-only note is unchanged and absent from the answer, an editable one changes); every role's SDL passes graphql-jtd's validation; claimed-model write runs as `mutateWorkflow` for the caller's role; hidden field absent, read-only field not in inputs; CSV upload runs as `csvWorkflow` (activity `config.csv`); every temporalize request comes through its model's own activity (`<model-service>.<op>`); anonymous gets the default role's schema (no users, no mutations); admin sees users and can `grant`; **a grant applies without a restart, and so does a change written to SpiceDB directly**; **the system models are never writable** (`model:Site#mutate` granted, yet the admin's schema has no `Role` / `Site` / `SiteRole` mutation or create input); **refused grants** (global role, role membership or site admin without `manage`, a non-grantable relation, `mutate` on a system model) and `assignRole` without `manage` write nothing; both pass once the caller manages the site; anonymous cannot grant; batching |
+| `parton-graphql` `failed_writes_are_answered_from_their_fence` (after `each_role_gets_its_schema_at_graphql_api`) | a worker process connected straight to Temporal and an API process whose client goes through a TCP proxy (2 s RPC retries), call timeout 10 s, test hooks on `configs` (a slow insert before the fence record, a slow `COMMIT` after it; sequences count each fence record and each take): **a commit in flight is waited for and answered done** (`a_commit_in_flight_is_waited_for_and_answered_done`); **committed, then the caller's connection stalls and its wait runs out: done with the rows** (`committed_then_the_caller_times_out_is_answered_done`); **a late commit is refused by the engine once the caller took the key: `NO_WORKER`, nothing stored** (`a_late_commit_is_refused_once_the_caller_took_the_key`); **the connection dropped while waiting (a transport error, `lost()`), before the commit: `NO_WORKER` before the timeout, the write's record refused, nothing stored** (`a_connection_lost_before_the_commit_is_no_worker_and_refused`), **after it: done with the rows** (`a_connection_lost_after_the_commit_is_done`); **a start that never reached the server: `NO_WORKER`, never run** (`a_lost_start_is_answered_truthfully`) |
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`**; **re-import with `ImportMode::Sync`**: new paths added with their structure, a changed item updated in place (same id, template dropped), missing items kept without `remove_missing`, the file's grants written and another grant kept; the same file again changes nothing; with `remove_missing` the missing rows and their SpiceDB relationships are gone; the reader sees the synced page |
 | `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
 | `parton-files` `presigns_lists_streams_and_deletes_by_prefix` | list by prefix (pages, sizes); a 3 MiB object streams in several chunks; a missing object is `None`; presigned GET with content-disposition / content-type overrides, a tampered URL and an expired one are 403; a stable presigned URL is the same twice, works though signed at its bucket's start (also 14 minutes back) and is 403 once its expiry passed; presigned PUT refuses another content type and stores the signed one; expiry bounds and header injection refused; delete by prefix removes only under it and refuses the empty prefix |
+| `parton-files` `bucket_errors_are_never_a_missing_object` | against RustFS: `check_bucket` passes on the run's bucket and a missing key is `None`; a missing bucket fails `check_bucket` ("does not exist", `NoSuchBucket`), `get_stream`, `get` and `delete` with `NoSuchBucket`; a wrong secret fails `check_bucket` ("refused these credentials", `403 Forbidden (<code>`) and `get_stream` / `delete`, never as missing |
 | `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants (**the default role's to `user:*`, so anonymous callers see its pages**), static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; **copies follow their rows at run time**: memberships created, deleted and moved through GraphQL, and written with plain SQL, reach SpiceDB and RLS with no sync call (the slice's follower drains what the triggers queued), a rolled-back write queues nothing, the queue drains, a full sync afterwards has nothing to do; **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
+| `parton-authz` `hide_lock_and_move_revoke_members_at_commit` | SNPhotography's shape (filtered copies, no follower: synced by hand): **hiding a location, locking a document and moving a location to another client revoke at commit** what every member reached through the removed relationship (`parton_authz_revoke_object`), held through a batch recomputing the object and through a rebuild; **the move is held through a rebuild and an unrelated change batch** while SpiceDB still lists the old client, and the new client's member gets it only once synced; with SpiceDB paused (a SpiceDB of the run's own) the same, and nothing comes back until it is up and synced |
 | `parton-event-log` | as §27.3, on the run's Postgres |
 | `parton-server` `ui_live` | `@parton/ui`'s live tests (`packages/ui/__tests__/live`) against these slices: each role's graphql-jtd 4.0 document through the `/gqljdt.api` redirect; pages through `getPage` (layout and sublayouts from values, children, dynamic `rest`, invisible and missing pages `null`); operations the role cannot run are not sent; roles for the admin; `getCurrentUser` in every role's schema (`null` for anonymous, the admin as itself); **local login through `parton-auth-local`** (`POST /auth.api/login`, a wrong password refused the same way, the answer carries the user with email and role, the session cookie): the schema reloads to the user's role (`admin`), `getCurrentUser` is that user, logout ends it (the old cookie no longer works); multipart upload with the preflight header; `text/plain` → 415 and multipart without preflight → 400. Needs `node` in the cargo container (`PARTON_DOCKER_EXTRA`) and `packages/ui/node_modules`; skipped otherwise |
 
@@ -2642,7 +3121,8 @@ access, so only the system (the owner) reads them.
 | `.min_password_len(n)` | 8 characters (at most `MAX_PASSWORD_BYTES` = 1024 bytes) |
 | `.account_limit(l)` / `.ip_limit(l)` | 5 / 30 failed logins per 15 min |
 | `.forgot_limits(per_ip, per_account)` | 10 requests / 3 mails per hour |
-| `.trust_forwarded_for(b)` | off: the peer address (`ConnectInfo`); on: the last `X-Forwarded-For` entry |
+| `.trusted_proxies(blocks)` | `Vec<Cidr>` (`Cidr::parse_list("10.0.0.0/8, ::1")`, e.g. from `TRUSTED_PROXIES`); default none. A peer (`ConnectInfo`) in a block is a proxy: the client is the rightmost `X-Forwarded-For` entry that is not in a block (all of them in blocks: the leftmost; none: the proxy); any other peer is the client, its header ignored. Every client behind the proxy gets its own per-address limit, and neither a client's own `X-Forwarded-For` (left of what the proxy appended) nor a direct client's header changes its address. The blocks must contain only the proxies: a client whose own address is in a block is skipped like a proxy, so the entry left of it (its own) becomes its address and it can choose its limit (so `10.0.0.0/8` is right only if nothing else in it reaches the server) |
+| `.trust_forwarded_for(b)` | off: the peer address (`ConnectInfo`); on: the last `X-Forwarded-For` entry, from any peer (only when every connection comes through a proxy that sets it; prefer `trusted_proxies`, which wins when set) |
 | `.queue(q)` | `parton.core` (`setPasswordWorkflow`) |
 | `.hash_params(HashParams)` | argon2id 19 MiB, t = 2, p = 1 |
 
@@ -2664,8 +3144,11 @@ has passed; Postgres or SQLite), a check reads the key's row, and expired
 rows are deleted every 256 counts per process. A failure to read the limits
 answers `503` (fail closed).
 
-A name matches `lower(user_name)`, else `lower(email)` (up to 5 users,
-each password tried), after trimming and lowercasing. Login steps: rate
+A name matches `lower(trim(user_name))`, else `lower(trim(email))` (up to
+5 users, each password tried), the name typed trimmed and lowercased: a
+user name or email stored with surrounding spaces still logs in, and an
+expression index on `lower(trim(user_name))` / `lower(trim(email))`
+serves the lookup. Login steps: rate
 limit check (account `login:a:<name>`, address `login:i:<ip>`); candidates
 and their passwords; verification off the runtime (`spawn_blocking`), or a
 dummy argon2id verification when there is none; a disabled user, an
@@ -2675,11 +3158,27 @@ clears the account counter, rehashes a legacy or old-parameter hash
 `AuthUser { subject: users.subject or "local:<id>", username, email, name,
 roles: [], source: Session, claims: {sub, preferred_username, email,
 given_name, family_name, amr: ["pwd"], exp, "parton:user_id": id,
-"parton:auth": "local"} }`.
+"parton:auth": "local", "parton:session_generation": g} }`, where `g` is
+the `user_passwords.session_generation` of the row whose hash it
+verified.
+
+**A password change ends every session of the user.** `user_passwords`
+has `session_generation` (bigint, default 0); every write of a password
+(`store_hash`: a reset, `setPassword`'s activity, `set_password`,
+`import_hash`) moves it to the greater of itself + 1 and the clock (unix
+microseconds), so it only grows, even across a row removed and written again;
+a login's own rehash does not move it. Every request's layer (§29.4)
+compares the session's generation (none: 0, a login from before
+generations) with the row's: a different one, or no row, ends the
+session (flushed), as a disabled user's does. The session that changed
+the password ends too (a reset is usually made signed out; an admin who
+sets their own password signs in again). An OIDC session is not affected
+(it never used the password).
 
 Forgot: the first matching user that is enabled, has a local password and
 an email gets, at most `per_account` times an hour, a `password_resets` row
-and an email (`NewEmail` to the user's address: data `firstName`,
+and an email (`NewEmail` to the user's address: data `name` (whom to
+greet: the first name, else the user name), `firstName`,
 `lastName`, `userName`, `email`, `expiresMinutes`; secret `resetUrl`
 (`{reset_url}?token=…`) and `token`). Reset: password rules, then in one
 transaction: find the row by token hash; `UPDATE … SET used_at = now WHERE
@@ -2693,7 +3192,9 @@ On `HTTP_LAYERS`, ordered outside `ContextSlice` (`depends(on(HTTP_LAYERS)
 .optional_before(["parton-context"]))`): a request without `Authorization`
 whose session holds an unexpired `SessionUser` with `parton:auth = "local"`
 gets the user, reloaded by `parton:user_id`, as a `UserRef` extension
-(ContextSlice step 1). A disabled or missing user's session is flushed.
+(ContextSlice step 1). A disabled or missing user's session is flushed,
+and so is one whose `parton:session_generation` is not the user's
+password row's (the password changed or was removed).
 
 ### 29.5 `setPassword` and the API
 
@@ -2732,7 +3233,7 @@ hash, which no password matches; those users reset their password.
 | --- | --- |
 | `email_templates` (`EmailTemplate`) | `id`, `name` (unique), `kind` (`generic`), `subject`, `body` (MJML), `fields` (JSON, `[]` when a create leaves it out), `seeded_hash` (what seeding last wrote; not a GraphQL field) |
 | `email_template_attachments` (`EmailTemplateAttachment`) | `id`, `template_id` → templates (cascade), `name` (file name or content id), `kind` (`attachment` / `inline`), `content_type`, `contents` (text, not sent), `data` (bytes; not a GraphQL field) |
-| `emails` (`Email`) | `id`, `to`, `user_id` → users (set null; the `user` relation), `template_id` → templates (cascade), `data` (JSON), `secret_data` (JSON; not a GraphQL field; cleared when sent or failed), `schedule`, `sent`, `failed`, `attempts`, `error`, `sent_at`, `created_at` |
+| `emails` (`Email`) | `id`, `to`, `user_id` → users (set null; the `user` relation), `template_id` → templates (set null, nullable: deleting a template keeps its emails, as the old foreign key did; an unsent one without a template is marked failed), `data` (JSON), `secret_data` (JSON; not a GraphQL field; cleared when sent or failed), `schedule`, `sent`, `failed`, `attempts`, `error`, `sent_at`, `created_at` |
 
 The models are added to `DATA_MODELS` (unless `.without_models()`), so
 `parton-server` gives them model policies and admin grants like every

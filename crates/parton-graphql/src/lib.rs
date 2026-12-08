@@ -302,8 +302,9 @@ pub const DEFAULT_GRANTABLE: [(&str, &str); 7] = [
 ];
 
 /// Whether the caller (a request context) can `manage` site `site_id` in
-/// SpiceDB (`site:<id>#manage`, which `parton-items` defines).
-async fn manages(loaf: &Loaf, ctx: &Value, site_id: &str) -> bool {
+/// SpiceDB (`site:<id>#manage`, which `parton-items` defines): what
+/// `assignRole` (and `grant` of a site's role membership) checks.
+pub async fn manages(loaf: &Loaf, ctx: &Value, site_id: &str) -> bool {
     let Some(user) = ctx
         .get("user")
         .and_then(|u| u.get("id"))
@@ -343,16 +344,149 @@ async fn site_of_site_role(loaf: &Loaf, id: &str) -> Option<String> {
         .map(|sr| sr.site_id.to_string())
 }
 
+/// The object types whose ids are parton's own rows' integer ids (`users`,
+/// `roles`, `sites`, `site_roles`): a relationship naming one must name an
+/// existing row by its canonical id.
+const ROW_TYPES: [&str; 4] = ["user", "role", "site", "site_role"];
+
+/// An object id as SpiceDB takes it (`[a-zA-Z0-9/_|\-=+]`, up to 1024
+/// characters) that cannot be mistaken for another object: a number is
+/// written without a sign or leading zeros (SpiceDB compares ids as text,
+/// so `site_role:042` is not `site_role:42`), and the ids of [`ROW_TYPES`]
+/// are such numbers.
+pub fn canonical_object_id(ty: &str, id: &str) -> bool {
+    let spicedb = !id.is_empty()
+        && id.len() <= 1024
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_|-=+".contains(&b));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let canonical_number = |s: &str| digits(s) && (s == "0" || !s.starts_with('0'));
+    // a signed number is never canonical
+    let signed = id.strip_prefix(['+', '-']).is_some_and(digits);
+    let number_ok = !digits(id) || canonical_number(id);
+    let row_ok = !ROW_TYPES.contains(&ty) || (canonical_number(id) && id.parse::<i32>().is_ok());
+    spicedb && !signed && number_ok && row_ok
+}
+
+/// Whether SpiceDB's schema takes `rel`: its resource type exists and has
+/// the relation (not a permission), the relation allows the subject's type
+/// (a plain object, `type:*` or `type#relation`, exactly as written in the
+/// definition), and every id is canonical ([`canonical_object_id`]).
+/// Returns why not.
+pub fn check_relationship(schema: &AuthzSchema, rel: &Rel) -> Result<(), String> {
+    use parton_spicedb::model::SubjectType;
+    let (ty, relation) = (rel.resource.ty.as_str(), rel.relation.as_str());
+    if !schema.types().iter().any(|t| t == ty) {
+        return Err(format!(
+            "invalid relationship {rel}: there is no type `{ty}`"
+        ));
+    }
+    let Some(allowed) = schema.relation_subjects(ty, relation) else {
+        return Err(format!(
+            "invalid relationship {rel}: `{ty}` has no relation `{relation}`"
+        ));
+    };
+    let subject = &rel.subject;
+    let sty = subject.object.ty.as_str();
+    let wildcard = subject.object.id == "*";
+    let fits = allowed.iter().any(|a| match (a, &subject.relation) {
+        (SubjectType::Type(t), None) => t == sty && !wildcard,
+        (SubjectType::Wildcard(t), None) => t == sty && wildcard,
+        (SubjectType::Set(t, r), Some(sr)) => t == sty && r == sr && !wildcard,
+        _ => false,
+    });
+    if !fits {
+        let written = match (&subject.relation, wildcard) {
+            (_, true) => format!("{sty}:*"),
+            (Some(r), _) => format!("{sty}#{r}"),
+            (None, _) => sty.to_string(),
+        };
+        return Err(format!(
+            "invalid relationship {rel}: `{ty}#{relation}` does not take `{written}` subjects"
+        ));
+    }
+    if !canonical_object_id(ty, &rel.resource.id) {
+        return Err(format!(
+            "invalid relationship {rel}: `{}` is not a {ty} id",
+            rel.resource.id
+        ));
+    }
+    if !wildcard && !canonical_object_id(sty, &subject.object.id) {
+        return Err(format!(
+            "invalid relationship {rel}: `{}` is not a {sty} id",
+            subject.object.id
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the row of a [`ROW_TYPES`] object exists (other types: yes).
+async fn row_exists(loaf: &Loaf, ty: &str, id: &str) -> Result<bool, String> {
+    use sea_orm::PaginatorTrait;
+    let Ok(id) = id.parse::<i32>() else {
+        return Ok(!ROW_TYPES.contains(&ty));
+    };
+    let db = SeaOrmSlice::from_loaf(loaf).map_err(|e| e.to_string())?;
+    let n = match ty {
+        "user" => user::Entity::find_by_id(id).count(&db).await,
+        "role" => parton_data::role::Entity::find_by_id(id).count(&db).await,
+        "site" => parton_data::site::Entity::find_by_id(id).count(&db).await,
+        "site_role" => {
+            parton_data::site_role::Entity::find_by_id(id)
+                .count(&db)
+                .await
+        }
+        _ => return Ok(true),
+    };
+    n.map(|n| n > 0).map_err(|e| e.to_string())
+}
+
+/// [`check_relationship`] against the schema the slices declared, then
+/// the rows it names: a user, role, site or site role must exist. Returns
+/// why not (a database failure says so, without the details).
+pub async fn validate_relationship(loaf: &Loaf, rel: &Rel) -> Result<(), String> {
+    let schema = loaf
+        .get::<SpiceDbSlice>()
+        .ok_or_else(|| "the spicedb slice is not loaded".to_string())?
+        .schema()
+        .map_err(|e| e.to_string())?;
+    check_relationship(&schema, rel)?;
+    for (ty, id) in [
+        (rel.resource.ty.as_str(), rel.resource.id.as_str()),
+        (
+            rel.subject.object.ty.as_str(),
+            rel.subject.object.id.as_str(),
+        ),
+    ] {
+        if id == "*" {
+            continue;
+        }
+        match row_exists(loaf, ty, id).await {
+            Ok(true) => {}
+            Ok(false) => return Err(format!("invalid relationship {rel}: there is no {ty} {id}")),
+            Err(e) => {
+                tracing::warn!(error = %e, "parton-graphql: checking a relationship's rows");
+                return Err(format!("could not check the relationship {rel}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the caller `ctx` (an admin role's request) may make the change
-/// `rel` through the `grant` mutation: an allowlisted `(type, relation)`
-/// ([`GraphqlOptions::grantable`]), or role membership / site admin on a site
-/// the caller can `manage`. Returns the refusal otherwise.
+/// `rel` through the `grant` mutation: a relationship SpiceDB's schema takes
+/// whose rows exist ([`validate_relationship`]), and then an allowlisted
+/// `(type, relation)` ([`GraphqlOptions::grantable`]), or role membership /
+/// site admin on a site the caller can `manage`. Returns the refusal
+/// otherwise, before anything is written.
 pub async fn check_grant(
     loaf: &Loaf,
     ctx: &Value,
     grantable: &[(String, String)],
     rel: &Rel,
 ) -> Result<(), String> {
+    validate_relationship(loaf, rel).await?;
     let (ty, relation) = (rel.resource.ty.as_str(), rel.relation.as_str());
     // the system models are the deployment's configuration: no role writes
     // them (parton_data::SYSTEM_MODELS), so no one grants that
@@ -361,6 +495,10 @@ pub async fn check_grant(
             "not allowed: {rel}: {} is written only by the system",
             rel.resource.id
         ));
+    }
+    // row-owned membership: the rows are its source (assignRole)
+    if let Some(refused) = parton_spicedb::membership::refuse_membership_grant(loaf, rel) {
+        return Err(refused);
     }
     if grantable.iter().any(|(t, r)| t == ty && r == relation) {
         return Ok(());
@@ -509,4 +647,75 @@ pub fn graphql(options: GraphqlOptions) -> GqlizeSlice {
                 Ok(out)
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parton_spicedb::Definition;
+
+    fn schema() -> AuthzSchema {
+        parton_spicedb::base_schema(AuthzSchema::new())
+            .definition(
+                Definition::new("model")
+                    .relation("query", &["role#member"])
+                    .permission("read", &["query"]),
+            )
+            .definition(
+                Definition::new("item").relation("viewer", &["user", "user:*", "role#member"]),
+            )
+    }
+
+    #[test]
+    fn relationships_are_checked_against_the_schema() {
+        let s = schema();
+        let check = |r: &str| check_relationship(&s, &r.parse::<Rel>().unwrap());
+        for ok in [
+            "model:Client#query@role:2#member",
+            "item:7#viewer@user:5",
+            "item:7#viewer@user:*",
+            "item:a-b_c#viewer@role:0#member",
+            "site_role:3#member@user:42",
+        ] {
+            assert_eq!(check(ok), Ok(()), "{ok}");
+        }
+        for (bad, why) in [
+            // the subject type the relation does not take
+            ("model:Client#query@user:5", "does not take `user` subjects"),
+            ("model:Client#query@role:2", "does not take `role` subjects"),
+            (
+                "model:Client#query@role:2#viewer",
+                "does not take `role#viewer`",
+            ),
+            ("site_role:3#member@user:*", "does not take `user:*`"),
+            (
+                "site_role:3#member@role:1#member",
+                "does not take `role#member`",
+            ),
+            // a permission is not a relation, an unknown type or relation
+            ("model:Client#read@role:2#member", "has no relation `read`"),
+            (
+                "model:Client#mutate@role:2#member",
+                "has no relation `mutate`",
+            ),
+            ("nothing:1#member@user:5", "there is no type `nothing`"),
+            // ids that are not the rows they look like
+            ("site_role:042#member@user:42", "is not a site_role id"),
+            ("site_role:3#member@user:007", "is not a user id"),
+            ("site_role:3#member@user:abc", "is not a user id"),
+            (
+                "site_role:99999999999#member@user:1",
+                "is not a site_role id",
+            ),
+            ("item:+4#viewer@user:5", "is not a item id"),
+            ("item:007#viewer@user:5", "is not a item id"),
+        ] {
+            let e = check(bad).expect_err(bad);
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert!(canonical_object_id("model", "Client"));
+        assert!(canonical_object_id("function", "users/create"));
+        assert!(!canonical_object_id("item", "a b"));
+        assert!(!canonical_object_id("item", ""));
+    }
 }

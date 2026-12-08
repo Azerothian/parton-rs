@@ -18,9 +18,10 @@ schema-sync = ["sea-orm/schema-sync"]
 [dependencies]
 sandwich = { workspace = true }
 sea-orm = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "net", "io-util"] }
 
 [lints]
 workspace = true

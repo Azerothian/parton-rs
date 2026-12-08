@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use parton_temporal::{
-    ScheduleSpec, TemporalClient, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED,
-    TEMPORAL_SCHEDULES, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
+    QueueSet, ScheduleSpec, TemporalClient, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED,
+    TEMPORAL_QUEUES, TEMPORAL_SCHEDULES, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
 };
 use sandwich::{events, slice, Dep, Error, Jam, LoadError, Loaf, ResultExt};
 use temporalio_client::{NamespacedClient, WorkflowGetResultOptions, WorkflowStartOptions};
@@ -296,24 +296,127 @@ async fn client_only_without_task_queues() {
     loaf.shutdown().await.unwrap();
 }
 
+/// A TCP proxy to `upstream` on a port of its own: refuses connections for
+/// `closed` (nothing listens), then accepts and drops the first `drop`
+/// connections at once (closed before a byte is read), then
+/// forwards. Returns its address.
+async fn flaky_proxy(upstream: String, closed: Duration, drop: usize) -> String {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    std::mem::drop(probe);
+    tokio::spawn(async move {
+        tokio::time::sleep(closed).await;
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let mut dropped = 0;
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                return;
+            };
+            if dropped < drop {
+                dropped += 1;
+                std::mem::drop(inbound);
+                continue;
+            }
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                if let Ok(mut out) = tokio::net::TcpStream::connect(&upstream).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                }
+            });
+        }
+    });
+    addr.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_retries_a_server_that_refuses_then_drops_connections() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let upstream = address
+        .split_once("://")
+        .map_or(address.as_str(), |(_, a)| a)
+        .trim_end_matches('/')
+        .to_string();
+    // refused for 1 s, then the first three connections dropped
+    let proxy = flaky_proxy(upstream, Duration::from_secs(1), 3).await;
+    let queue = unique("parton-flaky");
+    let greeter = Arc::new(Greeter::new(&queue));
+    let (loaf, report) = Jam::new("t")
+        .slice_arc(greeter.clone())
+        .slice(
+            TemporalSlice::connect(&proxy, &namespace)
+                .unwrap()
+                .connect_timeout(Duration::from_secs(30))
+                .worker(&queue)
+                .shutdown_timeout(Duration::from_secs(20)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let t0 = std::time::Instant::now();
+    loaf.start().await.unwrap();
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t0.elapsed()
+    );
+
+    // the connection works: a workflow runs through the proxy
+    let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+    let handle = client
+        .start_workflow(
+            GreetWorkflow::run,
+            "Flaky".to_string(),
+            WorkflowStartOptions::new(queue.as_str(), unique("wf").as_str()).build(),
+        )
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.get_result(WorkflowGetResultOptions::default()),
+    )
+    .await
+    .expect("workflow finished in time")
+    .unwrap();
+    assert_eq!(result, "Hello, Flaky!");
+    loaf.shutdown().await.unwrap();
+}
+
 // ----- tests without a server -----------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unreachable_server_fails_start() {
-    // nothing listens on port 1
+    // nothing listens on port 1: refused on every attempt, retried for the
+    // connect timeout, then a clear error
     let (loaf, _) = Jam::new("t")
         .slice(
             TemporalSlice::connect("127.0.0.1:1", "default")
                 .unwrap()
+                .connect_timeout(Duration::from_millis(1500))
                 .worker("q"),
         )
         .load()
         .await
         .unwrap();
+    let t0 = std::time::Instant::now();
     let e = loaf.start().await.unwrap_err();
+    let took = t0.elapsed();
     assert!(
         matches!(&e, Error::Handler { slice, event, .. } if slice == "temporal" && *event == "loaf:init"),
         "{e}"
+    );
+    assert!(
+        took >= Duration::from_millis(1400) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    let msg = format!("{e:?}");
+    assert!(
+        msg.contains("cannot connect to http://127.0.0.1:1/")
+            && msg.contains("still failing after 1.5s")
+            && msg.contains("PARTON_TEMPORAL_CONNECT_TIMEOUT"),
+        "{msg}"
     );
     let temporal = loaf.get::<TemporalSlice>().unwrap();
     assert!(matches!(temporal.client(), Err(Error::NotReady(_))));
@@ -507,4 +610,161 @@ async fn schedules_are_created_then_updated_on_restart() {
         .await
         .unwrap();
     loaf.shutdown().await.unwrap();
+}
+
+// ----- a workflow queue and activity queues -------------------------------------
+
+/// A workflow on the workflow queue whose activity runs on another queue.
+#[workflow]
+pub struct SplitWorkflow {
+    input: (String, String),
+}
+
+#[workflow_methods]
+impl SplitWorkflow {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: (String, String)) -> Self {
+        Self { input }
+    }
+
+    #[run]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
+        let (queue, name) = ctx.state(|s| s.input.clone());
+        let mut o = ActivityOptions::start_to_close_timeout(Duration::from_secs(20));
+        o.task_queue = Some(queue);
+        Ok(ctx.execute_activity(EchoActivities::echo, name, o).await?)
+    }
+}
+
+pub struct EchoActivities;
+
+#[activities]
+impl EchoActivities {
+    #[activity]
+    pub async fn echo(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        name: String,
+    ) -> Result<String, ActivityError> {
+        Ok(format!("echo {name}"))
+    }
+}
+
+/// Serves `SplitWorkflow` on the workflow queue and its activity on its
+/// activity queues (adding them to `TEMPORAL_QUEUES`), as parton's slices
+/// do.
+struct Split {
+    activity_queues: Vec<String>,
+}
+
+#[slice(name = "split", depends(TemporalSlice))]
+impl Split {
+    #[on(TEMPORAL_QUEUES)]
+    async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        q.extend(self.activity_queues.iter().cloned());
+        Ok(q)
+    }
+
+    #[on(TEMPORAL_WORKER)]
+    async fn worker(
+        self: Arc<Self>,
+        loaf: Loaf,
+        mut opts: WorkerOptions,
+    ) -> Result<WorkerOptions, Error> {
+        if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
+            opts.register_workflow::<SplitWorkflow>().handler_err()?;
+        }
+        if self.activity_queues.contains(&opts.task_queue) {
+            opts.register_activities(EchoActivities);
+        }
+        Ok(opts)
+    }
+}
+
+async fn split_process(
+    address: &str,
+    namespace: &str,
+    wf: &str,
+    activity_queues: Vec<String>,
+    poll: QueueSet,
+) -> Loaf {
+    let (loaf, report) = Jam::new("t")
+        .slice(Split { activity_queues })
+        .slice(
+            TemporalSlice::connect(address, namespace)
+                .unwrap()
+                .workflow_queue(wf)
+                .poll(poll)
+                .shutdown_timeout(Duration::from_secs(20)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    loaf
+}
+
+/// A process that polls a subset of the queues polls only those: a
+/// workflow it runs waits for its activity until a process polling the
+/// activity's queue starts, which then runs it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_polls_only_its_subset_of_queues() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let wf = unique("parton-wf");
+    let act = format!("{wf}.echo");
+    // the workflow queue only
+    let a = split_process(
+        &address,
+        &namespace,
+        &wf,
+        vec![act.clone()],
+        QueueSet::Only(vec![wf.clone()]),
+    )
+    .await;
+    let ta = a.get::<TemporalSlice>().unwrap();
+    assert_eq!(ta.running_workers(), std::slice::from_ref(&wf));
+    let client = TemporalSlice::client_from_loaf(&a).unwrap();
+    let id = unique("split");
+    let handle = client
+        .start_workflow(
+            SplitWorkflow::run,
+            (act.clone(), "x".to_string()),
+            WorkflowStartOptions::new(wf.as_str(), id.as_str()).build(),
+        )
+        .await
+        .unwrap();
+    // no one polls the activity's queue: the workflow waits
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.get_result(WorkflowGetResultOptions::default())
+        )
+        .await
+        .is_err(),
+        "the activity ran without a worker for its queue"
+    );
+    // a process for the activity's queue only (`PARTON_TEMPORAL_QUEUES` form)
+    let b = split_process(
+        &address,
+        &namespace,
+        &wf,
+        vec![act.clone()],
+        QueueSet::parse(&format!("{wf}.*")),
+    )
+    .await;
+    let tb = b.get::<TemporalSlice>().unwrap();
+    assert_eq!(tb.running_workers(), std::slice::from_ref(&act));
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.get_result(WorkflowGetResultOptions::default()),
+    )
+    .await
+    .expect("the workflow finished once its activity's queue was polled")
+    .unwrap();
+    assert_eq!(out, "echo x");
+    b.shutdown().await.unwrap();
+    a.shutdown().await.unwrap();
 }

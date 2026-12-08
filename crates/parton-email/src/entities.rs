@@ -88,7 +88,10 @@ pub mod email {
         /// address is `to`). Set to null when the user is deleted, as the
         /// old app's foreign key did.
         pub user_id: Option<i32>,
-        pub template_id: i32,
+        /// Its template; set to null when the template is deleted (the
+        /// email stays in the history, as the old app's foreign key kept
+        /// it). An unsent email without one is never sent.
+        pub template_id: Option<i32>,
         /// The placeholders' values.
         pub data: Json,
         /// Values that must not stay in the database (a reset link): used
@@ -106,7 +109,7 @@ pub mod email {
         pub error: Option<String>,
         pub sent_at: Option<DateTimeUtc>,
         pub created_at: DateTimeUtc,
-        #[sea_orm(belongs_to, from = "template_id", to = "id", on_delete = "Cascade")]
+        #[sea_orm(belongs_to, from = "template_id", to = "id", on_delete = "SetNull")]
         pub template: HasOne<super::email_template::Entity>,
         #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "SetNull")]
         pub user: HasOne<parton_data::user::Entity>,

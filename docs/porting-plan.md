@@ -60,8 +60,9 @@ Supersedes the role documents of phase 1 (removed in round 4).
   writing SpiceDB (retried by Temporal); the materializer confirms them from
   the change stream, and drops those SpiceDB never confirms after a TTL.
   Revocations fail closed: the user leaves every set reachable from the
-  revoked one (an over-revoke), and the materializer restores what SpiceDB
-  still grants.
+  revoked one (on Postgres precisely, following the materialized grants;
+  see docs/specifications.md, "Provisional rows"), and the materializer
+  restores what SpiceDB still grants.
 
 ### Decisions (round 3)
 
@@ -91,8 +92,10 @@ Supersedes the role documents of phase 1 (removed in round 4).
   model out), the TS-named generic workflows, `register` and
   `TemporalizeClient`, plus `ModelProxy` for app workflows and request
   hooks (`Options::validate`, with the call's `Origin`).
-- **`parton-temporalize`**: models from `DATA_MODELS`, one queue
-  (`parton.models`), signed contexts (HMAC; only user id, host, system),
+- **`parton-temporalize`**: models from `DATA_MODELS`, a queue per model
+  (`parton.<Model>`) and one workflow queue (`parton.workflows`), named
+  functions granted by SpiceDB (`function#call`) and after-call hooks,
+  signed contexts (HMAC; only user id, host, system),
   rebuilt on the worker from the database, then the `TEMPORALIZE_REQUEST`
   waterfall. gqlize and temporalize are pinned by `rev` on one ormize rev
   (see the workspace `Cargo.toml`).

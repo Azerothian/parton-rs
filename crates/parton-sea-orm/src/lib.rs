@@ -7,7 +7,13 @@
 //!
 //! 1. connects with the [`ConnectOptions`] it was built with, and emits
 //!    [`DB_CONNECTED`] (what the schema itself needs, such as a database
-//!    extension a column type comes from),
+//!    extension a column type comes from). The driver itself waits out a
+//!    refused connection and a server still starting up (for the pool's
+//!    acquire timeout); a connection reset or dropped while connecting is
+//!    retried (never a TLS or certificate failure) with backoff for up to
+//!    the **connect timeout**
+//!    ([`SeaOrmSlice::connect_timeout`], `PARTON_DB_CONNECT_TIMEOUT`,
+//!    default [`DEFAULT_CONNECT_TIMEOUT`]), then start fails,
 //! 2. runs the [`DB_SCHEMA`] waterfall: every contributing slice registers its
 //!    entities on the [`SchemaBuilder`] and returns it,
 //! 3. applies the collected schema according to its [`SchemaMode`],
@@ -63,6 +69,7 @@
 //! ```
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
 use sea_orm::Database;
@@ -103,11 +110,21 @@ pub enum SchemaMode {
     None,
 }
 
+/// The environment variable `INITIALIZE` reads for the connect timeout
+/// (`30`, `30s`, `500ms`, `2m`) when [`SeaOrmSlice::connect_timeout`] was
+/// not set.
+pub const CONNECT_TIMEOUT_ENV: &str = "PARTON_DB_CONNECT_TIMEOUT";
+
+/// How long `INITIALIZE` keeps retrying a connection dropped while
+/// connecting, by default ([`SeaOrmSlice::connect_timeout`]).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The slice. Build it with [`SeaOrmSlice::new`] or
 /// [`SeaOrmSlice::from_url`] and add it to the `Jam`.
 pub struct SeaOrmSlice {
     opts: ConnectOptions,
     schema: SchemaMode,
+    connect_timeout: Option<Duration>,
     db: Mutex<Option<DatabaseConnection>>,
 }
 
@@ -118,6 +135,7 @@ impl SeaOrmSlice {
         SeaOrmSlice {
             opts: opts.into(),
             schema: SchemaMode::default(),
+            connect_timeout: None,
             db: Mutex::new(None),
         }
     }
@@ -134,6 +152,58 @@ impl SeaOrmSlice {
     pub fn schema_mode(mut self, mode: SchemaMode) -> Self {
         self.schema = mode;
         self
+    }
+
+    /// How long `INITIALIZE` keeps retrying a connection reset or dropped
+    /// while connecting before start fails. Unset: [`CONNECT_TIMEOUT_ENV`]
+    /// (`PARTON_DB_CONNECT_TIMEOUT`) when set, else
+    /// [`DEFAULT_CONNECT_TIMEOUT`].
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// The connect timeout `INITIALIZE` uses (see
+    /// [`SeaOrmSlice::connect_timeout`]); an unparsable
+    /// `PARTON_DB_CONNECT_TIMEOUT` is an error.
+    pub fn connect_timeout_value(&self) -> Result<Duration, Error> {
+        if let Some(t) = self.connect_timeout {
+            return Ok(t);
+        }
+        match std::env::var(CONNECT_TIMEOUT_ENV) {
+            Ok(t) if !t.trim().is_empty() => parse_duration(&t).ok_or_else(|| {
+                Error::msg(format!(
+                    "{CONNECT_TIMEOUT_ENV}: not a duration (`30`, `30s`, `500ms`, `2m`): `{t}`"
+                ))
+            }),
+            _ => Ok(DEFAULT_CONNECT_TIMEOUT),
+        }
+    }
+
+    /// [`Database::connect`], retrying a [`transient`] failure with
+    /// backoff (100 ms doubling to 2 s) until the connect timeout.
+    async fn connect(&self) -> Result<DatabaseConnection, Error> {
+        let timeout = self.connect_timeout_value()?;
+        let deadline = Instant::now() + timeout;
+        let mut backoff = Duration::from_millis(100);
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            let e = match Database::connect(self.opts.clone()).await {
+                Ok(db) => return Ok(db),
+                Err(e) if !transient(&e) => return Err(Error::handler(e)),
+                Err(e) => e,
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::msg(format!(
+                    "sea-orm: cannot connect to the database: still failing after {timeout:?} \
+                     ({attempts} attempts; {CONNECT_TIMEOUT_ENV} sets how long to retry): {e}"
+                )));
+            }
+            tokio::time::sleep(backoff.min(left)).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
     }
 
     /// The connection (a cheap clone of the pool handle), from
@@ -156,7 +226,7 @@ impl SeaOrmSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let db = Database::connect(self.opts.clone()).await.handler_err()?;
+        let db = self.connect().await?;
         // available to DB_CONNECTED handlers; a temporary guard, dropped at
         // the `;`: never held across `.await`
         *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
@@ -213,5 +283,167 @@ impl AsRef<DatabaseConnection> for Db {
 impl<A: Send + Sync + 'static> FromCall<A> for Db {
     fn from_call(loaf: &Loaf, _args: &Arc<A>) -> Result<Self, Error> {
         SeaOrmSlice::from_loaf(loaf).map(Db)
+    }
+}
+
+/// A connection the server (or something on the way) dropped while
+/// connecting: reset, aborted, a broken pipe, an early end of stream, or
+/// refused (after the driver's own wait). Anything else (bad credentials,
+/// no such database, a bad URL, the pool's own timeout, TLS: sqlx's `Tls`
+/// error, or an I/O error caused by a certificate or handshake failure,
+/// [`tls_failure`]) is final.
+fn transient(e: &sea_orm::DbErr) -> bool {
+    #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+    if let sea_orm::DbErr::Conn(sea_orm::RuntimeErr::SqlxError(e)) = e {
+        if let sea_orm::sqlx::Error::Io(io) = &**e {
+            use std::io::ErrorKind as K;
+            if tls_failure(io) {
+                return false;
+            }
+            return matches!(
+                io.kind(),
+                K::ConnectionReset
+                    | K::ConnectionAborted
+                    | K::BrokenPipe
+                    | K::UnexpectedEof
+                    | K::ConnectionRefused
+            );
+        }
+    }
+    let _ = e;
+    false
+}
+
+/// Whether `e`, or anything in its source chain, is a TLS failure: a
+/// certificate refused (unknown issuer, wrong name, expired), a handshake
+/// that failed on garbage (TLS spoken to a server without it: rustls'
+/// `InvalidData`), or TLS asked of a client built without it. That is the
+/// configuration's, never transient. A connection dropped or refused, even
+/// mid-handshake (an EOF, a reset), is not: it is the server's state.
+/// Only each error's own `Display` is read (an outer `Debug` repeats the
+/// whole chain).
+#[cfg_attr(
+    not(any(feature = "sqlite", feature = "postgres", feature = "mysql")),
+    allow(dead_code)
+)]
+pub(crate) fn tls_failure(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind as K;
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                K::InvalidData => return true,
+                K::ConnectionReset
+                | K::ConnectionAborted
+                | K::ConnectionRefused
+                | K::BrokenPipe
+                | K::UnexpectedEof => return false,
+                _ => {}
+            }
+        }
+        let text = e.to_string().to_ascii_lowercase();
+        if ["certificate", "x509", "rustls", "tls"]
+            .iter()
+            .any(|m| text.contains(m))
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
+}
+
+/// `30` (seconds), `30s`, `500ms` or `2m`; zero is refused.
+fn parse_duration(s: &str) -> Option<Duration> {
+    let t = s.trim();
+    let (n, unit) = match t.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => (&t[..i], t[i..].trim()),
+        None => (t, "s"),
+    };
+    let n: u64 = n.parse().ok()?;
+    let d = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n.checked_mul(60)?),
+        _ => return None,
+    };
+    (!d.is_zero()).then_some(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An error with a message and a source, as layered transports build.
+    #[derive(Debug)]
+    struct Layer(
+        &'static str,
+        Option<Box<dyn std::error::Error + Send + Sync>>,
+    );
+
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    #[test]
+    fn tls_failures_are_told_from_dropped_connections() {
+        use std::io::{Error as Io, ErrorKind as K};
+        let wrap = |inner: Io| Layer("error communicating with database", Some(Box::new(inner)));
+        assert!(tls_failure(&wrap(Io::new(
+            K::InvalidData,
+            "invalid peer certificate: UnknownIssuer"
+        ))));
+        assert!(tls_failure(&Io::other(Layer(
+            "invalid peer certificate: Expired",
+            None
+        ))));
+        assert!(!tls_failure(&wrap(Io::new(
+            K::UnexpectedEof,
+            "tls handshake eof"
+        ))));
+        assert!(!tls_failure(&wrap(Io::new(
+            K::ConnectionReset,
+            "connection reset by peer"
+        ))));
+        assert!(!tls_failure(&Io::new(
+            K::ConnectionRefused,
+            "Connection refused"
+        )));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn tls_failures_are_never_retried() {
+        use std::io::{Error as Io, ErrorKind as K};
+        let conn = |io: Io| {
+            sea_orm::DbErr::Conn(sea_orm::RuntimeErr::SqlxError(std::sync::Arc::new(
+                sea_orm::sqlx::Error::Io(io),
+            )))
+        };
+        assert!(transient(&conn(Io::new(K::ConnectionReset, "reset"))));
+        assert!(transient(&conn(Io::new(
+            K::UnexpectedEof,
+            "tls handshake eof"
+        ))));
+        assert!(!transient(&conn(Io::new(
+            K::InvalidData,
+            "invalid peer certificate: UnknownIssuer"
+        ))));
+        assert!(!transient(&conn(Io::new(
+            K::InvalidData,
+            Layer("invalid peer certificate: NotValidForName", None)
+        ))));
+        assert!(!transient(&conn(Io::other(Layer(
+            "invalid peer certificate: Expired",
+            None
+        )))));
     }
 }

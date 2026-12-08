@@ -3323,6 +3323,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3658,6 +3659,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -5895,7 +5897,7 @@ dependencies = [
 [[package]]
 name = "temporalize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/temporalize-rs?rev=6d617f58692144ef479ee5a573a24709381c5141#6d617f58692144ef479ee5a573a24709381c5141"
+source = "git+https://github.com/Azerothian/temporalize-rs?rev=13045d35d520cfc5de59c5d37fa5a7554bfa2ca9#13045d35d520cfc5de59c5d37fa5a7554bfa2ca9"
 dependencies = [
  "anyhow",
  "futures",
@@ -5908,6 +5910,7 @@ dependencies = [
  "temporalio-macros",
  "temporalio-sdk",
  "temporalio-workflow",
+ "tokio",
  "tracing",
  "uuid",
 ]

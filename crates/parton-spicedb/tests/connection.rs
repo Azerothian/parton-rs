@@ -1,5 +1,8 @@
 //! The SpiceDB connection's timeouts, keepalive and reconnects.
 //!
+//! - `SpiceDbSlice`'s `INITIALIZE` retries a server that refuses or drops
+//!   its first connections (with `SPICEDB_ENDPOINT`), and fails with a
+//!   clear error after its connect timeout (no SpiceDB needed).
 //! - A server that accepts connections and never answers: every call ends
 //!   with `DEADLINE_EXCEEDED` after the request timeout (no SpiceDB needed).
 //! - With `SPICEDB_RESTART_ENDPOINT` and `SPICEDB_RESTART_CONTAINER` (a
@@ -12,7 +15,8 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use parton_spicedb::{Authz, AuthzOptions, Consistency, Object, Subject};
+use parton_spicedb::{Authz, AuthzOptions, Consistency, Object, SpiceDbSlice, Subject};
+use sandwich::Jam;
 
 fn quick() -> AuthzOptions {
     AuthzOptions::default()
@@ -68,6 +72,106 @@ async fn connecting_to_nothing_fails_fast() {
     let r = Authz::connect_with(&format!("http://{addr}"), "key", quick()).await;
     assert!(r.is_err());
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// A TCP proxy to `upstream` on a port of its own: refuses connections for
+/// `closed` (nothing listens), then accepts and drops the first `drop`
+/// connections at once (closed before a byte is read), then forwards.
+async fn flaky_proxy(upstream: String, closed: Duration, drop: usize) -> String {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    std::mem::drop(probe);
+    tokio::spawn(async move {
+        tokio::time::sleep(closed).await;
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let mut dropped = 0;
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            if dropped < drop {
+                dropped += 1;
+                std::mem::drop(inbound);
+                continue;
+            }
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                if let Ok(mut out) = tokio::net::TcpStream::connect(&upstream).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_slice_retries_a_server_that_refuses_then_drops_connections() {
+    let (Ok(endpoint), Ok(key)) = (
+        std::env::var("SPICEDB_ENDPOINT"),
+        std::env::var("SPICEDB_PRESHARED_KEY"),
+    ) else {
+        eprintln!("skipped: set SPICEDB_ENDPOINT and SPICEDB_PRESHARED_KEY to run");
+        return;
+    };
+    let upstream = endpoint
+        .split_once("://")
+        .map_or(endpoint.as_str(), |(_, a)| a)
+        .trim_end_matches('/')
+        .to_string();
+    // refused for 1 s (a connect used to fail at once), then one
+    // connection dropped. The schema is not written: SpiceDB's is the
+    // other stack tests' (WriteSchema replaces all of it).
+    let proxy = flaky_proxy(upstream, Duration::from_secs(1), 1).await;
+    let (loaf, report) = Jam::new("t")
+        .slice(
+            SpiceDbSlice::new(proxy, key)
+                .options(quick())
+                .write_schema(false)
+                .connect_timeout(Duration::from_secs(30)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let started = Instant::now();
+    loaf.start().await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
+    // the connection works (a call on a dropped connection is retried):
+    // SpiceDB answers, with its schema or that it has none yet
+    if let Err(e) = authz.read_schema().await {
+        assert_eq!(e.code, Some(tonic::Code::NotFound), "{e}");
+    }
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_slice_fails_start_after_the_connect_timeout() {
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let (loaf, _) = Jam::new("t")
+        .slice(
+            SpiceDbSlice::new(format!("http://{addr}"), "key")
+                .options(quick())
+                .connect_timeout(Duration::from_millis(1500)),
+        )
+        .load()
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let e = loaf.start().await.unwrap_err();
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(1400) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    let msg = format!("{e:?}");
+    assert!(
+        msg.contains("still failing after 1.5s")
+            && msg.contains(&format!("cannot connect to `http://{addr}`"))
+            && msg.contains("PARTON_SPICEDB_CONNECT_TIMEOUT"),
+        "{msg}"
+    );
 }
 
 /// `POST` to the Docker Engine API over its socket.

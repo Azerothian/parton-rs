@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
@@ -22,7 +23,8 @@ use pb::watch_service_client::WatchServiceClient;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthzError {
     pub message: String,
-    /// The gRPC status, when SpiceDB answered.
+    /// The gRPC status, when SpiceDB answered; `UNAVAILABLE` when no
+    /// connection could be made ([`Authz::connect_with`]).
     pub code: Option<tonic::Code>,
 }
 
@@ -31,6 +33,22 @@ impl AuthzError {
         AuthzError {
             message: message.into(),
             code: None,
+        }
+    }
+
+    /// Whether the failure may pass by itself (the server starting or
+    /// restarting, a connection dropped on the way): no connection,
+    /// `UNAVAILABLE`, `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, or
+    /// `UNKNOWN` from the transport (a broken pipe). A TLS or certificate
+    /// failure is not (it has no code: the configuration's to fix).
+    pub fn is_transient(&self) -> bool {
+        use tonic::Code;
+        match self.code {
+            Some(Code::Unavailable | Code::Cancelled | Code::DeadlineExceeded | Code::Aborted) => {
+                true
+            }
+            Some(Code::Unknown) => self.message.contains("transport error"),
+            _ => false,
         }
     }
 }
@@ -45,11 +63,74 @@ impl std::error::Error for AuthzError {}
 
 impl From<Status> for AuthzError {
     fn from(s: Status) -> Self {
+        use tonic::Code;
+        // a transport status caused by TLS (a certificate refused, a failed
+        // handshake) is the configuration's: no code, never retried
+        if matches!(
+            s.code(),
+            Code::Unavailable | Code::Unknown | Code::Cancelled | Code::Internal
+        ) && std::error::Error::source(&s).is_some_and(tls_failure)
+        {
+            return AuthzError {
+                message: format!(
+                    "spicedb: TLS failure: {}",
+                    error_chain(std::error::Error::source(&s).expect("checked"))
+                ),
+                code: None,
+            };
+        }
         AuthzError {
             message: format!("spicedb: {:?}: {}", s.code(), s.message()),
             code: Some(s.code()),
         }
     }
+}
+
+/// `e` and its sources, `: `-separated.
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut next = e.source();
+    while let Some(e) = next {
+        out.push_str(": ");
+        out.push_str(&e.to_string());
+        next = e.source();
+    }
+    out
+}
+
+/// Whether `e`, or anything in its source chain, is a TLS failure: a
+/// certificate refused (unknown issuer, wrong name, expired), a handshake
+/// that failed on garbage (TLS spoken to a server without it: rustls'
+/// `InvalidData`), or TLS asked of a client built without it. That is the
+/// configuration's, never transient. A connection dropped or refused, even
+/// mid-handshake (an EOF, a reset), is not: it is the server's state.
+/// Only each error's own `Display` is read (an outer `Debug` repeats the
+/// whole chain).
+pub(crate) fn tls_failure(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind as K;
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                K::InvalidData => return true,
+                K::ConnectionReset
+                | K::ConnectionAborted
+                | K::ConnectionRefused
+                | K::BrokenPipe
+                | K::UnexpectedEof => return false,
+                _ => {}
+            }
+        }
+        let text = e.to_string().to_ascii_lowercase();
+        if ["certificate", "x509", "rustls", "tls"]
+            .iter()
+            .any(|m| text.contains(m))
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
 }
 
 /// `type:id`
@@ -351,8 +432,8 @@ type Svc = InterceptedService<Channel, Bearer>;
 /// backoff; every call [`Authz`] makes is idempotent (relationship writes
 /// are `TOUCH` / `DELETE`), so a retry is safe. Each call (unary, or a
 /// whole streamed answer) is cut off after `request_timeout` with
-/// `DEADLINE_EXCEEDED`; [`Authz::watch`] is not (its stream stays open),
-/// but it has the keepalive.
+/// `DEADLINE_EXCEEDED`; [`Authz::watch`] only while it opens (its stream
+/// stays open), and it has the keepalive.
 ///
 /// Pings are not sent on an idle connection: gRPC servers (SpiceDB
 /// included) close a connection that pings more often than every 5
@@ -418,6 +499,8 @@ pub struct Authz {
     schema: SchemaServiceClient<Svc>,
     watch: WatchServiceClient<Svc>,
     options: AuthzOptions,
+    /// How to open another connection ([`Authz::reconnect`]).
+    target: Arc<(String, String)>,
 }
 
 /// `msg` as a request carrying the call's deadline (`grpc-timeout`), so
@@ -454,16 +537,23 @@ impl Authz {
         let channel = Self::endpoint(endpoint, &options)?;
         let channel = tokio::time::timeout(options.connect_timeout, channel.connect())
             .await
-            .map_err(|_| {
-                AuthzError::msg(format!(
+            .map_err(|_| AuthzError {
+                message: format!(
                     "spicedb: cannot connect to `{endpoint}`: timed out after {:?}",
                     options.connect_timeout
-                ))
+                ),
+                code: Some(tonic::Code::Unavailable),
             })?
-            .map_err(|e| {
-                AuthzError::msg(format!("spicedb: cannot connect to `{endpoint}`: {e}"))
+            .map_err(|e| AuthzError {
+                message: format!(
+                    "spicedb: cannot connect to `{endpoint}`: {}",
+                    error_chain(&e)
+                ),
+                // a TLS failure is the configuration's: no code, never
+                // retried
+                code: (!tls_failure(&e)).then_some(tonic::Code::Unavailable),
             })?;
-        Self::with_channel(channel, preshared_key, options)
+        Self::with_channel(channel, endpoint, preshared_key, options)
     }
 
     /// Like [`Authz::connect_with`], but connects on the first call (and
@@ -474,7 +564,15 @@ impl Authz {
         options: AuthzOptions,
     ) -> Result<Self, AuthzError> {
         let channel = Self::endpoint(endpoint, &options)?.connect_lazy();
-        Self::with_channel(channel, preshared_key, options)
+        Self::with_channel(channel, endpoint, preshared_key, options)
+    }
+
+    /// The same server and options over a connection of its own, opened on
+    /// the first call: for a caller that found this one hung (a stream
+    /// that stopped without the connection closing) and must not wait for
+    /// keepalive to drop it.
+    pub fn reconnect(&self) -> Result<Self, AuthzError> {
+        Self::connect_lazy(&self.target.0, &self.target.1, self.options.clone())
     }
 
     fn endpoint(endpoint: &str, o: &AuthzOptions) -> Result<Endpoint, AuthzError> {
@@ -489,6 +587,7 @@ impl Authz {
 
     fn with_channel(
         channel: Channel,
+        endpoint: &str,
         preshared_key: &str,
         options: AuthzOptions,
     ) -> Result<Self, AuthzError> {
@@ -504,6 +603,7 @@ impl Authz {
             schema: SchemaServiceClient::with_interceptor(channel.clone(), bearer.clone()),
             watch: WatchServiceClient::with_interceptor(channel, bearer),
             options,
+            target: Arc::new((endpoint.to_string(), preshared_key.to_string())),
         })
     }
 
@@ -816,25 +916,37 @@ impl Authz {
 
     /// Changes to relationships of `types` (all types when empty) after
     /// `from` (from now when `None`). Checkpoints with no updates still
-    /// advance the revision. The stream has no request timeout (it stays
-    /// open); a lost connection ends it with an error (keepalive finds a
-    /// silent one), and the caller watches again from its last revision.
+    /// advance the revision. Opening it is bounded by the request timeout;
+    /// the stream is not (it stays open): a lost connection ends it with an
+    /// error (keepalive finds a silent one), and the caller watches again
+    /// from its last revision. A stream can also stop without an error (a
+    /// server that stopped sending on it): the materializer probes a quiet
+    /// stream and restarts it over a new connection
+    /// ([`crate::MaterializerSlice::watch_liveness`]).
     pub async fn watch(
         &self,
         types: &[String],
         from: Option<String>,
     ) -> Result<impl Stream<Item = Result<Changes, AuthzError>> + Send + 'static, AuthzError> {
-        let stream = self
-            .watch
-            .clone()
-            .watch(pb::WatchRequest {
-                optional_object_types: types.to_vec(),
-                optional_start_cursor: from.map(|token| pb::ZedToken { token }),
-                optional_relationship_filters: vec![],
-                optional_update_kinds: vec![],
-            })
-            .await?
-            .into_inner();
+        let mut c = self.watch.clone();
+        let open = c.watch(pb::WatchRequest {
+            optional_object_types: types.to_vec(),
+            optional_start_cursor: from.map(|token| pb::ZedToken { token }),
+            optional_relationship_filters: vec![],
+            optional_update_kinds: vec![],
+        });
+        // opening it (the response headers) is bounded like a call; the
+        // stream itself is not
+        let stream = match self.options.request_timeout {
+            Some(t) => tokio::time::timeout(t, open)
+                .await
+                .map_err(|_| AuthzError {
+                    message: format!("spicedb: Watch did not open within {t:?}"),
+                    code: Some(tonic::Code::DeadlineExceeded),
+                })??,
+            None => open.await?,
+        }
+        .into_inner();
         Ok(stream.map(|item| {
             let r = item?;
             Ok(Changes {
@@ -848,6 +960,89 @@ impl Authz {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error with a message and a source, as layered transports build.
+    #[derive(Debug)]
+    struct Layer(
+        &'static str,
+        Option<Box<dyn std::error::Error + Send + Sync>>,
+    );
+
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    #[test]
+    fn tls_failures_are_told_from_dropped_connections() {
+        use std::io::{Error as Io, ErrorKind as K};
+        let wrap = |inner: Io| {
+            Layer(
+                "transport error",
+                Some(Box::new(Layer(
+                    "client error (Connect)",
+                    Some(Box::new(inner)),
+                ))),
+            )
+        };
+        // certificates and handshakes: the configuration's
+        assert!(tls_failure(&wrap(Io::new(
+            K::InvalidData,
+            "invalid peer certificate: UnknownIssuer"
+        ))));
+        assert!(tls_failure(&wrap(Io::new(
+            K::InvalidData,
+            "received corrupt message of type InvalidContentType"
+        ))));
+        assert!(tls_failure(&wrap(Io::other(
+            "invalid peer certificate: NotValidForName"
+        ))));
+        assert!(tls_failure(&Layer(
+            "Connecting to HTTPS without TLS enabled",
+            None
+        )));
+        // dropped or refused, even mid-handshake: the server's state
+        assert!(!tls_failure(&wrap(Io::new(
+            K::UnexpectedEof,
+            "tls handshake eof"
+        ))));
+        assert!(!tls_failure(&wrap(Io::new(
+            K::ConnectionReset,
+            "connection reset by peer"
+        ))));
+        assert!(!tls_failure(&wrap(Io::new(
+            K::ConnectionRefused,
+            "Connection refused"
+        ))));
+        assert!(!tls_failure(&Layer(
+            "dns error: failed to lookup address",
+            None
+        )));
+    }
+
+    #[test]
+    fn a_status_caused_by_tls_is_never_transient() {
+        use std::io::{Error as Io, ErrorKind as K};
+        let caused = |inner: Io| AuthzError::from(Status::from_error(Box::new(inner)));
+        let tls = caused(Io::new(
+            K::InvalidData,
+            "invalid peer certificate: UnknownIssuer",
+        ));
+        assert!(!tls.is_transient() && tls.code.is_none(), "{tls:?}");
+        assert!(tls.message.contains("UnknownIssuer"), "{tls:?}");
+        // a dropped connection keeps its code
+        let reset = AuthzError::from(Status::unavailable("connection reset"));
+        assert!(reset.is_transient());
+        let plain = caused(Io::new(K::ConnectionReset, "connection reset by peer"));
+        assert_eq!(plain.code, Some(tonic::Code::Unknown));
+    }
 
     #[test]
     fn relationships_parse_and_print() {

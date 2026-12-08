@@ -12,7 +12,9 @@
 //!   an optional `schedule`, and `sent` / `failed`. [`EmailSlice::enqueue`]
 //!   adds an email and starts its workflow.
 //! - **Sending** is a Temporal workflow, `sendEmail` ([`SendEmailWorkflow`],
-//!   one per email, id `<queue>-email-<id>`), on [`EMAIL_QUEUE`]: it waits
+//!   one per email, id `<queue>-email-<id>`), on the workflow queue
+//!   (`parton_temporal::workflow_queue`), its activities on [`EMAIL_QUEUE`]
+//!   (polled by the process with [`EmailSlice::smtp`]): it waits
 //!   until `schedule`, then runs the `parton.email.send` activity (render,
 //!   SMTP through [lettre](https://crates.io/crates/lettre), mark sent),
 //!   retried with backoff ([`EmailSlice::max_attempts`]); a permanent failure
@@ -51,7 +53,8 @@ use lettre::{AsyncSmtpTransport, Tokio1Executor};
 use parton_data::{DataSlice, DATA_MODELS};
 use parton_sea_orm::{Db, SeaOrmSlice, DB_READY, DB_SCHEMA};
 use parton_temporal::{
-    ScheduleSpec, TemporalSlice, WorkerOptions, TEMPORAL_SCHEDULES, TEMPORAL_WORKER,
+    ScheduleSpec, TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_SCHEDULES,
+    TEMPORAL_WORKER,
 };
 use sandwich::{slice, Error, Loaf, ResultExt};
 use sea_orm::{
@@ -225,7 +228,7 @@ pub async fn insert<C: ConnectionTrait>(conn: &C, email: &NewEmail) -> Result<i6
     let row = email::ActiveModel {
         to: Set(email.to.clone()),
         user_id: Set(user_id),
-        template_id: Set(template.id),
+        template_id: Set(Some(template.id)),
         data: Set(email.data.clone()),
         secret_data: Set(email.secret.clone()),
         schedule: Set(email.schedule),
@@ -268,8 +271,10 @@ pub async fn start(loaf: &Loaf, id: i64) -> Result<bool, Error> {
         email_id: id,
         schedule_ms: row.schedule.map(|s| s.timestamp_millis()),
         max_attempts: attempts,
+        activity_queue: Some(queue.clone()),
     };
-    let opts = WorkflowStartOptions::new(queue.as_str(), workflow_id(&queue, id)).build();
+    let wf_queue = parton_temporal::workflow_queue(loaf);
+    let opts = WorkflowStartOptions::new(wf_queue.as_str(), workflow_id(&queue, id)).build();
     match client
         .start_workflow(SendEmailWorkflow::run, input, opts)
         .await
@@ -321,8 +326,8 @@ impl EmailSlice {
         self
     }
 
-    /// The task queue (default [`EMAIL_QUEUE`]); run
-    /// `TemporalSlice::worker(queue)`.
+    /// The activities' task queue (default [`EMAIL_QUEUE`]; the workflows
+    /// run on the workflow queue).
     pub fn queue(mut self, queue: impl Into<String>) -> Self {
         self.queue = queue.into();
         self
@@ -424,7 +429,9 @@ impl EmailSlice {
                 )));
             };
             smtp.sender()?;
-            opts.register_activities(EmailActivities { loaf });
+            opts.register_activities(EmailActivities { loaf: loaf.clone() });
+        }
+        if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
             opts.register_workflow::<SendEmailWorkflow>()
                 .handler_err()?;
             opts.register_workflow::<SweepEmailsWorkflow>()
@@ -433,15 +440,30 @@ impl EmailSlice {
         Ok(opts)
     }
 
+    /// The activities' queue, in the process that sends.
+    #[on(TEMPORAL_QUEUES)]
+    async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        if self.smtp.is_some() {
+            q.push(self.queue.clone());
+        }
+        Ok(q)
+    }
+
     #[on(TEMPORAL_SCHEDULES)]
     async fn schedules(
         self: Arc<Self>,
+        loaf: Loaf,
         mut specs: Vec<ScheduleSpec>,
     ) -> Result<Vec<ScheduleSpec>, Error> {
         if let (Some(cron), true) = (&self.sweep, self.smtp.is_some()) {
             specs.push(
-                ScheduleSpec::new(SWEEP_SCHEDULE, cron, "sweepEmails", self.queue.clone())
-                    .input(serde_json::json!({})),
+                ScheduleSpec::new(
+                    SWEEP_SCHEDULE,
+                    cron,
+                    "sweepEmails",
+                    parton_temporal::workflow_queue(&loaf),
+                )
+                .input(serde_json::json!({ "activity_queue": self.queue })),
             );
         }
         Ok(specs)
@@ -457,6 +479,9 @@ pub struct SendInput {
     pub schedule_ms: Option<i64>,
     #[serde(default = "default_attempts")]
     pub max_attempts: u32,
+    /// The queue the activities run on; absent: the workflow's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
 }
 
 fn default_attempts() -> u32 {
@@ -470,9 +495,13 @@ pub struct FailInput {
     pub reason: String,
 }
 
-/// The sweep's input (none).
+/// The sweep's input: the queue its activity runs on (absent: the
+/// workflow's own).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SweepInput {}
+pub struct SweepInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
+}
 
 fn permanent(kind: &str, message: impl Into<String>) -> ActivityError {
     ActivityError::from(
@@ -525,11 +554,16 @@ impl EmailActivities {
         if row.sent || row.failed {
             return Ok("skipped".into());
         }
-        let template = email_template::Entity::find_by_id(row.template_id)
-            .one(&db)
-            .await
-            .map_err(transient)?
-            .ok_or_else(|| permanent("Parton.Email.Invalid", "the template is gone"))?;
+        let template = match row.template_id {
+            Some(t) => email_template::Entity::find_by_id(t)
+                .one(&db)
+                .await
+                .map_err(transient)?,
+            None => None,
+        };
+        let Some(template) = template else {
+            return Err(record(&db, row, "its template was deleted".into()).await);
+        };
         let attachments = email_template_attachment::Entity::find()
             .filter(email_template_attachment::Column::TemplateId.eq(template.id))
             .order_by_asc(email_template_attachment::Column::Id)
@@ -664,8 +698,10 @@ async fn record(db: &sea_orm::DatabaseConnection, row: email::Model, why: String
     permanent("Parton.Email.Invalid", why)
 }
 
-fn step() -> ActivityOptions {
-    ActivityOptions::start_to_close_timeout(Duration::from_secs(60))
+fn step(queue: &Option<String>) -> ActivityOptions {
+    let mut o = ActivityOptions::start_to_close_timeout(Duration::from_secs(60));
+    o.task_queue = queue.clone();
+    o
 }
 
 /// Send one email: wait for its schedule, send with retries, or mark it
@@ -703,6 +739,7 @@ impl SendEmailWorkflow {
                     .maximum_attempts(input.max_attempts.max(1))
                     .build(),
             )
+            .maybe_task_queue(input.activity_queue.clone())
             .build();
         match ctx
             .execute_activity(EmailActivities::send, input.email_id, opts)
@@ -717,7 +754,7 @@ impl SendEmailWorkflow {
                         email_id: input.email_id,
                         reason,
                     },
-                    step(),
+                    step(&input.activity_queue),
                 )
                 .await?;
                 Ok("failed".into())
@@ -742,8 +779,9 @@ impl SweepEmailsWorkflow {
     #[run(name = "sweepEmails")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<usize> {
         let input = ctx.state(|s| s.input.clone());
+        let q = input.activity_queue.clone();
         let n = ctx
-            .execute_activity(EmailActivities::sweep, input, step())
+            .execute_activity(EmailActivities::sweep, input, step(&q))
             .await?;
         Ok(n)
     }

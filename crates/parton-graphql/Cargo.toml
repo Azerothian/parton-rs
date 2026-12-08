@@ -25,7 +25,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
 parton-sea-orm = { workspace = true, features = ["postgres"] }
 parton-temporal = { workspace = true }
 parton-gqljdt = { path = "../parton-gqljdt" }

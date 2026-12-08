@@ -23,6 +23,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 anyhow = "1"
 futures = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 temporalio-sdk = { workspace = true }
 temporalio-client = { workspace = true }
 temporalio-common = { workspace = true }

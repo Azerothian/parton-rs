@@ -32,8 +32,9 @@ tonic-prost-build = "0.14"
 postgres = ["parton-sea-orm/postgres"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "test-util", "net", "io-util"] }
 parton-sea-orm = { workspace = true, features = ["postgres"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
 
 [lints]
 workspace = true

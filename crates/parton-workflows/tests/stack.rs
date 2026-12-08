@@ -12,12 +12,13 @@ use parton_data::DataSlice;
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
 use parton_spicedb::{
     AuthzSchema, Command, Definition, MaterializerSlice, PartonAuthzSlice, RlsPolicies,
-    SpiceDbRoles, SpiceDbSlice, TablePolicy, SPICEDB_SCHEMA,
+    SpiceDbRoles, SpiceDbSlice, TablePolicy, Update, SPICEDB_SCHEMA,
 };
-use parton_temporal::TemporalSlice;
+use parton_temporal::{QueueSet, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{
-    Changes, ProvisionInput, Workflows, WorkflowsSlice, CORE_QUEUE, PARTON_USER_ID_CLAIM,
+    link_subject, Changes, EmailLinking, LinkError, ProvisionInput, Workflows, WorkflowsSlice,
+    PARTON_USER_ID_CLAIM,
 };
 use sandwich::{slice, Error, Jam, Loaf};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
@@ -40,6 +41,13 @@ impl Schema {
                 )
                 .permission("view", &["viewer", "parent->view"])
                 .hierarchy("parent"),
+        )
+        // parton-items' site: an admin by a direct relationship holds no
+        // role row
+        .definition(
+            Definition::new("site")
+                .relation("admin", &["user", "site_role#member", "role#member"])
+                .permission("manage", &["admin"]),
         ))
     }
 }
@@ -131,11 +139,14 @@ async fn core_mutations_run_as_workflows() {
                 .lease(Duration::from_secs(3)),
         )
         .slice(TemporalizeSlice::new(KEY))
-        .slice(WorkflowsSlice)
+        // logins link to existing users by verified email
+        .slice(WorkflowsSlice::new().link_verified_email(EmailLinking::default()))
         .slice(
             TemporalSlice::connect(&address, namespace)
                 .unwrap()
-                .worker(CORE_QUEUE),
+                // every queue the slices serve: parton.workflows, parton.core,
+                // parton.<Model>
+                .poll(QueueSet::All),
         )
         .load()
         .await
@@ -240,6 +251,9 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         email: Some(email.into()),
         first_name: None,
         last_name: None,
+        activity_queue: None,
+        email_verified: true,
+        link: None,
     };
     let first = within(wf.provision_user(provision("a@example")))
         .await
@@ -310,4 +324,370 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         after.claims
     );
     assert_ne!(after.claims[PARTON_USER_ID_CLAIM], Value::from(first));
+
+    // linking a new subject to an existing user by verified email: the
+    // existing users (no subject: migrated or made with a local password)
+    let user = |name: &str, email: &str, disabled: bool, subject: Option<&str>| {
+        let db = db.clone();
+        let (name, email, subject) = (
+            name.to_string(),
+            email.to_string(),
+            subject.map(str::to_string),
+        );
+        async move {
+            db.query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO users (user_name, email, disabled, subject) VALUES ($1, $2, $3, $4) RETURNING id",
+                [name.into(), email.into(), disabled.into(), subject.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i32>("", "id")
+            .unwrap() as i64
+        }
+    };
+    let subject_of = |id: i64| {
+        let db = db.clone();
+        async move {
+            db.query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT subject FROM users WHERE id = $1",
+                [(id as i32).into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<Option<String>>("", "subject")
+            .unwrap()
+        }
+    };
+    let users_with_subject = |subject: &str| {
+        let db = db.clone();
+        let subject = subject.to_string();
+        async move {
+            db.query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT count(*)::int AS n FROM users WHERE subject = $1",
+                [subject.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i32>("", "n")
+            .unwrap()
+        }
+    };
+    let link = |subject: &str, email: &str, verified: bool, policy: EmailLinking| ProvisionInput {
+        context: system.clone(),
+        subject: subject.into(),
+        user_name: format!("sso-{subject}"),
+        email: Some(email.into()),
+        first_name: None,
+        last_name: None,
+        activity_queue: None,
+        email_verified: verified,
+        link: Some(policy),
+    };
+    // a refusal is final (not retried) and says nothing of why
+    let refused = |input: ProvisionInput| {
+        let wf = &wf;
+        async move {
+            let subject = input.subject.clone();
+            let e = tokio::time::timeout(Duration::from_secs(20), wf.provision_user(input))
+                .await
+                .expect("a refused link must fail, not retry")
+                .unwrap_err()
+                .to_string();
+            for why in [
+                "verif",
+                "disabled",
+                "password",
+                "more than one",
+                "linked",
+                "role",
+                "excluded",
+            ] {
+                assert!(!e.contains(why), "{subject}: the refusal says why: {e}");
+            }
+        }
+    };
+    sql(
+        &db,
+        "CREATE TABLE user_passwords (user_id int PRIMARY KEY, hash text NOT NULL)",
+    )
+    .await;
+    let migrated = user("mig-1", " Mig.One@Example ", false, None).await;
+    let unverified = user("mig-2", "mig2@example", false, None).await;
+    user("mig-3a", "dup@example", false, None).await;
+    user("mig-3b", "DUP@example", false, None).await;
+    let disabled = user("mig-4", "dis@example", true, None).await;
+    let with_pw = user("mig-5", "pw@example", false, None).await;
+    sql(
+        &db,
+        &format!("INSERT INTO user_passwords VALUES ({with_pw}, 'x')"),
+    )
+    .await;
+    let other = user("mig-6", "six@example", false, Some("kc-other")).await;
+    // verified, one user (trimmed, any case): linked, same id
+    let id = within(wf.provision_user(link(
+        "kc-l1",
+        "MIG.one@example",
+        true,
+        EmailLinking::default(),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(id, migrated, "a verified email links the existing user");
+    assert_eq!(subject_of(migrated).await.as_deref(), Some("kc-l1"));
+    // and the next login finds it by subject
+    let again = within(wf.provision_user(link(
+        "kc-l1",
+        "mig.one@example",
+        true,
+        EmailLinking::default(),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(again, migrated);
+    // unverified: refused, nothing linked or made
+    refused(link(
+        "kc-l2",
+        "mig2@example",
+        false,
+        EmailLinking::default(),
+    ))
+    .await;
+    assert_eq!(subject_of(unverified).await, None);
+    assert_eq!(users_with_subject("kc-l2").await, 0);
+    // ambiguous (two users, by case): refused
+    refused(link("kc-l3", "dup@example", true, EmailLinking::default())).await;
+    assert_eq!(users_with_subject("kc-l3").await, 0);
+    // disabled: refused
+    refused(link("kc-l4", "dis@example", true, EmailLinking::default())).await;
+    assert_eq!(subject_of(disabled).await, None);
+    // a local password: refused unless the policy allows it
+    refused(link("kc-l5", "pw@example", true, EmailLinking::default())).await;
+    assert_eq!(subject_of(with_pw).await, None);
+    let id = within(wf.provision_user(link(
+        "kc-l5",
+        "pw@example",
+        true,
+        EmailLinking::default().with_password(true),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(id, with_pw);
+    // already another subject's: refused
+    refused(link("kc-l6", "six@example", true, EmailLinking::default())).await;
+    assert_eq!(subject_of(other).await.as_deref(), Some("kc-other"));
+    // a privileged account (by default a holder of `admin`, as its own
+    // role or as a membership row on any site): never linked
+    // automatically, nothing changed; an admin links it explicitly
+    sql(
+        &db,
+        // explicit ids: rows made earlier with theirs leave the sequences behind
+        "INSERT INTO roles (id, name, enabled) SELECT (SELECT coalesce(max(id), 0) + 1 FROM roles), 'admin', true \
+           WHERE NOT EXISTS (SELECT 1 FROM roles WHERE name = 'admin'); \
+         INSERT INTO roles (id, name, enabled) SELECT (SELECT coalesce(max(id), 0) + 1 FROM roles), 'editor', true \
+           WHERE NOT EXISTS (SELECT 1 FROM roles WHERE name = 'editor')",
+    )
+    .await;
+    let admin_own = user("adm-10", "adm10@example", false, None).await;
+    sql(
+        &db,
+        &format!("UPDATE users SET role_id = (SELECT id FROM roles WHERE name = 'admin') WHERE id = {admin_own}"),
+    )
+    .await;
+    refused(link(
+        "kc-a10",
+        "adm10@example",
+        true,
+        EmailLinking::default(),
+    ))
+    .await;
+    assert_eq!(
+        subject_of(admin_own).await,
+        None,
+        "an admin is not auto-linked"
+    );
+    assert_eq!(users_with_subject("kc-a10").await, 0, "and no user made");
+    sql(
+        &db,
+        "CREATE TABLE IF NOT EXISTS user_site_roles (user_id int NOT NULL, site_id int NOT NULL, \
+         site_role_id int NOT NULL, PRIMARY KEY (user_id, site_id)); \
+         INSERT INTO sites (id, name, is_default, doc) \
+           SELECT (SELECT coalesce(max(id), 0) + 1 FROM sites), 'link-site', false, '{}'; \
+         INSERT INTO site_roles (id, site_id, role_id, is_default, doc) \
+           SELECT (SELECT coalesce(max(id), 0) FROM site_roles) + row_number() OVER (), s.id, r.id, false, '{}' \
+           FROM sites s, roles r WHERE s.name = 'link-site' AND r.name IN ('admin', 'editor')",
+    )
+    .await;
+    let member_of = |id: i64, role: &str| {
+        format!(
+            "INSERT INTO user_site_roles (user_id, site_id, site_role_id) \
+             SELECT {id}, sr.site_id, sr.id FROM site_roles sr JOIN sites s ON s.id = sr.site_id \
+             JOIN roles r ON r.id = sr.role_id WHERE s.name = 'link-site' AND r.name = '{role}'"
+        )
+    };
+    let admin_row = user("adm-11", "adm11@example", false, None).await;
+    sql(&db, &member_of(admin_row, "admin")).await;
+    refused(link(
+        "kc-a11",
+        "adm11@example",
+        true,
+        EmailLinking::default(),
+    ))
+    .await;
+    assert_eq!(
+        subject_of(admin_row).await,
+        None,
+        "an admin by membership row"
+    );
+    // another role is linked as before; the list is the app's
+    let editor = user("adm-12", "adm12@example", false, None).await;
+    sql(&db, &member_of(editor, "editor")).await;
+    let id = within(wf.provision_user(link(
+        "kc-a12",
+        "adm12@example",
+        true,
+        EmailLinking::default(),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(id, editor);
+    let editor2 = user("adm-13", "adm13@example", false, None).await;
+    sql(&db, &member_of(editor2, "editor")).await;
+    refused(link(
+        "kc-a13",
+        "adm13@example",
+        true,
+        EmailLinking::default().exclude_roles(["editor"]),
+    ))
+    .await;
+    assert_eq!(subject_of(editor2).await, None);
+    // a site admin by a direct SpiceDB relationship (no role row, as the
+    // admin `grant` mutation writes it): refused too, unless the app says
+    let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
+    let site_admin = user("adm-15", "adm15@example", false, None).await;
+    let direct = format!("site:1#admin@user:{site_admin}");
+    authz
+        .write(&[Update::Touch(direct.parse().unwrap())])
+        .await
+        .unwrap();
+    refused(link(
+        "kc-a15",
+        "adm15@example",
+        true,
+        EmailLinking::default(),
+    ))
+    .await;
+    assert_eq!(subject_of(site_admin).await, None, "a direct site admin");
+    assert_eq!(users_with_subject("kc-a15").await, 0);
+    let id = within(wf.provision_user(link(
+        "kc-a15",
+        "adm15@example",
+        true,
+        EmailLinking::default().exclude_site_managers(false),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(id, site_admin, "the app may link site managers");
+    authz
+        .write(&[Update::Delete(direct.parse().unwrap())])
+        .await
+        .unwrap();
+    // the explicit link: the admin's account takes the subject; its next
+    // login finds it by subject
+    link_subject(&db, admin_own as i32, " kc-a10 ")
+        .await
+        .unwrap();
+    assert_eq!(subject_of(admin_own).await.as_deref(), Some("kc-a10"));
+    let again = within(wf.provision_user(link(
+        "kc-a10",
+        "adm10@example",
+        true,
+        EmailLinking::default(),
+    )))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(again, admin_own, "the linked admin signs in as themself");
+    // and its refusals: linked already, a subject another user has, no
+    // such user, an empty subject; nothing changed by any
+    assert_eq!(
+        link_subject(&db, admin_own as i32, "kc-other-2").await,
+        Err(LinkError::Linked)
+    );
+    assert_eq!(
+        link_subject(&db, admin_row as i32, "kc-other").await,
+        Err(LinkError::SubjectTaken)
+    );
+    assert_eq!(
+        link_subject(&db, i32::MAX, "kc-a14").await,
+        Err(LinkError::NoUser)
+    );
+    assert_eq!(
+        link_subject(&db, admin_row as i32, "  ").await,
+        Err(LinkError::Invalid)
+    );
+    assert_eq!(subject_of(admin_own).await.as_deref(), Some("kc-a10"));
+    assert_eq!(subject_of(admin_row).await, None);
+    // no user has the email: a new user
+    let fresh =
+        within(wf.provision_user(link("kc-l7", "new@example", true, EmailLinking::default())))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(![migrated, unverified, disabled, with_pw, other].contains(&fresh));
+    // never by user name alone: an existing user name with another email
+    // is the user-name conflict, not a link
+    let by_name = ProvisionInput {
+        user_name: "mig-2".into(),
+        ..link("kc-l8", "elsewhere@example", true, EmailLinking::default())
+    };
+    tokio::time::timeout(Duration::from_secs(20), wf.provision_user(by_name))
+        .await
+        .expect("a taken user name must fail")
+        .unwrap_err();
+    assert_eq!(subject_of(unverified).await, None);
+    assert_eq!(users_with_subject("kc-l8").await, 0);
+    // OAUTH_LOGIN links with the slice's policy and the provider's claim
+    let mig9 = user("mig-9", "nine@example", false, None).await;
+    let login = AuthUser {
+        subject: "kc-l9".into(),
+        name: None,
+        email: Some("nine@example".into()),
+        username: Some("nine".into()),
+        roles: vec![],
+        expires_at: None,
+        source: Default::default(),
+        claims: json!({"sub": "kc-l9", "email_verified": true}),
+    };
+    let after = within(loaf.execute(OAUTH_LOGIN, login, ()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.claims[PARTON_USER_ID_CLAIM], Value::from(mig9));
+    let mig10 = user("mig-10", "ten@example", false, None).await;
+    let login = AuthUser {
+        subject: "kc-l10".into(),
+        name: None,
+        email: Some("ten@example".into()),
+        username: Some("ten".into()),
+        roles: vec![],
+        expires_at: None,
+        source: Default::default(),
+        claims: json!({"sub": "kc-l10", "email_verified": false}),
+    };
+    assert!(within(loaf.execute(OAUTH_LOGIN, login, ()))
+        .await
+        .unwrap()
+        .is_err());
+    assert_eq!(subject_of(mig10).await, None);
 }

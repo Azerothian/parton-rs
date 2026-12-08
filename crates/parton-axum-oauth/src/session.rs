@@ -43,13 +43,76 @@ pub(crate) fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// Accept only a path on this site (`/x`), never `//host` or `https://..`,
-/// so the login can't be used as an open redirect.
-pub(crate) fn safe_return_to(path: Option<&str>, fallback: &str) -> String {
+/// Accept only a path on this site, so the login can't be used as an open
+/// redirect: `/`, or `/` followed by a character that is neither `/` nor
+/// `\`, made of printable ASCII only (no spaces, tabs, newlines or other
+/// control characters, which browsers strip from a `Location`, turning
+/// `/\t/evil.com` into `//evil.com`; no non-ASCII lookalikes such as `／`),
+/// and no `\` anywhere. The same rules are checked again after each round
+/// of percent-decoding (until it stops changing), so `/%2Fevil.com`,
+/// `/%5Cevil.com` or `/%09/evil.com` are refused too; there only an encoded
+/// space (`%20`) and non-ASCII letters or digits (a path like `/Zo%C3%AB`)
+/// are allowed beyond printable ASCII. Anything else gives `fallback`.
+pub fn safe_return_to(path: Option<&str>, fallback: &str) -> String {
     match path {
-        Some(p) if p.starts_with('/') && !p.starts_with("//") && !p.contains('\\') => p.to_owned(),
+        Some(p) if is_safe_return_to(p) => p.to_owned(),
         _ => fallback.to_owned(),
     }
+}
+
+/// Whether `p` is a path [`safe_return_to`] accepts.
+pub fn is_safe_return_to(p: &str) -> bool {
+    if !p.bytes().all(|b| b.is_ascii_graphic()) || !on_site(p) {
+        return false;
+    }
+    let mut current = p.to_owned();
+    // a few rounds are plenty: a fourth layer of encoding is refused
+    for _ in 0..4 {
+        let Some(decoded) = percent_decode(&current) else {
+            return false;
+        };
+        if decoded == current {
+            return true;
+        }
+        let allowed =
+            |c: char| c == ' ' || c.is_ascii_graphic() || (!c.is_ascii() && c.is_alphanumeric());
+        if !decoded.chars().all(allowed) || !on_site(&decoded) {
+            return false;
+        }
+        current = decoded;
+    }
+    false
+}
+
+/// `/` alone, or `/` then neither `/` nor `\`; no `\` anywhere.
+fn on_site(p: &str) -> bool {
+    let mut chars = p.chars();
+    chars.next() == Some('/') && !matches!(chars.next(), Some('/' | '\\')) && !p.contains('\\')
+}
+
+/// One round of percent-decoding; `None` when the result is not UTF-8. A `%`
+/// not followed by two hex digits is kept as it is.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        let pair = (bytes[i] == b'%' && i + 2 < bytes.len())
+            .then(|| hex(bytes[i + 1]).zip(hex(bytes[i + 2])))
+            .flatten();
+        match pair {
+            Some((h, l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 pub(crate) fn now() -> u64 {
@@ -73,9 +136,57 @@ mod tests {
 
     #[test]
     fn return_to_must_stay_on_site() {
-        assert_eq!(safe_return_to(Some("/a?b=c"), "/"), "/a?b=c");
-        for bad in ["//evil.com", "https://evil.com", "evil", "/\\evil.com"] {
-            assert_eq!(safe_return_to(Some(bad), "/home"), "/home", "{bad}");
+        for good in [
+            "/",
+            "/a?b=c",
+            "/clients?q=a%20b&page=2#top",
+            "/Zo%C3%AB",
+            "/a%2Fb",
+            "/%7Euser",
+        ] {
+            assert_eq!(safe_return_to(Some(good), "/home"), good, "{good}");
+        }
+        for bad in [
+            "//evil.com",
+            "https://evil.com",
+            "javascript:alert(1)",
+            "evil",
+            "",
+            "/\\evil.com",
+            "\\/evil.com",
+            "/a\\b",
+            // control characters and whitespace, raw (browsers strip them)
+            "/\t/evil.com",
+            "/\n/evil.com",
+            "/\r/evil.com",
+            "/ /evil.com",
+            "/a b",
+            "/\u{0}x",
+            "/\u{7f}x",
+            // ...and encoded
+            "/%09/evil.com",
+            "/%0A/evil.com",
+            "/%0D/evil.com",
+            "/%00",
+            "/a%0Ab",
+            // a second slash or backslash once decoded, in any layer
+            "/%2Fevil.com",
+            "/%2fevil.com",
+            "/%5Cevil.com",
+            "/%252Fevil.com",
+            "/%25252F%25252Fevil.com",
+            "%2F%2Fevil.com",
+            // unicode lookalikes, raw and encoded
+            "/\u{ff0f}evil.com",
+            "/\u{2215}evil.com",
+            "/\u{2044}evil.com",
+            "/%EF%BC%8Fevil.com",
+            "/%E2%88%95evil.com",
+            "/a%E2%80%AEb",
+            "/%C0%AF",
+            "/\u{e9}",
+        ] {
+            assert_eq!(safe_return_to(Some(bad), "/home"), "/home", "{bad:?}");
         }
         assert_eq!(safe_return_to(None, "/home"), "/home");
     }

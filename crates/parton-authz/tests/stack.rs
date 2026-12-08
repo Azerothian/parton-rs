@@ -16,352 +16,20 @@ use std::time::Duration;
 
 use gqlize::engine::Engine;
 use gqlize::exec::{Executor, Request as GqlRequest};
-use gqlize::ormize::describe;
-use gqlize::Models;
-use parton_authz::{AuthzFile, AuthzFileSlice};
+use parton_authz::AuthzFile;
 use parton_cli::{CliOutcome, CliSlice};
 use parton_core::PartonContext;
-use parton_data::{DataSlice, DATA_MODELS};
-use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice, DB_SCHEMA};
+use parton_data::DataSlice;
+use parton_sea_orm::{SchemaMode, SeaOrmSlice};
 use parton_spicedb::{
-    model_schema, Authz, AuthzSchema, Consistency, MaterializerSlice, Object, PartonAuthzSlice,
-    Rel, RelationCopy, SpiceDbRoles, SpiceDbSlice, Subject, Update, SPICEDB_SCHEMA,
+    MaterializerSlice, PartonAuthzSlice, Rel, RelationCopy, RoleMembership, RoleMembershipSlice,
+    RowRoles, SpiceDbRoles, SpiceDbSlice, Update,
 };
-use sandwich::{slice, Error, Jam, Loaf};
-use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, SchemaBuilder, Statement, TransactionTrait,
-};
+use sandwich::Jam;
+use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 
-mod client {
-    use sea_orm::entity::prelude::*;
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "clients")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub id: i32,
-        pub name: String,
-    }
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-mod location {
-    use sea_orm::entity::prelude::*;
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "locations")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub id: i32,
-        pub client_id: i32,
-        pub state: String,
-    }
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-mod document {
-    use sea_orm::entity::prelude::*;
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "documents")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub id: i32,
-        pub location_id: i32,
-        pub published: bool,
-        pub processed: bool,
-    }
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-mod user_client {
-    use sea_orm::entity::prelude::*;
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "user_clients")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        pub user_id: i32,
-        pub client_id: i32,
-    }
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-/// The app: its tables, models and the model definitions.
-struct App;
-
-#[slice(name = "test-app", depends(DataSlice))]
-impl App {
-    #[on(DB_SCHEMA)]
-    async fn tables(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
-        Ok(b.register(client::Entity)
-            .register(location::Entity)
-            .register(document::Entity)
-            .register(user_client::Entity))
-    }
-
-    #[on(DATA_MODELS)]
-    async fn models(self: Arc<Self>, m: Models) -> Result<Models, Error> {
-        Ok(m.model(describe::<client::Entity>("Client"))
-            .model(describe::<location::Entity>("Location"))
-            .model(describe::<document::Entity>("Document"))
-            .model(describe::<user_client::Entity>("UserClient")))
-    }
-
-    #[on(SPICEDB_SCHEMA)]
-    async fn schema(self: Arc<Self>, s: AuthzSchema) -> Result<AuthzSchema, Error> {
-        Ok(model_schema(s))
-    }
-}
-
-const FILE: &str = r#"
-sites:
-  main: { default: true, hostnames: [www.example] }
-roles:
-  admin:
-    models: { "*": [query, mutate] }
-  client:
-    models: { Client: [query], Location: [query], Document: [query] }
-    fields: { Location.state: [readonly], User.email: [hide] }
-    items: [{ path: /portal/**, grant: [viewer] }]
-  public:
-    models: { Site: [query] }
-    items: [{ path: /login, grant: [viewer] }]
-site_roles:
-  - { site: main, role: public, default: true }
-  - { site: main, role: client }
-  - { site: main, role: admin }
-definitions:
-  platform:
-    relations: { staff: ["role#member"] }
-  client:
-    relations: { platform: [platform], member: [user] }
-    permissions:
-      staff: ["platform->staff"]
-      view: [staff]
-      view_published: [member, view]
-      edit: [staff]
-  location:
-    relations: { client: [client] }
-    permissions:
-      view: ["client->view"]
-      view_published: ["client->view_published"]
-      edit: ["client->edit"]
-  item:
-    relations: { viewer: ["site_role#member", "user", "user:*"] }
-    permissions: { view: [viewer] }
-relationships:
-  - platform:main#staff@role:admin#member
-copies:
-  - { table: user_clients, resource: client, column: client_id, relation: member, subject: user, subject_column: user_id }
-  - { table: clients, resource: client, relation: platform, subject: platform, subject_id: main }
-  - { table: locations, resource: location, relation: client, subject: client, subject_column: client_id }
-policies:
-  clients:
-    resource: client
-    select: [view_published]
-    update: [edit]
-  locations:
-    resource: client
-    foreign_key: client_id
-    select: [view, { permission: view_published, when: "state <> 'Hidden'" }]
-    insert: [edit]
-    update: [edit]
-    delete: [edit]
-  documents:
-    resource: location
-    foreign_key: location_id
-    select: [view, { permission: view_published, when: "published AND processed" }]
-    insert: [edit]
-    update: [edit]
-    delete: [edit]
-  user_clients:
-    resource: client
-    foreign_key: client_id
-    select: [edit]
-  items:
-    resource: item
-    select: [view]
-"#;
-
-fn env() -> Option<(String, String, String)> {
-    let get = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
-    match (
-        get("DATABASE_URL"),
-        get("SPICEDB_ENDPOINT"),
-        get("SPICEDB_PRESHARED_KEY"),
-    ) {
-        (Some(d), Some(e), Some(k)) if d.starts_with("postgres") => Some((d, e, k)),
-        _ => {
-            eprintln!("skipped: set DATABASE_URL (Postgres), SPICEDB_ENDPOINT and SPICEDB_PRESHARED_KEY to run");
-            None
-        }
-    }
-}
-
-async fn sql(db: &DatabaseConnection, q: &str) {
-    db.execute_unprepared(q)
-        .await
-        .unwrap_or_else(|e| panic!("{q}: {e}"));
-}
-
-/// The ids of `table` `user` sees as the request role.
-async fn visible(db: &DatabaseConnection, table: &str, user: &str) -> Vec<i32> {
-    let txn = db.begin().await.unwrap();
-    txn.execute_unprepared("SET LOCAL ROLE parton_app")
-        .await
-        .unwrap();
-    txn.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT set_config('app.user_id', $1, true)",
-        [user.into()],
-    ))
-    .await
-    .unwrap();
-    let rows = txn
-        .query_all_raw(Statement::from_string(
-            DbBackend::Postgres,
-            format!("SELECT id FROM {table} ORDER BY id"),
-        ))
-        .await
-        .unwrap();
-    txn.rollback().await.unwrap();
-    rows.iter()
-        .map(|r| r.try_get::<i32>("", "id").unwrap())
-        .collect()
-}
-
-/// As `user`: run `q`; `Err` when a policy refuses it.
-async fn run_as(db: &DatabaseConnection, user: &str, q: &str) -> Result<u64, String> {
-    let txn = db.begin().await.unwrap();
-    txn.execute_unprepared("SET LOCAL ROLE parton_app")
-        .await
-        .unwrap();
-    txn.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT set_config('app.user_id', $1, true)",
-        [user.into()],
-    ))
-    .await
-    .unwrap();
-    let r = txn.execute_unprepared(q).await;
-    txn.rollback().await.ok();
-    r.map(|r| r.rows_affected()).map_err(|e| e.to_string())
-}
-
-async fn eventually<F, Fut>(what: &str, mut f: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while tokio::time::Instant::now() < deadline {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    panic!("timed out waiting for: {what}");
-}
-
-async fn can(authz: &Authz, ty: &str, id: i32, perm: &str, user: &str) -> bool {
-    authz
-        .check(
-            &Object::new(ty, id),
-            perm,
-            &Subject::user(user),
-            Consistency::Full,
-        )
-        .await
-        .unwrap()
-}
-
-/// The rows SpiceDB plus the condition give `user`.
-async fn expected(db: &DatabaseConnection, authz: &Authz, user: &str) -> (Vec<i32>, Vec<i32>) {
-    let rows = |q: &str| {
-        let q = q.to_string();
-        async move {
-            db.query_all_raw(Statement::from_string(DbBackend::Postgres, q))
-                .await
-                .unwrap()
-        }
-    };
-    let mut locations = Vec::new();
-    for r in rows("SELECT id, client_id, state FROM locations ORDER BY id").await {
-        let (id, client, state): (i32, i32, String) = (
-            r.try_get("", "id").unwrap(),
-            r.try_get("", "client_id").unwrap(),
-            r.try_get("", "state").unwrap(),
-        );
-        if can(authz, "client", client, "view", user).await
-            || (can(authz, "client", client, "view_published", user).await && state != "Hidden")
-        {
-            locations.push(id);
-        }
-    }
-    let mut documents = Vec::new();
-    for r in rows("SELECT id, location_id, published, processed FROM documents ORDER BY id").await {
-        let (id, loc, published, processed): (i32, i32, bool, bool) = (
-            r.try_get("", "id").unwrap(),
-            r.try_get("", "location_id").unwrap(),
-            r.try_get("", "published").unwrap(),
-            r.try_get("", "processed").unwrap(),
-        );
-        if can(authz, "location", loc, "view", user).await
-            || (can(authz, "location", loc, "view_published", user).await && published && processed)
-        {
-            documents.push(id);
-        }
-    }
-    (locations, documents)
-}
-
-async fn agrees(db: &DatabaseConnection, authz: &Authz, users: &[&str]) {
-    for u in users {
-        let (l, d) = expected(db, authz, u).await;
-        assert_eq!(visible(db, "locations", u).await, l, "user {u}: locations");
-        assert_eq!(visible(db, "documents", u).await, d, "user {u}: documents");
-    }
-}
-
-async fn exists(authz: &Authz, rel: &str) -> bool {
-    let r: Rel = rel.parse().unwrap();
-    let (rels, _) = authz
-        .read(
-            &parton_spicedb::Filter::resource(&r.resource).relation(r.relation.clone()),
-            Consistency::Full,
-        )
-        .await
-        .unwrap();
-    rels.contains(&r)
-}
-
-async fn id_of(db: &DatabaseConnection, q: &str) -> i32 {
-    db.query_one_raw(Statement::from_string(DbBackend::Postgres, q))
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("no row: {q}"))
-        .try_get("", "id")
-        .unwrap()
-}
-
-fn connect(url: &str, mode: SchemaMode) -> SeaOrmSlice {
-    let mut opts = ConnectOptions::new(url.to_string());
-    opts.max_connections(4).sqlx_logging(false);
-    SeaOrmSlice::new(opts).schema_mode(mode)
-}
-
-fn apply_slice(file: &str, on_start: bool) -> AuthzFileSlice {
-    AuthzFileSlice::new(AuthzFile::from_yaml(file).unwrap()).on_start(on_start)
-}
-
-async fn apply(loaf: &Loaf, file: &str, dry_run: bool) -> Result<parton_authz::Report, Error> {
-    // the same slice applies another version of the file: the ledger
-    // (source `authz`) carries over
-    let f = AuthzFile::from_yaml(file).map_err(Error::handler)?;
-    AuthzFileSlice::new(f).apply(loaf, dry_run).await
-}
+mod common;
+use common::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_file_applies_idempotently_and_rls_follows_it() {
@@ -375,6 +43,8 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
         .slice(PartonAuthzSlice)
         .slice(App)
+        // role membership owned by rows (user_site_roles and its copy)
+        .slice(RoleMembershipSlice::default())
         .slice(
             file.materialize(MaterializerSlice::new())
                 .lease(Duration::from_secs(3))
@@ -390,6 +60,10 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
     let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
 
+    // the row-owned role membership table
+    for q in RoleMembership::default().ddl() {
+        sql(&db, &q).await;
+    }
     // the app's rows; items as a plain table
     sql(
         &db,
@@ -462,6 +136,10 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     for r in [
         format!("model:Location#query@role:{client}#member"),
         format!("model:UserClient#mutate@role:{admin}#member"),
+        // function grants: by name, and `*` for every function
+        format!("function:notes/archive#call@role:{client}#member"),
+        format!("function:notes/archive#call@role:{admin}#member"),
+        format!("function:notes/restore#call@role:{admin}#member"),
         format!("model_field:User/email#hide@role:{client}#member"),
         format!("item:2#viewer@site_role:{sr_client}#member"),
         // the default (anonymous) role's pages are everyone's
@@ -696,10 +374,12 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
             "permission: view_published, when: \"state",
             "permission: view_publishd, when: \"state",
         )
-        .replace("subject_column: user_id", "subject_column: person_id");
+        .replace("subject_column: user_id", "subject_column: person_id")
+        .replace("functions: [notes.archive]", "functions: [notes.archiv]");
     let e = apply(&loaf, &bad, false).await.unwrap_err().to_string();
     for want in [
         "roles.client.models.Documnet: unknown model",
+        "roles.client.functions.notes.archiv: unknown function",
         "roles.client.fields.User.mail: `User` has no field `mail`",
         "policies.locations.select: `client` has no `view_publishd`",
         "copies[0]: `user_clients` has no column `person_id`",
@@ -721,6 +401,619 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
         "{e}"
     );
 
+    // role membership owned by rows: a role given is a row (written in the
+    // writer's transaction), copied to SpiceDB; the resolver reads the row
+    let membership = RoleMembership::default();
+    let u30 = id_of(
+        &db,
+        "INSERT INTO users (user_name, disabled) VALUES ('u30', false) RETURNING id",
+    )
+    .await;
+    let u30s = u30.to_string();
+    let candidates: Vec<(i64, i64)> = db
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!("SELECT id::bigint AS sr, role_id::bigint AS r FROM site_roles WHERE site_id = {main} ORDER BY id"),
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.try_get("", "sr").unwrap(), r.try_get("", "r").unwrap()))
+        .collect();
+    let role_of = |resolver: RowRoles| {
+        let loaf = loaf.clone();
+        let candidates = candidates.clone();
+        async move {
+            let user = parton_core::UserRef {
+                id: u30.into(),
+                user_name: "u30".into(),
+                email: None,
+                role_id: None,
+            };
+            parton_data::RoleResolver::role_for(&resolver, &loaf, &user, main.into(), &candidates)
+                .await
+                .unwrap()
+        }
+    };
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u30.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap());
+        // the same role again changes nothing
+        assert!(!membership
+            .assign(&txn, u30.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(
+        role_of(RowRoles::default()).await,
+        Some(client.into()),
+        "the committed row is the role"
+    );
+    let member = format!("site_role:{sr_client}#member@user:{u30}");
+    eventually("the copy writes the membership", || async {
+        exists(&authz, &member).await
+    })
+    .await;
+    eventually("RLS follows the membership", || async {
+        visible(&db, "items", &u30s).await.contains(&2)
+    })
+    .await;
+    // grant cannot write a row-owned relation
+    let rel: Rel = member.parse().unwrap();
+    assert_eq!(
+        parton_spicedb::membership::refuse_membership_grant(&loaf, &rel).as_deref(),
+        Some(format!("not allowed: {member}: role membership is set with assignRole").as_str())
+    );
+    // a removal fails closed at its commit, and stays so while SpiceDB has
+    // not taken it: the copy's sync is held (its advisory lock), so SpiceDB
+    // still has the membership through a rebuild and a change batch
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('parton.copy.user_site_roles.{}'))",
+        membership.copy().owns()
+    ))
+    .await
+    .unwrap();
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u30.into(), main.into(), None)
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert!(
+        !visible(&db, "items", &u30s).await.contains(&2),
+        "the removal is not revoked at its commit"
+    );
+    assert_eq!(role_of(RowRoles::default()).await, None);
+    assert!(
+        exists(&authz, &member).await,
+        "SpiceDB took the removal early"
+    );
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert!(
+        !visible(&db, "items", &u30s).await.contains(&2),
+        "a rebuild brought the removed membership back"
+    );
+    // a change batch recomputing the site role sets (another user's
+    // membership written straight to SpiceDB)
+    let other = format!("site_role:{sr_client}#member@user:31");
+    let token = authz
+        .write(&[Update::Touch(other.parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        visible(&db, "items", "31").await.contains(&2),
+        "the batch was not applied"
+    );
+    assert!(
+        !visible(&db, "items", &u30s).await.contains(&2),
+        "a change batch brought the removed membership back"
+    );
+    assert!(
+        id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_pending").await > 0,
+        "the removal is not pending"
+    );
+    // SpiceDB takes it once the sync can run: the pending removal clears
+    hold.rollback().await.unwrap();
+    eventually("the copy removes the membership", || async {
+        !exists(&authz, &member).await && !exists(&authz, &other).await
+    })
+    .await;
+    eventually("the pending removal clears", || async {
+        id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_pending").await == 0
+    })
+    .await;
+    assert!(!visible(&db, "items", &u30s).await.contains(&2));
+    // and back: the role again, visible at its commit (the copy trigger's
+    // provisional row), before SpiceDB has it (the sync held again)
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('parton.copy.user_site_roles.{}'))",
+        membership.copy().owns()
+    ))
+    .await
+    .unwrap();
+    {
+        let txn = db.begin().await.unwrap();
+        membership
+            .assign(&txn, u30.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    assert!(
+        visible(&db, "items", &u30s).await.contains(&2),
+        "the role given is not visible at its commit"
+    );
+    assert!(!exists(&authz, &member).await, "SpiceDB took it early");
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert!(
+        visible(&db, "items", &u30s).await.contains(&2),
+        "a rebuild dropped the fresh provisional membership"
+    );
+    hold.rollback().await.unwrap();
+    eventually("SpiceDB follows the role given back", || async {
+        exists(&authz, &member).await
+    })
+    .await;
+    eventually("RLS follows the role given back", || async {
+        visible(&db, "items", &u30s).await.contains(&2)
+    })
+    .await;
+    agrees(&db, &authz, &users).await;
+
+    // the revoke at a removal's commit is precise: a member of clients 1
+    // and 2 removed from 1 keeps 2's locations and documents while the
+    // copy is held (SpiceDB still has the membership), through a rebuild
+    // and a change batch
+    let uc_lock = format!(
+        "SELECT pg_advisory_xact_lock(hashtext('parton.copy.user_clients.{}'))",
+        copy.owns()
+    );
+    let role_lock = format!(
+        "SELECT pg_advisory_xact_lock(hashtext('parton.copy.user_site_roles.{}'))",
+        membership.copy().owns()
+    );
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (41, 1), (41, 2)",
+    )
+    .await;
+    eventually("SpiceDB and RLS follow 41's memberships", || async {
+        exists(&authz, "client:1#member@user:41").await
+            && exists(&authz, "client:2#member@user:41").await
+            && visible(&db, "locations", "41").await == [10, 20]
+    })
+    .await;
+    let token = authz
+        .write(&[Update::Touch("item:3#viewer@user:78".parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(visible(&db, "documents", "41").await, [100, 102, 200]);
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&uc_lock).await.unwrap();
+    sql(
+        &db,
+        "DELETE FROM user_clients WHERE user_id = 41 AND client_id = 1",
+    )
+    .await;
+    assert_eq!(
+        visible(&db, "locations", "41").await,
+        [20],
+        "removed from client 1: client 2's locations at the commit"
+    );
+    assert_eq!(visible(&db, "documents", "41").await, [200]);
+    assert!(exists(&authz, "client:1#member@user:41").await);
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert_eq!(
+        visible(&db, "locations", "41").await,
+        [20],
+        "after a rebuild"
+    );
+    // a change batch that touches 41 itself (a grant of 41's elsewhere):
+    // the materializer recomputes 41's rows from SpiceDB, which still has
+    // the client 1 membership, so the removal is revoked again and client
+    // 2's access put back for a user who keeps another membership
+    assert!(!visible(&db, "items", "41").await.contains(&3));
+    let token = authz
+        .write(&[
+            Update::Touch("item:3#viewer@user:79".parse().unwrap()),
+            Update::Touch("item:3#viewer@user:41".parse().unwrap()),
+        ])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        visible(&db, "items", "41").await.contains(&3),
+        "the batch reached 41"
+    );
+    assert_eq!(
+        visible(&db, "locations", "41").await,
+        [20],
+        "after a change batch touching 41: client 2's, not client 1's"
+    );
+    assert_eq!(visible(&db, "documents", "41").await, [200]);
+    hold.rollback().await.unwrap();
+    eventually("SpiceDB takes 41's removal", || async {
+        !exists(&authz, "client:1#member@user:41").await
+    })
+    .await;
+    eventually("41's pending removal clears", || async {
+        id_of(
+            &db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '41'",
+        )
+        .await
+            == 0
+    })
+    .await;
+    assert_eq!(visible(&db, "locations", "41").await, [20]);
+
+    // a role changed (client -> admin, one row updated) keeps the member's
+    // client access at its commit, and the new role's access (staff, by
+    // platform:main#staff_role) is there at once, while the copy is held
+    let sr_admin = id_of(
+        &db,
+        &format!("SELECT id FROM site_roles WHERE role_id = {admin}"),
+    )
+    .await;
+    let u43 = id_of(
+        &db,
+        "INSERT INTO users (user_name, disabled) VALUES ('u43', false) RETURNING id",
+    )
+    .await;
+    let u43s = u43.to_string();
+    {
+        let txn = db.begin().await.unwrap();
+        membership
+            .assign(&txn, u43.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    sql(
+        &db,
+        &format!("INSERT INTO user_clients (user_id, client_id) VALUES ({u43}, 2)"),
+    )
+    .await;
+    eventually("SpiceDB and RLS follow 43's role and client", || async {
+        exists(&authz, &format!("site_role:{sr_client}#member@user:{u43}")).await
+            && exists(&authz, &format!("client:2#member@user:{u43}")).await
+            && visible(&db, "locations", &u43s).await == [20]
+            && visible(&db, "items", &u43s).await.contains(&2)
+    })
+    .await;
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&role_lock).await.unwrap();
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u43.into(), main.into(), Some(sr_admin.into()))
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(
+        visible(&db, "locations", &u43s).await,
+        [10, 11, 20],
+        "the new role's access (and client 2's) at the role change's commit"
+    );
+    assert!(
+        !visible(&db, "items", &u43s).await.contains(&2),
+        "the old role's pages stay at the commit"
+    );
+    assert!(exists(&authz, &format!("site_role:{sr_client}#member@user:{u43}")).await);
+    assert!(!exists(&authz, &format!("site_role:{sr_admin}#member@user:{u43}")).await);
+    materializer.rebuild(&db, &authz).await.unwrap();
+    assert_eq!(
+        visible(&db, "locations", &u43s).await,
+        [10, 11, 20],
+        "after a rebuild"
+    );
+    assert!(!visible(&db, "items", &u43s).await.contains(&2));
+    hold.rollback().await.unwrap();
+    eventually("SpiceDB follows 43's role change", || async {
+        exists(&authz, &format!("site_role:{sr_admin}#member@user:{u43}")).await
+            && !exists(&authz, &format!("site_role:{sr_client}#member@user:{u43}")).await
+    })
+    .await;
+    eventually("RLS confirms 43's role change", || async {
+        visible(&db, "locations", &u43s).await == [10, 11, 20]
+            && !visible(&db, "items", &u43s).await.contains(&2)
+            && id_of(
+                &db,
+                &format!(
+                    "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '{u43}'"
+                ),
+            )
+            .await
+                == 0
+    })
+    .await;
+
+    // more than 1000 pending removals are all held: 1001 members of client
+    // 2 removed while the copy is held, and a batch recomputing client 2's
+    // sets (a staff change) brings none of them back
+    let many = "(SELECT g::text FROM generate_series(5000, 6000) g)";
+    let many_in = |set: &str| {
+        format!("SELECT count(*)::int AS id FROM authz_member WHERE set_id = '{set}' AND user_id IN {many}")
+    };
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) SELECT g, 2 FROM generate_series(5000, 6000) g",
+    )
+    .await;
+    eventually("SpiceDB and RLS follow the 1001 members", || async {
+        id_of(
+            &db,
+            &format!(
+                "{} AND provisional_at IS NULL",
+                many_in("client:2#view_published")
+            ),
+        )
+        .await
+            == 1001
+            && id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_queue").await == 0
+    })
+    .await;
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&uc_lock).await.unwrap();
+    sql(
+        &db,
+        "DELETE FROM user_clients WHERE user_id BETWEEN 5000 AND 6000",
+    )
+    .await;
+    assert_eq!(id_of(&db, &many_in("client:2#view_published")).await, 0);
+    assert_eq!(
+        id_of(
+            &db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject::int BETWEEN 5000 AND 6000",
+        )
+        .await,
+        1001
+    );
+    let staff = format!("role:{admin}#member@user:7777");
+    let token = authz
+        .write(&[Update::Touch(staff.parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(
+        visible(&db, "locations", "7777").await,
+        [10, 11, 20],
+        "the batch was not applied"
+    );
+    assert_eq!(
+        id_of(&db, &many_in("client:2#view_published")).await,
+        0,
+        "a batch brought a removed member back"
+    );
+    assert_eq!(
+        id_of(
+            &db,
+            &format!("SELECT count(*)::int AS id FROM authz_grant WHERE resource_type = 'client' AND resource_id = '2' AND set_id IN (SELECT 'user:' || g FROM {many} q(g))")
+        )
+        .await,
+        0,
+        "a batch gave a removed member client 2's grants back"
+    );
+    hold.rollback().await.unwrap();
+    eventually("the 1001 removals clear", || async {
+        id_of(&db, "SELECT count(*)::int AS id FROM authz_copy_pending").await == 0
+    })
+    .await;
+    assert_eq!(id_of(&db, &many_in("client:2#view_published")).await, 0);
+    authz
+        .write(&[Update::Delete(staff.parse().unwrap())])
+        .await
+        .unwrap();
+
+    // a pending removal is cleared only at a revision that includes the
+    // copy's own delete: a batch read before a stale write of the removed
+    // relationship (held at the gate) clears nothing, so the write's batch
+    // finds it still pending and keeps it revoked
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(&uc_lock).await.unwrap();
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (51, 2)",
+    )
+    .await;
+    assert_eq!(
+        visible(&db, "locations", "51").await,
+        [20],
+        "an added membership at its commit"
+    );
+    sql(&db, "DELETE FROM user_clients WHERE user_id = 51").await;
+    assert!(visible(&db, "locations", "51").await.is_empty());
+    let gate = materializer.gate_applies();
+    authz
+        .write(&[Update::Touch("item:3#viewer@user:80".parse().unwrap())])
+        .await
+        .unwrap();
+    let batch = gate
+        .hold(Duration::from_secs(30))
+        .await
+        .expect("a change batch");
+    // the stale write (a sync that read the row before its delete)
+    let stale = authz
+        .write(&[Update::Touch("client:2#member@user:51".parse().unwrap())])
+        .await
+        .unwrap();
+    batch.release().await;
+    drop(gate);
+    materializer
+        .wait_materialized(&db, &authz, Some(&stale), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        visible(&db, "locations", "51").await.is_empty(),
+        "the pending removal cleared before the stale write's batch"
+    );
+    assert!(
+        id_of(
+            &db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '51'",
+        )
+        .await
+            > 0
+    );
+    hold.rollback().await.unwrap();
+    eventually("the copy deletes the stale relationship", || async {
+        !exists(&authz, "client:2#member@user:51").await
+    })
+    .await;
+    eventually("51's removal clears once the sync applied it", || async {
+        id_of(
+            &db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '51'",
+        )
+        .await
+            == 0
+    })
+    .await;
+    assert!(visible(&db, "locations", "51").await.is_empty());
+    agrees(&db, &authz, &["7", "8", "9", "10", "41", &u43s]).await;
+
+    // remove, re-add, remove again, with the materializer behind all
+    // three syncs: the first removal's change batch (which deletes the
+    // relationship too) must not clear the second removal, which only a
+    // batch that includes its own sync may clear; else the re-add's batch
+    // grants it again until the second removal's batch arrives
+    let pending_52 = "SELECT count(*)::int AS id FROM authz_copy_pending WHERE subject = '52'";
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (52, 2)",
+    )
+    .await;
+    eventually("52 joins client 2", || async {
+        exists(&authz, "client:2#member@user:52").await
+    })
+    .await;
+    let token = authz
+        .write(&[Update::Touch("item:3#viewer@user:82".parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(visible(&db, "locations", "52").await, [20]);
+    let gate = materializer.gate_applies();
+    authz
+        .write(&[Update::Touch("item:3#viewer@user:83".parse().unwrap())])
+        .await
+        .unwrap();
+    let batch = gate
+        .hold(Duration::from_secs(30))
+        .await
+        .expect("a change batch");
+    sql(&db, "DELETE FROM user_clients WHERE user_id = 52").await;
+    eventually("the first removal's sync", || async {
+        !exists(&authz, "client:2#member@user:52").await
+    })
+    .await;
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (52, 2)",
+    )
+    .await;
+    eventually("the re-add's sync", || async {
+        exists(&authz, "client:2#member@user:52").await
+    })
+    .await;
+    sql(&db, "DELETE FROM user_clients WHERE user_id = 52").await;
+    eventually("the second removal's sync marks both applied", || async {
+        !exists(&authz, "client:2#member@user:52").await
+            && id_of(&db, &format!("{pending_52} AND applied_at IS NULL")).await == 0
+    })
+    .await;
+    assert_eq!(id_of(&db, pending_52).await, 2);
+    assert!(visible(&db, "locations", "52").await.is_empty());
+    batch.release().await;
+    // every later batch, one at a time: removed at each
+    let mut batches = 0;
+    while let Some(b) = gate.hold(Duration::from_secs(5)).await {
+        b.release().await;
+        batches += 1;
+        assert!(
+            visible(&db, "locations", "52").await.is_empty(),
+            "batch {batches} gave a twice-removed member client 2 back"
+        );
+    }
+    assert!(batches >= 1, "the syncs' batches were not seen");
+    drop(gate);
+    eventually("52's removals clear", || async {
+        id_of(&db, pending_52).await == 0
+    })
+    .await;
+    assert!(visible(&db, "locations", "52").await.is_empty());
+    assert!(!exists(&authz, "client:2#member@user:52").await);
+
+    // with SpiceDB out of reach (no process here talks to it below): set up
+    // a member of clients 1 and 2 and a member of client 2 with the client
+    // role, confirmed, then stop every follower and materializer
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (44, 1), (44, 2)",
+    )
+    .await;
+    let u45 = id_of(
+        &db,
+        "INSERT INTO users (user_name, disabled) VALUES ('u45', false) RETURNING id",
+    )
+    .await;
+    let u45s = u45.to_string();
+    {
+        let txn = db.begin().await.unwrap();
+        membership
+            .assign(&txn, u45.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    sql(
+        &db,
+        &format!("INSERT INTO user_clients (user_id, client_id) VALUES ({u45}, 2)"),
+    )
+    .await;
+    eventually("SpiceDB and RLS follow 44 and 45", || async {
+        exists(&authz, "client:1#member@user:44").await
+            && exists(&authz, &format!("client:2#member@user:{u45}")).await
+            && exists(&authz, &format!("site_role:{sr_client}#member@user:{u45}")).await
+            && visible(&db, "locations", "44").await == [10, 20]
+            && visible(&db, "locations", &u45s).await == [20]
+    })
+    .await;
+    let token = authz
+        .write(&[Update::Touch("item:3#viewer@user:81".parse().unwrap())])
+        .await
+        .unwrap();
+    materializer
+        .wait_materialized(&db, &authz, Some(&token), Duration::from_secs(30))
+        .await
+        .unwrap();
+
     // from the command line: a dry run of the applied file is a no-op
     let outcome = parton_cli::run(
         Jam::new("authz-cli")
@@ -738,4 +1031,47 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     assert_eq!(outcome, CliOutcome::Exit(0));
 
     loaf.shutdown().await.unwrap();
+    // nothing follows the rows or SpiceDB now: what RLS shows at each
+    // commit is the copy triggers' alone
+    let db = sea_orm::Database::connect(url.as_str()).await.unwrap();
+    sql(
+        &db,
+        "DELETE FROM user_clients WHERE user_id = 44 AND client_id = 1",
+    )
+    .await;
+    assert_eq!(
+        visible(&db, "locations", "44").await,
+        [20],
+        "removed from client 1 without SpiceDB: client 2's locations stay"
+    );
+    assert_eq!(visible(&db, "documents", "44").await, [200]);
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u45.into(), main.into(), Some(sr_admin.into()))
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(
+        visible(&db, "locations", &u45s).await,
+        [10, 11, 20],
+        "a role change without SpiceDB keeps client 2 and gives the new role"
+    );
+    assert!(!visible(&db, "items", &u45s).await.contains(&2));
+    {
+        let txn = db.begin().await.unwrap();
+        assert!(membership
+            .assign(&txn, u45.into(), main.into(), Some(sr_client.into()))
+            .await
+            .unwrap());
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(
+        visible(&db, "locations", &u45s).await,
+        [20],
+        "back to the client role without SpiceDB: client 2's locations stay"
+    );
+    assert!(visible(&db, "items", &u45s).await.contains(&2));
+    db.close().await.ok();
 }

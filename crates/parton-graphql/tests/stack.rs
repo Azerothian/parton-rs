@@ -14,15 +14,15 @@ use parton_data::DataSlice;
 use parton_data::DATA_MODELS;
 use parton_graphql::{graphql, ContextSlice, GraphqlOptions, ModelSchemaSlice};
 use parton_sea_orm::DB_SCHEMA;
-use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
+use parton_sea_orm::{ConnectOptions, SchemaMode, SeaOrmSlice};
 use parton_spicedb::{
     AuthzSchema, Command, Definition, MaterializerSlice, PartonAuthzSlice, Rel, RlsPolicies,
     SpiceDbRoles, SpiceDbSlice, TablePolicy, Update, MODEL_PERMISSIONS, SPICEDB_SCHEMA,
 };
-use parton_temporal::TemporalSlice;
+use parton_temporal::{QueueSet, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
 use parton_temporalize::{Op, Request as TzRequest, RequestInfo, TEMPORALIZE_REQUEST};
-use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice, CORE_QUEUE};
+use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice};
 use std::sync::Mutex;
 
 /// One temporalize request a worker ran: the op, the workflow type, the
@@ -184,15 +184,36 @@ async fn gql(base: &str, user: Option<i64>, body: Value) -> Value {
     res.json().await.unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn each_role_gets_its_schema_at_graphql_api() {
-    let Some([url, endpoint, key, address, namespace]) = env() else {
-        return;
-    };
+/// The test's jam: `poll` the queues this process works (`QueueSet::All`:
+/// every queue the slices serve, parton.workflows, parton.core,
+/// parton.<Model>, parton.functions), `call_timeout` how long a request
+/// waits for them (with one, the schema is the first jam's).
+fn jam(env: &[String; 5], poll: QueueSet, call_timeout: Option<Duration>) -> Jam {
+    let temporal = TemporalSlice::connect(&env[3], env[4].clone()).unwrap();
+    jam_with(env, temporal, poll, call_timeout)
+}
+
+/// [`jam`] with a Temporal slice of its own (its connection's options).
+fn jam_with(
+    env: &[String; 5],
+    temporal: TemporalSlice,
+    poll: QueueSet,
+    call_timeout: Option<Duration>,
+) -> Jam {
+    let [url, endpoint, key, _, _] = env.clone();
     let mut opts = ConnectOptions::new(url);
     opts.max_connections(4).sqlx_logging(false);
-    let (loaf, report) = Jam::new("graphql-stack")
-        .slice(SeaOrmSlice::new(opts))
+    let mode = if call_timeout.is_some() {
+        SchemaMode::None
+    } else {
+        SchemaMode::Apply
+    };
+    let mut temporal = temporal.poll(poll);
+    if let Some(t) = call_timeout {
+        temporal = temporal.call_timeout(t);
+    }
+    Jam::new("graphql-stack")
+        .slice(SeaOrmSlice::new(opts).schema_mode(mode))
         .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
         .slice(SpiceDbSlice::new(endpoint, key))
         .slice(PartonAuthzSlice)
@@ -207,15 +228,10 @@ async fn each_role_gets_its_schema_at_graphql_api() {
         .slice(TemporalizeSlice::new(
             b"0123456789abcdef0123456789abcdef".to_vec(),
         ))
-        .slice(WorkflowsSlice)
+        .slice(WorkflowsSlice::new())
         .slice(WorkflowMutationsSlice::new(["Config", "Note"]))
         .slice(Recorder::default())
-        .slice(
-            TemporalSlice::connect(&address, namespace)
-                .unwrap()
-                .worker(CORE_QUEUE)
-                .worker(parton_temporalize::DEFAULT_QUEUE),
-        )
+        .slice(temporal)
         .slice(AxumSlice::bind("127.0.0.1:0"))
         .slice(ContextSlice::new())
         .slice(TestAuth)
@@ -224,9 +240,15 @@ async fn each_role_gets_its_schema_at_graphql_api() {
             csv: Some(Default::default()),
             ..Default::default()
         }))
-        .load()
-        .await
-        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_role_gets_its_schema_at_graphql_api() {
+    let Some([url, endpoint, key, address, namespace]) = env() else {
+        return;
+    };
+    let env = [url, endpoint, key, address, namespace];
+    let (loaf, report) = jam(&env, QueueSet::All, None).load().await.unwrap();
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     loaf.initialize().await.unwrap();
     let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
@@ -592,6 +614,52 @@ async fn each_role_gets_its_schema_at_graphql_api() {
                 "{m}: {r}"
             );
         }
+        // a relationship SpiceDB's schema does not take, or one naming rows
+        // that do not exist, is refused before anything is queued or
+        // written, even of an allowlisted kind (`model#query`), with why
+        for (touch, why) in [
+            ("model:Note#query@user:10", "does not take `user` subjects"),
+            ("model:Note#query@role:2", "does not take `role` subjects"),
+            ("model:Note#query@user:*", "does not take `user:*` subjects"),
+            ("note:1#editor@user:*", "does not take `user:*` subjects"),
+            ("note:1#view@user:10", "has no relation `view`"),
+            ("nothing:1#member@user:10", "there is no type `nothing`"),
+            ("model:Note#query@role:02#member", "is not a role id"),
+            ("model:Note#query@role:999#member", "there is no role 999"),
+            ("note:1#editor@user:99999", "there is no user 99999"),
+        ] {
+            let q = format!("mutation {{ grant(touch: [\"{touch}\"]) }}");
+            let r = gql(&base, Some(9), json!({ "query": q })).await;
+            assert!(r["data"]["grant"].is_null(), "{touch}: {r}");
+            let message = r["errors"][0]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("invalid relationship") && message.contains(why),
+                "{touch}: {r}"
+            );
+        }
+        let (in_spicedb, _) = authz
+            .read(
+                &parton_spicedb::Filter::resource_type("model").relation("query"),
+                parton_spicedb::Consistency::Full,
+            )
+            .await
+            .unwrap();
+        let (editors, _) = authz
+            .read(
+                &parton_spicedb::Filter::resource_type("note").relation("editor"),
+                parton_spicedb::Consistency::Full,
+            )
+            .await
+            .unwrap();
+        let invalid = |r: &&Rel| {
+            r.subject.object.ty == "user" && r.resource.ty == "model"
+                || r.resource.ty == "model" && r.subject.relation.is_none()
+                || ["*", "02", "999", "99999"].contains(&r.subject.object.id.as_str())
+        };
+        assert!(
+            !in_spicedb.iter().chain(&editors).any(|r| invalid(&r)),
+            "no invalid grant reached SpiceDB: {in_spicedb:?} {editors:?}"
+        );
         let assign = |base: String| async move {
             gql(
                 &base,
@@ -658,8 +726,686 @@ async fn each_role_gets_its_schema_at_graphql_api() {
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
+    // the first loaf's connection closed with it: the next jams have their own
+    no_worker_writes_fail_in_time_and_never_apply(&env).await;
+    failed_writes_are_answered_from_their_fence(&env).await;
+}
+
+/// A claimed write (`Config`) from an API-only process with no worker
+/// anywhere fails within the call timeout with `NO_WORKER`, and is never
+/// applied, even once a worker polls its queues; its fence is taken as
+/// abandoned. A fenced write a caller abandoned can no longer record its
+/// commit (so it rolls back), and one that committed is the caller's
+/// answer.
+async fn no_worker_writes_fail_in_time_and_never_apply(env: &[String; 5]) {
+    use parton_temporalize::fence::{take, Fenced};
+    let timeout = Duration::from_secs(3);
+    let (api, report) = jam(env, QueueSet::None, Some(timeout))
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    api.initialize().await.unwrap();
+    api.ready().await.unwrap();
+    let addr = api.get::<AxumSlice>().unwrap().local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let (api2, db2) = (api.clone(), SeaOrmSlice::from_loaf(&api).unwrap());
+    let outcome = tokio::spawn(async move {
+        let (api, db) = (api2, db2);
+        let abandoned = || {
+            scalar(
+                &db,
+                "SELECT to_jsonb(count(*)) AS v FROM parton_write_fences WHERE workflow_id LIKE 'parton-write-Config-%' AND state = 'abandoned'",
+            )
+        };
+        let before = abandoned().await;
+        let t0 = std::time::Instant::now();
+        let r = gql(
+            &base,
+            Some(9),
+            json!({"query": "mutation { models { Config(create: [{ kind: \"no-worker\", config: {} }]) { kind } } }"}),
+        )
+        .await;
+        let took = t0.elapsed();
+        assert_eq!(r["errors"][0]["message"], json!(parton_temporal::NO_WORKER), "{r}");
+        // the timeout, the server's answer and the fence: well within the
+        // timeout and the wait's grace
+        assert!(took < timeout + Duration::from_secs(8), "{took:?}");
+        // its fence was taken as abandoned (the earlier Config writes that
+        // failed took theirs too)
+        assert_eq!(
+            abandoned().await.as_i64().unwrap(),
+            before.as_i64().unwrap() + 1
+        );
+
+        // the fence itself, as the request role records it
+        let record = |id: &str| {
+            format!("SELECT parton_write_committed('{id}', '[{{\"kind\": \"x\"}}]'::jsonb)")
+        };
+        let as_app = |q: String| {
+            let db = db.clone();
+            async move {
+                let txn = sea_orm::TransactionTrait::begin(&db).await.unwrap();
+                txn.execute_unprepared("SET LOCAL ROLE parton_app").await.unwrap();
+                txn.execute_unprepared("SELECT set_config('app.user_id', '9', true)")
+                    .await
+                    .unwrap();
+                let out = txn.execute_unprepared(&q).await.map(|_| ());
+                if out.is_ok() {
+                    txn.commit().await.unwrap();
+                }
+                out
+            }
+        };
+        db.execute_unprepared(
+            "INSERT INTO parton_write_fences (workflow_id, state) VALUES ('parton-write-late', 'abandoned')",
+        )
+        .await
+        .unwrap();
+        let late = as_app(record("parton-write-late")).await;
+        assert!(
+            late.as_ref()
+                .is_err_and(|e| e.to_string().contains("parton_write_fence: abandoned")),
+            "{late:?}"
+        );
+        assert!(as_app(record("temporalize-x")).await.is_err(), "only fenced ids");
+        as_app(record("parton-write-done")).await.unwrap();
+        assert_eq!(
+            take(&api, "parton-write-done", Some(9)).await,
+            Fenced::Committed(json!([{"kind": "x"}]))
+        );
+        // someone else's record is not this caller's answer
+        assert_eq!(take(&api, "parton-write-done", Some(10)).await, Fenced::Unknown);
+        assert_eq!(take(&api, "parton-write-late", Some(9)).await, Fenced::Abandoned);
+        assert_eq!(take(&api, "parton-write-new", None).await, Fenced::Abandoned);
+    })
+    .await;
+    shutdown(&api).await;
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    // a worker now polls every queue: the write never runs
+    let (worker, report) = jam(env, QueueSet::All, Some(timeout)).load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    worker.initialize().await.unwrap();
+    worker.ready().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let applied = scalar(
+        &SeaOrmSlice::from_loaf(&worker).unwrap(),
+        "SELECT to_jsonb(count(*)) AS v FROM configs WHERE kind = 'no-worker'",
+    )
+    .await;
+    shutdown(&worker).await;
+    assert_eq!(applied, json!(0), "never applied");
 }
 
 async fn shutdown(loaf: &Loaf) {
     loaf.shutdown().await.unwrap();
+}
+
+/// What the proxy does with new connections.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Forward,
+    /// New connections are closed at once.
+    Refuse,
+}
+
+/// A TCP proxy between the API process's Temporal client and the server
+/// that can drop its connections, refuse new ones, or stop forwarding on
+/// the open ones while keeping them open (as `parton-spicedb`'s
+/// `tests/watch.rs`).
+struct Proxy {
+    port: u16,
+    mode: tokio::sync::watch::Sender<Mode>,
+    kills: tokio::sync::watch::Sender<u64>,
+    stalls: tokio::sync::watch::Sender<u64>,
+}
+
+impl Proxy {
+    async fn start(upstream: String) -> Proxy {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::watch;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (mode, _) = watch::channel(Mode::Forward);
+        let (kills, _) = watch::channel(0u64);
+        let (stalls, _) = watch::channel(0u64);
+        let (m, k, s) = (mode.subscribe(), kills.subscribe(), stalls.subscribe());
+        tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    return;
+                };
+                if *m.borrow() == Mode::Refuse {
+                    drop(client);
+                    continue;
+                }
+                let Ok(server) = TcpStream::connect(&upstream).await else {
+                    continue;
+                };
+                let (k, s) = (k.clone(), s.clone());
+                let born = *s.borrow();
+                tokio::spawn(async move {
+                    let (cr, cw) = client.into_split();
+                    let (sr, sw) = server.into_split();
+                    tokio::join!(
+                        pump(cr, sw, k.clone(), s.clone(), born),
+                        pump(sr, cw, k, s, born)
+                    );
+                });
+            }
+        });
+        Proxy {
+            port,
+            mode,
+            kills,
+            stalls,
+        }
+    }
+
+    fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    /// Drop every open connection.
+    fn kill(&self) {
+        self.kills.send_modify(|n| *n += 1);
+    }
+
+    /// The open connections stop forwarding (their sockets stay open).
+    fn stall(&self) {
+        self.stalls.send_modify(|n| *n += 1);
+    }
+
+    fn set(&self, m: Mode) {
+        self.mode.send_replace(m);
+    }
+}
+
+/// Copy `from` to `to` until either closes or the connection is killed;
+/// once stalled, read nothing (the socket stays open) until killed.
+async fn pump(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    mut kills: tokio::sync::watch::Receiver<u64>,
+    mut stalls: tokio::sync::watch::Receiver<u64>,
+    born: u64,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let killed_at = *kills.borrow_and_update();
+    stalls.borrow_and_update();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        if *kills.borrow() != killed_at {
+            return;
+        }
+        if *stalls.borrow() != born {
+            let _ = kills.changed().await;
+            return;
+        }
+        tokio::select! {
+            _ = kills.changed() => return,
+            _ = stalls.changed() => continue,
+            n = from.read(&mut buf) => match n {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if to.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Test hooks on `configs`, installed as the owner: a `Config` whose kind
+/// is `slow-write-<secs>-…` sleeps that long in its insert, before the
+/// write's commit fence records it; one whose kind is
+/// `slow-commit-<secs>-…` sleeps at `COMMIT` (a deferred constraint
+/// trigger), after its fence record, so its commit is in flight for that
+/// long. Two sequences count the fence's inserts: `test_fence_reached` by a
+/// write's own record (its transaction has `app.user_id`; sequences are not
+/// rolled back, so a refused record counts too), `test_fence_taken` by a
+/// caller taking the key (the system connection).
+const SLOW_CONFIG_HOOKS: &str = r#"
+CREATE SEQUENCE IF NOT EXISTS test_fence_reached;
+CREATE SEQUENCE IF NOT EXISTS test_fence_taken;
+CREATE OR REPLACE FUNCTION test_slow_config_write() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.kind LIKE 'slow-write-%' THEN
+    PERFORM pg_sleep(split_part(NEW.kind, '-', 3)::float);
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS test_slow_config_write ON configs;
+CREATE TRIGGER test_slow_config_write BEFORE INSERT ON configs
+  FOR EACH ROW EXECUTE FUNCTION test_slow_config_write();
+CREATE OR REPLACE FUNCTION test_slow_config_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.kind LIKE 'slow-commit-%' THEN
+    PERFORM pg_sleep(split_part(NEW.kind, '-', 3)::float);
+  END IF;
+  RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS test_slow_config_commit ON configs;
+CREATE CONSTRAINT TRIGGER test_slow_config_commit AFTER INSERT ON configs
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_slow_config_commit();
+CREATE OR REPLACE FUNCTION test_fence_count() RETURNS trigger LANGUAGE plpgsql
+  SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+  IF coalesce(current_setting('app.user_id', true), '') <> '' THEN
+    PERFORM nextval('test_fence_reached');
+  ELSE
+    PERFORM nextval('test_fence_taken');
+  END IF;
+  RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS test_fence_count ON parton_write_fences;
+CREATE TRIGGER test_fence_count AFTER INSERT ON parton_write_fences
+  FOR EACH STATEMENT EXECUTE FUNCTION test_fence_count();
+"#;
+
+/// The fence's counters and the `Config` writes' fences, at one moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fences {
+    reached: i64,
+    taken: i64,
+    committed: i64,
+    abandoned: i64,
+}
+
+async fn fences(db: &sea_orm::DatabaseConnection) -> Fences {
+    let v = scalar(
+        db,
+        "SELECT jsonb_build_object(
+            'reached', (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM test_fence_reached),
+            'taken', (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM test_fence_taken),
+            'committed', (SELECT count(*) FROM parton_write_fences
+                           WHERE workflow_id LIKE 'parton-write-Config-%' AND state = 'committed'),
+            'abandoned', (SELECT count(*) FROM parton_write_fences
+                           WHERE workflow_id LIKE 'parton-write-Config-%' AND state = 'abandoned')) AS v",
+    )
+    .await;
+    let n = |k: &str| v[k].as_i64().unwrap();
+    Fences {
+        reached: n("reached"),
+        taken: n("taken"),
+        committed: n("committed"),
+        abandoned: n("abandoned"),
+    }
+}
+
+/// How many `configs` rows have `kind`.
+async fn stored(db: &sea_orm::DatabaseConnection, kind: &str) -> i64 {
+    scalar(
+        db,
+        &format!("SELECT to_jsonb(count(*)) AS v FROM configs WHERE kind = '{kind}'"),
+    )
+    .await
+    .as_i64()
+    .unwrap()
+}
+
+/// Create a `Config` of `kind` as user 9 through `/graphql.api`: the
+/// answer and how long it took.
+async fn create_config(base: &str, kind: &str) -> (Value, Duration) {
+    let t0 = std::time::Instant::now();
+    let r = gql(
+        base,
+        Some(9),
+        json!({"query": format!(
+            "mutation {{ models {{ Config(create: [{{ kind: \"{kind}\", config: {{}} }}]) {{ kind }} }} }}"
+        )}),
+    )
+    .await;
+    (r, t0.elapsed())
+}
+
+/// Wait (up to `within`) until a write's own fence record was reached more
+/// than `before.reached` times: its activity got to its commit.
+async fn wait_reached(
+    db: &sea_orm::DatabaseConnection,
+    before: Fences,
+    within: Duration,
+) -> Fences {
+    let until = std::time::Instant::now() + within;
+    loop {
+        let now = fences(db).await;
+        if now.reached > before.reached || std::time::Instant::now() > until {
+            return now;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A claimed write whose call failed without a refusal is answered from its
+/// fence, against a real activity: a worker process polls every queue
+/// (connected straight to Temporal), and the API process's Temporal client
+/// goes through a TCP proxy that can stall or drop it. Call timeout 10 s
+/// (the activity's deadline 8 s, no commit past 5 s).
+async fn failed_writes_are_answered_from_their_fence(env: &[String; 5]) {
+    let timeout = Duration::from_secs(10);
+    let (worker, report) = jam(env, QueueSet::All, Some(timeout)).load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    worker.initialize().await.unwrap();
+    worker.ready().await.unwrap();
+    let db = SeaOrmSlice::from_loaf(&worker).unwrap();
+    db.execute_unprepared(SLOW_CONFIG_HOOKS).await.unwrap();
+
+    let upstream = env[3]
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .to_string();
+    let proxy = Arc::new(Proxy::start(upstream).await);
+    // the API process gives up on an RPC within 2 s (the client's default
+    // is 10 s, and the caller's wait would end first): a dropped
+    // connection is a transport error, not a timeout
+    let connection = parton_temporal::ConnectionOptions::new(
+        parton_temporal::Url::parse(&format!("http://{}", proxy.address())).unwrap(),
+    )
+    .retry_options(
+        parton_temporal::client::RetryOptions::builder()
+            .max_elapsed_time(Some(Duration::from_secs(2)))
+            .max_retries(4)
+            .build(),
+    )
+    .build();
+    let temporal = TemporalSlice::new(
+        connection,
+        parton_temporal::ClientOptions::new(env[4].clone()).build(),
+    );
+    let (api, report) = jam_with(env, temporal, QueueSet::None, Some(timeout))
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    api.initialize().await.unwrap();
+    api.ready().await.unwrap();
+    let addr = api.get::<AxumSlice>().unwrap().local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let p = proxy.clone();
+    let outcome = tokio::spawn(async move {
+        let proxy = p;
+        a_commit_in_flight_is_waited_for_and_answered_done(&base, &db, timeout).await;
+        committed_then_the_caller_times_out_is_answered_done(&base, &db, &proxy, timeout).await;
+        a_late_commit_is_refused_once_the_caller_took_the_key(&base, &db, timeout).await;
+        a_connection_lost_before_the_commit_is_no_worker_and_refused(&base, &db, &proxy, timeout)
+            .await;
+        a_connection_lost_after_the_commit_is_done(&base, &db, &proxy, timeout).await;
+        a_lost_start_is_answered_truthfully(&base, &db, &proxy).await;
+    })
+    .await;
+    proxy.set(Mode::Forward);
+    shutdown(&api).await;
+    shutdown(&worker).await;
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+/// The commit is in flight (10 s at `COMMIT`, after its fence record) when
+/// the call times out: the caller takes the fence, waits on the record's
+/// row lock until the commit lands, and is answered done with its rows.
+async fn a_commit_in_flight_is_waited_for_and_answered_done(
+    base: &str,
+    db: &sea_orm::DatabaseConnection,
+    timeout: Duration,
+) {
+    let kind = "slow-commit-10-inflight";
+    let before = fences(db).await;
+    let (r, took) = create_config(base, kind).await;
+    assert_eq!(
+        r["data"]["models"]["Config"],
+        json!([{ "kind": kind }]),
+        "{r}"
+    );
+    // past the activity's deadline: the answer came from the fence
+    assert!(took > timeout - Duration::from_secs(2), "{took:?}");
+    let after = fences(db).await;
+    assert_eq!(stored(db, kind).await, 1);
+    assert_eq!(after.taken, before.taken + 1, "the caller took the fence");
+    assert_eq!(
+        after.committed,
+        before.committed + 1,
+        "{before:?} {after:?}"
+    );
+    assert_eq!(after.abandoned, before.abandoned, "{before:?} {after:?}");
+}
+
+/// The write commits (1 s at `COMMIT`), but the caller never hears it: the
+/// proxy stalls its connection to Temporal (and refuses new ones) while it
+/// waits. Its wait runs out (or the transport fails) and the fence answers
+/// done, with the rows.
+async fn committed_then_the_caller_times_out_is_answered_done(
+    base: &str,
+    db: &sea_orm::DatabaseConnection,
+    proxy: &Proxy,
+    timeout: Duration,
+) {
+    let kind = "slow-commit-1-stalled";
+    let before = fences(db).await;
+    let call = tokio::spawn({
+        let base = base.to_string();
+        async move { create_config(&base, kind).await }
+    });
+    // the workflow has started (the start's answer takes milliseconds);
+    // the result's long poll is open
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    proxy.set(Mode::Refuse);
+    proxy.stall();
+    let committed = wait_reached(db, before, Duration::from_secs(8)).await;
+    assert!(
+        committed.reached > before.reached,
+        "the write got to its commit"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        stored(db, kind).await,
+        1,
+        "committed while the caller waits"
+    );
+    let (r, took) = call.await.unwrap();
+    proxy.set(Mode::Forward);
+    proxy.kill();
+    assert_eq!(
+        r["data"]["models"]["Config"],
+        json!([{ "kind": kind }]),
+        "{r}"
+    );
+    let after = fences(db).await;
+    eprintln!(
+        "committed, then the caller lost it: answered done after {took:?} (timeout {timeout:?})"
+    );
+    assert_eq!(after.taken, before.taken + 1, "the caller took the fence");
+    assert_eq!(
+        after.committed,
+        before.committed + 1,
+        "{before:?} {after:?}"
+    );
+    assert_eq!(after.abandoned, before.abandoned, "{before:?} {after:?}");
+    assert_eq!(stored(db, kind).await, 1);
+}
+
+/// The write is slow before its commit (12 s in its insert): the call times
+/// out and the caller takes the key first, answered `NO_WORKER`. When the
+/// write gets to its commit, its own record is refused by the engine's
+/// fence (counted by `test_fence_reached`) and it rolls back: nothing
+/// stored, the fence still abandoned.
+async fn a_late_commit_is_refused_once_the_caller_took_the_key(
+    base: &str,
+    db: &sea_orm::DatabaseConnection,
+    timeout: Duration,
+) {
+    let kind = "slow-write-12-late";
+    let before = fences(db).await;
+    let (r, took) = create_config(base, kind).await;
+    assert_eq!(
+        r["errors"][0]["message"],
+        json!(parton_temporal::NO_WORKER),
+        "{r}"
+    );
+    assert!(took < timeout + Duration::from_secs(8), "{took:?}");
+    let taken = fences(db).await;
+    assert_eq!(taken.taken, before.taken + 1, "the caller took the fence");
+    assert_eq!(
+        taken.abandoned,
+        before.abandoned + 1,
+        "{before:?} {taken:?}"
+    );
+    assert_eq!(
+        taken.reached, before.reached,
+        "the write had not got to its commit"
+    );
+    let after = wait_reached(db, before, Duration::from_secs(15)).await;
+    assert_eq!(
+        after.reached,
+        before.reached + 1,
+        "the late write got to its commit"
+    );
+    // its rollback
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = fences(db).await;
+    assert_eq!(stored(db, kind).await, 0, "refused: nothing stored");
+    assert_eq!(after.committed, before.committed, "{before:?} {after:?}");
+    assert_eq!(
+        after.abandoned,
+        before.abandoned + 1,
+        "{before:?} {after:?}"
+    );
+}
+
+/// Drop the API process's connection to Temporal (and refuse new ones)
+/// half a second into a call creating `kind`: its client loses track of
+/// the workflow (a transport error while it waits, within the 2 s retry).
+/// The answer, how long it took, and the fences before.
+async fn create_and_drop(
+    base: &str,
+    db: &sea_orm::DatabaseConnection,
+    proxy: &Proxy,
+    kind: &'static str,
+) -> (Value, Duration, Fences) {
+    let before = fences(db).await;
+    let call = tokio::spawn({
+        let base = base.to_string();
+        async move { create_config(&base, kind).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    proxy.set(Mode::Refuse);
+    proxy.kill();
+    let (r, took) = call.await.unwrap();
+    proxy.set(Mode::Forward);
+    eprintln!("{kind}: answered {r} after {took:?}");
+    (r, took, before)
+}
+
+/// The connection drops while the write is still in its insert (6 s): the
+/// client loses track of the workflow well before the call timeout and
+/// takes the key first, so the answer is `NO_WORKER`; when the write gets
+/// to its commit, the engine's fence refuses its record and it rolls back:
+/// nothing stored, then or later.
+async fn a_connection_lost_before_the_commit_is_no_worker_and_refused(
+    base: &str,
+    db: &sea_orm::DatabaseConnection,
+    proxy: &Proxy,
+    timeout: Duration,
+) {
+    let kind = "slow-write-6-dropped";
+    let (r, took, before) = create_and_drop(base, db, proxy, kind).await;
+    assert_eq!(
+        r["errors"][0]["message"],
+        json!(parton_temporal::NO_WORKER),
+        "{r}"
+    );
+    // lost, not timed out: answered before the call timeout
+    assert!(took < timeout, "{took:?}");
+    let taken = fences(db).await;
+    assert_eq!(taken.taken, before.taken + 1, "the caller took the fence");
+    assert_eq!(
+        taken.abandoned,
+        before.abandoned + 1,
+        "{before:?} {taken:?}"
+    );
+    assert_eq!(
+        taken.reached, before.reached,
+        "the write had not got to its commit"
+    );
+    let after = wait_reached(db, before, Duration::from_secs(10)).await;
+    assert_eq!(
+        after.reached,
+        before.reached + 1,
+        "the write got to its commit"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = fences(db).await;
+    assert_eq!(stored(db, kind).await, 0, "refused: nothing stored");
+    assert_eq!(after.committed, before.committed, "{before:?} {after:?}");
+    assert_eq!(
+        after.abandoned,
+        before.abandoned + 1,
+        "{before:?} {after:?}"
+    );
+}
+
+/// The connection drops after the write's record and while its commit is
+/// in flight (1 s): the client loses track of the workflow, takes the key
+/// (waiting on the record if the commit is still running) and is answered
+/// done, with the rows, before the call timeout.
+async fn a_connection_lost_after_the_commit_is_done(
+    base: &str,
+    db: &sea_orm::DatabaseConnection,
+    proxy: &Proxy,
+    timeout: Duration,
+) {
+    let kind = "slow-commit-1-dropped";
+    let (r, took, before) = create_and_drop(base, db, proxy, kind).await;
+    assert_eq!(
+        r["data"]["models"]["Config"],
+        json!([{ "kind": kind }]),
+        "{r}"
+    );
+    assert!(took < timeout, "lost, not timed out: {took:?}");
+    let after = fences(db).await;
+    assert_eq!(stored(db, kind).await, 1);
+    assert_eq!(after.taken, before.taken + 1, "the caller took the fence");
+    assert_eq!(
+        after.committed,
+        before.committed + 1,
+        "{before:?} {after:?}"
+    );
+    assert_eq!(after.abandoned, before.abandoned, "{before:?} {after:?}");
+}
+
+/// The proxy refuses every connection before the call: the start never
+/// reaches the server (a start error, `lost()`). The caller takes the key
+/// and is answered `NO_WORKER`; nothing is ever stored.
+async fn a_lost_start_is_answered_truthfully(
+    base: &str,
+    db: &sea_orm::DatabaseConnection,
+    proxy: &Proxy,
+) {
+    let kind = "lost-start";
+    let before = fences(db).await;
+    proxy.set(Mode::Refuse);
+    proxy.kill();
+    let (r, took) = create_config(base, kind).await;
+    proxy.set(Mode::Forward);
+    eprintln!("lost start: answered {r} after {took:?}");
+    assert_eq!(
+        r["errors"][0]["message"],
+        json!(parton_temporal::NO_WORKER),
+        "{r}"
+    );
+    let after = fences(db).await;
+    assert_eq!(after.taken, before.taken + 1, "the caller took the fence");
+    assert_eq!(
+        after.abandoned,
+        before.abandoned + 1,
+        "{before:?} {after:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(stored(db, kind).await, 0, "never stored");
+    assert_eq!(fences(db).await.reached, before.reached, "never ran");
 }

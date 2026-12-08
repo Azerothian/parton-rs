@@ -15,9 +15,9 @@ use parton_spicedb::{
     Consistency, Filter, MaterializerSlice, Object, PartonAuthzSlice, Rel, RlsPolicies,
     SpiceDbRoles, SpiceDbSlice, StructureSpec, Update,
 };
-use parton_temporal::TemporalSlice;
+use parton_temporal::{QueueSet, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
-use parton_workflows::{WorkflowsSlice, CORE_QUEUE};
+use parton_workflows::WorkflowsSlice;
 use sandwich::{Jam, Loaf};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use serde_json::{json, Map, Value};
@@ -116,11 +116,13 @@ async fn pages_follow_folder_grants() {
         .slice(TemporalizeSlice::new(
             b"0123456789abcdef0123456789abcdef".to_vec(),
         ))
-        .slice(WorkflowsSlice)
+        .slice(WorkflowsSlice::new())
         .slice(
             TemporalSlice::connect(&address, namespace)
                 .unwrap()
-                .worker(CORE_QUEUE),
+                // every queue the slices serve: parton.workflows, parton.core,
+                // parton.<Model>
+                .poll(QueueSet::All),
         )
         .load()
         .await

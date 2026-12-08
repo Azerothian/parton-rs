@@ -30,8 +30,11 @@
 //! - `/file.api` on RustFS when `S3_ENDPOINT` (and `S3_BUCKET`,
 //!   `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`) are set.
 //! - Writes to the core models (sites, site roles, users, roles, configs)
-//!   run as Temporal workflows through the ormize mutation plugin; a worker
-//!   runs on `parton.models` and `parton.core`.
+//!   run as Temporal workflows through the ormize mutation plugin. Workers
+//!   poll every queue the slices serve (`parton.workflows`, `parton.core`,
+//!   `parton.<Model>`, `parton.functions`, `parton.email` with SMTP), or the
+//!   subset `PARTON_TEMPORAL_QUEUES` names (`PARTON_TEMPORAL_WORKER_THREADS`:
+//!   their threads, default 1).
 //! - The database connects as the tables' owner (it bypasses RLS for the
 //!   system); requests run as `parton_app` under RLS.
 
@@ -43,7 +46,7 @@ use parton_axum::{AxumSlice, MemoryStore};
 use parton_axum_oauth::OAuthSlice;
 use parton_cors::CorsSlice;
 use parton_data::{DataSlice, FieldHashSlice};
-use parton_email::{EmailSlice, SmtpConfig, EMAIL_QUEUE};
+use parton_email::{EmailSlice, SmtpConfig};
 use parton_event_log::EventLogSlice;
 use parton_files::{FilesSlice, S3Config};
 use parton_gqljdt::GqljdtSlice;
@@ -55,7 +58,7 @@ use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
 use parton_spicedb::{MaterializerSlice, PartonAuthzSlice, SpiceDbRoles, SpiceDbSlice};
 use parton_temporal::TemporalSlice;
 use parton_temporalize::TemporalizeSlice;
-use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice, CORE_QUEUE};
+use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice};
 use sandwich::{Error, Jam};
 
 fn env(k: &str) -> Result<String, Error> {
@@ -98,13 +101,9 @@ async fn main() -> Result<(), Error> {
     if let (Some(_), Ok(url)) = (&email, std::env::var("RESET_URL")) {
         local = local.reset_url(url);
     }
-    let mut temporal =
-        TemporalSlice::connect(&env("TEMPORAL_ADDRESS")?, env("TEMPORAL_NAMESPACE")?)?
-            .worker(CORE_QUEUE)
-            .worker(parton_temporalize::DEFAULT_QUEUE);
-    if email.is_some() {
-        temporal = temporal.worker(EMAIL_QUEUE);
-    }
+    // every queue the slices serve (PARTON_TEMPORAL_QUEUES picks a subset)
+    let temporal = TemporalSlice::connect(&env("TEMPORAL_ADDRESS")?, env("TEMPORAL_NAMESPACE")?)?
+        .poll_from_env()?;
     let authz = authz_file()?;
     // `FilesSlice` is loaded (so the `files` table exists)
     let files = std::env::var("S3_ENDPOINT").is_ok();
@@ -135,7 +134,7 @@ async fn main() -> Result<(), Error> {
         .slice(TemporalizeSlice::new(
             env("PARTON_SIGNING_KEY")?.into_bytes(),
         ))
-        .slice(WorkflowsSlice)
+        .slice(WorkflowsSlice::new())
         // core models' writes run as workflows (an ormize plugin)
         .slice(WorkflowMutationsSlice::new([
             "Site", "SiteRole", "User", "Role", "Config",

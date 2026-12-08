@@ -15,10 +15,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
 use tokio::sync::{oneshot, Notify};
 
 use crate::client::Authz;
+use crate::feed::{Feed, FeedOptions};
 
 /// What a refresh runs.
 pub type RefreshFn =
@@ -113,7 +113,19 @@ impl ChangeWatcher {
             if stream.is_none() {
                 match authz.watch(&types, None).await {
                     Ok(s) => {
-                        stream = Some(Box::pin(s));
+                        // read apart from the refreshes (a slow one must
+                        // not stall the stream); silence is normal here,
+                        // the periodic refresh covers a dead stream
+                        stream = Some(Feed::spawn(
+                            s,
+                            FeedOptions {
+                                capacity: 1024,
+                                probe_after: Duration::from_secs(86_400),
+                                stall: Duration::from_secs(86_400),
+                                probe: None,
+                                stats: Default::default(),
+                            },
+                        ));
                         if connected_before {
                             refresh(&me).await;
                         }
@@ -134,13 +146,12 @@ impl ChangeWatcher {
                 _ = tick.tick() => Event::Refresh,
                 _ = poke.notified() => Event::Refresh,
                 item = s.next() => match item {
-                    Some(Ok(c)) if c.updates.is_empty() => Event::Nothing,
-                    Some(Ok(_)) => Event::Changed,
-                    Some(Err(e)) => {
-                        tracing::debug!(error = %e, "spicedb: watch for refreshes dropped");
+                    Ok(c) if c.updates.is_empty() => Event::Nothing,
+                    Ok(_) => Event::Changed,
+                    Err(e) => {
+                        tracing::debug!(cause = %e, "spicedb: watch for refreshes dropped");
                         Event::Lost
                     }
-                    None => Event::Lost,
                 }
             };
             match event {
@@ -155,7 +166,7 @@ impl ChangeWatcher {
                     loop {
                         tokio::select! {
                             _ = &mut deadline => break,
-                            more = s.next() => if !matches!(more, Some(Ok(_))) {
+                            more = s.next() => if more.is_err() {
                                 lost = true;
                                 break;
                             }

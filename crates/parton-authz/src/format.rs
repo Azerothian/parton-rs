@@ -69,6 +69,10 @@ pub struct RoleSpec {
     /// Item grants, to the role's site role on the item's site.
     #[serde(default)]
     pub items: Vec<ItemGrantSpec>,
+    /// The named functions (`<service>.<verb>`, or `*`: every function)
+    /// the role may call: `function:<service>/<verb>#call@role:<id>#member`.
+    #[serde(default)]
+    pub functions: Vec<String>,
 }
 
 impl Default for RoleSpec {
@@ -78,6 +82,7 @@ impl Default for RoleSpec {
             models: BTreeMap::new(),
             fields: BTreeMap::new(),
             items: Vec::new(),
+            functions: Vec::new(),
         }
     }
 }

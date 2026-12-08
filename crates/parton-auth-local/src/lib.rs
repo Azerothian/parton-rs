@@ -55,8 +55,14 @@
 //! 15 min), counted for unknown names too, so a `429` says nothing about
 //! the account; forgot-password requests per address (10 per hour) and
 //! mails per account (3 per hour, silently). The client address is the
-//! peer's (`ConnectInfo`), or the last `X-Forwarded-For` entry with
-//! [`AuthLocalSlice::trust_forwarded_for`].
+//! peer's (`ConnectInfo`); behind a proxy, give its addresses to
+//! [`AuthLocalSlice::trusted_proxies`] (`TRUSTED_PROXIES`, CIDR blocks):
+//! only a peer in them is believed, and the client is the rightmost
+//! `X-Forwarded-For` entry that is not a trusted proxy, so every client
+//! gets its own limit and a client's own header changes nothing. The
+//! blocks must contain **only the proxies**: a client whose own address is
+//! in a trusted block is skipped like a proxy, so the entry to its left (one
+//! it wrote itself) becomes its address, and it can pick its limit.
 //!
 //! **CSRF.** Every `POST` must be `application/json` (anything else is
 //! `415`): a cross-site form cannot send that without a CORS preflight.
@@ -85,7 +91,7 @@ use parton_data::{user, DataSlice};
 use parton_email::{EmailSlice, NewEmail};
 use parton_graphql::GRAPHQL_OPTIONS;
 use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
-use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_WORKER};
+use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_WORKER};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{CORE_QUEUE, PARTON_USER_ID_CLAIM};
 use sandwich::{events, slice, Error, Loaf, ResultExt};
@@ -101,11 +107,13 @@ use sha2::{Digest, Sha256};
 pub mod entities;
 pub mod hash;
 mod limit;
+pub mod proxy;
 pub mod workflow;
 
 pub use entities::{password_reset, user_password};
 pub use hash::{HashParams, Hasher, Scheme, Verified};
 pub use limit::RateLimit;
+pub use proxy::{Cidr, CidrError};
 pub use workflow::{AuthLocalActivities, SetPasswordInput, SetPasswordWorkflow};
 
 /// The slice name.
@@ -138,6 +146,7 @@ pub struct AuthLocalSlice {
     forgot_ip_limit: RateLimit,
     forgot_account_limit: RateLimit,
     trust_forwarded_for: bool,
+    trusted_proxies: Vec<proxy::Cidr>,
     queue: String,
     hasher: Hasher,
     limiter: limit::Limiter,
@@ -218,14 +227,22 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// Users whose user name, else whose email, is `name` (normalized), at most
-/// five.
+/// `lower(trim(<col>))`: how a stored user name / email is compared with a
+/// [`normalize`]d one, so a name stored with surrounding spaces (an older
+/// write, an imported row) still logs in. An expression index on
+/// `lower(trim(user_name))` (and on `lower(trim(email))`) serves the lookup.
+fn lower_trim(col: user::Column) -> Expr {
+    Expr::expr(Func::lower(Func::cust("TRIM").arg(Expr::col(col))))
+}
+
+/// Users whose user name, else whose email, is `name` (normalized; compared
+/// with [`lower_trim`]), at most five.
 async fn candidates<C: ConnectionTrait>(db: &C, name: &str) -> Result<Vec<user::Model>, Error> {
     if name.is_empty() {
         return Ok(Vec::new());
     }
     let by_name = user::Entity::find()
-        .filter(Expr::expr(Func::lower(Expr::col(user::Column::UserName))).eq(name))
+        .filter(lower_trim(user::Column::UserName).eq(name))
         .limit(1)
         .all(db)
         .await
@@ -234,25 +251,34 @@ async fn candidates<C: ConnectionTrait>(db: &C, name: &str) -> Result<Vec<user::
         return Ok(by_name);
     }
     user::Entity::find()
-        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Email))).eq(name))
+        .filter(lower_trim(user::Column::Email).eq(name))
         .limit(5)
         .all(db)
         .await
         .handler_err()
 }
 
-/// Store `hash` as `user_id`'s password (insert or replace).
+/// Store `hash` as `user_id`'s password (insert or replace), as a
+/// password change: the user's session generation moves, so every local
+/// session of theirs ends (see the [crate docs](crate)). It only grows:
+/// the next of the old one and the clock (microseconds), so a row removed and written
+/// again never brings an older session back.
 pub(crate) async fn store_hash<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
     hash: &str,
 ) -> Result<(), sea_orm::DbErr> {
+    // microseconds: a row written again a moment later still starts past
+    // every generation the old row reached
+    let clock = Utc::now().timestamp_micros();
     let existing = user_password::Entity::find_by_id(user_id).one(db).await?;
     match existing {
         Some(row) => {
+            let next = Ord::max(row.session_generation + 1, clock);
             let mut am: user_password::ActiveModel = row.into();
             am.hash = Set(hash.to_string());
             am.updated_at = Set(Utc::now());
+            am.session_generation = Set(next);
             am.update(db).await?;
         }
         None => {
@@ -260,6 +286,7 @@ pub(crate) async fn store_hash<C: ConnectionTrait>(
                 user_id: Set(user_id),
                 hash: Set(hash.to_string()),
                 updated_at: Set(Utc::now()),
+                session_generation: Set(clock),
             }
             .insert(db)
             .await?;
@@ -267,6 +294,9 @@ pub(crate) async fn store_hash<C: ConnectionTrait>(
     }
     Ok(())
 }
+
+/// The claim a local login records the user's session generation in.
+pub const SESSION_GENERATION_CLAIM: &str = "parton:session_generation";
 
 /// Set `user_id`'s password to `password` (argon2id), as the system: for
 /// seeding and system code. Admins go through `setPassword` (a workflow).
@@ -344,6 +374,7 @@ impl AuthLocalSlice {
             forgot_ip_limit: RateLimit::new(10, Duration::from_secs(3600)),
             forgot_account_limit: RateLimit::new(3, Duration::from_secs(3600)),
             trust_forwarded_for: false,
+            trusted_proxies: Vec::new(),
             queue: CORE_QUEUE.into(),
             hasher: Hasher::default(),
             limiter: limit::Limiter::default(),
@@ -373,8 +404,9 @@ impl AuthLocalSlice {
     }
 
     /// The email template of the reset mail (default `forgot-password`). Its
-    /// data: `firstName`, `lastName`, `userName`, `email`,
-    /// `expiresMinutes`, and (secret, not kept) `resetUrl` and `token`.
+    /// data: `name` (whom to greet: the first name, else the user name),
+    /// `firstName`, `lastName`, `userName`, `email`, `expiresMinutes`, and
+    /// (secret, not kept) `resetUrl` and `token`.
     pub fn reset_template(mut self, name: impl Into<String>) -> Self {
         self.reset_template = name.into();
         self
@@ -419,14 +451,27 @@ impl AuthLocalSlice {
         self
     }
 
-    /// Take the client address from the last `X-Forwarded-For` entry. Only
-    /// behind a proxy that sets it; otherwise clients choose their address.
+    /// Take the client address from the last `X-Forwarded-For` entry,
+    /// whoever the peer is. Only when every connection comes through a
+    /// proxy that sets it; otherwise clients choose their address. Prefer
+    /// [`AuthLocalSlice::trusted_proxies`].
     pub fn trust_forwarded_for(mut self, on: bool) -> Self {
         self.trust_forwarded_for = on;
         self
     }
 
-    /// The task queue `setPasswordWorkflow` runs on (default `parton.core`).
+    /// The proxies (address blocks, only the proxies' own: a client inside
+    /// one can choose its address) whose `X-Forwarded-For` is believed:
+    /// for a peer in them the client is the rightmost entry that is not a
+    /// trusted proxy; any other peer is the client itself (its header is
+    /// ignored). Empty (the default): the peer always.
+    pub fn trusted_proxies(mut self, blocks: Vec<proxy::Cidr>) -> Self {
+        self.trusted_proxies = blocks;
+        self
+    }
+
+    /// The task queue `setPasswordWorkflow`'s activities run on (default
+    /// `parton.core`; the workflow runs on the workflow queue).
     pub fn queue(mut self, q: impl Into<String>) -> Self {
         self.queue = q.into();
         self
@@ -465,12 +510,14 @@ impl AuthLocalSlice {
         let client = TemporalSlice::client_from_loaf(loaf)?;
         workflow::run_set_password(
             &client,
-            &self.queue,
+            &parton_temporal::workflow_queue(loaf),
             SetPasswordInput {
                 context,
                 user_id,
                 hash,
+                activity_queue: Some(self.queue.clone()),
             },
+            parton_temporal::call_timeout(loaf),
         )
         .await
     }
@@ -491,6 +538,17 @@ impl AuthLocalSlice {
     }
 
     fn client_ip(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+        if let (false, Some(p)) = (self.trusted_proxies.is_empty(), peer) {
+            let entries: Vec<&str> = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            return proxy::client_from(&self.trusted_proxies, p.ip(), &entries);
+        }
         if self.trust_forwarded_for {
             if let Some(last) = headers
                 .get_all("x-forwarded-for")
@@ -509,7 +567,12 @@ impl AuthLocalSlice {
 
     /// The user `name` / `password` identify, if any. Always does about one
     /// password hash's work.
-    async fn authenticate(&self, loaf: &Loaf, name: &str, password: &str) -> Option<user::Model> {
+    async fn authenticate(
+        &self,
+        loaf: &Loaf,
+        name: &str,
+        password: &str,
+    ) -> Option<(user::Model, i64)> {
         let db = match SeaOrmSlice::from_loaf(loaf) {
             Ok(db) => db,
             Err(e) => {
@@ -566,7 +629,9 @@ impl AuthLocalSlice {
                 Err(e) => tracing::warn!(error = %e, "auth-local: rehashing a password"),
             }
         }
-        Some(u)
+        // the generation of the row whose hash this verified: a change
+        // after it ends the session this login makes
+        Some((u, p.session_generation))
     }
 
     async fn login(self: Arc<Self>, loaf: Loaf, req: Request) -> Response {
@@ -616,8 +681,8 @@ impl AuthLocalSlice {
             ""
         };
         let found = self.authenticate(&loaf, &account, pw).await;
-        let user = match found {
-            Some(u) if password_ok && !u.disabled => u,
+        let (user, generation) = match found {
+            Some((u, g)) if password_ok && !u.disabled => (u, g),
             other => {
                 let why = match other {
                     Some(_) if !password_ok => "password too long",
@@ -668,6 +733,7 @@ impl AuthLocalSlice {
                 "exp": expires,
                 PARTON_USER_ID_CLAIM: id,
                 AUTH_CLAIM: "local",
+                SESSION_GENERATION_CLAIM: generation,
             }),
         };
         if let Err(e) = parton_axum_oauth::begin_session(&session, auth, expires).await {
@@ -793,6 +859,10 @@ impl AuthLocalSlice {
         let email = NewEmail::new(u.email.clone().unwrap_or_default(), &self.reset_template)
             .user(u.id.into())
             .data(json!({
+                // whom to greet: the first name, else the user name (a
+                // template's `{{ name }}` is never empty)
+                "name": u.first_name.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                    .unwrap_or(u.user_name.trim()),
                 "firstName": u.first_name,
                 "lastName": u.last_name,
                 "userName": u.user_name,
@@ -1031,11 +1101,19 @@ impl AuthLocalSlice {
         mut opts: WorkerOptions,
     ) -> Result<WorkerOptions, Error> {
         if opts.task_queue == self.queue {
-            opts.register_activities(AuthLocalActivities::new(loaf));
+            opts.register_activities(AuthLocalActivities::new(loaf.clone()));
+        }
+        if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
             opts.register_workflow::<SetPasswordWorkflow>()
                 .handler_err()?;
         }
         Ok(opts)
+    }
+
+    #[on(TEMPORAL_QUEUES)]
+    async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        q.push(self.queue.clone());
+        Ok(q)
     }
 }
 
@@ -1074,12 +1152,34 @@ async fn session_user(loaf: &Loaf, bearer: bool, session: Option<Session>) -> Op
         .get(PARTON_USER_ID_CLAIM)
         .and_then(Value::as_i64)
         .and_then(|i| i32::try_from(i).ok())?;
+    // a login from before generations were recorded: generation 0
+    let generation = claims
+        .get(SESSION_GENERATION_CLAIM)
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let db = SeaOrmSlice::from_loaf(loaf).ok()?;
-    match user::Entity::find_by_id(id).one(&db).await {
-        Ok(Some(u)) if !u.disabled => Some(user_ref(&u)),
-        Ok(_) => {
-            // disabled or deleted since the login: the login ends
-            tracing::info!(user = id, "auth-local: ending the login of a disabled user");
+    let found = match user::Entity::find_by_id(id).one(&db).await {
+        Ok(Some(u)) => user_password::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .map(|p| Some((u, p))),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    match found {
+        Ok(Some((u, Some(p)))) if !u.disabled && p.session_generation == generation => {
+            Some(user_ref(&u))
+        }
+        Ok(found) => {
+            // disabled or deleted since the login, or the password changed
+            // (or was removed): the login ends
+            let why = match found {
+                Some((u, _)) if u.disabled => "the user is disabled",
+                Some((_, Some(_))) => "the password changed",
+                Some((_, None)) => "the user has no local password",
+                None => "the user is gone",
+            };
+            tracing::info!(user = id, reason = why, "auth-local: ending a login");
             if let Err(e) = session.flush().await {
                 tracing::error!(error = %e, "auth-local: could not end a session");
             }
@@ -1130,5 +1230,11 @@ mod tests {
         let s = AuthLocalSlice::new().trust_forwarded_for(true);
         assert_eq!(s.client_ip(&h, Some(peer)), "2.2.2.2");
         assert_eq!(s.client_ip(&HeaderMap::new(), None), "unknown");
+        // trusted proxies: only their header counts
+        let s =
+            AuthLocalSlice::new().trusted_proxies(crate::Cidr::parse_list("10.0.0.0/8").unwrap());
+        assert_eq!(s.client_ip(&h, Some(peer)), "2.2.2.2");
+        let outside: SocketAddr = "8.8.8.8:5000".parse().unwrap();
+        assert_eq!(s.client_ip(&h, Some(outside)), "8.8.8.8");
     }
 }

@@ -97,7 +97,7 @@ use url::Url;
 use provider::Provider;
 pub use provider::{ProviderMetadata, TokenError};
 pub use routes::{end_session, is_preflighted_post};
-pub use session::{SessionUser, USER_KEY as SESSION_USER_KEY};
+pub use session::{is_safe_return_to, safe_return_to, SessionUser, USER_KEY as SESSION_USER_KEY};
 pub use user::{AuthRejection, AuthSource, AuthUser, MaybeAuthUser};
 
 /// Log `user` into `session` until `expires` (unix seconds), as the OIDC

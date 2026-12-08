@@ -29,6 +29,9 @@ pub struct SetPasswordInput {
     pub user_id: i64,
     /// The new password's argon2id PHC string.
     pub hash: String,
+    /// The queue the activities run on; absent: the workflow's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
 }
 
 fn caller(kind: &str, message: impl Into<String>) -> ActivityError {
@@ -119,8 +122,10 @@ impl AuthLocalActivities {
     }
 }
 
-fn step() -> ActivityOptions {
-    ActivityOptions::start_to_close_timeout(Duration::from_secs(30))
+fn step(queue: &Option<String>) -> ActivityOptions {
+    let mut o = ActivityOptions::start_to_close_timeout(Duration::from_secs(30));
+    o.task_queue = queue.clone();
+    o
 }
 
 /// Set a user's password (system-only).
@@ -139,38 +144,57 @@ impl SetPasswordWorkflow {
     #[run(name = "setPasswordWorkflow")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         let input = ctx.state(|s| s.input.clone());
+        let q = input.activity_queue.clone();
         ctx.execute_activity(
             AuthLocalActivities::authorize,
             input.context.clone(),
-            step(),
+            step(&q),
         )
         .await?;
-        ctx.execute_activity(AuthLocalActivities::set_password, input, step())
+        ctx.execute_activity(AuthLocalActivities::set_password, input, step(&q))
             .await?;
         Ok(())
     }
 }
 
-/// Run [`SetPasswordWorkflow`] on `queue` and wait for it.
+/// Run [`SetPasswordWorkflow`] on `queue` (the workflow queue; its
+/// activities on the input's `activity_queue`) and wait for it.
 pub async fn run_set_password(
     client: &Client,
     queue: &str,
     input: SetPasswordInput,
+    timeout: std::time::Duration,
 ) -> Result<(), Error> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     let id = format!("parton-set-password-{}-{nanos:x}", input.user_id);
-    let h = client
-        .start_workflow(
-            SetPasswordWorkflow::run,
-            input,
-            WorkflowStartOptions::new(queue, id).build(),
-        )
+    let run = async {
+        let h = client
+            .start_workflow(
+                SetPasswordWorkflow::run,
+                input,
+                parton_temporal::bounded_start(
+                    WorkflowStartOptions::new(queue, id).build(),
+                    timeout,
+                ),
+            )
+            .await
+            .handler_err()?;
+        h.get_result(WorkflowGetResultOptions::default())
+            .await
+            .map_err(|e| {
+                if parton_temporal::timed_out(&e) {
+                    Error::msg(parton_temporal::NO_WORKER)
+                } else {
+                    Error::handler(e)
+                }
+            })
+    };
+    // the server closes the workflow at the timeout; the wait is capped too
+    // (a server that does not answer)
+    tokio::time::timeout(timeout + std::time::Duration::from_secs(5), run)
         .await
-        .handler_err()?;
-    h.get_result(WorkflowGetResultOptions::default())
-        .await
-        .handler_err()
+        .unwrap_or_else(|_| Err(Error::msg(parton_temporal::NO_WORKER)))
 }

@@ -11,7 +11,8 @@ use parton_sea_orm::{ConnectOptions, Db, SeaOrmSlice, DB_READY};
 use parton_spicedb::{SpiceDbPermission, SpiceDbPermissions};
 use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_WORKER};
 use parton_temporalize::{
-    ErrorType, Op, Request, RequestInfo, TemporalizeSlice, TEMPORALIZE_REQUEST,
+    handler, CallRecord, ErrorType, Function, Op, Request, RequestInfo, TemporalizeSlice,
+    TEMPORALIZE_AFTER, TEMPORALIZE_FUNCTIONS, TEMPORALIZE_REQUEST,
 };
 use sandwich::{slice, Error, Jam, Loaf, ResultExt};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
@@ -124,7 +125,54 @@ impl Guard {
     }
 }
 
-/// `admin` reads and writes users and sites; `member` reads sites only.
+/// Two named functions (`probe.whoami` reads, `probe.rename` renames a
+/// row of a model as the caller) and every call's after-call record.
+#[derive(Default)]
+struct Probe {
+    records: Mutex<Vec<CallRecord>>,
+}
+
+#[slice(name = "probe", depends(TemporalizeSlice))]
+impl Probe {
+    #[on(TEMPORALIZE_FUNCTIONS)]
+    async fn functions(self: Arc<Self>, mut f: Vec<Function>) -> Result<Vec<Function>, Error> {
+        f.push(Function::read(
+            "probe.whoami",
+            handler(|cx, _input| {
+                Box::pin(async move {
+                    Ok(json!({
+                        "user": cx.context().pointer("/user/id").cloned(),
+                        "role": cx.context().pointer("/role/name").cloned(),
+                    }))
+                })
+            }),
+        ));
+        f.push(Function::write(
+            "probe.rename",
+            handler(|cx, input| {
+                Box::pin(async move {
+                    cx.run(
+                        Op::Update,
+                        Request::new(input["model"].as_str().unwrap_or(""), Value::Null)
+                            .where_(json!({input["field"].as_str().unwrap_or(""): {"eq": input["from"]}}))
+                            .input(json!({input["field"].as_str().unwrap_or(""): input["to"]})),
+                    )
+                    .await
+                })
+            }),
+        ));
+        Ok(f)
+    }
+
+    #[on(TEMPORALIZE_AFTER)]
+    async fn after(self: Arc<Self>, r: Arc<CallRecord>) -> Result<(), Error> {
+        self.records.lock().unwrap().push((*r).clone());
+        Ok(())
+    }
+}
+
+/// `admin` reads and writes users and sites and calls the probe's
+/// functions; `member` reads sites only, and calls none.
 async fn app() -> Loaf {
     app_on(None).await
 }
@@ -147,6 +195,8 @@ async fn app_on(temporal: Option<(&str, &str, &str)>) -> Loaf {
             .slice(
                 TemporalSlice::connect(address, namespace)
                     .unwrap()
+                    // the workflows and every model's activities on the one queue
+                    .workflow_queue(queue)
                     .worker(queue)
                     .shutdown_timeout(std::time::Duration::from_secs(20)),
             )
@@ -158,6 +208,7 @@ async fn app_on(temporal: Option<(&str, &str, &str)>) -> Loaf {
         // SpiceDB's permission plugin, set directly (no SpiceDB here)
         .slice(tz)
         .slice(Guard::default())
+        .slice(Probe::default())
         .load()
         .await
         .unwrap();
@@ -165,7 +216,8 @@ async fn app_on(temporal: Option<(&str, &str, &str)>) -> Loaf {
     loaf.start().await.unwrap();
     for r in parton_core::roles(&loaf).await.unwrap() {
         let p = match r.name.as_str() {
-            "admin" => SpiceDbPermission::from_models(["User", "Site"], ["User", "Site"]),
+            "admin" => SpiceDbPermission::from_models(["User", "Site"], ["User", "Site"])
+                .call(["probe.whoami", "probe.rename"]),
             _ => SpiceDbPermission::from_models(["Site"], Vec::<String>::new()),
         };
         perms.set(r.id, p);
@@ -620,6 +672,128 @@ async fn per_model_activities_verify_the_signed_context() {
                 ],
                 "only verified requests reach the waterfall"
             );
+        }
+    })
+    .await;
+    loaf.shutdown().await.unwrap();
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+/// Named functions through Temporal: granted to `admin` only; a caller
+/// without the grant is refused exactly as for an unknown function; the
+/// function runs as its caller; every call (refused ones too) reaches
+/// `TEMPORALIZE_AFTER` with the acting user only when parton verified it.
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_are_granted_run_as_the_caller_and_audited() {
+    use parton_temporalize::temporalize::temporal::TemporalizeClient;
+
+    let address = match std::env::var("TEMPORAL_ADDRESS") {
+        Ok(a) if !a.is_empty() => a,
+        _ => {
+            eprintln!("skipped: set TEMPORAL_ADDRESS (and TEMPORAL_NAMESPACE) to run");
+            return;
+        }
+    };
+    let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".into());
+    let queue = unique("parton-functions-test");
+    let loaf = app_on(Some((&address, &namespace, &queue))).await;
+    let ann = user_id(&loaf, "ann").await;
+    let root = user_id(&loaf, "root").await;
+    let outcome = tokio::spawn({
+        let loaf = loaf.clone();
+        async move {
+            let tz = loaf.get::<TemporalizeSlice>().unwrap();
+            let caller = |id: i64| json!({"user": {"id": id}, "site": {"id": 1}});
+            let call = |who: Value, name: &'static str, input: Value| {
+                let (loaf, tz) = (loaf.clone(), tz.clone());
+                async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        tz.call_function(&loaf, &who, name, input, None),
+                    )
+                    .await
+                    .expect("the call finished")
+                }
+            };
+            // root (admin, granted): runs as root
+            let me = call(caller(root), "probe.whoami", Value::Null)
+                .await
+                .unwrap();
+            assert_eq!(me, json!({"user": root, "role": "admin"}));
+            let renamed = call(
+                caller(root),
+                "probe.rename",
+                json!({"model": "User", "field": "userName", "from": "bob", "to": "robert"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(renamed[0]["userName"], "robert", "{renamed}");
+            // under the caller's gates: no role writes a system model
+            let gated = call(
+                caller(root),
+                "probe.rename",
+                json!({"model": "Site", "field": "name", "from": "main", "to": "x"}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(gated.kind, Some(ErrorType::Forbidden), "{gated:?}");
+            // ann (member, no grant): refused as if it did not exist
+            let refused = call(caller(ann), "probe.whoami", Value::Null)
+                .await
+                .unwrap_err();
+            // the worker's wording for a function it does not have
+            assert_eq!(refused.kind, Some(ErrorType::UnknownMethod), "{refused:?}");
+            assert_eq!(
+                refused.message,
+                "temporalize: unknown or not permitted function 'probe.whoami'"
+            );
+            // (one the client's map does not know is refused before Temporal)
+            let unknown = call(caller(root), "probe.nothing", Value::Null)
+                .await
+                .unwrap_err();
+            assert_eq!(unknown.kind, Some(ErrorType::UnknownMethod), "{unknown:?}");
+            // a tampered context: refused, and audited without a user
+            let mut tampered = signed(&loaf, Some(ann));
+            tampered["userId"] = json!(root);
+            let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+            let tc = TemporalizeClient::new(client, tz.engine().unwrap().queue_map().clone());
+            let forged = tc.run(
+                Op::Function,
+                Request::function("probe.whoami", tampered),
+                None,
+            );
+            let forged = tokio::time::timeout(std::time::Duration::from_secs(30), forged)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(forged.kind, Some(ErrorType::Forbidden), "{forged:?}");
+
+            let probe = loaf.get::<Probe>().unwrap();
+            let records = probe.records.lock().unwrap().clone();
+            let of = |f: &str| -> Vec<&CallRecord> {
+                records
+                    .iter()
+                    .filter(|r| r.function.as_deref() == Some(f))
+                    .collect()
+            };
+            let whoami = of("probe.whoami");
+            assert_eq!(whoami.len(), 3, "{whoami:?}");
+            // granted: the verified caller and the result
+            assert_eq!(whoami[0].user_id, Some(root));
+            assert!(whoami[0].context.is_some() && whoami[0].outcome.is_ok());
+            // refused for want of a grant: still the verified caller
+            assert_eq!(whoami[1].user_id, Some(ann));
+            assert!(whoami[1].refused());
+            // refused as untrusted: no user named
+            assert_eq!(whoami[2].user_id, None);
+            assert!(whoami[2].context.is_none() && whoami[2].refused());
+            let rename = of("probe.rename");
+            assert_eq!(rename.len(), 2);
+            assert!(rename[0].mutating && rename[0].outcome.is_ok());
+            assert_eq!(rename[0].user_id, Some(root));
+            assert!(rename[1].refused());
         }
     })
     .await;

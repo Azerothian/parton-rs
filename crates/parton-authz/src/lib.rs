@@ -12,6 +12,7 @@
 //!     models: { Location: [query], Document: [query] }
 //!     fields: { User.email: [hide], Location.state: [readonly] }
 //!     items:  [{ path: /portal, grant: [viewer] }]
+//!     functions: [user-admin.create]
 //!   public: { models: { Site: [query] } }
 //! site_roles:
 //!   - { site: main, role: public, default: true }
@@ -48,6 +49,11 @@
 //!   the RLS policies. `dry_run` computes the same [`Report`] and writes
 //!   nothing. Every problem names its place in the file
 //!   (`roles.client.models.Locaton: unknown model`).
+//! - **Functions.** `roles.<role>.functions` lists the named functions
+//!   (temporalize's, `<service>.<verb>`; `*`: every one) the role may call:
+//!   `function:<service>/<verb>#call@role:<id>#member`, owned like the
+//!   model grants. Nothing else lets a role call a function; the system
+//!   calls any. A name no slice serves (`AUTHZ_FUNCTIONS`) is a problem.
 //! - **System models.** `Role`, `Site` and `SiteRole`
 //!   ([`parton_data::SYSTEM_MODELS`]) are this file's own rows: `"*"` grants
 //!   them `query` only, and `mutate` on one by name is a problem
@@ -190,6 +196,22 @@ fn is_ident(s: &str) -> bool {
 }
 
 /// Role and site names appear in object ids (`site_role:<site>/<role>`).
+/// `<service>.<verb>`: a lowercase kebab-case service, a dot, and a verb
+/// starting with a lowercase letter (letters, digits, `_`), as temporalize
+/// names functions.
+fn is_function_name(name: &str) -> bool {
+    let Some((service, verb)) = name.split_once('.') else {
+        return false;
+    };
+    let lower = |c: char| c.is_ascii_lowercase();
+    service.starts_with(lower)
+        && service
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && verb.starts_with(lower)
+        && verb.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn is_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
@@ -286,6 +308,14 @@ impl AuthzFile {
                             ),
                         );
                     }
+                }
+            }
+            for f in &r.functions {
+                if f != "*" && !is_function_name(f) {
+                    p.add(
+                        format!("{at}.functions.{f}"),
+                        "a function is `<service>.<verb>` (or `*`)",
+                    );
                 }
             }
             for (field, rules) in &r.fields {
@@ -577,6 +607,9 @@ pub struct Env<'a> {
     pub schema: &'a AuthzSchema,
     /// The app's models (`parton_data::models(..).registry()`).
     pub registry: &'a Registry,
+    /// The named functions a role can be granted
+    /// (`parton_spicedb::AUTHZ_FUNCTIONS`).
+    pub functions: &'a [String],
     /// What the running materializer materializes (`None`: not checked).
     pub materialized: Option<&'a [(String, Vec<String>)]>,
     /// For the copies' provisional rows.
@@ -879,6 +912,11 @@ impl AuthzFile {
             for model in r.models.keys() {
                 if model != "*" && reg.model(model).is_none() {
                     p.add(format!("roles.{name}.models.{model}"), "unknown model");
+                }
+            }
+            for f in &r.functions {
+                if f != "*" && !env.functions.contains(f) {
+                    p.add(format!("roles.{name}.functions.{f}"), "unknown function");
                 }
             }
             for field in r.fields.keys() {
@@ -1254,6 +1292,20 @@ impl AuthzFile {
                     out.insert(Rel::new(Object::new("model_field", &id), rule, who.clone()));
                 }
             }
+            for f in &r.functions {
+                let names: Vec<String> = if f == "*" {
+                    env.functions.to_vec()
+                } else {
+                    vec![f.clone()]
+                };
+                for n in names {
+                    out.insert(Rel::new(
+                        Object::new("function", parton_spicedb::function_object_id(&n)),
+                        "call",
+                        who.clone(),
+                    ));
+                }
+            }
             for (i, item) in r.items.iter().enumerate() {
                 let at = format!("roles.{name}.items[{i}]");
                 let site = match &item.site {
@@ -1532,11 +1584,17 @@ impl AuthzFileSlice {
             .map_err(|e| Error::msg(e.0))?;
         let materializer = loaf.get::<MaterializerSlice>();
         let targets = materializer.as_ref().map(|m| m.targets().to_vec());
+        let mut functions = loaf
+            .execute(parton_spicedb::AUTHZ_FUNCTIONS, Vec::new(), ())
+            .await?;
+        functions.sort();
+        functions.dedup();
         let env = Env {
             db: &db,
             authz: &authz,
             schema: &schema,
             registry: &registry,
+            functions: &functions,
             materialized: targets.as_deref(),
             // before READY the stream (or the rebuild) picks the changes up
             materializer: materializer.as_deref().filter(|m| m.is_ready()),
@@ -1549,6 +1607,13 @@ impl AuthzFileSlice {
             .apply(&env, dry_run)
             .await
             .map_err(Error::handler)?;
+        if !dry_run {
+            if let Some(m) = &materializer {
+                // the rows own the applied copies' relations (removals held
+                // revoked); only once the file is known good
+                m.follow_rows(&self.file.copies());
+            }
+        }
         if !dry_run && !report.is_noop() {
             if let Some(data) = loaf.get::<DataSlice>() {
                 data.invalidate();
@@ -1576,6 +1641,11 @@ impl AuthzFileSlice {
     /// Starts following the copies (once the app is up).
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        // in every process: whichever holds the materializer's lease keeps
+        // the copies' removals revoked until SpiceDB has them
+        if let Some(m) = loaf.get::<MaterializerSlice>() {
+            m.follow_rows(&self.file.copies());
+        }
         let Some(f) = &self.follow else {
             return Ok(());
         };

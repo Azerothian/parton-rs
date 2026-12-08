@@ -26,6 +26,16 @@
 //! [`SpiceDbPermissions`] keeps one per role and answers for a request
 //! context: the system is not gated, an unknown role gets nothing.
 //! [`model_schema`] adds the `model` definition.
+//!
+//! **Functions** (temporalize's named functions, `<service>.<verb>`): a
+//! role may call one with
+//!
+//! - `function:<service>/<verb>#call@role:<role id>#member`
+//!
+//! ([`function_object_id`]: SpiceDB object ids have no `.`). Nothing else
+//! grants a call (no model grant implies one); the system calls every
+//! function. [`function_schema`] adds the `function` definition, and
+//! [`SpiceDbPermissions::may_call`] answers for a request context.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
@@ -51,6 +61,22 @@ pub fn model_schema(s: AuthzSchema) -> AuthzSchema {
     )
 }
 
+/// `definition function { relation call: role#member }`.
+pub fn function_schema(s: AuthzSchema) -> AuthzSchema {
+    s.definition(Definition::new("function").relation("call", &["role#member"]))
+}
+
+/// A function's SpiceDB object id: its name with `.` as `/`
+/// (`user-admin.create` → `user-admin/create`).
+pub fn function_object_id(name: &str) -> String {
+    name.replace('.', "/")
+}
+
+/// The function a SpiceDB object id names (see [`function_object_id`]).
+pub fn function_name(object_id: &str) -> String {
+    object_id.replace('/', ".")
+}
+
 /// One role's permissions, read from SpiceDB.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpiceDbPermission {
@@ -59,6 +85,8 @@ pub struct SpiceDbPermission {
     /// `Model/field`
     hidden: BTreeSet<String>,
     readonly: BTreeSet<String>,
+    /// function names (`<service>.<verb>`)
+    functions: BTreeSet<String>,
 }
 
 impl SpiceDbPermission {
@@ -82,12 +110,38 @@ impl SpiceDbPermission {
         let readonly = authz
             .lookup_resources("model_field", "readonly", &who, Consistency::Full)
             .await?;
+        // without the `function` definition (no slice serves functions),
+        // no function is granted
+        let functions = match authz
+            .lookup_resources("function", "call", &who, Consistency::Full)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) if e.to_string().contains("not found") => Vec::new(),
+            Err(e) => return Err(e),
+        };
         Ok(SpiceDbPermission {
             query: query.into_iter().collect(),
             mutate: mutate.into_iter().collect(),
             hidden: hidden.into_iter().collect(),
             readonly: readonly.into_iter().collect(),
+            functions: functions.iter().map(|f| function_name(f)).collect(),
         })
+    }
+
+    /// Also allow calling these functions (tests, tools).
+    pub fn call<I, S>(mut self, functions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.functions.extend(functions.into_iter().map(Into::into));
+        self
+    }
+
+    /// Whether the role may call the function `name`.
+    pub fn may_call(&self, name: &str) -> bool {
+        self.functions.contains(name)
     }
 
     /// From model names (tests, tools).
@@ -239,6 +293,19 @@ impl SpiceDbPermissions {
             .get(&role)
             .cloned()
             .unwrap_or_else(|| Arc::new(SpiceDbPermission::none()))
+    }
+
+    /// Whether a request context may call the function `name`: the system
+    /// always, else when its role is granted `function:<name>#call`
+    /// (nothing without a role).
+    pub fn may_call(&self, ctx: &Value, name: &str) -> bool {
+        if parton_core::is_override(ctx) {
+            return true;
+        }
+        ctx.get("role")
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_i64)
+            .is_some_and(|r| self.role(r).may_call(name))
     }
 
     /// For a request context (`PartonContext::to_json`): `None` (not gated)

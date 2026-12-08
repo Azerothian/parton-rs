@@ -1,0 +1,518 @@
+//! Removals of an object's relationship (a client's, a location's) revoked
+//! at commit, against Postgres and SpiceDB
+//! (`test-support/spicedb-stack.sh -p parton-authz`); skipped without
+//! `DATABASE_URL` (Postgres) and `SPICEDB_*`.
+//!
+//! SNPhotography's shape: a location is `listed_by` its client while it is
+//! not Hidden, and a document is `released_in` its location while it is
+//! released (both filtered copies); a member reaches a location's
+//! documents through `listed_by->view_published` and downloads a document
+//! through `released_in->view_published`. Hiding a location, locking a
+//! document and moving a location to another client remove such a
+//! relationship: every user it reached loses what derives from it in the
+//! writing transaction, and keeps it lost until SpiceDB has the removal,
+//! however long the copy's sync takes (held here: no follower, synced by
+//! hand) and with SpiceDB down (paused, when the run gives this test a
+//! SpiceDB of its own: `SPICEDB_RESTART_*`). Access comes back only once
+//! the change that gives it back has synced (additions are eventual).
+
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parton_authz::{AuthzFile, AuthzFileSlice};
+use parton_data::DataSlice;
+use parton_sea_orm::{SchemaMode, SeaOrmSlice};
+use parton_spicedb::{
+    Authz, MaterializerSlice, PartonAuthzSlice, RelationCopy, SpiceDbRoles, SpiceDbSlice, Update,
+};
+use sandwich::{Jam, Loaf};
+use sea_orm::{
+    ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement, TransactionTrait,
+};
+
+mod common;
+use common::*;
+
+const OBJ_FILE: &str = r#"
+sites:
+  main: { default: true, hostnames: [www.example] }
+roles:
+  admin:
+    models: { "*": [query, mutate] }
+  client:
+    models: { Client: [query], Location: [query], Document: [query] }
+  public:
+    models: { Site: [query] }
+site_roles:
+  - { site: main, role: public, default: true }
+  - { site: main, role: client }
+  - { site: main, role: admin }
+definitions:
+  platform:
+    relations: { staff: ["role#member"] }
+    permissions:
+      team: [staff]
+  client:
+    relations: { platform: [platform], member: [user] }
+    permissions:
+      view: ["platform->team"]
+      view_published: [member, view]
+      edit: ["platform->team"]
+  location:
+    relations: { client: [client], listed_by: [client] }
+    permissions:
+      view: ["client->view"]
+      view_published: ["listed_by->view_published"]
+      edit: ["client->edit"]
+  document:
+    relations: { location: [location], released_in: [location] }
+    permissions:
+      download: ["location->view", "released_in->view_published"]
+relationships:
+  - platform:main#staff@role:admin#member
+materialize:
+  platform: [team]
+  document: [download]
+copies:
+  - { table: user_clients, resource: client, column: client_id, relation: member, subject: user, subject_column: user_id }
+  - { table: clients, resource: client, relation: platform, subject: platform, subject_id: main }
+  - { table: locations, resource: location, relation: client, subject: client, subject_column: client_id }
+  - { table: locations, resource: location, relation: listed_by, subject: client, subject_column: client_id, filter: "state <> 'Hidden'" }
+  - { table: documents, resource: document, column: id, relation: location, subject: location, subject_column: location_id }
+  - { table: documents, resource: document, column: id, relation: released_in, subject: location, subject_column: location_id, filter: "released AND published AND processed" }
+policies:
+  clients:
+    resource: client
+    select: [view_published]
+  locations:
+    resource: location
+    select: [view, view_published]
+  documents:
+    resource: location
+    foreign_key: location_id
+    select: [view, { permission: view_published, when: "published AND processed" }]
+  user_clients:
+    resource: client
+    foreign_key: client_id
+    select: [edit]
+"#;
+
+/// A database of the test's own, dropped at the end.
+struct Scratch {
+    admin: DatabaseConnection,
+    name: String,
+    url: String,
+}
+
+impl Scratch {
+    async fn new(url: &str, prefix: &str) -> Scratch {
+        let admin = Database::connect(url).await.unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("{prefix}_{:x}_{}", nanos, std::process::id());
+        sql(&admin, &format!("CREATE DATABASE {name}")).await;
+        let (base, _) = url.rsplit_once('/').unwrap();
+        Scratch {
+            admin,
+            url: format!("{base}/{name}"),
+            name,
+        }
+    }
+
+    async fn drop(self) {
+        sql(
+            &self.admin,
+            &format!("DROP DATABASE {} WITH (FORCE)", self.name),
+        )
+        .await;
+    }
+}
+
+struct Fx {
+    loaf: Loaf,
+    db: DatabaseConnection,
+    authz: Authz,
+    m: Arc<MaterializerSlice>,
+    copies: Vec<RelationCopy>,
+}
+
+/// The file's app, applied, with no copy follower (each copy is synced by
+/// hand: until then SpiceDB keeps what the rows no longer imply).
+async fn start(url: &str, endpoint: &str, key: &str) -> Fx {
+    let file = AuthzFile::from_yaml(OBJ_FILE).unwrap();
+    let copies = file.copies();
+    let (loaf, report) = Jam::new("authz-objects")
+        .slice(connect(url, SchemaMode::Apply))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint.to_string(), key.to_string()))
+        .slice(PartonAuthzSlice)
+        .slice(common::App)
+        .slice(
+            file.materialize(MaterializerSlice::new())
+                .lease(Duration::from_secs(3)),
+        )
+        .slice(
+            AuthzFileSlice::new(AuthzFile::from_yaml(OBJ_FILE).unwrap())
+                .on_start(false)
+                .follow_copies(false),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
+    sql(
+        &db,
+        "ALTER TABLE documents ADD COLUMN released boolean NOT NULL DEFAULT false",
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO sites (name, is_default, doc) VALUES ('main', true, '{}')",
+    )
+    .await;
+    // clients 1 and 2, a location each (10, 20) and Hidden 11; documents
+    // 100 (released) and 101 (not) in 10, 200 in 20
+    sql(&db, "INSERT INTO clients VALUES (1, 'acme'), (2, 'globex')").await;
+    sql(
+        &db,
+        "INSERT INTO locations VALUES (10, 1, 'Visible'), (11, 1, 'Hidden'), (20, 2, 'Visible')",
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO documents (id, location_id, published, processed, released) VALUES \
+        (100, 10, true, true, true), (101, 10, true, true, false), (200, 20, true, true, true)",
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO user_clients (user_id, client_id) VALUES (7, 1), (9, 2)",
+    )
+    .await;
+    apply(&loaf, OBJ_FILE, false).await.unwrap();
+    let admin = id_of(&db, "SELECT id FROM roles WHERE name = 'admin'").await;
+    authz
+        .write(&[Update::Touch(
+            format!("role:{admin}#member@user:8").parse().unwrap(),
+        )])
+        .await
+        .unwrap();
+    loaf.ready().await.unwrap();
+    let m = loaf.get::<MaterializerSlice>().unwrap();
+    let fx = Fx {
+        loaf,
+        db,
+        authz,
+        m,
+        copies,
+    };
+    fx.sync().await;
+    fx
+}
+
+impl Fx {
+    /// Sync every copy (as the follower would), then wait for the tables.
+    async fn sync(&self) {
+        for c in &self.copies {
+            c.sync_all(&self.db, &self.authz, Some(&self.m))
+                .await
+                .unwrap();
+        }
+        self.settled().await;
+    }
+
+    async fn settled(&self) {
+        self.m
+            .wait_materialized(&self.db, &self.authz, None, Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+
+    /// Whether `user` may download `doc` (`parton_can`, as the request role).
+    async fn download(&self, user: &str, doc: i32) -> bool {
+        let txn = self.db.begin().await.unwrap();
+        txn.execute_unprepared("SET LOCAL ROLE parton_app")
+            .await
+            .unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT set_config('app.user_id', $1, true)",
+            [user.into()],
+        ))
+        .await
+        .unwrap();
+        let ok = txn
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                format!("SELECT parton_can('document', ARRAY['{doc}'], 'download') AS ok"),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<bool>("", "ok")
+            .unwrap();
+        txn.rollback().await.ok();
+        ok
+    }
+
+    /// The member's view: locations, documents, and which documents of
+    /// `docs` they may download.
+    async fn view(&self, user: &str, docs: &[i32]) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+        let mut down = Vec::new();
+        for d in docs {
+            if self.download(user, *d).await {
+                down.push(*d);
+            }
+        }
+        (
+            visible(&self.db, "locations", user).await,
+            visible(&self.db, "documents", user).await,
+            down,
+        )
+    }
+
+    async fn pending(&self) -> i32 {
+        id_of(
+            &self.db,
+            "SELECT count(*)::int AS id FROM authz_copy_pending",
+        )
+        .await
+    }
+
+    async fn stop(self) {
+        let schema = self.loaf.get::<SpiceDbSlice>().unwrap().schema().unwrap();
+        for ty in schema.types() {
+            self.authz
+                .delete(&parton_spicedb::Filter::resource_type(ty))
+                .await
+                .unwrap();
+        }
+        self.loaf.shutdown().await.unwrap();
+        self.db.close().await.ok();
+    }
+}
+
+/// `POST` to the Docker Engine API over its socket.
+fn docker(path: &str) {
+    let out = Command::new("curl")
+        .args([
+            "-sf",
+            "--unix-socket",
+            "/var/run/docker.sock",
+            "-X",
+            "POST",
+            &format!("http://localhost{path}"),
+        ])
+        .output()
+        .expect("curl");
+    assert!(
+        out.status.success(),
+        "docker {path}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hide_lock_and_move_revoke_members_at_commit() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    // a SpiceDB of the test's own when the run has one (it is paused below)
+    let restart = std::env::var("SPICEDB_RESTART_ENDPOINT")
+        .ok()
+        .zip(std::env::var("SPICEDB_RESTART_CONTAINER").ok());
+    let endpoint = restart.as_ref().map_or(endpoint, |(e, _)| e.clone());
+    let scratch = Scratch::new(&url, "authz_objects").await;
+    let fx = start(&scratch.url, &endpoint, &key).await;
+    let docs = [100, 101, 200];
+    eventually("the member sees location 10's documents", || async {
+        fx.view("7", &docs).await == (vec![10], vec![100, 101], vec![100])
+    })
+    .await;
+    assert_eq!(fx.view("9", &docs).await, (vec![20], vec![200], vec![200]));
+    // staff (8) see and download everything, through `location->view`
+    let staff = (vec![10, 11, 20], vec![100, 101, 200], vec![100, 101, 200]);
+    eventually("staff see everything", || async {
+        fx.view("8", &docs).await == staff
+    })
+    .await;
+
+    // hide location 10: at its commit (no sync yet: SpiceDB still lists it)
+    // the member loses its documents and the download
+    sql(
+        &fx.db,
+        "UPDATE locations SET state = 'Hidden' WHERE id = 10",
+    )
+    .await;
+    assert!(exists(&fx.authz, "location:10#listed_by@client:1").await);
+    assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]));
+    assert_eq!(fx.view("8", &docs).await, staff, "staff keep it");
+    assert_eq!(fx.pending().await, 1);
+    // ... and through a batch that recomputes location 10 from SpiceDB
+    // (which still has the relationship): held
+    let token = fx
+        .authz
+        .write(&[Update::Touch(
+            "document:100#location@location:10".parse().unwrap(),
+        )])
+        .await
+        .unwrap();
+    fx.m.wait_materialized(&fx.db, &fx.authz, Some(&token), Duration::from_secs(60))
+        .await
+        .unwrap();
+    fx.m.rebuild(&fx.db, &fx.authz).await.unwrap();
+    assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]), "held");
+    // an unrelated update of the hidden location keeps it hidden; one of a
+    // released document neither takes nor gives anything
+    sql(
+        &fx.db,
+        "UPDATE locations SET state = 'Hidden' WHERE id = 10",
+    )
+    .await;
+    sql(
+        &fx.db,
+        "UPDATE documents SET published = true WHERE id = 200",
+    )
+    .await;
+    assert_eq!(fx.view("9", &docs).await, (vec![20], vec![200], vec![200]));
+    // shown again: nothing until SpiceDB has it (additions are eventual)
+    sql(
+        &fx.db,
+        "UPDATE locations SET state = 'Visible' WHERE id = 10",
+    )
+    .await;
+    assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]));
+    fx.sync().await;
+    eventually("back once synced", || async {
+        fx.view("7", &docs).await == (vec![10], vec![100, 101], vec![100])
+    })
+    .await;
+    assert_eq!(fx.pending().await, 0, "cleared once SpiceDB agreed");
+
+    // lock document 100 (no longer released): the member keeps the list
+    // but loses the download at commit; staff keep it
+    sql(
+        &fx.db,
+        "UPDATE documents SET released = false WHERE id = 100",
+    )
+    .await;
+    assert!(exists(&fx.authz, "document:100#released_in@location:10").await);
+    assert_eq!(
+        fx.view("7", &docs).await,
+        (vec![10], vec![100, 101], vec![])
+    );
+    assert!(fx.download("8", 100).await);
+    fx.m.rebuild(&fx.db, &fx.authz).await.unwrap();
+    assert!(!fx.download("7", 100).await, "held through a rebuild");
+    // released again: back only after the sync
+    sql(
+        &fx.db,
+        "UPDATE documents SET released = true WHERE id = 100",
+    )
+    .await;
+    assert!(!fx.download("7", 100).await);
+    fx.sync().await;
+    eventually("the download is back once synced", || async {
+        fx.download("7", 100).await
+    })
+    .await;
+
+    // move location 10 to client 2: client 1's member loses it at commit,
+    // client 2's member gets it only once synced
+    sql(&fx.db, "UPDATE locations SET client_id = 2 WHERE id = 10").await;
+    assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]));
+    assert_eq!(fx.view("9", &docs).await, (vec![20], vec![200], vec![200]));
+    // held until the sync: through a rebuild (SpiceDB still lists location
+    // 10 under client 1) ...
+    assert!(exists(&fx.authz, "location:10#listed_by@client:1").await);
+    fx.m.rebuild(&fx.db, &fx.authz).await.unwrap();
+    assert_eq!(
+        fx.view("7", &docs).await,
+        (vec![], vec![], vec![]),
+        "the move held through a rebuild"
+    );
+    // ... and through a change batch on something else
+    let token = fx
+        .authz
+        .write(&[Update::Touch(
+            "document:200#location@location:20".parse().unwrap(),
+        )])
+        .await
+        .unwrap();
+    fx.m.wait_materialized(&fx.db, &fx.authz, Some(&token), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.view("7", &docs).await,
+        (vec![], vec![], vec![]),
+        "the move held through an unrelated batch"
+    );
+    assert_eq!(fx.view("9", &docs).await, (vec![20], vec![200], vec![200]));
+    assert!(fx.pending().await >= 1, "still pending until the sync");
+    assert!(exists(&fx.authz, "location:10#listed_by@client:1").await);
+    fx.sync().await;
+    eventually("the new client's member has it once synced", || async {
+        fx.view("9", &docs).await == (vec![10, 20], vec![100, 101, 200], vec![100, 200])
+    })
+    .await;
+    assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]));
+    sql(&fx.db, "UPDATE locations SET client_id = 1 WHERE id = 10").await;
+    fx.sync().await;
+    eventually("moved back", || async {
+        fx.view("7", &docs).await == (vec![10], vec![100, 101], vec![100])
+    })
+    .await;
+
+    // SpiceDB down: the same, revoked at commit; nothing comes back until
+    // SpiceDB is up and the reverse change has synced
+    if let Some((_, container)) = &restart {
+        docker(&format!("/containers/{container}/pause"));
+        sql(
+            &fx.db,
+            "UPDATE locations SET state = 'Hidden' WHERE id = 10",
+        )
+        .await;
+        sql(
+            &fx.db,
+            "UPDATE documents SET released = false WHERE id = 200",
+        )
+        .await;
+        assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]));
+        assert_eq!(fx.view("9", &docs).await, (vec![20], vec![200], vec![]));
+        sql(
+            &fx.db,
+            "UPDATE locations SET state = 'Visible' WHERE id = 10",
+        )
+        .await;
+        sql(
+            &fx.db,
+            "UPDATE documents SET released = true WHERE id = 200",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]), "down");
+        assert_eq!(
+            fx.view("9", &docs).await,
+            (vec![20], vec![200], vec![]),
+            "down"
+        );
+        docker(&format!("/containers/{container}/unpause"));
+        fx.sync().await;
+        eventually("back once SpiceDB is up and synced", || async {
+            fx.view("7", &docs).await == (vec![10], vec![100, 101], vec![100])
+                && fx.view("9", &docs).await == (vec![20], vec![200], vec![200])
+        })
+        .await;
+    } else {
+        eprintln!("SpiceDB down: skipped (no SPICEDB_RESTART_ENDPOINT / _CONTAINER)");
+    }
+    assert_eq!(fx.view("8", &docs).await, staff);
+    fx.stop().await;
+    scratch.drop().await;
+}

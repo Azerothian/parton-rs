@@ -64,10 +64,28 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   the user (missing or disabled: refused) and rebuilds role and site through
   `CONTEXT_CREATE`; a refusal never says why. Keep the forged / tampered /
   expired / disabled cases in its tests. Activities are temporalize's
-  per-model ones (`<model-service>.<op>`, every model on `parton.models` by
-  default); a request may leave out the model, never the signed context:
-  Temporal headers (`Origin::headers`) are never read for it (keep the live
-  per-model activity test). temporalize
+  per-model ones (`<model-service>.<op>`, each model on `parton.<Model>`);
+  a request may leave out the model, never the signed context: Temporal
+  headers (`Origin::headers`) are never read for it (keep the live
+  per-model activity test). A named function (`TEMPORALIZE_FUNCTIONS`) is
+  called only by the system or a role granted
+  `function:<service>/<verb>#call` (the authorization file's
+  `roles.<role>.functions`), and a refusal looks like an unknown function;
+  `TEMPORALIZE_AFTER` names a caller only from what parton verified (keep
+  the live function test).
+- Queues: every parton workflow runs on the one workflow queue
+  (`parton_temporal::workflow_queue`, `parton.workflows`) and schedules its
+  activities on their own queues (`parton.<Model>`, `parton.functions`,
+  `parton.core`, `parton.email`; in the input's `activity_queue` /
+  `activityQueue`). A slice registers workflows on the workflow queue's
+  worker, activities on its activity queue's, and adds its activity queues
+  to `TEMPORAL_QUEUES`; apps poll with `TemporalSlice::poll_from_env`
+  (`PARTON_TEMPORAL_QUEUES`, all by default; `none` for an API-only
+  process). Workers share one thread and the one client connection (keep
+  `parton-temporal`'s subset, cost and queue-warning tests). A workflow a
+  request waits for is bounded by the call timeout
+  (`PARTON_TEMPORAL_CALL_TIMEOUT`, `bounded_start`) and never runs after
+  it; declare the queues your requests wait on in `TEMPORAL_AWAITED`. temporalize
   (github.com/Azerothian/temporalize-rs) is pinned by `rev`; keep it on the
   same ormize rev as gqlize. Fix temporalize behaviour upstream, then bump.
 - Authorization: SpiceDB is the source, Postgres RLS the enforcement
@@ -94,7 +112,12 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   (`SpiceDbPermission`), and workflow injection is an ormize mutation plugin
   (`WorkflowMutationsSlice`); temporalize writes directly (`ScopeCx::direct`)
   so it never re-dispatches. Migrations go through ormize's adapter
-  interface, files through S3 (RustFS).
+  interface, files through S3 (RustFS). Role membership may instead be
+  row-owned (`parton_spicedb::membership`: a table, its copy, `RowRoles`,
+  `RoleMembershipSlice`): the committed row is the role, a removal is
+  revoked by the copy trigger in the writing transaction and held revoked
+  by the materializer until SpiceDB agrees (`authz_copy_pending`); keep
+  the `parton-authz` stack test's held-sync demotion case.
 - A deployment's authorization is one YAML file applied by `parton-authz`
   (`AuthzFileSlice` on `INITIALIZE`, or `authz apply [--dry-run]`). It
   only deletes relationships recorded as its own (`authz_file_owned`) and
