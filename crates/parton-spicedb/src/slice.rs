@@ -85,7 +85,8 @@ impl SpiceDbSlice {
 
     /// How long `INITIALIZE` keeps retrying a transient failure to connect
     /// or write the schema ([`crate::AuthzError::is_transient`]: refused,
-    /// reset, `UNAVAILABLE`, ...) before start fails; each attempt still
+    /// reset, `UNAVAILABLE`, ...; never a TLS or certificate failure)
+    /// before start fails; each attempt still
     /// has [`AuthzOptions::connect_timeout`]. Unset: [`CONNECT_TIMEOUT_ENV`]
     /// (`PARTON_SPICEDB_CONNECT_TIMEOUT`) when set, else
     /// [`DEFAULT_CONNECT_TIMEOUT`].

@@ -352,7 +352,9 @@ not run.
 and a server starting up for the pool's acquire timeout; a connection reset,
 aborted, closed early or a broken pipe is retried with backoff, 100 ms
 doubling to 2 s, until the connect timeout, then start fails with "still
-failing after …" and the last error; anything else fails at once) → store → emit `DB_CONNECTED` →
+failing after …" and the last error; anything else fails at once, a TLS or
+certificate failure included: sqlx's `Tls` error, or an I/O error whose
+chain is a certificate refused or a failed handshake) → store → emit `DB_CONNECTED` →
 `DB_SCHEMA` → apply per mode → emit `DB_READY`. `SHUTDOWN`: take and close the connection. A restart
 after shutdown reconnects.
 
@@ -585,7 +587,7 @@ against fixation); store `SessionUser {user, expires}` under
 | `.workflow_queue(q)` | every parton workflow's queue (default `WORKFLOW_QUEUE`) |
 | `.poll(QueueSet)` | `Listed` (default: only `.worker` queues; none → client only), `All` (also the workflow queue and every `TEMPORAL_QUEUES` queue), `Only(patterns)` (of those, the matching ones: a name, `prefix*`, `*`; `!pattern` excludes), `None` (nothing: an API-only process) |
 | `.poll_from_env()` | `QueueSet::from_env()` (`PARTON_TEMPORAL_QUEUES`: unset / `all` / `*` → `All`, `listed` → `Listed`, `none` → `None`, else comma-separated patterns), `.worker_threads(PARTON_TEMPORAL_WORKER_THREADS)` and `.call_timeout(PARTON_TEMPORAL_CALL_TIMEOUT)` when set |
-| `.connect_timeout(d)` | how long `INITIALIZE` retries a transient connection failure (default 30 s, `DEFAULT_CONNECT_TIMEOUT`; unset: `PARTON_TEMPORAL_CONNECT_TIMEOUT` when set; `connect_timeout_value()`): no TCP connection (refused, reset, DNS), `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `ABORTED`, or `UNKNOWN` / `CANCELLED` / `INTERNAL` caused by the transport (a broken pipe); backoff 100 ms doubling to 2 s, each attempt cut off at the deadline; after it start fails with "still failing after …" and the last error; anything else (a bad address, bad credentials) fails at once |
+| `.connect_timeout(d)` | how long `INITIALIZE` retries a transient connection failure (default 30 s, `DEFAULT_CONNECT_TIMEOUT`; unset: `PARTON_TEMPORAL_CONNECT_TIMEOUT` when set; `connect_timeout_value()`): no TCP connection (refused, reset, dropped mid-handshake, DNS), `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `ABORTED`, or `UNKNOWN` / `CANCELLED` / `INTERNAL` caused by the transport (a broken pipe); backoff 100 ms doubling to 2 s, each attempt cut off at the deadline; after it start fails with "still failing after …" and the last error; anything else (a bad address, bad credentials, and a TLS or certificate failure anywhere in the error's source chain: a certificate refused, a handshake failed on garbage, TLS asked of a client without it) fails at once |
 | `.call_timeout(d)` | how long a request waits for a workflow or function it starts (default 30 s; `call_timeout_value()`) |
 | `.worker_threads(n)` | blocking threads the workers share (default 1, at least 1); queues dealt out in turn |
 | `.shutdown_timeout(d)` | default 30 s, for all workers together |
@@ -1007,7 +1009,9 @@ returns every `(type, relation)` whose changes can move members of
 - `INITIALIZE`: run `SPICEDB_SCHEMA`, validate, then connect and write the
   zed schema when enabled and non-empty, retrying a transient failure
   (`AuthzError::is_transient`: no connection, `UNAVAILABLE`, `CANCELLED`,
-  `DEADLINE_EXCEEDED`, `ABORTED`, `UNKNOWN` from the transport) with
+  `DEADLINE_EXCEEDED`, `ABORTED`, `UNKNOWN` from the transport; never a
+  TLS or certificate failure anywhere in the error's source chain, which
+  has no code and fails at once, here and on every call) with
   backoff (100 ms doubling to 2 s) until the connect timeout, then start
   fails with "still failing after …" and the last error; emit
   `SPICEDB_READY`. A connect failure's `AuthzError::code` is

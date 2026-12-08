@@ -6,11 +6,11 @@
 //!
 //! - **`INITIALIZE`** connects the client, so an unreachable server fails
 //!   `loaf.start()`. A transient failure (connection refused or reset, a
-//!   broken pipe, `UNAVAILABLE`) is retried with backoff for up to the
+//!   broken pipe, DNS, `UNAVAILABLE`) is retried with backoff for up to the
 //!   **connect timeout** ([`TemporalSlice::connect_timeout`],
 //!   `PARTON_TEMPORAL_CONNECT_TIMEOUT`, default [`DEFAULT_CONNECT_TIMEOUT`]);
-//!   after it, or on a permanent error (a bad address or credentials), start
-//!   fails with the last error. Then it emits [`TEMPORAL_CONNECTED`].
+//!   after it, or on a permanent error (a bad address or credentials, a TLS
+//!   or certificate failure), start fails with the last error. Then it emits [`TEMPORAL_CONNECTED`].
 //! - **`READY`** builds one worker per task queue it polls (see
 //!   [Queues](#queues)). For each queue it runs the [`TEMPORAL_WORKER`]
 //!   waterfall, where slices register their workflows and activities on the
@@ -781,8 +781,8 @@ impl TemporalSlice {
     }
 
     /// How long `INITIALIZE` keeps retrying a transient connection failure
-    /// (connection refused or reset, a broken pipe, `UNAVAILABLE`) before
-    /// start fails. Unset: [`CONNECT_TIMEOUT_ENV`]
+    /// (connection refused or reset, a broken pipe, DNS, `UNAVAILABLE`;
+    /// never a TLS or certificate failure) before start fails. Unset: [`CONNECT_TIMEOUT_ENV`]
     /// (`PARTON_TEMPORAL_CONNECT_TIMEOUT`) when set, else
     /// [`DEFAULT_CONNECT_TIMEOUT`].
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
@@ -1093,14 +1093,18 @@ impl TemporalSlice {
 
 /// Whether a connection failure may pass by itself (the server starting,
 /// restarting, or a connection dropped on the way) and is worth retrying:
-/// no TCP connection (refused, reset, DNS), `UNAVAILABLE`, or a status
-/// whose cause is the transport (`Unknown: transport error` with a broken
-/// pipe). A bad address, bad credentials or any other answer are final.
+/// no TCP connection (refused, reset, dropped mid-handshake, DNS),
+/// `UNAVAILABLE`, or a status whose cause is the transport (`Unknown:
+/// transport error` with a broken pipe). A TLS failure anywhere in the
+/// chain ([`tls_failure`]: a certificate refused, a failed handshake), a
+/// bad address, bad credentials or any other answer are final.
 fn transient(e: &client::errors::ClientConnectError) -> bool {
     use client::errors::ClientConnectError as E;
     use client::tonic::Code;
     match e {
-        E::TonicTransportError(_) | E::DnsResolutionError { .. } => true,
+        E::TonicTransportError(t) => !tls_failure(t),
+        E::DnsResolutionError { .. } => true,
+        E::SystemInfoCallError(status) if tls_failure(status) => false,
         E::SystemInfoCallError(status) => match status.code() {
             Code::Unavailable | Code::DeadlineExceeded | Code::Aborted => true,
             Code::Unknown | Code::Cancelled | Code::Internal => {
@@ -1111,6 +1115,41 @@ fn transient(e: &client::errors::ClientConnectError) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether `e`, or anything in its source chain, is a TLS failure: a
+/// certificate refused (unknown issuer, wrong name, expired), a handshake
+/// that failed on garbage (TLS spoken to a server without it: rustls'
+/// `InvalidData`), or TLS asked of a client built without it. That is the
+/// configuration's, never transient. A connection dropped or refused, even
+/// mid-handshake (an EOF, a reset), is not: it is the server's state.
+/// Only each error's own `Display` is read (an outer `Debug` repeats the
+/// whole chain).
+pub(crate) fn tls_failure(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind as K;
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                K::InvalidData => return true,
+                K::ConnectionReset
+                | K::ConnectionAborted
+                | K::ConnectionRefused
+                | K::BrokenPipe
+                | K::UnexpectedEof => return false,
+                _ => {}
+            }
+        }
+        let text = e.to_string().to_ascii_lowercase();
+        if ["certificate", "x509", "rustls", "tls"]
+            .iter()
+            .any(|m| text.contains(m))
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
 }
 
 /// [`Connection::connect`], retrying a [`transient`] failure with backoff
@@ -1312,6 +1351,84 @@ mod tests {
         assert!(!transient(&sys(Code::PermissionDenied, "bad api key")));
         assert!(!transient(&sys(Code::Unauthenticated, "")));
         assert!(!transient(&sys(Code::InvalidArgument, "")));
+        // a status caused by a TLS failure is final; one caused by a
+        // dropped connection is not
+        let caused =
+            |inner: std::io::Error| E::SystemInfoCallError(Status::from_error(Box::new(inner)));
+        assert!(!transient(&caused(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid peer certificate: UnknownIssuer"
+        ))));
+        assert!(transient(&caused(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer"
+        ))));
+    }
+
+    /// An error with a message and a source, as layered transports build.
+    #[derive(Debug)]
+    struct Layer(
+        &'static str,
+        Option<Box<dyn std::error::Error + Send + Sync>>,
+    );
+
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    #[test]
+    fn tls_failures_are_told_from_dropped_connections() {
+        use std::io::{Error as Io, ErrorKind as K};
+        let wrap = |inner: Io| {
+            Layer(
+                "transport error",
+                Some(Box::new(Layer(
+                    "client error (Connect)",
+                    Some(Box::new(inner)),
+                ))),
+            )
+        };
+        // certificates and handshakes: the configuration's
+        assert!(tls_failure(&wrap(Io::new(
+            K::InvalidData,
+            "invalid peer certificate: UnknownIssuer"
+        ))));
+        assert!(tls_failure(&wrap(Io::new(
+            K::InvalidData,
+            "received corrupt message of type InvalidContentType"
+        ))));
+        assert!(tls_failure(&wrap(Io::other(
+            "invalid peer certificate: NotValidForName"
+        ))));
+        assert!(tls_failure(&Layer(
+            "Connecting to HTTPS without TLS enabled",
+            None
+        )));
+        // dropped or refused, even mid-handshake: the server's state
+        assert!(!tls_failure(&wrap(Io::new(
+            K::UnexpectedEof,
+            "tls handshake eof"
+        ))));
+        assert!(!tls_failure(&wrap(Io::new(
+            K::ConnectionReset,
+            "connection reset by peer"
+        ))));
+        assert!(!tls_failure(&wrap(Io::new(
+            K::ConnectionRefused,
+            "Connection refused"
+        ))));
+        assert!(!tls_failure(&Layer(
+            "dns error: failed to lookup address",
+            None
+        )));
     }
 
     #[test]

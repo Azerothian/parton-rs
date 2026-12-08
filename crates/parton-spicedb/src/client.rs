@@ -39,7 +39,8 @@ impl AuthzError {
     /// Whether the failure may pass by itself (the server starting or
     /// restarting, a connection dropped on the way): no connection,
     /// `UNAVAILABLE`, `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, or
-    /// `UNKNOWN` from the transport (a broken pipe).
+    /// `UNKNOWN` from the transport (a broken pipe). A TLS or certificate
+    /// failure is not (it has no code: the configuration's to fix).
     pub fn is_transient(&self) -> bool {
         use tonic::Code;
         match self.code {
@@ -62,11 +63,74 @@ impl std::error::Error for AuthzError {}
 
 impl From<Status> for AuthzError {
     fn from(s: Status) -> Self {
+        use tonic::Code;
+        // a transport status caused by TLS (a certificate refused, a failed
+        // handshake) is the configuration's: no code, never retried
+        if matches!(
+            s.code(),
+            Code::Unavailable | Code::Unknown | Code::Cancelled | Code::Internal
+        ) && std::error::Error::source(&s).is_some_and(tls_failure)
+        {
+            return AuthzError {
+                message: format!(
+                    "spicedb: TLS failure: {}",
+                    error_chain(std::error::Error::source(&s).expect("checked"))
+                ),
+                code: None,
+            };
+        }
         AuthzError {
             message: format!("spicedb: {:?}: {}", s.code(), s.message()),
             code: Some(s.code()),
         }
     }
+}
+
+/// `e` and its sources, `: `-separated.
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut next = e.source();
+    while let Some(e) = next {
+        out.push_str(": ");
+        out.push_str(&e.to_string());
+        next = e.source();
+    }
+    out
+}
+
+/// Whether `e`, or anything in its source chain, is a TLS failure: a
+/// certificate refused (unknown issuer, wrong name, expired), a handshake
+/// that failed on garbage (TLS spoken to a server without it: rustls'
+/// `InvalidData`), or TLS asked of a client built without it. That is the
+/// configuration's, never transient. A connection dropped or refused, even
+/// mid-handshake (an EOF, a reset), is not: it is the server's state.
+/// Only each error's own `Display` is read (an outer `Debug` repeats the
+/// whole chain).
+pub(crate) fn tls_failure(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind as K;
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                K::InvalidData => return true,
+                K::ConnectionReset
+                | K::ConnectionAborted
+                | K::ConnectionRefused
+                | K::BrokenPipe
+                | K::UnexpectedEof => return false,
+                _ => {}
+            }
+        }
+        let text = e.to_string().to_ascii_lowercase();
+        if ["certificate", "x509", "rustls", "tls"]
+            .iter()
+            .any(|m| text.contains(m))
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
 }
 
 /// `type:id`
@@ -481,8 +545,13 @@ impl Authz {
                 code: Some(tonic::Code::Unavailable),
             })?
             .map_err(|e| AuthzError {
-                message: format!("spicedb: cannot connect to `{endpoint}`: {e}"),
-                code: Some(tonic::Code::Unavailable),
+                message: format!(
+                    "spicedb: cannot connect to `{endpoint}`: {}",
+                    error_chain(&e)
+                ),
+                // a TLS failure is the configuration's: no code, never
+                // retried
+                code: (!tls_failure(&e)).then_some(tonic::Code::Unavailable),
             })?;
         Self::with_channel(channel, endpoint, preshared_key, options)
     }
@@ -891,6 +960,89 @@ impl Authz {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error with a message and a source, as layered transports build.
+    #[derive(Debug)]
+    struct Layer(
+        &'static str,
+        Option<Box<dyn std::error::Error + Send + Sync>>,
+    );
+
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    #[test]
+    fn tls_failures_are_told_from_dropped_connections() {
+        use std::io::{Error as Io, ErrorKind as K};
+        let wrap = |inner: Io| {
+            Layer(
+                "transport error",
+                Some(Box::new(Layer(
+                    "client error (Connect)",
+                    Some(Box::new(inner)),
+                ))),
+            )
+        };
+        // certificates and handshakes: the configuration's
+        assert!(tls_failure(&wrap(Io::new(
+            K::InvalidData,
+            "invalid peer certificate: UnknownIssuer"
+        ))));
+        assert!(tls_failure(&wrap(Io::new(
+            K::InvalidData,
+            "received corrupt message of type InvalidContentType"
+        ))));
+        assert!(tls_failure(&wrap(Io::other(
+            "invalid peer certificate: NotValidForName"
+        ))));
+        assert!(tls_failure(&Layer(
+            "Connecting to HTTPS without TLS enabled",
+            None
+        )));
+        // dropped or refused, even mid-handshake: the server's state
+        assert!(!tls_failure(&wrap(Io::new(
+            K::UnexpectedEof,
+            "tls handshake eof"
+        ))));
+        assert!(!tls_failure(&wrap(Io::new(
+            K::ConnectionReset,
+            "connection reset by peer"
+        ))));
+        assert!(!tls_failure(&wrap(Io::new(
+            K::ConnectionRefused,
+            "Connection refused"
+        ))));
+        assert!(!tls_failure(&Layer(
+            "dns error: failed to lookup address",
+            None
+        )));
+    }
+
+    #[test]
+    fn a_status_caused_by_tls_is_never_transient() {
+        use std::io::{Error as Io, ErrorKind as K};
+        let caused = |inner: Io| AuthzError::from(Status::from_error(Box::new(inner)));
+        let tls = caused(Io::new(
+            K::InvalidData,
+            "invalid peer certificate: UnknownIssuer",
+        ));
+        assert!(!tls.is_transient() && tls.code.is_none(), "{tls:?}");
+        assert!(tls.message.contains("UnknownIssuer"), "{tls:?}");
+        // a dropped connection keeps its code
+        let reset = AuthzError::from(Status::unavailable("connection reset"));
+        assert!(reset.is_transient());
+        let plain = caused(Io::new(K::ConnectionReset, "connection reset by peer"));
+        assert_eq!(plain.code, Some(tonic::Code::Unknown));
+    }
 
     #[test]
     fn relationships_parse_and_print() {
