@@ -25,6 +25,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "time"] }
+# the materializer's warnings in the held test's output (RUST_LOG)
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
 
 [lints]
 workspace = true

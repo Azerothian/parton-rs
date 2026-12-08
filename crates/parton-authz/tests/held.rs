@@ -88,6 +88,14 @@ struct App {
 /// The file's app on a database of its own, applied, with no copy
 /// follower.
 async fn start(url: &str, endpoint: &str, key: &str) -> App {
+    // the materializer's warnings (a batch that failed) in the output
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "parton_spicedb=warn".into()),
+        )
+        .with_test_writer()
+        .try_init();
     let file = AuthzFile::from_yaml(FILE).unwrap();
     let copy = file
         .copies()
@@ -410,7 +418,15 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
             .await
             != 0
         {
-            assert!(Instant::now() < deadline, "{n} removals never cleared");
+            assert!(
+                Instant::now() < deadline,
+                "{n} removals never cleared ({} left): {}",
+                app.count(&format!(
+                    "SELECT 1 FROM authz_copy_pending WHERE resource = '{c}'"
+                ))
+                .await,
+                breakdown(&app.m.batch_log())
+            );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let slow: Vec<BatchStats> = app
