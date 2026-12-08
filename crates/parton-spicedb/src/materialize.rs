@@ -1626,15 +1626,16 @@ impl MaterializerSlice {
         let clock = PendingClock::start(&cost);
         let mut keep: Vec<PendingRemoval> = Vec::new();
         if following {
-            // the object copies with pending removals read again: one that
-            // committed since the reads above (a location hidden while this
-            // batch read SpiceDB, which still lists it) is revoked through
-            // any user, so a batch that writes anything holds it too
+            // every object copy's rows read again: a removal that committed
+            // since the reads above (a location hidden while this batch read
+            // SpiceDB, which still lists it) is revoked through any user, so
+            // a batch that writes anything holds it too. All the object
+            // copies, not first those with pending rows: one statement, and
+            // a copy with none adds no row
             let objects = if delta.grants.is_empty() && delta.members.is_empty() {
                 objects
             } else {
-                self.object_pending(&txn, &plan.user_type, &mut cost)
-                    .await?
+                self.object_copies(&plan.user_type)
             };
             if !(touched.is_empty() && objects.is_empty()) {
                 let rows = read_pending(

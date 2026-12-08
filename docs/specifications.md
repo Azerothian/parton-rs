@@ -1550,7 +1550,8 @@ subject relation): `owns()`, `owns_rel(rel)`.
   checkpoint lock, the touched users' removals committed since (no
   removal commits while the batch holds the lock), and the removals of
   every object copy with one pending, which the batch reads again under the
-  lock when it writes anything (an object's removal is revoked through any
+  lock when it writes anything (every object copy's rows, in the one read
+  of the pending rows: an object's removal is revoked through any
   user: a location hidden while a batch read SpiceDB, which still lists it,
   was missed when only the pre-transaction read of the object copies
   counted). Only those of touched
