@@ -2320,11 +2320,27 @@ storage (RustFS; path-style URLs).
 - `Store` (from `FilesSlice::store()` or `Store::new(&config)`), for apps
   and workers:
   - `put(key, content_type, body)`, `get(key)` (a `reqwest::Response`),
-    `delete(key)` (missing is done), `ensure_bucket()`;
+    `delete(key)` (a missing object is done), `ensure_bucket()`;
   - `get_stream(key) -> Option<ObjectStream { content_type,
     content_length, stream }>`: the body as a `Stream` of `Bytes` chunks,
     never buffered whole (`None`: no such object; `.collect()` for small
     ones);
+  - errors read S3's XML error body (`S3Error { status, code, message }`,
+    `S3Error::parse`): only a `404` whose code is `NoSuchKey`, or that has
+    none, is "no such object" (`None` from `get_stream`, done for
+    `delete`); a missing bucket (`404 NoSuchBucket`), refused credentials
+    (`403`: `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`)
+    and any other failure are errors naming the status and code
+    (`object store: get answered 404 Not Found (NoSuchBucket: …)`): a
+    configuration error to fix or retry, never "missing";
+  - `check_bucket()`: one listing of at most one key; for workers at
+    startup. Fails with `object store: the bucket `<b>` does not exist at
+    <url> (…NoSuchBucket…); create it, or fix S3_BUCKET / S3_ENDPOINT`,
+    `object store: the bucket `<b>` at <url> refused these credentials
+    (403 Forbidden (<code>: …)); check S3_ACCESS_KEY_ID /
+    S3_SECRET_ACCESS_KEY and the bucket's policy`, `object store: checking
+    the bucket `<b>` at <url> answered <status> (<code>: …)`, or `object
+    store: cannot reach <url> to check the bucket `<b>`: <error>`;
   - `presign_get(key, expires_in, &GetOptions { content_disposition,
     content_type })` and `presign_put(key, expires_in, &PutOptions {
     content_type, content_disposition }) -> Presigned { url, headers,
@@ -2925,6 +2941,7 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 | `parton-spicedb` (unit) | zed rendering, decomposition, dependencies, merging, bad schemas; RLS DDL for hierarchies, model tables, OR-ed checks with conditions, foreign keys, other types and fixed objects, identifier and condition checks; permission plugin fields and roles; relationship parsing; structure specs; copies (checks, ownership, diff order) |
 | `parton-items` (unit) | subtree globs; dynamic prefixes; schema valid |
 | `parton-spicedb` `tests/connection.rs` | a server that accepts and never answers: unary and streamed calls end `DEADLINE_EXCEEDED` after the request timeout; connecting to nothing fails fast |
+| `parton-files` (unit) `s3_error_bodies_tell_a_missing_object_from_a_missing_bucket`, `only_a_missing_key_reads_as_missing` | S3 error bodies parsed (code, message, entities); only `NoSuchKey` or a code-less 404 is missing; `NoSuchBucket`, `403` codes and others are errors naming the code; against a stub server: `get_stream` / `delete` / `check_bucket` on `NoSuchKey`, `NoSuchBucket`, `403 AccessDenied`, `200` |
 | `parton-files` (unit) | stable presigning: the same URL within a bucket, a new one in the next, other keys / options differ, `expires_at` from the bucket's start; bucket and expiry checked |
 | examples | `todo-api` CRUD; `library-graphql` over HTTP; `greetings` (needs Temporal) |
 | `packages/ui` (vitest, `pnpm test`) | the JTD cleaner on graphql-jtd 4.0 shapes (lists, unions, interfaces, enums, fragments, unused variables); the client's wire (JSON POST, multipart with `GraphQL-Require-Preflight`, login / logout, forgot / reset password, CBOR and JSON schemas, errors); the managers (schema then page, layouts and placeholders, 404, schema reload on login / logout, redirect to `to`); contract tests on fixtures parton-rs served (§31.6) |
@@ -2987,6 +3004,7 @@ parton-server --test ui_live` when `packages/ui` or its wire changes.
 | `parton-items` `pages_follow_folder_grants` | non-subtree glob refused before writing; folder grants via the materializer; template values and private values per role; cache does not leak between membership sets; anonymous sees nothing; dynamic items with `rest`; moves (reader refused, cycle refused, editor moves with private values); **SpiceDB's parent converges through `syncStructureWorkflow`**; a stray parent is corrected by `structure::sync`, which is idempotent; **a revoked grant reaches a cached page without `invalidate()`**; **re-import with `ImportMode::Sync`**: new paths added with their structure, a changed item updated in place (same id, template dropped), missing items kept without `remove_missing`, the file's grants written and another grant kept; the same file again changes nothing; with `remove_missing` the missing rows and their SpiceDB relationships are gone; the reader sees the synced page |
 | `parton-files` `files_follow_their_items` | upload needs the preflight header; a reader cannot add files; visible files stream, invisible ones are 404, anonymous sees nothing; **delete: a reader gets 403, an invisible file 404, the editor 204 and the object is gone** |
 | `parton-files` `presigns_lists_streams_and_deletes_by_prefix` | list by prefix (pages, sizes); a 3 MiB object streams in several chunks; a missing object is `None`; presigned GET with content-disposition / content-type overrides, a tampered URL and an expired one are 403; a stable presigned URL is the same twice, works though signed at its bucket's start (also 14 minutes back) and is 403 once its expiry passed; presigned PUT refuses another content type and stores the signed one; expiry bounds and header injection refused; delete by prefix removes only under it and refuses the empty prefix |
+| `parton-files` `bucket_errors_are_never_a_missing_object` | against RustFS: `check_bucket` passes on the run's bucket and a missing key is `None`; a missing bucket fails `check_bucket` ("does not exist", `NoSuchBucket`), `get_stream`, `get` and `delete` with `NoSuchBucket`; a wrong secret fails `check_bucket` ("refused these credentials", `403 Forbidden (<code>`) and `get_stream` / `delete`, never as missing |
 | `parton-authz` `the_file_applies_idempotently_and_rls_follows_it` | a dry run reports and writes nothing; apply creates sites / roles / site roles, grants, item grants (**the default role's to `user:*`, so anonymous callers see its pages**), static relationships, copies, policies; **re-apply is a no-op**; **unowned relationships are untouched** (by apply, revoke and re-grant); every user's RLS view of `locations` (foreign key, `view` OR `view_published when state <> 'Hidden'`) and `documents` (two hops through `location->client`, `published AND processed`) **agrees with SpiceDB plus the condition**; foreign keys gate inserts and updates; **copies follow their rows at run time**: memberships created, deleted and moved through GraphQL, and written with plain SQL, reach SpiceDB and RLS with no sync call (the slice's follower drains what the triggers queued), a rolled-back write queues nothing, the queue drains, a full sync afterwards has nothing to do; **a removed grant is revoked** (and RLS follows); app-level problems name their place; an unmaterialized permission is refused; `authz apply --dry-run` through `parton-cli` |
 | `parton-event-log` | as §27.3, on the run's Postgres |
 | `parton-server` `ui_live` | `@parton/ui`'s live tests (`packages/ui/__tests__/live`) against these slices: each role's graphql-jtd 4.0 document through the `/gqljdt.api` redirect; pages through `getPage` (layout and sublayouts from values, children, dynamic `rest`, invisible and missing pages `null`); operations the role cannot run are not sent; roles for the admin; `getCurrentUser` in every role's schema (`null` for anonymous, the admin as itself); **local login through `parton-auth-local`** (`POST /auth.api/login`, a wrong password refused the same way, the answer carries the user with email and role, the session cookie): the schema reloads to the user's role (`admin`), `getCurrentUser` is that user, logout ends it (the old cookie no longer works); multipart upload with the preflight header; `text/plain` → 415 and multipart without preflight → 400. Needs `node` in the cargo container (`PARTON_DOCKER_EXTRA`) and `packages/ui/node_modules`; skipped otherwise |

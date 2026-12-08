@@ -27,7 +27,10 @@
 //! The store is configured from `S3_ENDPOINT`, `S3_BUCKET`,
 //! `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and `S3_REGION`
 //! ([`S3Config::from_env`]); the bucket is created on `INITIALIZE` if it is
-//! missing.
+//! missing. A worker using a [`Store`] of its own calls
+//! [`Store::check_bucket`] at startup: a missing bucket or refused
+//! credentials fail there, clearly, and a read never answers either as a
+//! missing object ([`S3Error`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,7 +89,7 @@ mod store;
 
 pub use store::{
     parse_timeout, Bytes, GetOptions, ObjectInfo, ObjectStream, Presigned, PutOptions, S3Config,
-    StableSigning, Store, StoreTimeouts, MAX_EXPIRY,
+    S3Error, StableSigning, Store, StoreTimeouts, MAX_EXPIRY,
 };
 
 /// The slice. See the [crate docs](crate).

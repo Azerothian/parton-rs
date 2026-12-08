@@ -289,6 +289,89 @@ fn expiry(expires_in: Duration) -> Result<Duration, Error> {
     Ok(expires_in)
 }
 
+/// A failed answer from the store: its status and, when its body is S3's
+/// XML error (`<Error><Code>NoSuchKey</Code><Message>…</Message>…`), the
+/// code and message. A `404` is "no such object" only when its code is
+/// `NoSuchKey` or it has none ([`S3Error::is_missing_object`]): a missing
+/// bucket (`NoSuchBucket`) is a configuration error, never "missing".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Error {
+    pub status: u16,
+    pub code: Option<String>,
+    pub message: Option<String>,
+}
+
+impl S3Error {
+    /// Read `status` and an error `body` (anything that is not S3's XML
+    /// error leaves the code and message out).
+    pub fn parse(status: u16, body: &str) -> S3Error {
+        let tag = |name: &str| -> Option<String> {
+            let open = format!("<{name}>");
+            let close = format!("</{name}>");
+            let start = body.find(&open)? + open.len();
+            let end = start + body[start..].find(&close)?;
+            let v = xml_unescape(body[start..end].trim());
+            (!v.is_empty()).then_some(v)
+        };
+        let (code, message) = if body.contains("<Error") {
+            (tag("Code"), tag("Message"))
+        } else {
+            (None, None)
+        };
+        S3Error {
+            status,
+            code,
+            message,
+        }
+    }
+
+    /// No such object: a `404` whose code is `NoSuchKey`, or that has none.
+    /// Any other code (`NoSuchBucket` above all) is not.
+    pub fn is_missing_object(&self) -> bool {
+        self.status == StatusCode::NOT_FOUND.as_u16()
+            && matches!(self.code.as_deref(), None | Some("NoSuchKey"))
+    }
+
+    /// The bucket does not exist (`NoSuchBucket`).
+    pub fn is_missing_bucket(&self) -> bool {
+        self.code.as_deref() == Some("NoSuchBucket")
+    }
+
+    /// The credentials or the bucket's policy refused the request (`401`,
+    /// `403`: `AccessDenied`, `InvalidAccessKeyId`,
+    /// `SignatureDoesNotMatch`, …).
+    pub fn is_denied(&self) -> bool {
+        matches!(self.status, 401 | 403)
+    }
+
+    /// `<status> (<code>: <message>)`, as much as is known.
+    fn detail(&self) -> String {
+        let status = StatusCode::from_u16(self.status)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|_| self.status.to_string());
+        match (&self.code, &self.message) {
+            (Some(c), Some(m)) => format!("{status} ({c}: {m})"),
+            (Some(c), None) => format!("{status} ({c})"),
+            _ => status,
+        }
+    }
+
+    /// The error for `what` (`object store: get answered 404 Not Found
+    /// (NoSuchBucket: …)`).
+    pub fn error(&self, what: &str) -> Error {
+        Error::msg(format!("object store: {what} answered {}", self.detail()))
+    }
+}
+
+/// The five predefined XML entities.
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 impl Store {
     pub fn new(c: &S3Config) -> Result<Self, Error> {
         let bucket_at = |endpoint: &str| -> Result<Bucket, Error> {
@@ -333,15 +416,77 @@ impl Store {
         self.stable
     }
 
-    fn check(r: reqwest::Response, what: &str) -> Result<reqwest::Response, Error> {
+    /// A failed answer `r`, its body read (bounded by the request timeout).
+    async fn failed(&self, r: reqwest::Response) -> S3Error {
+        let status = r.status().as_u16();
+        let body = tokio::time::timeout(self.timeouts.request, r.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        S3Error::parse(status, &body)
+    }
+
+    /// `r` when it succeeded, else the error for `what`, naming S3's code.
+    async fn check(&self, r: reqwest::Response, what: &str) -> Result<reqwest::Response, Error> {
         if r.status().is_success() {
             Ok(r)
         } else {
-            Err(Error::msg(format!(
-                "object store: {what} answered {}",
-                r.status()
-            )))
+            Err(self.failed(r).await.error(what))
         }
+    }
+
+    /// Whether the bucket exists and these credentials may use it (one
+    /// listing of at most one key). For workers to call at startup, so a
+    /// misconfigured store fails clearly instead of answering every read as
+    /// a missing object. The error names the bucket, the endpoint and S3's
+    /// code:
+    ///
+    /// - `object store: the bucket `<bucket>` does not exist at
+    ///   <endpoint> (404 Not Found (NoSuchBucket: …)); create it, or fix
+    ///   S3_BUCKET / S3_ENDPOINT`
+    /// - `object store: the bucket `<bucket>` at <endpoint> refused these
+    ///   credentials (403 Forbidden (InvalidAccessKeyId: …)); check
+    ///   S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY and the bucket's policy`
+    /// - `object store: checking the bucket `<bucket>` at <endpoint>
+    ///   answered <status> (<code>: <message>)` for anything else;
+    /// - `object store: cannot reach <endpoint> to check the bucket
+    ///   `<bucket>`: <error>` when the request itself failed.
+    pub async fn check_bucket(&self) -> Result<(), Error> {
+        let (bucket, endpoint) = (self.bucket.name(), self.bucket.base_url());
+        let mut action = ListObjectsV2::new(&self.bucket, Some(&self.credentials));
+        action.with_max_keys(1);
+        let r = self
+            .bounded(self.http.get(action.sign(SIGNED_FOR)))
+            .send()
+            .await
+            .map_err(|e| {
+                Error::msg(format!(
+                    "object store: cannot reach {endpoint} to check the bucket `{bucket}`: {e}"
+                ))
+            })?;
+        if r.status().is_success() {
+            return Ok(());
+        }
+        let e = self.failed(r).await;
+        Err(Error::msg(if e.is_missing_bucket() {
+            format!(
+                "object store: the bucket `{bucket}` does not exist at {endpoint} ({}); \
+                 create it, or fix S3_BUCKET / S3_ENDPOINT",
+                e.detail()
+            )
+        } else if e.is_denied() {
+            format!(
+                "object store: the bucket `{bucket}` at {endpoint} refused these credentials ({}); \
+                 check S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY and the bucket's policy",
+                e.detail()
+            )
+        } else {
+            format!(
+                "object store: checking the bucket `{bucket}` at {endpoint} answered {}",
+                e.detail()
+            )
+        }))
     }
 
     /// Create the bucket unless it exists.
@@ -361,7 +506,7 @@ impl Store {
             .send()
             .await
             .map_err(Error::handler)?;
-        Self::check(r, "create bucket").map(|_| ())
+        self.check(r, "create bucket").await.map(|_| ())
     }
 
     /// Store `body` at `key`.
@@ -377,10 +522,11 @@ impl Store {
             .send()
             .await
             .map_err(Error::handler)?;
-        Self::check(r, "put").map(|_| ())
+        self.check(r, "put").await.map(|_| ())
     }
 
-    /// Remove the object at `key` (a missing one is not an error).
+    /// Remove the object at `key` (a missing one is not an error; a
+    /// missing bucket is, see [`S3Error::is_missing_object`]).
     pub async fn delete(&self, key: &str) -> Result<(), Error> {
         let url = DeleteObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
         let r = self
@@ -388,29 +534,40 @@ impl Store {
             .send()
             .await
             .map_err(Error::handler)?;
-        if r.status() == StatusCode::NOT_FOUND {
+        if r.status().is_success() {
             return Ok(());
         }
-        Self::check(r, "delete").map(|_| ())
+        match self.failed(r).await {
+            e if e.is_missing_object() => Ok(()),
+            e => Err(e.error("delete")),
+        }
     }
 
-    /// The object at `key`, as a streaming response.
+    /// The object at `key`, as a streaming response. Any failure is an
+    /// error naming S3's code (a missing object included: see
+    /// [`Store::get_stream`] to tell it apart).
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, Error> {
         let url = GetObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
         let r = self.http.get(url).send().await.map_err(Error::handler)?;
-        Self::check(r, "get")
+        self.check(r, "get").await
     }
 
     /// The object at `key` as a byte stream (never buffered whole): for
     /// large objects, zips, workers. `Ok(None)` when there is no such
-    /// object.
+    /// object (`404` with `NoSuchKey`, or no code); a missing bucket
+    /// (`NoSuchBucket`), refused credentials (`403`, `AccessDenied`) and
+    /// any other failure are errors naming S3's code: a configuration
+    /// error to fix (or retry), never "missing" ([`Store::check_bucket`]
+    /// checks the bucket at startup).
     pub async fn get_stream(&self, key: &str) -> Result<Option<ObjectStream>, Error> {
         let url = GetObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
         let r = self.http.get(url).send().await.map_err(Error::handler)?;
-        if r.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
+        if !r.status().is_success() {
+            return match self.failed(r).await {
+                e if e.is_missing_object() => Ok(None),
+                e => Err(e.error("get")),
+            };
         }
-        let r = Self::check(r, "get")?;
         let content_type = r
             .headers()
             .get(header::CONTENT_TYPE)
@@ -535,7 +692,9 @@ impl Store {
                 .send()
                 .await
                 .map_err(Error::handler)?;
-            let text = Self::check(r, "list")?
+            let text = self
+                .check(r, "list")
+                .await?
                 .text()
                 .await
                 .map_err(Error::handler)?;
@@ -582,7 +741,9 @@ impl Store {
                 .send()
                 .await
                 .map_err(Error::handler)?;
-            let text = Self::check(r, "delete objects")?
+            let text = self
+                .check(r, "delete objects")
+                .await?
                 .text()
                 .await
                 .map_err(Error::handler)?;
@@ -689,6 +850,118 @@ mod tests {
         assert!(parse_timeout("0").is_err() && parse_timeout("x").is_err());
         assert_eq!(parse_timeout("500ms"), Ok(Duration::from_millis(500)));
         assert_eq!(parse_timeout("2m"), Ok(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn s3_error_bodies_tell_a_missing_object_from_a_missing_bucket() {
+        let body = |code: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code>\
+                 <Message>it &amp; that</Message><Key>a</Key><BucketName>files</BucketName>\
+                 <RequestId>1</RequestId></Error>"
+            )
+        };
+        let key = S3Error::parse(404, &body("NoSuchKey"));
+        assert_eq!(key.code.as_deref(), Some("NoSuchKey"));
+        assert_eq!(key.message.as_deref(), Some("it & that"));
+        assert!(key.is_missing_object() && !key.is_missing_bucket());
+        let bucket = S3Error::parse(404, &body("NoSuchBucket"));
+        assert!(!bucket.is_missing_object() && bucket.is_missing_bucket());
+        let msg = bucket.error("get").to_string();
+        assert!(
+            msg.contains("404 Not Found") && msg.contains("NoSuchBucket"),
+            "{msg}"
+        );
+        // a 404 with no S3 code (a HEAD, a proxy's page): no such object
+        assert!(S3Error::parse(404, "").is_missing_object());
+        assert!(S3Error::parse(404, "<html>not found</html>").is_missing_object());
+        // any other code on a 404 is not "missing"
+        assert!(!S3Error::parse(404, &body("NoSuchUpload")).is_missing_object());
+        // refused
+        for (status, code) in [
+            (403, "AccessDenied"),
+            (403, "InvalidAccessKeyId"),
+            (403, "SignatureDoesNotMatch"),
+        ] {
+            let e = S3Error::parse(status, &body(code));
+            assert!(e.is_denied() && !e.is_missing_object(), "{e:?}");
+            assert!(e.error("get").to_string().contains(code));
+        }
+        let plain = S3Error::parse(500, "oops");
+        assert_eq!(plain.code, None);
+        assert_eq!(
+            plain.error("put").to_string(),
+            "object store: put answered 500 Internal Server Error"
+        );
+    }
+
+    /// A store at a server answering every request with `reply`.
+    async fn answering(reply: String) -> Store {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        Store::new(&S3Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "files".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            region: "us-east-1".into(),
+            public_endpoint: None,
+            timeouts: StoreTimeouts::default(),
+        })
+        .unwrap()
+    }
+
+    fn reply(status: &str, code: &str) -> String {
+        let body = format!("<Error><Code>{code}</Code><Message>m</Message></Error>");
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_key_reads_as_missing() {
+        let s = answering(reply("404 Not Found", "NoSuchKey")).await;
+        assert!(s.get_stream("a").await.unwrap().is_none());
+        s.delete("a").await.unwrap();
+        let s = answering(reply("404 Not Found", "NoSuchBucket")).await;
+        let Err(e) = s.get_stream("a").await else {
+            panic!("a missing bucket is an error");
+        };
+        assert!(e.to_string().contains("NoSuchBucket"), "{e}");
+        assert!(s.delete("a").await.is_err());
+        let e = s.check_bucket().await.unwrap_err().to_string();
+        assert!(
+            e.contains("bucket `files` does not exist") && e.contains("NoSuchBucket"),
+            "{e}"
+        );
+        let s = answering(reply("403 Forbidden", "AccessDenied")).await;
+        let Err(e) = s.get_stream("a").await else {
+            panic!("refused is an error");
+        };
+        assert!(e.to_string().contains("AccessDenied"), "{e}");
+        let e = s.check_bucket().await.unwrap_err().to_string();
+        assert!(
+            e.contains("refused these credentials") && e.contains("AccessDenied"),
+            "{e}"
+        );
+        let s = answering(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        s.check_bucket().await.unwrap();
     }
 
     #[test]

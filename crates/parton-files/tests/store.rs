@@ -1,6 +1,7 @@
 //! The object store against RustFS (`test-support/spicedb-stack.sh -p
 //! parton-files`): presigned GET / PUT, list and delete by prefix, streamed
-//! GET. Skipped without `S3_*`.
+//! GET, bucket errors (a missing bucket, refused credentials). Skipped
+//! without `S3_*`.
 
 use std::time::Duration;
 
@@ -206,4 +207,65 @@ async fn presigns_lists_streams_and_deletes_by_prefix() {
     assert!(store.delete_prefix("").await.is_err(), "the whole bucket");
     assert_eq!(store.delete_prefix(&format!("{root}/")).await.unwrap(), 4);
     assert!(store.list(&root).await.unwrap().is_empty());
+}
+
+/// A missing bucket and refused credentials are errors naming S3's code,
+/// never "no such object"; only a missing key is. `check_bucket` says which.
+#[tokio::test(flavor = "multi_thread")]
+async fn bucket_errors_are_never_a_missing_object() {
+    let Some(store) = store() else {
+        return;
+    };
+    let mut tries = 0;
+    while let Err(e) = store.ensure_bucket().await {
+        tries += 1;
+        assert!(tries < 40, "bucket: {e}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    store.check_bucket().await.unwrap();
+    // a missing key: missing
+    assert!(store
+        .get_stream("bucket-errors/missing")
+        .await
+        .unwrap()
+        .is_none());
+    store.delete("bucket-errors/missing").await.unwrap();
+
+    // a missing bucket
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut config = S3Config::from_env().unwrap();
+    config.bucket = format!("parton-missing-{nanos:x}");
+    let missing = Store::new(&config).unwrap();
+    let e = missing.check_bucket().await.unwrap_err().to_string();
+    assert!(
+        e.contains(&format!("the bucket `{}` does not exist", config.bucket))
+            && e.contains("NoSuchBucket"),
+        "{e}"
+    );
+    let Err(e) = missing.get_stream("a").await else {
+        panic!("a missing bucket is not a missing object");
+    };
+    assert!(e.to_string().contains("NoSuchBucket"), "{e}");
+    let e = missing.get("a").await.unwrap_err().to_string();
+    assert!(e.contains("NoSuchBucket"), "{e}");
+    let e = missing.delete("a").await.unwrap_err().to_string();
+    assert!(e.contains("NoSuchBucket"), "{e}");
+
+    // wrong credentials
+    let mut config = S3Config::from_env().unwrap();
+    config.secret_key = format!("{}-wrong", config.secret_key);
+    let refused = Store::new(&config).unwrap();
+    let e = refused.check_bucket().await.unwrap_err().to_string();
+    assert!(
+        e.contains("refused these credentials") && e.contains("403 Forbidden ("),
+        "{e}"
+    );
+    let Err(e) = refused.get_stream("bucket-errors/missing").await else {
+        panic!("refused credentials are not a missing object");
+    };
+    assert!(e.to_string().contains("403 Forbidden ("), "{e}");
+    assert!(refused.delete("bucket-errors/missing").await.is_err());
 }
