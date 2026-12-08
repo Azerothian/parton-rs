@@ -726,6 +726,13 @@ BEGIN
   -- who they reached, then the object's grants through them go
   us := ARRAY(SELECT DISTINCT m.user_id FROM public.authz_member m WHERE m.set_id = ANY (subs));
   DELETE FROM public.authz_grant WHERE resource_type = rt AND resource_id = o AND set_id = ANY (subs);
+  -- nobody is in the object's sets the relation feeds and no kind needs the
+  -- fallback: nothing derived from it through them (a deleted document's
+  -- own sets, usually), so no walk per user
+  IF cardinality(fb) = 0 AND NOT EXISTS (SELECT 1 FROM public.authz_member m
+      WHERE m.set_id = ANY (ARRAY(SELECT rt || ':' || o || '#' || x FROM unnest(sp || rel) x))) THEN
+    RETURN true;
+  END IF;
   -- each of them leaves what can derive from it, as parton_authz_revoke
   -- takes a user out (the same walk over the grants, the same fallback)
   FOREACH u IN ARRAY us LOOP
@@ -794,11 +801,13 @@ BEGIN
     IF TG_ARGV[6] = 'filtered' AND TG_NARGS >= 8 AND TG_ARGV[7] <> '' THEN
       -- a filtered copy: the old row held the relationship only if it
       -- passed the filter, and an update keeps it unless the new row fails
-      EXECUTE format('SELECT EXISTS (SELECT 1 FROM (SELECT ($1::%s).*) t WHERE %s)',
-        TG_RELID::regclass, TG_ARGV[7]) INTO had USING OLD;
+      -- (the row as its table, so the filter's columns read as in the
+      -- copy's own query, qualified by the table name or not)
+      EXECUTE format('SELECT EXISTS (SELECT 1 FROM (SELECT ($1::%s).*) AS %I WHERE %s)',
+        TG_RELID::regclass, TG_TABLE_NAME, TG_ARGV[7]) INTO had USING OLD;
       IF had AND NOT removed THEN
-        EXECUTE format('SELECT NOT EXISTS (SELECT 1 FROM (SELECT ($1::%s).*) t WHERE %s)',
-          TG_RELID::regclass, TG_ARGV[7]) INTO removed USING NEW;
+        EXECUTE format('SELECT NOT EXISTS (SELECT 1 FROM (SELECT ($1::%s).*) AS %I WHERE %s)',
+          TG_RELID::regclass, TG_TABLE_NAME, TG_ARGV[7]) INTO removed USING NEW;
       END IF;
     ELSIF TG_ARGV[6] = 'filtered' THEN
       removed := true;
