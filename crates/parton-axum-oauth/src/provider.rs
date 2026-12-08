@@ -120,6 +120,7 @@ impl Provider {
         audiences: Option<&[String]>,
         leeway: u64,
     ) -> Result<Value, TokenError> {
+        ensure_crypto_provider();
         let header = jsonwebtoken::decode_header(token).map_err(|_| TokenError::Malformed)?;
         if !ALLOWED.contains(&header.alg) {
             return Err(TokenError::UnsupportedAlgorithm(format!(
@@ -134,6 +135,25 @@ impl Provider {
             }
             other => other,
         }
+    }
+
+    /// Verify a JWT against currently cached keys without triggering a JWKS
+    /// refresh (used for best-effort access-token role extraction on callback).
+    pub(crate) fn verify_without_refresh(
+        &self,
+        token: &str,
+        audiences: Option<&[String]>,
+        leeway: u64,
+    ) -> Result<Value, TokenError> {
+        ensure_crypto_provider();
+        let header = jsonwebtoken::decode_header(token).map_err(|_| TokenError::Malformed)?;
+        if !ALLOWED.contains(&header.alg) {
+            return Err(TokenError::UnsupportedAlgorithm(format!(
+                "{:?}",
+                header.alg
+            )));
+        }
+        self.try_keys(token, &header, audiences, leeway)
     }
 
     fn try_keys(
@@ -215,6 +235,20 @@ impl Provider {
         }
     }
 }
+
+/// When both `aws-lc-rs` and `rust-crypto` features are enabled in the same
+/// dependency graph (for example `--all-features`), `jsonwebtoken` requires a
+/// default provider to be installed explicitly. Prefer `aws-lc-rs`.
+#[cfg(all(feature = "aws-lc-rs", feature = "rust-crypto"))]
+pub(crate) fn ensure_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+    });
+}
+
+#[cfg(not(all(feature = "aws-lc-rs", feature = "rust-crypto")))]
+pub(crate) fn ensure_crypto_provider() {}
 
 /// Whether `key` can verify a token signed with `alg`.
 fn key_fits(key: &Jwk, alg: Algorithm) -> bool {

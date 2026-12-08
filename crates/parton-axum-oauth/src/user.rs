@@ -52,11 +52,53 @@ pub struct AuthUser {
     #[serde(default)]
     pub source: AuthSource,
     /// Every claim of the token (the ID token, for a session).
+    ///
+    /// Kept in server-side sessions and available to Rust handlers, but omitted
+    /// from the JSON returned by `GET {prefix}/me` (see [`PublicUser`]).
     #[serde(default)]
     pub claims: Value,
 }
 
+/// The caller view returned by `GET {prefix}/me`: omits raw protocol `claims`
+/// (`nonce`, `sid`, `azp`, `at_hash`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicUser {
+    pub subject: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub username: Option<String>,
+    pub roles: Vec<String>,
+    pub expires_at: Option<u64>,
+    pub source: AuthSource,
+}
+
+impl From<AuthUser> for PublicUser {
+    fn from(u: AuthUser) -> Self {
+        PublicUser {
+            subject: u.subject,
+            name: u.name,
+            email: u.email,
+            username: u.username,
+            roles: u.roles,
+            expires_at: u.expires_at,
+            source: u.source,
+        }
+    }
+}
+
 impl AuthUser {
+    /// A view of this user safe to serialize to browser clients (omits raw `claims`).
+    pub fn public_view(&self) -> PublicUser {
+        PublicUser {
+            subject: self.subject.clone(),
+            name: self.name.clone(),
+            email: self.email.clone(),
+            username: self.username.clone(),
+            roles: self.roles.clone(),
+            expires_at: self.expires_at,
+            source: self.source,
+        }
+    }
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r == role)
     }
