@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use futures::StreamExt;
-use parton_files::{GetOptions, PutOptions, S3Config, Store};
+use parton_files::{BucketErrorKind, GetOptions, PutOptions, S3Config, Store};
 
 fn store() -> Option<Store> {
     if std::env::var("S3_ENDPOINT")
@@ -245,6 +245,10 @@ async fn bucket_errors_are_never_a_missing_object() {
             && e.contains("NoSuchBucket"),
         "{e}"
     );
+    assert_eq!(
+        missing.probe_bucket().await.unwrap_err().kind,
+        BucketErrorKind::Missing
+    );
     let Err(e) = missing.get_stream("a").await else {
         panic!("a missing bucket is not a missing object");
     };
@@ -262,6 +266,10 @@ async fn bucket_errors_are_never_a_missing_object() {
     assert!(
         e.contains("refused these credentials") && e.contains("403 Forbidden ("),
         "{e}"
+    );
+    assert_eq!(
+        refused.probe_bucket().await.unwrap_err().kind,
+        BucketErrorKind::Denied
     );
     let Err(e) = refused.get_stream("bucket-errors/missing").await else {
         panic!("refused credentials are not a missing object");

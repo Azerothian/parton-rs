@@ -289,6 +289,44 @@ fn expiry(expires_in: Duration) -> Result<Duration, Error> {
     Ok(expires_in)
 }
 
+/// What [`Store::probe_bucket`] found wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketErrorKind {
+    /// The request itself failed (no connection, a timeout): the store may
+    /// still be starting.
+    Unreachable,
+    /// The bucket does not exist (`NoSuchBucket`).
+    Missing,
+    /// The credentials or the bucket's policy refused it (`401` / `403`).
+    Denied,
+    /// Any other answer (a `5xx`, say).
+    Other,
+}
+
+impl BucketErrorKind {
+    /// A configuration error ([`BucketErrorKind::Missing`],
+    /// [`BucketErrorKind::Denied`]): waiting does not fix it.
+    pub fn is_configuration(self) -> bool {
+        matches!(self, BucketErrorKind::Missing | BucketErrorKind::Denied)
+    }
+}
+
+/// [`Store::probe_bucket`]'s error: its kind and the message
+/// [`Store::check_bucket`] gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketError {
+    pub kind: BucketErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for BucketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BucketError {}
+
 /// A failed answer from the store: its status and, when its body is S3's
 /// XML error (`<Error><Code>NoSuchKey</Code><Message>…</Message>…`), the
 /// code and message. A `404` is "no such object" only when its code is
@@ -453,6 +491,17 @@ impl Store {
     /// - `object store: cannot reach <endpoint> to check the bucket
     ///   `<bucket>`: <error>` when the request itself failed.
     pub async fn check_bucket(&self) -> Result<(), Error> {
+        self.probe_bucket()
+            .await
+            .map_err(|e| Error::msg(e.to_string()))
+    }
+
+    /// [`Store::check_bucket`], with what went wrong as a
+    /// [`BucketError::kind`]: a caller waiting for a store to come up
+    /// retries [`BucketErrorKind::Unreachable`] / [`BucketErrorKind::Other`]
+    /// and stops at once on [`BucketErrorKind::is_configuration`] (no wait
+    /// fixes a missing bucket or refused credentials). Same messages.
+    pub async fn probe_bucket(&self) -> Result<(), BucketError> {
         let (bucket, endpoint) = (self.bucket.name(), self.bucket.base_url());
         let mut action = ListObjectsV2::new(&self.bucket, Some(&self.credentials));
         action.with_max_keys(1);
@@ -460,33 +509,43 @@ impl Store {
             .bounded(self.http.get(action.sign(SIGNED_FOR)))
             .send()
             .await
-            .map_err(|e| {
-                Error::msg(format!(
+            .map_err(|e| BucketError {
+                kind: BucketErrorKind::Unreachable,
+                message: format!(
                     "object store: cannot reach {endpoint} to check the bucket `{bucket}`: {e}"
-                ))
+                ),
             })?;
         if r.status().is_success() {
             return Ok(());
         }
         let e = self.failed(r).await;
-        Err(Error::msg(if e.is_missing_bucket() {
-            format!(
-                "object store: the bucket `{bucket}` does not exist at {endpoint} ({}); \
-                 create it, or fix S3_BUCKET / S3_ENDPOINT",
-                e.detail()
-            )
+        Err(if e.is_missing_bucket() {
+            BucketError {
+                kind: BucketErrorKind::Missing,
+                message: format!(
+                    "object store: the bucket `{bucket}` does not exist at {endpoint} ({}); \
+                     create it, or fix S3_BUCKET / S3_ENDPOINT",
+                    e.detail()
+                ),
+            }
         } else if e.is_denied() {
-            format!(
-                "object store: the bucket `{bucket}` at {endpoint} refused these credentials ({}); \
-                 check S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY and the bucket's policy",
-                e.detail()
-            )
+            BucketError {
+                kind: BucketErrorKind::Denied,
+                message: format!(
+                    "object store: the bucket `{bucket}` at {endpoint} refused these credentials ({}); \
+                     check S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY and the bucket's policy",
+                    e.detail()
+                ),
+            }
         } else {
-            format!(
-                "object store: checking the bucket `{bucket}` at {endpoint} answered {}",
-                e.detail()
-            )
-        }))
+            BucketError {
+                kind: BucketErrorKind::Other,
+                message: format!(
+                    "object store: checking the bucket `{bucket}` at {endpoint} answered {}",
+                    e.detail()
+                ),
+            }
+        })
     }
 
     /// Create the bucket unless it exists.
@@ -946,6 +1005,9 @@ mod tests {
             e.contains("bucket `files` does not exist") && e.contains("NoSuchBucket"),
             "{e}"
         );
+        let k = s.probe_bucket().await.unwrap_err().kind;
+        assert_eq!(k, BucketErrorKind::Missing);
+        assert!(k.is_configuration());
         let s = answering(reply("403 Forbidden", "AccessDenied")).await;
         let Err(e) = s.get_stream("a").await else {
             panic!("refused is an error");
@@ -956,6 +1018,35 @@ mod tests {
             e.contains("refused these credentials") && e.contains("AccessDenied"),
             "{e}"
         );
+        let k = s.probe_bucket().await.unwrap_err().kind;
+        assert_eq!(k, BucketErrorKind::Denied);
+        assert!(k.is_configuration());
+        let s = answering(reply("503 Service Unavailable", "SlowDown")).await;
+        let k = s.probe_bucket().await.unwrap_err().kind;
+        assert_eq!(k, BucketErrorKind::Other);
+        assert!(!k.is_configuration());
+        // nothing listening: unreachable, not a configuration error
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let c = S3Config {
+            endpoint: format!("http://127.0.0.1:{gone}"),
+            bucket: "files".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            region: "us-east-1".into(),
+            public_endpoint: None,
+            timeouts: StoreTimeouts::default(),
+        };
+        let k = Store::new(&c)
+            .unwrap()
+            .probe_bucket()
+            .await
+            .unwrap_err()
+            .kind;
+        assert_eq!(k, BucketErrorKind::Unreachable);
+        assert!(!k.is_configuration());
         let s = answering(
             "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                 .to_string(),

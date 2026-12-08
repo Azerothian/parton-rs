@@ -30,7 +30,9 @@
 //! missing. A worker using a [`Store`] of its own calls
 //! [`Store::check_bucket`] at startup: a missing bucket or refused
 //! credentials fail there, clearly, and a read never answers either as a
-//! missing object ([`S3Error`]).
+//! missing object ([`S3Error`]). [`Store::probe_bucket`] says which as a
+//! [`BucketErrorKind`], for a worker that waits for its store to come up
+//! (retry while unreachable, stop at a configuration error).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,8 +90,8 @@ pub fn policies(p: RlsPolicies) -> RlsPolicies {
 mod store;
 
 pub use store::{
-    parse_timeout, Bytes, GetOptions, ObjectInfo, ObjectStream, Presigned, PutOptions, S3Config,
-    S3Error, StableSigning, Store, StoreTimeouts, MAX_EXPIRY,
+    parse_timeout, BucketError, BucketErrorKind, Bytes, GetOptions, ObjectInfo, ObjectStream,
+    Presigned, PutOptions, S3Config, S3Error, StableSigning, Store, StoreTimeouts, MAX_EXPIRY,
 };
 
 /// The slice. See the [crate docs](crate).
