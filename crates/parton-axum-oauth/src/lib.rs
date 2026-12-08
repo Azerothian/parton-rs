@@ -5,13 +5,18 @@
 //!
 //! - **APIs:** `Authorization: Bearer <jwt>` access tokens are checked
 //!   against the provider's signing keys (fetched from its JWKS, refreshed
-//!   when a new `kid` appears), issuer, audience and expiry.
+//!   when a new `kid` appears), issuer, audience and expiry. Custom bearer
+//!   tokens (opaque API keys, introspection) can plug in via
+//!   [`BearerVerifier`].
 //! - **Browsers:** `GET {prefix}/login` starts an authorization-code login
 //!   with PKCE, the callback verifies the ID token, and the user is kept in
-//!   the axum slice's server-side session ([`AxumSlice::sessions`] or
-//!   `redis_sessions`, which login needs). `POST {prefix}/logout` deletes the
-//!   session (and ends the provider's session with `id_token_hint`, if
-//!   [`OAuthSlice::after_logout`] is set).
+//!   server-side sessions ([`AxumSlice::sessions`], `redis_sessions`, or a
+//!   custom [`SessionBackend`]). `POST {prefix}/logout` deletes the session
+//!   (sending back-channel logout and/or `id_token_hint` when configured).
+//! - **Multi-tenant & step-up:** [`OAuthSlice::with_resolver`] resolves the
+//!   issuer and client per request via [`ProviderResolver`], and
+//!   [`OAuthSlice::step_up_acrs`] / [`OAuthSlice::start_step_up`] support
+//!   `max_age=0` + `acr_values` step-up authentication.
 //!
 //! Handlers take an [`AuthUser`] (or [`MaybeAuthUser`]) and get the caller
 //! from either source. `GET {prefix}/me` returns a [`PublicUser`] JSON view
@@ -54,29 +59,8 @@
 //! # loaf.shutdown().await
 //! # }
 //! ```
-//!
-//! ## Notes
-//!
-//! - **Audience.** Bearer tokens must name the client id in `aud` by
-//!   default. Keycloak access tokens only do with an audience mapper; set
-//!   [`OAuthSlice::audiences`] or [`OAuthSlice::any_audience`] otherwise.
-//! - **Roles** are read from `roles`, `realm_access.roles` and
-//!   `resource_access.<client id>.roles`. At login they come from both the
-//!   ID token and the access token, as Keycloak only puts them in the latter.
-//! - **Sessions** last [`OAuthSlice::session_ttl`] (8 h by default), not as
-//!   long as the provider's tokens, and are not refreshed. Logging out of
-//!   the provider elsewhere doesn't end them. The session id is replaced at
-//!   login (no session fixation), and logout deletes the session from the
-//!   store, so a copied cookie stops working too. With `MemoryStore`,
-//!   sessions end when the app restarts and aren't shared by replicas; use
-//!   Redis for both.
-//! - **Cookie.** The axum slice sets it: `SameSite=Lax` (needed for the
-//!   provider's redirect back to the callback; `Strict` would break login),
-//!   `HttpOnly` and `Secure`. Over plain `http` in development, use
-//!   `sessions_with(store, |l| l.with_secure(false))`.
-//! - **CSRF.** `SameSite=Lax` keeps cross-site `POST`s from carrying the
-//!   session. Keep state-changing routes off `GET`.
 
+mod ext;
 mod provider;
 mod routes;
 mod session;
@@ -87,14 +71,22 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use axum::Router;
-use parton_axum::{AxumSlice, Session, HTTP_ROUTES};
+use parton_axum::{AxumSlice, HttpError, Session, HTTP_ROUTES};
 use sandwich::{events, slice, Dep, Error, Event, Loaf, ResultExt};
 use serde_json::Value;
 use url::Url;
 
-use provider::{Provider, RefreshError};
+use ext::{session_get, session_set, TowerSessionHandle};
+use provider::{Provider, ProviderRegistry, RefreshError};
+
+pub use ext::{
+    BearerVerifier, BoxFuture, ClientConfig, ErrorFormatter, OAuthError, ProviderResolver,
+    SessionBackend, SessionHandle,
+};
 pub use provider::{ProviderMetadata, TokenError};
 pub use user::{
     default_roles, AuthRejection, AuthSource, AuthUser, MaybeAuthUser, PublicUser, RoleExtractor,
@@ -108,6 +100,12 @@ pub const NAME: &str = "axum-oauth";
 /// it (add roles) or refuse the login by returning an error, which answers
 /// `403`.
 pub const OAUTH_LOGIN: Event<AuthUser> = Event::new("axum-oauth:login");
+
+/// Waterfall, on every authenticated request (both bearer tokens and sessions)
+/// before [`AuthUser`] is returned to handlers. Handlers can run live
+/// authorization checks, enrich the caller, or return an error to refuse the
+/// request (`403`).
+pub const OAUTH_AUTHENTICATE: Event<AuthUser> = Event::new("axum-oauth:authenticate");
 
 /// Configuration for server-side token refresh and back-channel logout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,22 +126,23 @@ impl Default for RefreshConfig {
     }
 }
 
-/// The slice. Build it with [`OAuthSlice::new`]; add
-/// [`OAuthSlice::login`] for the browser login.
+enum Resolver {
+    Static(Box<ClientConfig>),
+    Dynamic(Arc<dyn ProviderResolver>),
+}
+
+/// The slice. Build it with [`OAuthSlice::new`] (single provider) or
+/// [`OAuthSlice::with_resolver`] (multi-tenant); add [`OAuthSlice::login`] or
+/// [`OAuthSlice::login_path`] for browser login.
 pub struct OAuthSlice {
-    issuer: String,
-    client_id: String,
-    client_secret: Option<String>,
-    /// `None`: any audience.
-    audiences: Option<Vec<String>>,
+    resolver: Resolver,
     leeway: Duration,
     jwks_refresh: Duration,
     metadata_ttl: Option<Duration>,
     lazy_discovery: bool,
     http: Option<reqwest::Client>,
 
-    redirect_url: Option<Url>,
-    scopes: Vec<String>,
+    callback_path: Option<String>,
     prefix: String,
     after_login: String,
     after_logout: Option<String>,
@@ -152,34 +151,51 @@ pub struct OAuthSlice {
     refresh_config: Option<RefreshConfig>,
     fetch_userinfo: bool,
     role_extractor: Option<RoleExtractor>,
+    step_up_acrs: Vec<String>,
+    bearer_verifier: Option<Arc<dyn BearerVerifier>>,
+    jwt_bearer_enabled: bool,
+    session_backend: Option<Arc<dyn SessionBackend>>,
+    error_formatter: Option<ErrorFormatter>,
     allow_get_logout: bool,
     serve_me: bool,
 
     http_client: RwLock<Option<reqwest::Client>>,
-    provider: RwLock<Option<Arc<Provider>>>,
-    discover_lock: tokio::sync::Mutex<()>,
+    registry: ProviderRegistry,
     refresh_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
-#[slice(name = NAME, depends(AxumSlice), allow(OAUTH_LOGIN))]
+#[slice(
+    name = NAME,
+    depends(AxumSlice),
+    allow(OAUTH_LOGIN, OAUTH_AUTHENTICATE)
+)]
 impl OAuthSlice {
     /// Bearer-token validation for the provider at `issuer` (its discovery
     /// document is `{issuer}/.well-known/openid-configuration`), for the
     /// client `client_id`.
     pub fn new(issuer: impl Into<String>, client_id: impl Into<String>) -> Self {
-        let client_id = client_id.into();
+        Self::from_resolver(Resolver::Static(Box::new(ClientConfig::new(
+            issuer, client_id,
+        ))))
+    }
+
+    /// Multi-tenant slice: resolves the issuer, client credentials, audiences,
+    /// redirect URL, and optional tenant key per request via `resolver`.
+    ///
+    /// Providers are discovered lazily on first use and cached per issuer.
+    pub fn with_resolver(resolver: impl ProviderResolver) -> Self {
+        Self::from_resolver(Resolver::Dynamic(Arc::new(resolver)))
+    }
+
+    fn from_resolver(resolver: Resolver) -> Self {
         OAuthSlice {
-            issuer: issuer.into(),
-            audiences: Some(vec![client_id.clone()]),
-            client_id,
-            client_secret: None,
+            resolver,
             leeway: Duration::from_secs(30),
             jwks_refresh: Duration::from_secs(60),
             metadata_ttl: Some(Duration::from_secs(600)),
             lazy_discovery: false,
             http: None,
-            redirect_url: None,
-            scopes: vec!["openid".into(), "profile".into(), "email".into()],
+            callback_path: None,
             prefix: "/auth".into(),
             after_login: "/".into(),
             after_logout: None,
@@ -188,37 +204,62 @@ impl OAuthSlice {
             refresh_config: None,
             fetch_userinfo: false,
             role_extractor: None,
+            step_up_acrs: Vec::new(),
+            bearer_verifier: None,
+            jwt_bearer_enabled: true,
+            session_backend: None,
+            error_formatter: None,
             allow_get_logout: false,
             serve_me: true,
             http_client: RwLock::new(None),
-            provider: RwLock::new(None),
-            discover_lock: tokio::sync::Mutex::new(()),
+            registry: ProviderRegistry::new(256),
             refresh_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn static_config_mut(&mut self) -> Option<&mut ClientConfig> {
+        match &mut self.resolver {
+            Resolver::Static(c) => Some(c),
+            Resolver::Dynamic(_) => None,
+        }
+    }
+
+    fn static_config(&self) -> Option<&ClientConfig> {
+        match &self.resolver {
+            Resolver::Static(c) => Some(c),
+            Resolver::Dynamic(_) => None,
         }
     }
 
     /// The client secret, for a confidential client. It is sent with HTTP
     /// Basic authentication (`client_secret_basic`) when exchanging the code.
+    /// (Applies to [`OAuthSlice::new`]; dynamic resolvers supply it on [`ClientConfig`].)
     pub fn client_secret(mut self, secret: impl Into<String>) -> Self {
-        self.client_secret = Some(secret.into());
+        if let Some(c) = self.static_config_mut() {
+            c.client_secret = Some(secret.into());
+        }
         self
     }
 
     /// Accept bearer tokens whose `aud` includes any of these (default: the
     /// client id).
     pub fn audiences<I: IntoIterator<Item = S>, S: Into<String>>(mut self, audiences: I) -> Self {
-        self.audiences = Some(audiences.into_iter().map(Into::into).collect());
+        if let Some(c) = self.static_config_mut() {
+            c.audiences = Some(audiences.into_iter().map(Into::into).collect());
+        }
         self
     }
 
     /// Don't check `aud` on bearer tokens. Only for a provider that issues
     /// tokens for this API alone.
     pub fn any_audience(mut self) -> Self {
-        self.audiences = None;
+        if let Some(c) = self.static_config_mut() {
+            c.audiences = None;
+        }
         self
     }
 
-    /// Clock skew allowed on `exp` / `nbf` (default 30 s).
+    /// Clock skew allowed on `exp` / `nbf` / `auth_time` (default 30 s).
     pub fn leeway(mut self, leeway: Duration) -> Self {
         self.leeway = leeway;
         self
@@ -236,9 +277,10 @@ impl OAuthSlice {
         self
     }
 
-    /// Enable the browser login. `redirect_url` is the absolute callback URL
-    /// registered with the provider; its path is served by this slice (for
-    /// example `https://app.example.com/auth/callback`). The axum slice must
+    /// Enable the browser login for a single-provider slice. `redirect_url` is
+    /// the absolute callback URL registered with the provider; its path is
+    /// served by this slice (for example `https://app.example.com/auth/callback`).
+    /// Unless a custom [`SessionBackend`] is configured, the axum slice must
     /// have sessions, or `INITIALIZE` fails.
     pub fn login(mut self, redirect_url: &str) -> Result<Self, Error> {
         let url = Url::parse(redirect_url).handler_err()?;
@@ -247,8 +289,26 @@ impl OAuthSlice {
                 "the redirect URL must be http(s): {redirect_url}"
             )));
         }
-        self.redirect_url = Some(url);
+        let path = url.path().to_owned();
+        if let Some(c) = self.static_config_mut() {
+            c.redirect_url = Some(url);
+        }
+        self.callback_path = Some(path);
         Ok(self)
+    }
+
+    /// Enable the browser login routes for a multi-tenant [`OAuthSlice::with_resolver`]
+    /// slice, serving the callback at `callback_path` (for example `"/auth/callback"`).
+    /// Each resolved [`ClientConfig`] supplies its own absolute `redirect_url`.
+    pub fn login_path(mut self, callback_path: impl Into<String>) -> Self {
+        let p = callback_path.into();
+        let path = if p.starts_with('/') {
+            p
+        } else {
+            format!("/{p}")
+        };
+        self.callback_path = Some(path);
+        self
     }
 
     /// The scopes to request (default `openid profile email`; `openid` is
@@ -258,11 +318,13 @@ impl OAuthSlice {
         if !s.iter().any(|x| x == "openid") {
             s.insert(0, "openid".into());
         }
-        self.scopes = s;
+        if let Some(c) = self.static_config_mut() {
+            c.scopes = s;
+        }
         self
     }
 
-    /// Where `login`, `logout` and `me` are served (default `/auth`).
+    /// Where `login`, `logout`, `step-up` and `me` are served (default `/auth`).
     pub fn route_prefix(mut self, prefix: impl Into<String>) -> Self {
         let p = prefix.into();
         let trimmed = p.trim_end_matches('/');
@@ -343,8 +405,8 @@ impl OAuthSlice {
     }
 
     /// How long a discovered OpenID configuration is cached before refreshing
-    /// it in the background on next use (default 10 minutes). Pass `None` to
-    /// cache forever (only JWKS refreshes on unknown `kid`).
+    /// it on next use (default 10 minutes). Pass `None` to cache forever (only
+    /// JWKS refreshes on unknown `kid`).
     pub fn metadata_ttl(mut self, ttl: Option<Duration>) -> Self {
         self.metadata_ttl = ttl;
         self
@@ -369,72 +431,138 @@ impl OAuthSlice {
         self
     }
 
+    /// Enable `GET {prefix}/step-up?acr=<acr>&return_to=<path>` for the given
+    /// allowlisted `acr` values (for example `["mfa", "urn:mace:incommon:iap:silver"]`).
+    pub fn step_up_acrs<I: IntoIterator<Item = S>, S: Into<String>>(mut self, acrs: I) -> Self {
+        self.step_up_acrs = acrs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Install a custom [`BearerVerifier`] invoked before OIDC JWT verification
+    /// (for opaque API tokens, API keys, or RFC 7662 introspection).
+    pub fn bearer_verifier(mut self, verifier: impl BearerVerifier) -> Self {
+        self.bearer_verifier = Some(Arc::new(verifier));
+        self
+    }
+
+    /// Disable OIDC JWT verification for `Authorization: Bearer` headers (only
+    /// the configured [`BearerVerifier`] will accept bearer tokens).
+    pub fn disable_jwt_bearer(mut self) -> Self {
+        self.jwt_bearer_enabled = false;
+        self
+    }
+
+    /// Replace `parton-axum`'s built-in tower-sessions layer with a custom
+    /// [`SessionBackend`] (for example, per-path / per-tenant cookies).
+    pub fn session_backend(mut self, backend: impl SessionBackend) -> Self {
+        self.session_backend = Some(Arc::new(backend));
+        self
+    }
+
+    /// Customize how authentication rejections and OAuth route errors are
+    /// rendered into HTTP responses (for example, JSON Problem Details).
+    pub fn error_formatter<F>(mut self, formatter: F) -> Self
+    where
+        F: Fn(OAuthError) -> Response + Send + Sync + 'static,
+    {
+        self.error_formatter = Some(Arc::new(formatter));
+        self
+    }
+
+    /// The configured static client id, or `""` when using [`OAuthSlice::with_resolver`].
     pub fn client_id(&self) -> &str {
-        &self.client_id
+        self.static_config()
+            .map(|c| c.client_id.as_str())
+            .unwrap_or("")
     }
 
-    /// Whether [`OAuthSlice::login`] was set.
+    /// Whether browser login routes are enabled ([`OAuthSlice::login`] or [`OAuthSlice::login_path`]).
     pub fn login_enabled(&self) -> bool {
-        self.redirect_url.is_some()
+        self.callback_path.is_some()
     }
 
-    /// Whether the provider's discovery document has been fetched.
+    /// Whether the slice is ready to authenticate requests (for static slices,
+    /// whether discovery has succeeded; for dynamic resolver slices, whether
+    /// `INITIALIZE` has completed).
     pub fn is_ready(&self) -> bool {
-        self.provider().is_some()
+        match &self.resolver {
+            Resolver::Static(c) => self.registry.get(&c.issuer).is_some(),
+            Resolver::Dynamic(_) => self
+                .http_client
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+        }
     }
 
-    /// The provider's discovery document, from `INITIALIZE` (or first lazy
-    /// discovery) on.
+    /// The provider's discovery document (for single-provider slices).
     pub fn metadata(&self) -> Option<ProviderMetadata> {
-        self.provider().map(|p| p.metadata.clone())
+        self.static_config()
+            .and_then(|c| self.registry.get(&c.issuer))
+            .map(|p| p.metadata.clone())
     }
 
-    /// Verify a bearer token and return its user.
+    /// Cached discovery metadata for a specific `issuer` (for multi-tenant slices).
+    pub fn metadata_for(&self, issuer: &str) -> Option<ProviderMetadata> {
+        self.registry.get(issuer).map(|p| p.metadata.clone())
+    }
+
+    /// Verify a bearer JWT against the configured static provider.
     pub async fn verify_token(&self, token: &str) -> Result<AuthUser, TokenError> {
+        let Some(config) = self.static_config() else {
+            return Err(TokenError::Invalid(
+                "verify_token requires a static provider; use authenticate_parts with a resolver"
+                    .into(),
+            ));
+        };
         let provider = self
-            .ensure_provider()
+            .ensure_provider(config, false)
             .await
             .map_err(|_| TokenError::Invalid("the provider is not connected".into()))?;
         let claims = provider
-            .verify(token, self.audiences.as_deref(), self.leeway.as_secs())
+            .verify(token, config.audiences.as_deref(), self.leeway.as_secs())
             .await?;
         AuthUser::from_claims(
             claims,
             None,
-            &self.client_id,
+            &config.client_id,
             AuthSource::Bearer,
             self.role_extractor.as_ref(),
         )
     }
 
-    /// Authenticate a request: a bearer token if there is an
-    /// `Authorization` header, else the user in its session (the
-    /// [`Session`] request extension). `Ok(None)` when there are no
-    /// credentials. This is what the extractors call; use it in middleware.
+    /// Start a step-up authentication flow (`max_age=0` and `acr_values=<acr>`)
+    /// programmatically from a handler, returning the redirect response to the
+    /// provider. Requires an existing signed-in browser session.
+    pub async fn start_step_up(
+        &self,
+        parts: &Parts,
+        acr: &str,
+        return_to: Option<&str>,
+    ) -> Result<Response, HttpError> {
+        routes::start_step_up_flow(self, parts, acr, return_to).await
+    }
+
+    /// Authenticate a request using headers and an optional tower-sessions
+    /// [`Session`] (convenience wrapper for single-provider middleware).
     pub async fn authenticate(
         &self,
         headers: &HeaderMap,
         session: Option<&Session>,
     ) -> Result<Option<AuthUser>, AuthRejection> {
-        let provider = self.ensure_provider().await?;
-        if let Some(h) = headers.get(AUTHORIZATION) {
-            let value = h.to_str().map_err(|_| AuthRejection::BadHeader)?;
-            let token = match value.split_once(' ') {
-                Some((scheme, t))
-                    if scheme.eq_ignore_ascii_case("bearer") && !t.trim().is_empty() =>
-                {
-                    t.trim()
-                }
-                _ => return Err(AuthRejection::BadHeader),
-            };
+        let Some(config) = self.static_config() else {
+            return Err(AuthRejection::Unavailable);
+        };
+        let provider = self.ensure_provider(config, false).await?;
+        if let Some(token) = parse_bearer(headers)? {
             let claims = provider
-                .verify(token, self.audiences.as_deref(), self.leeway.as_secs())
+                .verify(token, config.audiences.as_deref(), self.leeway.as_secs())
                 .await
                 .map_err(AuthRejection::Invalid)?;
             let user = AuthUser::from_claims(
                 claims,
                 None,
-                &self.client_id,
+                &config.client_id,
                 AuthSource::Bearer,
                 self.role_extractor.as_ref(),
             )
@@ -442,147 +570,238 @@ impl OAuthSlice {
             return Ok(Some(user));
         }
         if let (true, Some(session)) = (self.login_enabled(), session) {
-            let stored = session
-                .get::<session::SessionUser>(session::USER_KEY)
-                .await
-                .map_err(|e| {
-                    tracing::error!(error = %e, "oauth: could not read the session");
-                    AuthRejection::Unavailable
-                })?;
-            if let Some(mut s) = stored {
-                let now = session::now();
-                let idle_expired = self.idle_timeout.is_some_and(|idle| {
-                    s.touched_at > 0 && now.saturating_sub(s.touched_at) >= idle.as_secs()
-                });
-                if s.expires <= now || idle_expired {
-                    let _ = session
-                        .remove::<session::SessionUser>(session::USER_KEY)
-                        .await;
-                    return Ok(None);
+            let handle = TowerSessionHandle(session.clone());
+            return self
+                .authenticate_session(&handle, config, Some(provider))
+                .await;
+        }
+        Ok(None)
+    }
+
+    /// Full request authentication supporting [`ProviderResolver`],
+    /// [`BearerVerifier`], and [`SessionBackend`]. This is what [`AuthUser`]
+    /// and [`MaybeAuthUser`] call.
+    pub async fn authenticate_parts(
+        &self,
+        parts: &Parts,
+    ) -> Result<Option<AuthUser>, AuthRejection> {
+        if let Some(token) = parse_bearer(&parts.headers)? {
+            if let Some(verifier) = &self.bearer_verifier {
+                if let Some(user) = verifier.verify(token, parts).await? {
+                    return Ok(Some(user));
                 }
+            }
+            if !self.jwt_bearer_enabled {
+                return Err(AuthRejection::Invalid(TokenError::Invalid(
+                    "bearer token rejected".into(),
+                )));
+            }
+            let config = self.resolve_client(parts).await?;
+            let provider = self.ensure_provider(&config, false).await?;
+            let claims = provider
+                .verify(token, config.audiences.as_deref(), self.leeway.as_secs())
+                .await
+                .map_err(AuthRejection::Invalid)?;
+            let user = AuthUser::from_claims(
+                claims,
+                None,
+                &config.client_id,
+                AuthSource::Bearer,
+                self.role_extractor.as_ref(),
+            )
+            .map_err(AuthRejection::Invalid)?;
+            return Ok(Some(user));
+        }
 
-                // Refresh expiring provider access token behind a per-session lock
-                // so concurrent requests don't race a rotating refresh token.
-                if let Some(cfg) = self.refresh_config {
-                    let needs_refresh = s.tokens.as_ref().is_some_and(|t| {
-                        t.access_expires_at <= now.saturating_add(cfg.margin.as_secs())
-                    });
-                    if needs_refresh {
-                        let lock_key = session
-                            .id()
-                            .map(|id| id.to_string())
-                            .unwrap_or_else(|| s.user.subject.clone());
-                        let lock = self.session_lock(&lock_key);
-                        let _guard = lock.lock().await;
+        // For static slices with JWT bearer enabled, preserve 503 if discovery
+        // has not succeeded yet (e.g. lazy_discovery while IDP is unreachable).
+        let static_provider = if let Some(config) = self.static_config() {
+            if self.jwt_bearer_enabled {
+                Some(self.ensure_provider(config, false).await?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-                        // Reload from the backing store inside the lock: another concurrent
-                        // request may already have refreshed and saved the rotating token.
-                        session.load().await.map_err(|e| {
-                            tracing::error!(error = %e, "oauth: could not reload the session");
+        if self.login_enabled() {
+            if let Some(handle) = self.resolve_session(parts).await? {
+                let stored: Option<session::SessionUser> =
+                    session_get(handle.as_ref(), session::USER_KEY)
+                        .await
+                        .map_err(|e| {
+                            tracing::error!(error = %e, "oauth: could not read the session");
                             AuthRejection::Unavailable
                         })?;
-                        let Some(mut latest) = session
-                            .get::<session::SessionUser>(session::USER_KEY)
-                            .await
-                            .map_err(|e| {
-                                tracing::error!(error = %e, "oauth: could not read the session");
-                                AuthRejection::Unavailable
-                            })?
-                        else {
-                            return Ok(None);
-                        };
-                        let now = session::now();
-                        let still_needs = latest.tokens.as_ref().is_some_and(|t| {
-                            t.access_expires_at <= now.saturating_add(cfg.margin.as_secs())
-                        });
-                        if still_needs {
-                            let refresh_token =
-                                latest.tokens.as_ref().and_then(|t| t.refresh_token.clone());
-                            let Some(rt) = refresh_token else {
-                                let _ = session.flush().await;
-                                return Ok(None);
-                            };
-                            match provider
-                                .exchange_refresh_token(
-                                    &self.client_id,
-                                    self.client_secret.as_deref(),
-                                    &rt,
-                                )
-                                .await
-                            {
-                                Ok(refreshed) => {
-                                    let expires_at =
-                                        now.saturating_add(refreshed.expires_in.unwrap_or(300));
-                                    if let Some(tokens) = latest.tokens.as_mut() {
-                                        tokens.access_token = refreshed.access_token;
-                                        tokens.access_expires_at = expires_at;
-                                        if let Some(new_rt) = refreshed.refresh_token {
-                                            tokens.refresh_token = Some(new_rt);
-                                        }
-                                    }
-                                    if let Some(new_id) = refreshed.id_token {
-                                        latest.id_token = Some(new_id);
-                                    }
-                                    latest.touched_at = now;
-                                    session.insert(session::USER_KEY, &latest).await.map_err(
-                                        |e| {
-                                            tracing::error!(
-                                                error = %e,
-                                                "oauth: could not save refreshed session"
-                                            );
-                                            AuthRejection::Unavailable
-                                        },
-                                    )?;
-                                    session.save().await.map_err(|e| {
-                                        tracing::error!(
-                                            error = %e,
-                                            "oauth: could not persist refreshed session"
-                                        );
-                                        AuthRejection::Unavailable
-                                    })?;
-                                    return Ok(Some(latest.user));
-                                }
-                                Err(RefreshError::Revoked) => {
-                                    tracing::info!(
-                                        subject = %latest.user.subject,
-                                        "oauth: refresh token rejected; ending session"
-                                    );
-                                    let _ = session.flush().await;
-                                    return Ok(None);
-                                }
-                                Err(RefreshError::Unavailable(e)) => {
-                                    tracing::warn!(error = %e, "oauth: token refresh failed");
-                                    return Err(AuthRejection::Unavailable);
-                                }
-                            }
-                        }
-                        s = latest;
-                    }
+                if stored.is_some() {
+                    let config = self.resolve_client(parts).await?;
+                    return self
+                        .authenticate_session(handle.as_ref(), &config, static_provider)
+                        .await;
                 }
-
-                // Touch the session for idle tracking (throttled to avoid writing on every GET).
-                if let Some(idle) = self.idle_timeout {
-                    let throttle = (idle.as_secs() / 4).clamp(1, 60);
-                    if now.saturating_sub(s.touched_at) >= throttle {
-                        s.touched_at = now;
-                        if let Err(e) = session.insert(session::USER_KEY, &s).await {
-                            tracing::warn!(error = %e, "oauth: could not update session activity");
-                        }
-                    }
-                }
-                return Ok(Some(s.user));
             }
         }
         Ok(None)
     }
 
+    async fn authenticate_session(
+        &self,
+        handle: &dyn SessionHandle,
+        config: &ClientConfig,
+        prefetched_provider: Option<Arc<Provider>>,
+    ) -> Result<Option<AuthUser>, AuthRejection> {
+        let Some(mut s) = session_get::<session::SessionUser>(handle, session::USER_KEY)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "oauth: could not read the session");
+                AuthRejection::Unavailable
+            })?
+        else {
+            return Ok(None);
+        };
+
+        // Strict tenant & issuer isolation: a session from one issuer or tenant
+        // must never be accepted at another.
+        if let Some(ref iss) = s.issuer {
+            if iss != config.normalized_issuer() {
+                return Ok(None);
+            }
+        }
+        if s.tenant != config.tenant {
+            return Ok(None);
+        }
+
+        let now = session::now();
+        let idle_expired = self.idle_timeout.is_some_and(|idle| {
+            s.touched_at > 0 && now.saturating_sub(s.touched_at) >= idle.as_secs()
+        });
+        if s.expires <= now || idle_expired {
+            let _ = handle.remove_value(session::USER_KEY).await;
+            return Ok(None);
+        }
+
+        // Refresh expiring provider access token behind a per-session lock so
+        // concurrent requests don't race a rotating refresh token.
+        if let Some(cfg) = self.refresh_config {
+            let needs_refresh = s
+                .tokens
+                .as_ref()
+                .is_some_and(|t| t.access_expires_at <= now.saturating_add(cfg.margin.as_secs()));
+            if needs_refresh {
+                let lock_key = handle.id().unwrap_or_else(|| {
+                    format!("{}:{}", config.normalized_issuer(), s.user.subject)
+                });
+                let lock = self.session_lock(&lock_key);
+                let _guard = lock.lock().await;
+
+                handle.reload().await.map_err(|e| {
+                    tracing::error!(error = %e, "oauth: could not reload the session");
+                    AuthRejection::Unavailable
+                })?;
+                let Some(mut latest) =
+                    session_get::<session::SessionUser>(handle, session::USER_KEY)
+                        .await
+                        .map_err(|e| {
+                            tracing::error!(error = %e, "oauth: could not read the session");
+                            AuthRejection::Unavailable
+                        })?
+                else {
+                    return Ok(None);
+                };
+                let now = session::now();
+                let still_needs = latest.tokens.as_ref().is_some_and(|t| {
+                    t.access_expires_at <= now.saturating_add(cfg.margin.as_secs())
+                });
+                if still_needs {
+                    let refresh_token =
+                        latest.tokens.as_ref().and_then(|t| t.refresh_token.clone());
+                    let Some(rt) = refresh_token else {
+                        let _ = handle.flush().await;
+                        return Ok(None);
+                    };
+                    let provider = match prefetched_provider {
+                        Some(p) => p,
+                        None => self.ensure_provider(config, true).await?,
+                    };
+                    match provider
+                        .exchange_refresh_token(
+                            &config.client_id,
+                            config.client_secret.as_deref(),
+                            &rt,
+                        )
+                        .await
+                    {
+                        Ok(refreshed) => {
+                            let expires_at =
+                                now.saturating_add(refreshed.expires_in.unwrap_or(300));
+                            if let Some(tokens) = latest.tokens.as_mut() {
+                                tokens.access_token = refreshed.access_token;
+                                tokens.access_expires_at = expires_at;
+                                if let Some(new_rt) = refreshed.refresh_token {
+                                    tokens.refresh_token = Some(new_rt);
+                                }
+                            }
+                            if let Some(new_id) = refreshed.id_token {
+                                latest.id_token = Some(new_id);
+                            }
+                            latest.touched_at = now;
+                            session_set(handle, session::USER_KEY, &latest)
+                                .await
+                                .map_err(|e| {
+                                    tracing::error!(
+                                        error = %e,
+                                        "oauth: could not save refreshed session"
+                                    );
+                                    AuthRejection::Unavailable
+                                })?;
+                            handle.save().await.map_err(|e| {
+                                tracing::error!(
+                                    error = %e,
+                                    "oauth: could not persist refreshed session"
+                                );
+                                AuthRejection::Unavailable
+                            })?;
+                            return Ok(Some(latest.user));
+                        }
+                        Err(RefreshError::Revoked) => {
+                            tracing::info!(
+                                subject = %latest.user.subject,
+                                "oauth: refresh token rejected; ending session"
+                            );
+                            let _ = handle.flush().await;
+                            return Ok(None);
+                        }
+                        Err(RefreshError::Unavailable(e)) => {
+                            tracing::warn!(error = %e, "oauth: token refresh failed");
+                            return Err(AuthRejection::Unavailable);
+                        }
+                    }
+                }
+                s = latest;
+            }
+        }
+
+        // Touch the session for idle tracking (throttled to avoid writing on every GET).
+        if let Some(idle) = self.idle_timeout {
+            let throttle = (idle.as_secs() / 4).clamp(1, 60);
+            if now.saturating_sub(s.touched_at) >= throttle {
+                s.touched_at = now;
+                if let Err(e) = session_set(handle, session::USER_KEY, &s).await {
+                    tracing::warn!(error = %e, "oauth: could not update session activity");
+                }
+            }
+        }
+        Ok(Some(s.user))
+    }
+
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, axum: Dep<AxumSlice>) -> Result<(), Error> {
         provider::ensure_crypto_provider();
-        if self.login_enabled() && !axum.sessions_enabled() {
+        if self.login_enabled() && self.session_backend.is_none() && !axum.sessions_enabled() {
             return Err(Error::msg(
                 "browser login needs sessions: configure the axum slice with \
-                 `.sessions(store)` or `.redis_sessions(url)`",
+                 `.sessions(store)` or `.redis_sessions(url)`, or set `.session_backend(..)`",
             ));
         }
         let http = match &self.http {
@@ -595,21 +814,22 @@ impl OAuthSlice {
         };
         *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = Some(http.clone());
 
-        match self.discover_with(http).await {
-            Ok(provider) => {
-                *self.provider.write().unwrap_or_else(|e| e.into_inner()) = Some(provider);
-                Ok(())
+        if let Some(config) = self.static_config() {
+            match self.discover_for(http, config, self.login_enabled()).await {
+                Ok(provider) => {
+                    self.registry.insert(provider);
+                }
+                Err(e) if self.lazy_discovery => {
+                    tracing::warn!(
+                        error = %e,
+                        issuer = %config.issuer,
+                        "oauth: initial discovery failed; will retry lazily"
+                    );
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) if self.lazy_discovery => {
-                tracing::warn!(
-                    error = %e,
-                    issuer = %self.issuer,
-                    "oauth: initial discovery failed; will retry lazily"
-                );
-                Ok(())
-            }
-            Err(e) => Err(e),
         }
+        Ok(())
     }
 
     #[on(HTTP_ROUTES)]
@@ -619,10 +839,7 @@ impl OAuthSlice {
 
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
-        self.provider
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        self.registry.clear();
         self.http_client
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -634,11 +851,43 @@ impl OAuthSlice {
         Ok(())
     }
 
-    async fn discover_with(&self, http: reqwest::Client) -> Result<Arc<Provider>, Error> {
-        let provider = Provider::discover(http, &self.issuer, self.jwks_refresh)
+    pub(crate) async fn resolve_client(
+        &self,
+        parts: &Parts,
+    ) -> Result<ClientConfig, AuthRejection> {
+        match &self.resolver {
+            Resolver::Static(c) => Ok((**c).clone()),
+            Resolver::Dynamic(r) => r.resolve(parts).await,
+        }
+    }
+
+    pub(crate) async fn resolve_session(
+        &self,
+        parts: &Parts,
+    ) -> Result<Option<Arc<dyn SessionHandle>>, AuthRejection> {
+        match &self.session_backend {
+            Some(b) => b.resolve(parts).await.map_err(|e| {
+                tracing::error!(error = %e, "oauth: session backend failed");
+                AuthRejection::Unavailable
+            }),
+            None => Ok(parts
+                .extensions
+                .get::<Session>()
+                .cloned()
+                .map(|s| Arc::new(TowerSessionHandle(s)) as Arc<dyn SessionHandle>)),
+        }
+    }
+
+    async fn discover_for(
+        &self,
+        http: reqwest::Client,
+        config: &ClientConfig,
+        require_login_endpoints: bool,
+    ) -> Result<Arc<Provider>, Error> {
+        let provider = Provider::discover(http, &config.issuer, self.jwks_refresh)
             .await
             .map_err(|e| Error::msg(format!("OpenID discovery failed: {e}")))?;
-        if self.login_enabled()
+        if require_login_endpoints
             && (provider.metadata.authorization_endpoint.is_none()
                 || provider.metadata.token_endpoint.is_none())
         {
@@ -649,8 +898,12 @@ impl OAuthSlice {
         Ok(Arc::new(provider))
     }
 
-    pub(crate) async fn ensure_provider(&self) -> Result<Arc<Provider>, AuthRejection> {
-        let cached = self.provider();
+    pub(crate) async fn ensure_provider(
+        &self,
+        config: &ClientConfig,
+        require_login_endpoints: bool,
+    ) -> Result<Arc<Provider>, AuthRejection> {
+        let cached = self.registry.get(&config.issuer);
         if let Some(p) = &cached {
             let fresh = self.metadata_ttl.is_none_or(|ttl| !p.is_stale(ttl));
             if fresh {
@@ -665,33 +918,70 @@ impl OAuthSlice {
         else {
             return Err(AuthRejection::Unavailable);
         };
-        let _guard = self.discover_lock.lock().await;
-        // Re-check after acquiring the lock: another task may have refreshed it.
-        let cached = self.provider();
+        let lock = self.registry.issuer_lock(&config.issuer);
+        let _guard = lock.lock().await;
+        let cached = self.registry.get(&config.issuer);
         if let Some(p) = &cached {
             let fresh = self.metadata_ttl.is_none_or(|ttl| !p.is_stale(ttl));
             if fresh {
                 return Ok(p.clone());
             }
         }
-        match self.discover_with(http).await {
+        match self
+            .discover_for(http, config, require_login_endpoints)
+            .await
+        {
             Ok(p) => {
-                *self.provider.write().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+                self.registry.insert(p.clone());
                 Ok(p)
             }
             Err(e) => {
                 if let Some(stale) = cached {
                     tracing::warn!(
                         error = %e,
-                        issuer = %self.issuer,
+                        issuer = %config.issuer,
                         "oauth: metadata refresh failed; continuing with cached metadata"
                     );
                     Ok(stale)
                 } else {
-                    tracing::warn!(error = %e, issuer = %self.issuer, "oauth: discovery failed");
+                    tracing::warn!(
+                        error = %e,
+                        issuer = %config.issuer,
+                        "oauth: discovery failed"
+                    );
                     Err(AuthRejection::Unavailable)
                 }
             }
+        }
+    }
+
+    pub(crate) fn format_rejection(&self, rej: AuthRejection) -> AuthRejection {
+        let Some(formatter) = &self.error_formatter else {
+            return rej;
+        };
+        match rej.into_oauth_error() {
+            Err(response) => AuthRejection::Custom {
+                status: response.status(),
+                message: String::new(),
+                response,
+            },
+            Ok(err) => {
+                let status = err.status;
+                let message = err.message.clone();
+                let response = formatter(err);
+                AuthRejection::Custom {
+                    status,
+                    message,
+                    response,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn format_route_error(&self, err: OAuthError) -> Response {
+        match &self.error_formatter {
+            Some(formatter) => formatter(err),
+            None => HttpError::new(err.status, err.message).into_response(),
         }
     }
 
@@ -707,11 +997,17 @@ impl OAuthSlice {
         map.insert(key.to_owned(), Arc::downgrade(&lock));
         lock
     }
+}
 
-    fn provider(&self) -> Option<Arc<Provider>> {
-        self.provider
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+fn parse_bearer(headers: &HeaderMap) -> Result<Option<&str>, AuthRejection> {
+    let Some(h) = headers.get(AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let value = h.to_str().map_err(|_| AuthRejection::BadHeader)?;
+    match value.split_once(' ') {
+        Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") && !t.trim().is_empty() => {
+            Ok(Some(t.trim()))
+        }
+        _ => Err(AuthRejection::BadHeader),
     }
 }

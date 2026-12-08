@@ -15,7 +15,7 @@ pub(crate) const USER_KEY: &str = "parton.oauth.user";
 /// Maximum concurrent login flows kept in a single browser session (multi-tab login).
 pub(crate) const MAX_PENDING_FLOWS: usize = 4;
 
-/// A login in progress.
+/// A login (or step-up MFA) in progress.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Flow {
     pub state: String,
@@ -23,6 +23,10 @@ pub(crate) struct Flow {
     pub verifier: String,
     pub return_to: String,
     pub created: u64,
+    /// When `Some`, this flow is a step-up re-authentication requiring this
+    /// `acr` value and a fresh `auth_time`, updating an existing session.
+    #[serde(default)]
+    pub step_up_acr: Option<String>,
 }
 
 /// Pending login flows in a browser session (bounded so multiple tabs can start
@@ -77,6 +81,12 @@ pub(crate) struct SessionUser {
     /// Server-side access/refresh tokens (never serialized to `/me`).
     #[serde(default)]
     pub tokens: Option<SessionTokens>,
+    /// Normalized issuer this session was authenticated against.
+    #[serde(default)]
+    pub issuer: Option<String>,
+    /// Optional tenant key this session is bound to.
+    #[serde(default)]
+    pub tenant: Option<String>,
 }
 
 /// Compares two strings without short-circuiting on the first differing byte.

@@ -1,6 +1,7 @@
 //! The OpenID provider: discovery, signing keys (JWKS) and token checks.
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
@@ -383,6 +384,70 @@ pub(crate) fn ensure_crypto_provider() {
 
 #[cfg(not(all(feature = "aws-lc-rs", feature = "rust-crypto")))]
 pub(crate) fn ensure_crypto_provider() {}
+
+/// Bounded cache of discovered [`Provider`] instances keyed by normalized
+/// issuer URL, with per-issuer single-flight discovery locks.
+pub(crate) struct ProviderRegistry {
+    providers: RwLock<HashMap<String, Arc<Provider>>>,
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    max_entries: usize,
+}
+
+impl ProviderRegistry {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        ProviderRegistry {
+            providers: RwLock::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(crate) fn get(&self, issuer: &str) -> Option<Arc<Provider>> {
+        let key = issuer.trim_end_matches('/');
+        self.providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn insert(&self, provider: Arc<Provider>) {
+        let key = provider.metadata.issuer.trim_end_matches('/').to_owned();
+        let mut map = self.providers.write().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&key) && map.len() >= self.max_entries {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, p)| p.discovered_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(key, provider);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.providers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub(crate) fn issuer_lock(&self, issuer: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = issuer.trim_end_matches('/');
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if locks.len() > self.max_entries {
+            locks.retain(|_, v| v.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+}
 
 /// Apply RFC 6749 §2.3.1 `client_secret_basic` authentication when a secret is set.
 pub(crate) fn apply_client_auth(
