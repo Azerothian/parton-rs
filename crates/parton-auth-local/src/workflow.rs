@@ -170,21 +170,31 @@ pub async fn run_set_password(
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     let id = format!("parton-set-password-{}-{nanos:x}", input.user_id);
-    let h = client
-        .start_workflow(
-            SetPasswordWorkflow::run,
-            input,
-            parton_temporal::bounded_start(WorkflowStartOptions::new(queue, id).build(), timeout),
-        )
+    let run = async {
+        let h = client
+            .start_workflow(
+                SetPasswordWorkflow::run,
+                input,
+                parton_temporal::bounded_start(
+                    WorkflowStartOptions::new(queue, id).build(),
+                    timeout,
+                ),
+            )
+            .await
+            .handler_err()?;
+        h.get_result(WorkflowGetResultOptions::default())
+            .await
+            .map_err(|e| {
+                if parton_temporal::timed_out(&e) {
+                    Error::msg(parton_temporal::NO_WORKER)
+                } else {
+                    Error::handler(e)
+                }
+            })
+    };
+    // the server closes the workflow at the timeout; the wait is capped too
+    // (a server that does not answer)
+    tokio::time::timeout(timeout + std::time::Duration::from_secs(5), run)
         .await
-        .handler_err()?;
-    h.get_result(WorkflowGetResultOptions::default())
-        .await
-        .map_err(|e| {
-            if parton_temporal::timed_out(&e) {
-                Error::msg(parton_temporal::NO_WORKER)
-            } else {
-                Error::handler(e)
-            }
-        })
+        .unwrap_or_else(|_| Err(Error::msg(parton_temporal::NO_WORKER)))
 }

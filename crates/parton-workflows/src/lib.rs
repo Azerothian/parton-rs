@@ -988,6 +988,22 @@ pub struct Workflows {
     timeout: std::time::Duration,
 }
 
+/// How long past its timeout a caller waits for a waited workflow's answer
+/// (the server closes it at the timeout; this caps the wait when the server
+/// itself does not answer).
+const WAIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait for `f` (a waited workflow's start and result) at most `timeout`
+/// plus [`WAIT_GRACE`]: past it, `parton_temporal::NO_WORKER`.
+async fn capped<T>(
+    timeout: std::time::Duration,
+    f: impl std::future::Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::time::timeout(timeout + WAIT_GRACE, f)
+        .await
+        .unwrap_or_else(|_| Err(Error::msg(parton_temporal::NO_WORKER)))
+}
+
 /// A waited workflow's error: its timeout is `parton_temporal::NO_WORKER`.
 fn waited_error(e: temporalio_client::errors::WorkflowGetResultError) -> Error {
     if parton_temporal::timed_out(&e) {
@@ -1060,22 +1076,25 @@ impl Workflows {
     /// Apply `changes`; returns the SpiceDB revision.
     pub async fn grant(&self, context: Value, changes: Changes) -> Result<String, Error> {
         let id = unique("grant");
-        let h = self
-            .client
-            .start_workflow(
-                GrantWorkflow::run,
-                GrantInput {
-                    context,
-                    changes,
-                    activity_queue: self.aq(),
-                },
-                self.waited(&id),
-            )
-            .await
-            .handler_err()?;
-        h.get_result(WorkflowGetResultOptions::default())
-            .await
-            .map_err(waited_error)
+        capped(self.timeout, async {
+            let h = self
+                .client
+                .start_workflow(
+                    GrantWorkflow::run,
+                    GrantInput {
+                        context,
+                        changes,
+                        activity_queue: self.aq(),
+                    },
+                    self.waited(&id),
+                )
+                .await
+                .handler_err()?;
+            h.get_result(WorkflowGetResultOptions::default())
+                .await
+                .map_err(waited_error)
+        })
+        .await
     }
 
     /// Give `user_id` `role_id` (or none) on `site_id`.
@@ -1094,14 +1113,17 @@ impl Workflows {
             role_id,
             activity_queue: self.aq(),
         };
-        let h = self
-            .client
-            .start_workflow(AssignRoleWorkflow::run, input, self.waited(&id))
-            .await
-            .handler_err()?;
-        h.get_result(WorkflowGetResultOptions::default())
-            .await
-            .map_err(waited_error)
+        capped(self.timeout, async {
+            let h = self
+                .client
+                .start_workflow(AssignRoleWorkflow::run, input, self.waited(&id))
+                .await
+                .handler_err()?;
+            h.get_result(WorkflowGetResultOptions::default())
+                .await
+                .map_err(waited_error)
+        })
+        .await
     }
 
     /// Start copying row `id`'s structural relationship to SpiceDB, without
@@ -1135,14 +1157,17 @@ impl Workflows {
     pub async fn provision_user(&self, mut input: ProvisionInput) -> Result<i64, Error> {
         input.activity_queue = self.aq();
         let id = format!("parton-provision-{}", input.subject);
-        let h = self
-            .client
-            .start_workflow(ProvisionUserWorkflow::run, input, self.waited(&id))
-            .await
-            .handler_err()?;
-        h.get_result(WorkflowGetResultOptions::default())
-            .await
-            .map_err(waited_error)
+        capped(self.timeout, async {
+            let h = self
+                .client
+                .start_workflow(ProvisionUserWorkflow::run, input, self.waited(&id))
+                .await
+                .handler_err()?;
+            h.get_result(WorkflowGetResultOptions::default())
+                .await
+                .map_err(waited_error)
+        })
+        .await
     }
 }
 
