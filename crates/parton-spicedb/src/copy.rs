@@ -533,7 +533,7 @@ pub const PENDING_TABLE: &str = "authz_copy_pending";
 /// one, so processes of two versions running at once (a rolling deploy)
 /// never replace each other's functions back and forth. The functions read
 /// only the revoke rules of this version (`authz_revoke_rules.version`).
-pub const COPY_DDL_VERSION: i32 = 2;
+pub const COPY_DDL_VERSION: i32 = 3;
 
 /// The tables (idempotent, every version).
 const QUEUE_TABLES: &str = r#"
@@ -613,16 +613,16 @@ BEGIN
     RETURN false;
   END IF;
   PERFORM 1 FROM public.authz_revoke_rules
-    WHERE version = 2 AND resource_type = rt AND relation = rel AND user_type = ut;
+    WHERE version = {V} AND resource_type = rt AND relation = rel AND user_type = ut;
   IF NOT FOUND THEN RETURN false; END IF;
   fb := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.fallback_like) x
-    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
   sp := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.seed_perms) x
-    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
   dp := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.direct_perms) x
-    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
   an := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.arrow_names) x
-    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
   -- the grants the relationship gave the user on the object
   DELETE FROM public.authz_grant WHERE resource_type = rt AND resource_id = o
     AND ((set_id = ut || ':' || u AND permission = ANY (dp))
@@ -673,10 +673,10 @@ BEGIN
     RETURN false;
   END IF;
   PERFORM 1 FROM public.authz_revoke_rules
-    WHERE version = 2 AND resource_type = rt AND relation = rel AND user_type = ut;
+    WHERE version = {V} AND resource_type = rt AND relation = rel AND user_type = ut;
   IF NOT FOUND THEN RETURN false; END IF;
   dp := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.direct_perms) x
-    WHERE r.version = 2 AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
   INSERT INTO public.authz_member (set_id, user_id, provisional_at) VALUES
     (rt || ':' || o || '#' || rel, u, at), (ut || ':' || u, u, at)
     ON CONFLICT DO NOTHING;
@@ -702,11 +702,75 @@ BEGIN
 END
 $f$;
 REVOKE ALL ON FUNCTION parton_authz_add(text, text, text, text, text, bigint) FROM PUBLIC;
+CREATE OR REPLACE FUNCTION parton_authz_revoke_object(rt text, o text, rel text, st text, s text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
+DECLARE ut text; fb text[]; sp text[]; an text[]; subs text[]; us text[]; u text;
+  cl text[]; kept text[]; more text[];
+BEGIN
+  IF to_regclass('public.authz_member') IS NULL OR to_regclass('public.authz_grant') IS NULL THEN
+    RETURN false;
+  END IF;
+  -- the rules are the relation's (written for the user type); none for a
+  -- user subject (parton_authz_revoke's)
+  SELECT r.user_type INTO ut FROM public.authz_revoke_rules r
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type <> st LIMIT 1;
+  IF ut IS NULL THEN RETURN false; END IF;
+  fb := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.fallback_like) x
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+  sp := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.seed_perms) x
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+  an := ARRAY(SELECT DISTINCT x FROM public.authz_revoke_rules r, unnest(r.arrow_names) x
+    WHERE r.version = {V} AND r.resource_type = rt AND r.relation = rel AND r.user_type = ut);
+  -- the object's sets the relationship granted through (`rel->name`)
+  subs := ARRAY(SELECT st || ':' || s || '#' || x FROM unnest(an) x);
+  -- who they reached, then the object's grants through them go
+  us := ARRAY(SELECT DISTINCT m.user_id FROM public.authz_member m WHERE m.set_id = ANY (subs));
+  DELETE FROM public.authz_grant WHERE resource_type = rt AND resource_id = o AND set_id = ANY (subs);
+  -- each of them leaves what can derive from it, as parton_authz_revoke
+  -- takes a user out (the same walk over the grants, the same fallback)
+  FOREACH u IN ARRAY us LOOP
+    kept := '{}';
+    WITH RECURSIVE c(x) AS (
+        SELECT y FROM (
+          SELECT rt || ':' || o || '#' || rel
+          UNION SELECT rt || ':' || o || '#' || p FROM unnest(sp) p
+          UNION SELECT m.set_id FROM public.authz_member m
+            WHERE m.user_id = u AND m.set_id LIKE ANY (fb)
+        ) seeds(y)
+      UNION
+        SELECT g.resource_type || ':' || g.resource_id || '#' || g.permission
+        FROM public.authz_grant g JOIN c ON g.set_id = c.x
+        WHERE EXISTS (SELECT 1 FROM public.authz_member m WHERE m.user_id = u
+          AND m.set_id = g.resource_type || ':' || g.resource_id || '#' || g.permission)
+    )
+    SELECT ARRAY(SELECT x FROM c) INTO cl;
+    LOOP
+      more := ARRAY(
+        SELECT q.x FROM (
+          SELECT x, split_part(x, ':', 1) AS t, substring(x from '#([^#]*)$') AS p FROM unnest(cl) x
+        ) q
+        WHERE q.p IS NOT NULL AND NOT (q.x = ANY (kept)) AND EXISTS (
+          SELECT 1 FROM public.authz_grant g
+          WHERE g.resource_type = q.t
+            AND g.resource_id = substr(q.x, length(q.t) + 2, length(q.x) - length(q.t) - length(q.p) - 2)
+            AND g.permission = q.p
+            AND (g.set_id IN (ut || ':' || u, '*')
+              OR (EXISTS (SELECT 1 FROM public.authz_member m WHERE m.set_id = g.set_id AND m.user_id = u)
+                  AND (NOT (g.set_id = ANY (cl)) OR g.set_id = ANY (kept))))));
+      EXIT WHEN cardinality(more) = 0;
+      kept := kept || more;
+    END LOOP;
+    DELETE FROM public.authz_member WHERE user_id = u AND set_id = ANY (cl) AND NOT (set_id = ANY (kept));
+  END LOOP;
+  RETURN true;
+END
+$f$;
+REVOKE ALL ON FUNCTION parton_authz_revoke_object(text, text, text, text, text) FROM PUBLIC;
 CREATE OR REPLACE FUNCTION parton_copy_enqueue() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $f$
-DECLARE o text; n text; os text; ns text; removed boolean;
+DECLARE o text; n text; os text; ns text; removed boolean; had boolean;
 BEGIN
-  -- parton-copy-ddl 2
+  -- parton-copy-ddl {V}
   IF TG_OP <> 'INSERT' THEN o := to_jsonb(OLD) ->> TG_ARGV[1]; END IF;
   IF TG_OP <> 'DELETE' THEN n := to_jsonb(NEW) ->> TG_ARGV[1]; END IF;
   IF o IS NOT NULL THEN
@@ -715,28 +779,45 @@ BEGIN
   IF n IS NOT NULL AND n IS DISTINCT FROM o THEN
     INSERT INTO public.authz_copy_queue (copy, resource) VALUES (TG_ARGV[0], n);
   END IF;
-  -- a removal of a user's relationship fails closed in this transaction:
-  -- the user leaves the sets that derive from it (parton_authz_revoke), and
-  -- the materializer keeps it so (authz_copy_pending) until SpiceDB agrees
+  -- a removal fails closed in this transaction: of a user's relationship,
+  -- the user leaves the sets that derive from it (parton_authz_revoke); of
+  -- an object's (a client, a location), every user it gave anything
+  -- through the relationship leaves those sets
+  -- (parton_authz_revoke_object); the materializer keeps it so
+  -- (authz_copy_pending) until SpiceDB agrees
   IF TG_NARGS >= 7 AND TG_ARGV[5] <> '' AND TG_OP <> 'INSERT' AND o IS NOT NULL
      AND to_regclass('public.authz_checkpoint') IS NOT NULL THEN
     os := to_jsonb(OLD) ->> TG_ARGV[5];
     IF TG_OP <> 'DELETE' THEN ns := to_jsonb(NEW) ->> TG_ARGV[5]; END IF;
-    removed := TG_OP = 'DELETE' OR o IS DISTINCT FROM n OR os IS DISTINCT FROM ns
-      OR TG_ARGV[6] = 'filtered';
-    IF os IS NOT NULL AND removed THEN
+    removed := TG_OP = 'DELETE' OR o IS DISTINCT FROM n OR os IS DISTINCT FROM ns;
+    had := true;
+    IF TG_ARGV[6] = 'filtered' AND TG_NARGS >= 8 AND TG_ARGV[7] <> '' THEN
+      -- a filtered copy: the old row held the relationship only if it
+      -- passed the filter, and an update keeps it unless the new row fails
+      EXECUTE format('SELECT EXISTS (SELECT 1 FROM (SELECT ($1::%s).*) t WHERE %s)',
+        TG_RELID::regclass, TG_ARGV[7]) INTO had USING OLD;
+      IF had AND NOT removed THEN
+        EXECUTE format('SELECT NOT EXISTS (SELECT 1 FROM (SELECT ($1::%s).*) t WHERE %s)',
+          TG_RELID::regclass, TG_ARGV[7]) INTO removed USING NEW;
+      END IF;
+    ELSIF TG_ARGV[6] = 'filtered' THEN
+      removed := true;
+    END IF;
+    IF os IS NOT NULL AND had AND removed THEN
       -- after any materializer batch in flight has committed, and before
       -- the next one reads what is pending (it locks this row for update)
       PERFORM 1 FROM public.authz_checkpoint WHERE id = 1 FOR SHARE;
-      IF public.parton_authz_revoke(TG_ARGV[2], o, TG_ARGV[3], TG_ARGV[4], os) THEN
+      IF public.parton_authz_revoke(TG_ARGV[2], o, TG_ARGV[3], TG_ARGV[4], os)
+         OR public.parton_authz_revoke_object(TG_ARGV[2], o, TG_ARGV[3], TG_ARGV[4], os) THEN
         INSERT INTO public.authz_copy_pending (copy, resource, subject) VALUES (TG_ARGV[0], o, os);
       END IF;
     END IF;
   END IF;
-  -- the row's relationship is visible at once (provisional, after any
+  -- a user's relationship is visible at once (provisional, after any
   -- revoke above): the user joins its set, gets its direct grants and joins
   -- the sets granted through them, until the materializer confirms them
-  -- from SpiceDB (or drops them)
+  -- from SpiceDB (or drops them). An object's waits for SpiceDB (fails
+  -- closed).
   IF TG_NARGS >= 7 AND TG_ARGV[5] <> '' AND TG_ARGV[6] = 'plain' AND TG_OP <> 'DELETE' AND n IS NOT NULL
      AND to_regclass('public.authz_checkpoint') IS NOT NULL THEN
     ns := to_jsonb(NEW) ->> TG_ARGV[5];
@@ -897,6 +978,11 @@ $f$;
 REVOKE ALL ON FUNCTION parton_authz_add_set(text[], text[], text[], text, text[], bigint) FROM PUBLIC;
 "#;
 
+/// [`QUEUE_FUNCTIONS`] for this version.
+fn queue_functions() -> String {
+    QUEUE_FUNCTIONS.replace("{V}", &COPY_DDL_VERSION.to_string())
+}
+
 /// [`SET_FUNCTIONS`] for this version.
 fn set_functions() -> String {
     SET_FUNCTIONS.replace("{V}", &COPY_DDL_VERSION.to_string())
@@ -924,7 +1010,7 @@ pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
         .and_then(|r| r.try_get::<i32>("", "version").ok());
     let install = have.is_none_or(|v| v < COPY_DDL_VERSION);
     if install {
-        txn.execute_unprepared(QUEUE_FUNCTIONS).await?;
+        txn.execute_unprepared(&queue_functions()).await?;
         txn.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "INSERT INTO authz_copy_ddl (id, version) VALUES (1, $1) \
@@ -939,7 +1025,7 @@ pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
             mine = COPY_DDL_VERSION,
             "copies: an older version's functions replaced these (an old process started after the upgrade); reinstalled"
         );
-        txn.execute_unprepared(QUEUE_FUNCTIONS).await?;
+        txn.execute_unprepared(&queue_functions()).await?;
     } else if have.is_some_and(|v| v > COPY_DDL_VERSION) {
         tracing::info!(
             installed = have,
@@ -998,7 +1084,7 @@ pub async fn repair_queue_functions<C: ConnectionTrait + TransactionTrait>(
             mine = COPY_DDL_VERSION,
             "copies: an older version's functions replaced these (an old process started after the upgrade); reinstalled"
         );
-        txn.execute_unprepared(QUEUE_FUNCTIONS).await?;
+        txn.execute_unprepared(&queue_functions()).await?;
         txn.execute_unprepared(&set_functions()).await?;
     }
     txn.commit().await?;
@@ -1144,7 +1230,7 @@ pub async fn install_triggers<C: ConnectionTrait + TransactionTrait>(
         db.execute_unprepared(&format!(
             "DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\"; \
              CREATE TRIGGER \"{n}\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
-             FOR EACH ROW EXECUTE FUNCTION parton_copy_enqueue('{key}', '{col}', '{rt}', '{rel}', '{st}', '{sc}', '{f}')",
+             FOR EACH ROW EXECUTE FUNCTION parton_copy_enqueue('{key}', '{col}', '{rt}', '{rel}', '{st}', '{sc}', '{f}', '{ft}')",
             t = c.table,
             key = c.owns(),
             col = c.resource_column,
@@ -1153,6 +1239,7 @@ pub async fn install_triggers<C: ConnectionTrait + TransactionTrait>(
             st = c.subject_type,
             sc = c.revoke_column().unwrap_or_default(),
             f = if c.filter.is_some() { "filtered" } else { "plain" },
+            ft = c.filter.as_deref().unwrap_or_default().replace('\'', "''"),
         ))
         .await
         .map_err(|e| failed(&e))?;
@@ -1363,19 +1450,18 @@ mod tests {
     #[test]
     fn the_functions_read_only_their_versions_rules() {
         let v = format!("version = {COPY_DDL_VERSION} ");
-        let reads = QUEUE_FUNCTIONS
-            .matches("FROM public.authz_revoke_rules")
-            .count();
+        let functions = queue_functions();
+        let reads = functions.matches("FROM public.authz_revoke_rules").count();
         assert!(reads > 0);
         assert_eq!(
-            QUEUE_FUNCTIONS.matches(&v).count(),
+            functions.matches(&v).count(),
             reads,
             "every read of the rules filters on {v}"
         );
         assert_eq!(crate::materialize::REVOKE_RULES_VERSION, COPY_DDL_VERSION);
         // the trigger function carries its version's marker (an old
         // process's replacement is recognised and repaired)
-        assert!(QUEUE_FUNCTIONS.contains(&ddl_marker()));
+        assert!(functions.contains(&ddl_marker()));
     }
 
     #[test]

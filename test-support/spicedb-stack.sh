@@ -42,10 +42,10 @@ for _ in $(seq 1 60); do
 done
 ARGS=("$@")
 [ ${#ARGS[@]} -eq 0 ] && ARGS=(-p parton-spicedb --test stack --test connection --test copy_ddl)
-# parton-spicedb's connection test pauses and restarts a SpiceDB of its own through the Docker
-# socket (curl to the Engine API): only that run gets the socket.
+# parton-spicedb's connection test and parton-authz's objects test pause (and restart) a SpiceDB
+# of their own through the Docker socket (curl to the Engine API): only those runs get the socket.
 RESTART_ARGS=""
-if [[ " ${ARGS[*]} " == *" parton-spicedb "* ]]; then
+if [[ " ${ARGS[*]} " == *" parton-spicedb "* || " ${ARGS[*]} " == *" parton-authz "* ]]; then
   docker run -d --name "$RUN_ID-spicedb-restart" --network "$FOUNDATION_NET" \
     --label "ouchi.com.au/task=parton-rs" --label "$RUN_LABEL" \
     --cpus 1 --memory 256m --memory-swap 256m \

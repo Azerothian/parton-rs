@@ -479,6 +479,9 @@ struct PendingSelect<'a> {
     clearable: bool,
     fences: Vec<String>,
     subjects: &'a [String],
+    /// Every row of these copies (those whose subject is an object: a
+    /// batch can give back what they revoked through any of their users).
+    copies: &'a [String],
     except: &'a [i64],
 }
 
@@ -488,7 +491,12 @@ async fn read_pending<C: ConnectionTrait>(
     sel: &PendingSelect<'_>,
     cost: &mut BatchStats,
 ) -> Result<Vec<PendingRow>, Error> {
-    if !sel.all && sel.ids.is_empty() && !sel.clearable && sel.subjects.is_empty() {
+    if !sel.all
+        && sel.ids.is_empty()
+        && !sel.clearable
+        && sel.subjects.is_empty()
+        && sel.copies.is_empty()
+    {
         return Ok(vec![]);
     }
     cost.statements += 1;
@@ -499,7 +507,7 @@ async fn read_pending<C: ConnectionTrait>(
                p.applied_at IS NOT NULL AS marked, p.applied_fence AS fence, \
                EXISTS (SELECT 1 FROM authz_fence f WHERE f.id = p.applied_fence) AS seen \
              FROM authz_copy_pending p \
-             WHERE ($1 OR p.id = ANY($2) OR p.subject = ANY($5) \
+             WHERE ($1 OR p.id = ANY($2) OR p.subject = ANY($5) OR p.copy = ANY($7) \
                OR ($3 AND p.applied_at IS NOT NULL AND (p.applied_fence = ANY($4) \
                  OR EXISTS (SELECT 1 FROM authz_fence f WHERE f.id = p.applied_fence)))) \
                AND NOT (p.id = ANY($6)) \
@@ -511,6 +519,7 @@ async fn read_pending<C: ConnectionTrait>(
                 sel.fences.clone().into(),
                 sel.subjects.to_vec().into(),
                 sel.except.to_vec().into(),
+                sel.copies.to_vec().into(),
             ],
         ))
         .await
@@ -609,6 +618,17 @@ impl MaterializerSlice {
                 None => have.push(c.clone()),
             }
         }
+    }
+
+    /// The followed copies whose subject is an object (no user, no subject
+    /// relation): their removals are revoked through every user the object
+    /// reached (`parton_authz_revoke_object`).
+    fn object_copies(&self, user_type: &str) -> Vec<String> {
+        self.row_copies()
+            .iter()
+            .filter(|c| c.revoke_column().is_some() && c.subject_type != user_type)
+            .map(RelationCopy::owns)
+            .collect()
     }
 
     fn row_copies(&self) -> Vec<RelationCopy> {
@@ -1456,12 +1476,20 @@ impl MaterializerSlice {
         // writes a grant or a membership for (a batch that writes none of
         // theirs does no work for them, however many are held)
         let touched: Vec<String> = touched_users(&plan.user_type, &delta).into_iter().collect();
+        // an object's held removal can be undone by any grant or membership
+        // the batch writes (its users, its object's grants)
+        let objects = if following && !(delta.grants.is_empty() && delta.members.is_empty()) {
+            self.object_copies(&plan.user_type)
+        } else {
+            Vec::new()
+        };
         let clock = PendingClock::start(&cost);
-        if following && !touched.is_empty() {
+        if following && !(touched.is_empty() && objects.is_empty()) {
             let rows = read_pending(
                 db,
                 &PendingSelect {
                     subjects: &touched,
+                    copies: &objects,
                     except: &read_ids,
                     ..Default::default()
                 },
@@ -1498,11 +1526,12 @@ impl MaterializerSlice {
         let clock = PendingClock::start(&cost);
         let mut keep: Vec<PendingRemoval> = Vec::new();
         if following {
-            if !touched.is_empty() {
+            if !(touched.is_empty() && objects.is_empty()) {
                 let rows = read_pending(
                     &txn,
                     &PendingSelect {
                         subjects: &touched,
+                        copies: &objects,
                         except: &read_ids,
                         ..Default::default()
                     },
@@ -2053,6 +2082,30 @@ impl MaterializerSlice {
             } else {
                 users
             };
+            // an object's relationship (a client, a location): every user
+            // it reached leaves what derives from it (Postgres, with the
+            // rules written); its grants on the object went above
+            if pg {
+                for r in dels
+                    .iter()
+                    .filter(|r| r.subject.relation.is_none() && r.subject.object.ty != ut)
+                {
+                    n += 1;
+                    db.execute_raw(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DbBackend::Postgres,
+                        "SELECT parton_authz_revoke_object($1, $2, $3, $4, $5)",
+                        [
+                            r.resource.ty.clone().into(),
+                            r.resource.id.clone().into(),
+                            r.relation.clone().into(),
+                            r.subject.object.ty.clone().into(),
+                            r.subject.object.id.clone().into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(db_err)?;
+                }
+            }
             for (r, user) in coarse {
                 let set = format!("{}:{}#{}", r.resource.ty, r.resource.id, r.relation);
                 let changed = BTreeSet::from([(r.resource.ty.clone(), r.relation.clone())]);
