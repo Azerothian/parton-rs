@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, Command};
 use sandwich::config::{Env, FieldInfo, FromEnv, ValueSource};
 use sandwich::{LoadError, LoadReport, Loaf};
 

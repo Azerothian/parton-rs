@@ -3717,6 +3717,7 @@ dependencies = [
  "parton-authz",
  "parton-axum",
  "parton-axum-oauth",
+ "parton-cli",
  "parton-config",
  "parton-core",
  "parton-cors",
@@ -4914,6 +4915,7 @@ name = "sandwich"
 version = "0.1.0"
 source = "git+https://github.com/Azerothian/sandwich-rs?rev=c179d64b14b7b5d086c3796f385ef58e56957ec2#c179d64b14b7b5d086c3796f385ef58e56957ec2"
 dependencies = [
+ "dotenvy",
  "sandwich-macros",
  "tokio",
 ]
