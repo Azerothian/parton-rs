@@ -253,3 +253,17 @@ async fn credentials_with_a_wildcard_from_the_environment_fail_start() {
         assert!(e.to_string().contains("wildcard"), "{env}: {e}");
     }
 }
+
+/// A canonical name set to only whitespace is unset: the alias is read.
+#[tokio::test]
+async fn whitespace_in_the_parton_name_falls_through_to_the_alias() {
+    let (_, o) = settled(
+        jam().with_envs([
+            ("PARTON_CORS_ORIGINS", "  "),
+            ("CORS_ORIGINS", "https://old.example"),
+        ]),
+        CorsSlice::new(),
+    )
+    .await;
+    assert_eq!(o.origins, ["https://old.example"]);
+}

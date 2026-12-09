@@ -60,11 +60,23 @@
 //! the variable), a builder value out of range fails `start()`. Unset,
 //! empty or only whitespace is unset.
 //!
+//! A variable is checked even when its builder method was called: a bad
+//! value fails the load regardless.
+//!
 //! **Production checks** ([`parton_config`], contributed at `LOAD`): a
-//! session cookie that is not `Secure` and a trusted proxy block that is
-//! every address (`0.0.0.0/0`, `::/0`) are refused in production (a
-//! warning elsewhere); sessions in memory from
-//! [`AxumSlice::sessions_from_env`] are a warning.
+//! session cookie that is not `Secure` and trusted proxy blocks that
+//! together cover every address (`0.0.0.0/0`, `::/0`, two `/1`s) are
+//! refused in production (a warning elsewhere); a block broader than a `/8`
+//! (IPv4) or `/16` (IPv6) and sessions in memory from
+//! [`AxumSlice::sessions_from_env`] are warnings.
+//!
+//! **Every app using this slice enforces parton-config's checks.** Because
+//! the slice contributes one, parton-config's enforcer runs at the front of
+//! `INITIALIZE` whether or not the app calls `parton_config::enforce`, with
+//! its built-in checks: `PARTON_ENV` unset is **production**, `PARTON_DEBUG`
+//! on and a short `PARTON_SIGNING_KEY` are refused there, and a bad
+//! `PARTON_ENV` fails the load. Set `PARTON_ENV=local` for development (and
+//! `testing` in tests).
 //!
 //! **Sessions:** [`AxumSlice::sessions`] (any tower-sessions store, such as
 //! [`MemoryStore`]) or, with the `redis` feature,
@@ -536,8 +548,9 @@ impl AxumSlice {
 
     /// Reads the section (a bad value already failed the load) and
     /// contributes the production checks ([`parton_config::check`]): a
-    /// session cookie that is not `Secure` and a trusted proxy block that is
-    /// every address are refused; sessions in memory from
+    /// session cookie that is not `Secure` and trusted proxy blocks that
+    /// together cover every address are refused; a block broader than a /8
+    /// (IPv4) or /16 (IPv6) and sessions in memory from
     /// [`AxumSlice::sessions_from_env`] are a warning.
     #[on(events::LOAD)]
     async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
@@ -548,26 +561,24 @@ impl AxumSlice {
                 "axum: {ENV_REDIS_URL} is set, but parton-axum was built without the `redis` feature"
             )));
         }
-        let open_proxies = match &self.trusted_proxies {
-            Some(t) => t
-                .iter()
-                .any(Cidr::is_any)
-                .then_some("AxumSlice::trusted_proxies"),
-            None => config
-                .trusted_proxies
-                .as_ref()
-                .is_some_and(|t| t.iter().any(Cidr::is_any))
-                .then(|| {
-                    // name the variable the value came from
-                    match loaf
-                        .env()
-                        .get_any(&[ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK])
-                    {
-                        Some((name, _)) => name,
-                        None => ENV_TRUSTED_PROXIES,
-                    }
-                }),
+        // the trusted proxies, and where they came from (named in the checks)
+        let (proxies, proxies_from) = match &self.trusted_proxies {
+            Some(t) => (t.clone(), "AxumSlice::trusted_proxies"),
+            None => (
+                config.trusted_proxies.clone().unwrap_or_default(),
+                config::first_set(
+                    loaf.env(),
+                    &[ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK],
+                )
+                .map_or(ENV_TRUSTED_PROXIES, |(name, _)| name),
+            ),
         };
+        let open_proxies = Cidr::cover_every_address(&proxies);
+        let broad_proxies: Vec<String> = proxies
+            .iter()
+            .filter(|b| b.is_broad())
+            .map(Cidr::to_string)
+            .collect();
         let insecure_cookie = self.cookie_secure == Some(false);
         let memory_sessions = from_env && config.redis_url.is_none();
         parton_config::check(&loaf, NAME, move |c| {
@@ -577,11 +588,20 @@ impl AxumSlice {
                     "the session cookie is not `Secure`: browsers send it over plain http",
                 );
             }
-            if let Some(setting) = open_proxies {
+            if open_proxies {
                 c.refuse(
-                    setting,
-                    "trusts every address as a proxy (a /0 block): any client can choose its \
-                     own address with X-Forwarded-For",
+                    proxies_from,
+                    "trusts every address as a proxy: any client can choose its own address \
+                     with X-Forwarded-For",
+                );
+            } else if !broad_proxies.is_empty() {
+                c.warn(
+                    proxies_from,
+                    format!(
+                        "trusts a block broader than a /8 (IPv4) or /16 (IPv6) as proxies ({}): \
+                         a client inside it can choose its own address",
+                        broad_proxies.join(", ")
+                    ),
                 );
             }
             if memory_sessions {

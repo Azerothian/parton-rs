@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use parton_axum::{AxumSlice, MemoryStore};
 use parton_axum_oauth::{OAuthSlice, OidcConfig};
-use sandwich::{Jam, LoadError, LoadReport, Loaf};
+use sandwich::{Jam, LoadReport, Loaf};
 
 fn jam() -> Jam {
     Jam::new("t").isolated_env()
@@ -172,24 +172,53 @@ async fn bad_values_fail_the_load_naming_the_variable() {
         ("PARTON_OIDC_REDIRECT", "/auth/callback"),
         ("OIDC_REDIRECT", "javascript:alert(1)"),
     ] {
-        let (_, report) = load(
-            jam().with_env(k, v),
-            "testing",
-            OAuthSlice::new("https://auth.example", "app"),
-        )
-        .await;
+        // the issuer and client id are required; the issuer comes from the
+        // case when it is the one tested
+        let mut jam = jam().with_env("PARTON_OIDC_CLIENT_ID", "parton");
+        if !k.ends_with("ISSUER") {
+            jam = jam.with_env("PARTON_OIDC_ISSUER", "https://auth.example");
+        }
+        let (_, report) = load(jam.with_env(k, v), "testing", OAuthSlice::from_env()).await;
         let failure = report
             .failures
             .iter()
             .find(|f| f.slice == "axum-oauth")
-            .expect("the slice fails its load");
-        assert!(
-            matches!(failure.error, LoadError::Section { .. }),
-            "{k}={v}: {:?}",
-            failure.error
-        );
+            .unwrap_or_else(|| panic!("{k}={v}: the slice fails its load"));
         assert!(failure.error.to_string().contains(k), "{}", failure.error);
     }
+}
+
+/// `new(..)` and `with_resolver(..)` read nothing from the environment: an
+/// `OIDC_*` value set for another tool, even a malformed one, is ignored.
+#[tokio::test]
+async fn new_never_reads_the_environment() {
+    let (_, s) = loaded(
+        jam().with_envs([
+            ("OIDC_ISSUER", "not a url"),
+            ("PARTON_OIDC_REDIRECT", "/nope"),
+            ("OIDC_CLIENT_ID", "other"),
+        ]),
+        OAuthSlice::new("https://auth.example", "app"),
+    )
+    .await;
+    assert_eq!(s.client_id(), "app");
+    assert!(!s.login_enabled());
+}
+
+/// A canonical name set to only whitespace is unset: the alias is read.
+#[tokio::test]
+async fn whitespace_in_the_parton_name_falls_through_to_the_alias() {
+    let (_, s) = loaded(
+        jam().with_envs([
+            ("PARTON_OIDC_ISSUER", " "),
+            ("OIDC_ISSUER", "https://auth.example"),
+            ("PARTON_OIDC_CLIENT_ID", "\t"),
+            ("OIDC_CLIENT_ID", "old"),
+        ]),
+        OAuthSlice::from_env(),
+    )
+    .await;
+    assert_eq!(s.client_id(), "old");
 }
 
 #[tokio::test]

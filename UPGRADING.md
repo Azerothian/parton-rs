@@ -33,8 +33,11 @@ Pull request #13 (merge commit: see `main`). The sandwich pin moves to
 their settings through sandwich config sections their slices declare
 (`AxumConfig`, `OidcConfig`, `CorsConfig`), through the jam (`with_env`,
 `.env` files, the process), never `std::env`. Canonical names are
-`PARTON_*`; the old names stay accepted as aliases (the canonical name wins
-when both are set):
+`PARTON_*`; the old names stay accepted as aliases. Precedence is by
+layer first (`Jam::with_env`, then the process, then `.env` files), and
+canonical before alias only within a layer: an old name still set in the
+process beats a new name in a `.env` file. A name set to only whitespace is
+unset and falls through to the next one:
 
 | Old name | Canonical | Read by |
 |---|---|---|
@@ -51,7 +54,9 @@ when both are set):
 - A bad `PARTON_TRUSTED_PROXIES`, `PARTON_HTTP_MAX_CONNECTIONS` or
   `PARTON_HTTP_IDLE_TIMEOUT` (including one out of range) now fails the
   axum slice's **load** (`LoadError::Section`) instead of `start()`; a
-  builder value out of range still fails `start()`.
+  builder value out of range still fails `start()`. The variable is
+  checked even when the builder sets that setting (a bad value fails the
+  load regardless).
   `PARTON_HTTP_IDLE_TIMEOUT` also takes a unit (`90s`, `2m`).
 - `sessions_from_env` picks Redis or memory at the first `INITIALIZE`
   (from the jam), not when it is called. A Redis URL without the `redis`
@@ -66,10 +71,21 @@ when both are set):
   `OAuthSlice::new(..)` reads nothing from the environment, as before.
 - New production checks (`parton_config`; a warning outside production):
   refused: a session cookie that is not `Secure` (`SessionCookie::secure(false)`),
-  a `/0` trusted proxy block (`0.0.0.0/0`, `::/0`), CORS credentials with a
+  trusted proxy blocks that together cover every IPv4 or IPv6 address
+  (`0.0.0.0/0`, `::/0`, `0.0.0.0/1` + `128.0.0.0/1`), CORS credentials with a
   wildcard, a plain `http` OIDC issuer or redirect URL to a host other
-  than this machine; warnings: sessions in memory from `sessions_from_env`,
+  than this machine; warnings: a trusted proxy block broader than a `/8`
+  (IPv4) or `/16` (IPv6), sessions in memory from `sessions_from_env`,
   a browser login with no client secret.
+
+**Any app using `AxumSlice` now enforces parton-config's production
+checks.** The axum slice contributes a check, which installs parton-config's
+enforcer at the front of `INITIALIZE` even when the app never calls
+`parton_config::enforce`. So `PARTON_ENV` unset means production: the
+built-in checks apply (`PARTON_DEBUG` on is refused, a `PARTON_SIGNING_KEY`
+shorter than 32 bytes is refused), and a bad `PARTON_ENV` (`prod`, `dev`)
+fails the load. **Set `PARTON_ENV=local` for development** (and `staging` /
+`testing` where they apply).
 
 **Who is affected.** Apps that set the old names keep working. Apps that
 read `OIDC_*` / `CORS_ORIGINS` themselves can drop that code. A
@@ -79,6 +95,8 @@ non-production one must set `PARTON_ENV`.
 
 **What to do.**
 
+- Set `PARTON_ENV` (`local`, `staging`, `testing`) everywhere that is not
+  production, since every `AxumSlice` app now runs parton-config's checks.
 - Rename the variables to their `PARTON_*` names when convenient.
 - Tests that use `SessionCookie::default().secure(false)` (or one of the
   other refused settings): `Jam::with_env("PARTON_ENV", "testing")`.

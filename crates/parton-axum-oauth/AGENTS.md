@@ -29,6 +29,12 @@ workflow replay, checks before handing back): read that file too.
   is logged; an `error_formatter` gets only the generic `OAuthError`), and
   only redirects to on-site paths after login. Its tests run against the in-process fake provider in
   `tests/oauth.rs`; keep the forgery and bad-callback cases.
+- Only `OAuthSlice::from_env` reads the `OidcConfig` section (at `LOAD`);
+  `new(..)` and `with_resolver(..)` never read or validate the environment,
+  so another tool's malformed `OIDC_*` value cannot fail their load. A
+  `PARTON_*` name set to only whitespace is unset and the alias is read.
+  Keep `new_never_reads_the_environment` and
+  `whitespace_in_the_parton_name_falls_through_to_the_alias`.
 - `OAuthSlice::from_env` takes the provider from the `OidcConfig` section
   (`PARTON_OIDC_ISSUER`, `PARTON_OIDC_CLIENT_ID`, `PARTON_OIDC_CLIENT_SECRET`
   as a `Secret`, `PARTON_OIDC_REDIRECT`; the `OIDC_*` names are aliases),

@@ -70,7 +70,16 @@ impl AxumConfig {
 /// The first of `names` that is set and not only whitespace (layer order,
 /// then canonical before alias: [`Env::get_any`]).
 pub(crate) fn first_set<'a>(env: &Env, names: &[&'a str]) -> Option<(&'a str, String)> {
-    env.get_any(names).filter(|(_, v)| !v.trim().is_empty())
+    // a whitespace-only value counts as unset and falls through to the
+    // next name (by layer, then canonical before alias: `Env::get_any`)
+    let mut rest: Vec<&'a str> = names.to_vec();
+    loop {
+        match env.get_any(&rest) {
+            Some((name, v)) if v.trim().is_empty() => rest.retain(|n| *n != name),
+            Some((name, v)) => return Some((name, v.trim().to_string())),
+            None => return None,
+        }
+    }
 }
 
 fn invalid(variable: &str, why: impl std::fmt::Display) -> SectionError {

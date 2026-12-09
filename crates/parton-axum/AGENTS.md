@@ -34,7 +34,6 @@ workflow replay, checks before handing back): read that file too.
   `axum:drain` first, limits out of range failing start) and `server.rs`'s
   test that a dropped cut sender closes sockets.
 - The slice's settings are a sandwich config section (`AxumConfig`:
-  `PARTON_ADDR` alias `ADDR` for `AxumSlice::from_env`,
   `PARTON_TRUSTED_PROXIES` alias `TRUSTED_PROXIES`, `PARTON_HTTP_*`,
   `PARTON_REDIS_URL` alias `REDIS_URL`, a `Secret`), read through the jam,
   never `std::env`; `sessions_from_env` picks its store at `INITIALIZE`
@@ -46,5 +45,14 @@ workflow replay, checks before handing back): read that file too.
   the builder winning, bad values failing the load, whitespace as unset,
   the Redis URL never printed, each check refused in production and only a
   warning in `local`).
+- The trusted-proxy check refuses blocks that *together* cover every IPv4
+  or IPv6 address (not only a `/0`: two `/1`s too) and warns on any block
+  broader than a `/8` (IPv4) or `/16` (IPv6). Every app using `AxumSlice`
+  enforces the app-level production checks (the slice contributes one), so
+  `PARTON_ENV` unset is production. Keep `client.rs`'s `cover_tests` and
+  `blocks_that_together_cover_every_address_are_refused_and_broad_ones_warned`.
+- `AxumSlice::from_env` takes its listen address from `AxumConfig`
+  (`PARTON_ADDR` alias `ADDR`, default `0.0.0.0:3000`; not `host:port`
+  fails the load); `bind(..)` reads nothing.
 - Redis session tests need the `redis` feature and `REDIS_URL`, and skip
   without them. Use a throwaway Redis of your own, and remove it afterwards.

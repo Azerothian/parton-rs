@@ -333,7 +333,6 @@ pub struct OAuthSlice {
 #[slice(
     name = NAME,
     depends(AxumSlice),
-    sections(OidcConfig),
     allow(OAUTH_LOGIN, OAUTH_AUTHENTICATE)
 )]
 impl OAuthSlice {
@@ -1057,11 +1056,13 @@ impl OAuthSlice {
     #[on(events::LOAD)]
     async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         self.clock.adopt(&loaf);
-        let config = loaf.section::<OidcConfig>()?;
         // which settings came from the environment (named by variable in
         // the checks) rather than the builder (named by method)
         let mut from_env = (false, false, false);
         if let Resolver::Env { base, resolved } = &self.resolver {
+            // only from_env reads the environment: new(..) and
+            // with_resolver(..) never fail on another tool's OIDC_* values
+            let config = loaf.section::<OidcConfig>()?;
             let mut c = (**base).clone();
             if c.issuer.is_empty() {
                 c.issuer = config

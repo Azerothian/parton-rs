@@ -367,3 +367,49 @@ async fn from_env_listens_on_parton_addr_or_its_alias() {
         );
     }
 }
+
+#[tokio::test]
+async fn blocks_that_together_cover_every_address_are_refused_and_broad_ones_warned() {
+    // no single /0, but every IPv4 address
+    let r = checks(
+        jam().with_env("PARTON_TRUSTED_PROXIES", "0.0.0.0/1, 128.0.0.0/1"),
+        "production",
+        AxumSlice::bind("127.0.0.1:0"),
+    )
+    .await;
+    assert!(
+        r.refusals().any(|p| p.setting == "PARTON_TRUSTED_PROXIES"),
+        "{r}"
+    );
+    // broader than a /8: a warning, even in production
+    for blocks in ["10.0.0.0/7", "fd00::/12"] {
+        let r = checks(
+            jam().with_env("PARTON_TRUSTED_PROXIES", blocks),
+            "production",
+            AxumSlice::bind("127.0.0.1:0"),
+        )
+        .await;
+        assert!(!r.is_refused(), "{r}");
+        assert!(
+            r.warnings().any(|p| p.setting == "PARTON_TRUSTED_PROXIES"),
+            "{blocks}: {r}"
+        );
+    }
+}
+
+/// A canonical name set to only whitespace is unset: the alias is read.
+#[tokio::test]
+async fn whitespace_in_the_parton_name_falls_through_to_the_alias() {
+    let c = config(jam().with_envs([
+        ("PARTON_TRUSTED_PROXIES", " "),
+        ("TRUSTED_PROXIES", "10.0.0.0/8"),
+        ("PARTON_REDIS_URL", "\t"),
+        ("REDIS_URL", "redis://old:6379"),
+    ]))
+    .await;
+    assert_eq!(c.trusted_proxies, Some(cidrs("10.0.0.0/8")));
+    assert_eq!(
+        c.redis_url.as_ref().map(|u| u.expose().as_str()),
+        Some("redis://old:6379")
+    );
+}

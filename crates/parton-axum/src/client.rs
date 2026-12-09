@@ -76,6 +76,57 @@ impl Cidr {
         self.prefix == 0
     }
 
+    /// Whether the block is broader than a `/8` (IPv4) or a `/16` (IPv6):
+    /// wider than any one proxy fleet's own addresses should be.
+    pub fn is_broad(&self) -> bool {
+        self.prefix < if self.addr.is_ipv4() { 8 } else { 16 }
+    }
+
+    /// The block's first and last address, as numbers in its family.
+    fn range(&self) -> (u128, u128) {
+        let (bits, width) = match self.addr {
+            IpAddr::V4(v) => (u128::from(u32::from(v)), 32u32),
+            IpAddr::V6(v) => (u128::from(v), 128u32),
+        };
+        let host = width - u32::from(self.prefix);
+        let mask = if host == 128 {
+            u128::MAX
+        } else {
+            (1u128 << host) - 1
+        };
+        (bits & !mask, (bits & !mask) | mask)
+    }
+
+    /// Whether `blocks` together cover every IPv4 address or every IPv6
+    /// address (`0.0.0.0/0`, or `0.0.0.0/1` with `128.0.0.0/1`, ...):
+    /// trusting them as proxies lets any client choose its address.
+    pub fn cover_every_address(blocks: &[Cidr]) -> bool {
+        [(true, u128::from(u32::MAX)), (false, u128::MAX)]
+            .into_iter()
+            .any(|(v4, max)| {
+                let mut ranges: Vec<(u128, u128)> = blocks
+                    .iter()
+                    .filter(|b| b.addr.is_ipv4() == v4)
+                    .map(Cidr::range)
+                    .collect();
+                ranges.sort_unstable();
+                // the next address not yet covered
+                let mut next = 0u128;
+                for (start, end) in ranges {
+                    if start > next {
+                        return false;
+                    }
+                    if end >= next {
+                        match end.checked_add(1) {
+                            Some(n) if end < max => next = n,
+                            _ => return true,
+                        }
+                    }
+                }
+                false
+            })
+    }
+
     /// A comma- or space-separated list (`PARTON_TRUSTED_PROXIES`); empty:
     /// none.
     pub fn parse_list(s: &str) -> Result<Vec<Cidr>, CidrError> {
@@ -328,5 +379,46 @@ mod tests {
         let ip = client_address(&trusted, Some(proxy), &h);
         assert_ne!(ip, "10.0.0.2");
         assert!(ip.parse::<IpAddr>().is_err(), "{ip}");
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::Cidr;
+
+    fn blocks(s: &str) -> Vec<Cidr> {
+        Cidr::parse_list(s).unwrap()
+    }
+
+    #[test]
+    fn blocks_that_together_cover_a_family_are_every_address() {
+        for s in [
+            "0.0.0.0/0",
+            "::/0",
+            "0.0.0.0/1, 128.0.0.0/1",
+            "128.0.0.0/1 10.0.0.0/8 0.0.0.0/1",
+            "::/1, 8000::/1",
+            "0.0.0.0/2, 64.0.0.0/2, 128.0.0.0/1",
+        ] {
+            assert!(Cidr::cover_every_address(&blocks(s)), "{s}");
+        }
+        for s in [
+            "",
+            "10.0.0.0/8",
+            "0.0.0.0/1",
+            "0.0.0.0/1, 128.0.0.0/2",
+            "0.0.0.0/1, ::/1",
+            "::/1, 8000::/2",
+        ] {
+            assert!(!Cidr::cover_every_address(&blocks(s)), "{s}");
+        }
+    }
+
+    #[test]
+    fn broad_blocks() {
+        assert!(blocks("0.0.0.0/7")[0].is_broad());
+        assert!(!blocks("10.0.0.0/8")[0].is_broad());
+        assert!(blocks("fd00::/15")[0].is_broad());
+        assert!(!blocks("fd00::/16")[0].is_broad());
     }
 }
