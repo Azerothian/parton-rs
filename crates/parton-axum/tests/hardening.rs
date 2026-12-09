@@ -34,7 +34,8 @@ impl Routes {
         Ok(r.route("/ip", get(ip))
             .route("/sleep/{ms}", get(sleep))
             .route("/sse", get(sse))
-            .route("/ws", get(ws)))
+            .route("/ws", get(ws))
+            .route("/raw", get(raw)))
     }
 
     #[on(events::SHUTDOWN)]
@@ -73,6 +74,45 @@ async fn ws(up: WebSocketUpgrade) -> Response {
             }
         }
     })
+}
+
+/// Set when `/raw`'s reader saw its socket end.
+static RAW_READER_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A raw upgrade, read and written from two tasks (`tokio::io::split`):
+/// the reader parks first, the writer polls the socket last.
+async fn raw(mut req: axum::extract::Request) -> Response {
+    let on = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let Ok(up) = on.await else { return };
+        let (mut r, mut w) = tokio::io::split(hyper_util::rt::TokioIo::new(up));
+        let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader = tokio::spawn(async move {
+            let mut b = [0u8; 16];
+            // the client never sends: parked here until the socket ends
+            while let Ok(n) = r.read(&mut b).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            RAW_READER_ENDED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = ended_tx.send(());
+            r
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = w.write_all(b"hi").await;
+        let _ = w.flush().await;
+        // hold the write half (not polling it) until the reader is done
+        let _ = ended_rx.await;
+        let r = reader.await;
+        drop((r, w));
+    });
+    Response::builder()
+        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
+        .header(axum::http::header::CONNECTION, "upgrade")
+        .header(axum::http::header::UPGRADE, "raw")
+        .body(axum::body::Body::empty())
+        .unwrap()
 }
 
 /// Settings the environment cannot change: no trusted proxies, no limit,
@@ -409,4 +449,42 @@ async fn limits_out_of_range_fail_start() {
         assert!(loaf.start().await.is_err());
         assert!(!loaf.get::<AxumSlice>().unwrap().is_serving());
     }
+}
+
+#[tokio::test]
+async fn an_upgraded_socket_split_across_tasks_is_closed_in_both_directions() {
+    let (loaf, addr, _) = start(axum().shutdown_timeout(Duration::from_secs(5))).await;
+
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /raw HTTP/1.1\r\nHost: t\r\nConnection: upgrade\r\nUpgrade: raw\r\n\r\n")
+        .await
+        .unwrap();
+    // the 101, then what the writer sent (so it polled the socket last)
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !(buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.ends_with(b"hi")) {
+        let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut chunk))
+            .await
+            .expect("no upgrade")
+            .unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&buf));
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    assert!(
+        buf.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&buf)
+    );
+    assert!(!RAW_READER_ENDED.load(std::sync::atomic::Ordering::SeqCst));
+
+    // the drain ends at once (no request in flight): the parked reader is
+    // woken although the writer was the last to poll
+    loaf.shutdown().await.unwrap();
+    let woke = tokio::time::timeout(Duration::from_secs(3), async {
+        while !RAW_READER_ENDED.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(woke.is_ok(), "the reader was never woken by the cut");
 }

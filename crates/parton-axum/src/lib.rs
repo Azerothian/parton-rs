@@ -22,7 +22,13 @@
 //!   still streaming, such as an event stream, is cut). Upgraded
 //!   connections (websockets) never finish on their own: they are closed
 //!   once the drain ends (every request done, or the timeout), and their
-//!   handlers get [`DRAIN_GRACE`] to let go of them.
+//!   handlers get [`DRAIN_GRACE`] to let go of them. A websocket over
+//!   cleartext HTTP/2 (h2c, extended `CONNECT`) is a stream of its HTTP/2
+//!   connection, not an upgraded one: it is not cut when the drain ends but
+//!   holds its connection open, like a request in flight, until the timeout
+//!   and [`DRAIN_GRACE`] have passed (then the connection is closed).
+//!   Browsers use HTTP/2 only over TLS, so behind a TLS-terminating proxy
+//!   speaking HTTP/1.1 to the app this does not arise.
 //!
 //! **Connections.** At most [`AxumSlice::max_connections`] at once
 //! (default [`DEFAULT_MAX_CONNECTIONS`], `PARTON_HTTP_MAX_CONNECTIONS`, `0`
@@ -311,14 +317,23 @@ impl AxumSlice {
                 None => DEFAULT_IDLE_TIMEOUT,
             },
         };
+        // name where an out-of-range value came from
         if max_connections > MAX_CONNECTIONS_LIMIT {
+            let from = match self.max_connections {
+                Some(_) => "AxumSlice::max_connections",
+                None => ENV_MAX_CONNECTIONS,
+            };
             return Err(format!(
-                "{ENV_MAX_CONNECTIONS}: {max_connections} connections is more than {MAX_CONNECTIONS_LIMIT}"
+                "{from}: {max_connections} connections is more than {MAX_CONNECTIONS_LIMIT}"
             ));
         }
         if idle_timeout > MAX_IDLE_TIMEOUT {
+            let from = match self.idle_timeout {
+                Some(_) => "AxumSlice::idle_timeout",
+                None => ENV_IDLE_TIMEOUT,
+            };
             return Err(format!(
-                "{ENV_IDLE_TIMEOUT}: {idle_timeout:?} is longer than {MAX_IDLE_TIMEOUT:?}"
+                "{from}: {idle_timeout:?} is longer than {MAX_IDLE_TIMEOUT:?}"
             ));
         }
         Ok(Settings {
@@ -686,15 +701,18 @@ mod tests {
                 .unwrap_err();
             assert!(err.starts_with(k), "{err}");
         }
-        // the builder's values are checked too
-        assert!(AxumSlice::bind("127.0.0.1:0")
+        // the builder's values are checked too, and the error names the
+        // builder method, not the variable
+        let err = AxumSlice::bind("127.0.0.1:0")
             .max_connections(usize::MAX)
             .settle(env(&[]))
-            .is_err());
-        assert!(AxumSlice::bind("127.0.0.1:0")
+            .unwrap_err();
+        assert!(err.starts_with("AxumSlice::max_connections:"), "{err}");
+        let err = AxumSlice::bind("127.0.0.1:0")
             .idle_timeout(Duration::MAX)
             .settle(env(&[]))
-            .is_err());
+            .unwrap_err();
+        assert!(err.starts_with("AxumSlice::idle_timeout:"), "{err}");
         assert!(AxumSlice::bind("127.0.0.1:0")
             .max_connections(MAX_CONNECTIONS_LIMIT)
             .idle_timeout(MAX_IDLE_TIMEOUT)
