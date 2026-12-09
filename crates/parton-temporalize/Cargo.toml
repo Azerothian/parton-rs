@@ -25,6 +25,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+# tests/fence_ddl.rs (Postgres)
+parton-sea-orm = { workspace = true, features = ["postgres"] }
 # the live Temporal test's workflow (an untyped per-model activity call and
 # a header-stamping interceptor)
 temporalio-sdk = { workspace = true }

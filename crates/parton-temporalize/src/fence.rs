@@ -27,7 +27,7 @@
 
 use gqlize::ormize::adapter::Stmt;
 use gqlize::ormize::OrmError;
-use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
+use parton_sea_orm::ddl::{DdlObject, StartupDdl};
 use parton_sea_orm::SeaOrmSlice;
 use sandwich::Loaf;
 use sea_orm::sea_query::Value as SqlValue;
@@ -57,8 +57,10 @@ pub enum Fenced {
 /// What the fence of a refused record says (the caller took the key).
 const ABANDONED: &str = "parton_write_fence: abandoned";
 
-/// The fence's table and function, idempotent (run as the owner, under an
-/// advisory lock so processes starting together do not race).
+/// The fence's table and function, idempotent (run as the owner). Run only
+/// through [`startup_ddl`]: the `lock_timeout` and the advisory lock that
+/// keeps processes starting together from racing come from `StartupDdl`
+/// (`parton_sea_orm::ddl`), not from this text.
 pub(crate) fn ddl() -> Vec<String> {
     vec![
         "CREATE TABLE IF NOT EXISTS parton_write_fences (
@@ -99,26 +101,29 @@ pub(crate) fn ddl() -> Vec<String> {
     ]
 }
 
-/// Install the fence (see [`ddl`]) on the system connection: skipped when
-/// its index and function carry the text's marker (no lock on
-/// `parton_write_fences`, which fenced writes use), else under a lock
-/// timeout; an out-of-date fence that cannot be had stays until a later
-/// start.
-pub(crate) async fn install(db: &sea_orm::DatabaseConnection) -> Result<(), sea_orm::DbErr> {
-    let outcome = StartupDdl::new(
+/// The fence (see [`ddl`]) as startup DDL of the security class: its table
+/// (grants), index and function carry the marker and their fingerprints.
+pub fn startup_ddl() -> StartupDdl {
+    StartupDdl::new(
         "temporalize.fence",
         ddl().join(";\n"),
         vec![
+            DdlObject::table("parton_write_fences"),
             DdlObject::index("parton_write_fences_at"),
             DdlObject::function("parton_write_committed(text, jsonb)"),
         ],
     )
-    .ensure(db)
-    .await?;
-    if let DdlOutcome::Deferred(e) = outcome {
-        tracing::warn!(error = %e, "temporalize: the write fence is out of date and its table stayed locked");
-    }
-    Ok(())
+}
+
+/// Install the fence on the system connection with
+/// [`StartupDdl::ensure_at_start`]: skipped when current (no lock on
+/// `parton_write_fences`, which fenced writes use), else under a lock
+/// timeout (the `lock_timeout` and the advisory lock come from
+/// `StartupDdl`), retried; a fence that stays out of date refuses the start
+/// (or, with `PARTON_DDL_ALLOW_STALE`, makes it unhealthy until a
+/// background retry applies it).
+pub(crate) async fn install(db: &sea_orm::DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+    startup_ddl().ensure_at_start(db).await.map(|_| ())
 }
 
 /// The engine's commit fence: a fenced write records itself in its own

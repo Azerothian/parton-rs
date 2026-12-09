@@ -18,7 +18,11 @@ schema-sync = ["sea-orm/schema-sync"]
 [dependencies]
 sandwich = { workspace = true }
 sea-orm = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "rt"] }
+tracing = { workspace = true }
+sha2 = "0.10"
+# the deferred startup DDL gauge, registered on parton-metrics' registry
+prometheus = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "net", "io-util"] }

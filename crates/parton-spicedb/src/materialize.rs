@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
+use parton_sea_orm::ddl::{DdlObject, StartupDdl};
 use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
 use sandwich::{events, slice, Error, Loaf};
 use sea_orm::sea_query::{ExprTrait, OnConflict, Query};
@@ -2478,14 +2478,10 @@ impl MaterializerSlice {
         if db.get_database_backend() == sea_orm::DbBackend::Postgres {
             // the version triggers and functions: skipped when current (no
             // lock on `authz_grant` / `authz_member`), else under a lock
-            // timeout (requests write those tables)
-            if let DdlOutcome::Deferred(e) = version_ddl().ensure(&db).await.map_err(db_err)? {
-                tracing::warn!(
-                    error = %e,
-                    "materializer: its triggers and functions are out of date and the tables stayed \
-                     locked; the installed ones are kept until a later start"
-                );
-            }
+            // timeout (requests write those tables); security DDL (the
+            // put-back): a start that cannot apply it fails (see
+            // `parton_sea_orm::ddl`)
+            version_ddl().ensure_at_start(&db).await.map_err(db_err)?;
             // one instance at a time: concurrent `CREATE OR REPLACE` collide
             let txn = db.begin().await.map_err(db_err)?;
             txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('parton.authz.ddl'))")

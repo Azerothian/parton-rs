@@ -37,7 +37,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 
 use parton_sea_orm::ddl::{
-    lock_timeout_sql, retry_lock_timeout, DdlObject, DdlOutcome, StartupDdl, DDL_LOCK_TIMEOUT,
+    lock_timeout_sql, retry_lock_timeout, DdlObject, StartupDdl, DDL_LOCK_TIMEOUT,
 };
 
 use crate::client::{Authz, Consistency, Filter, Object, Rel, Subject, Update};
@@ -1075,10 +1075,12 @@ fn set_functions() -> String {
 /// on `READY` (it alone knows which sets a relation feeds). Postgres only.
 ///
 /// A start where nothing changed (this version recorded, its functions
-/// installed, the tables and set functions carrying [`queue_ddl_marker`])
-/// reads the catalog only: no lock on the queue tables, which the copies'
+/// installed and each carrying this build's marker and its own fingerprint:
+/// [`queue_ddl`]) reads the catalog only: no lock on the queue tables, which the copies'
 /// triggers write in requests. Otherwise it runs under a lock timeout
-/// ([`parton_sea_orm::ddl::DDL_LOCK_TIMEOUT`]), retried, then fails.
+/// ([`parton_sea_orm::ddl::DDL_LOCK_TIMEOUT`]), retried, then fails (the
+/// start fails: security DDL). A function changed out of band (body or
+/// grants) is reinstalled here and by [`repair_queue_functions`].
 pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
     db: &C,
 ) -> Result<bool, sea_orm::DbErr> {
@@ -1101,37 +1103,45 @@ pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
     .await
 }
 
-/// The comment the set functions carry once [`QUEUE_TABLES`] and
-/// [`SET_FUNCTIONS`] of this build ran.
-fn queue_ddl_marker() -> String {
+/// The copy functions of this build as one [`StartupDdl`] (never run as
+/// such: [`ensure_queue_ddl`] installs them by version): its marker and the
+/// functions' fingerprints (their definitions and grants) say whether what
+/// is installed is exactly this build's, so a function replaced or granted
+/// out of band is put back.
+fn queue_ddl() -> StartupDdl {
     StartupDdl::new(
         "authz.copy",
-        format!("{QUEUE_TABLES}{}", set_functions()),
-        vec![],
+        format!("{QUEUE_TABLES}{}{}", queue_functions(), set_functions()),
+        COPY_FUNCTIONS
+            .iter()
+            .map(|f| DdlObject::function(*f))
+            .collect(),
     )
-    .marker()
 }
 
-const REVOKE_SET_SIGNATURE: &str = "parton_authz_revoke_set(text[], text[], text[], text, text[])";
+/// Every function of [`QUEUE_FUNCTIONS`] and [`SET_FUNCTIONS`].
+const COPY_FUNCTIONS: [&str; 6] = [
+    "parton_authz_revoke(text, text, text, text, text)",
+    "parton_authz_add(text, text, text, text, text, bigint)",
+    "parton_authz_revoke_object(text, text, text, text, text)",
+    "parton_copy_enqueue()",
+    "parton_authz_revoke_set(text[], text[], text[], text, text[])",
+    "parton_authz_add_set(text[], text[], text[], text, text[], bigint)",
+];
 
 /// Whether [`ensure_queue_ddl`] has nothing to do (catalog reads only).
 async fn queue_ddl_current<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
     let row = db
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_string(
             DbBackend::Postgres,
-            "SELECT to_regclass('public.authz_copy_ddl') IS NOT NULL AS t, \
-             obj_description(to_regprocedure($1), 'pg_proc') AS d",
-            [REVOKE_SET_SIGNATURE.into()],
+            "SELECT to_regclass('public.authz_copy_ddl') IS NOT NULL AS t",
         ))
         .await?;
     let table = row
         .as_ref()
         .and_then(|r| r.try_get::<bool>("", "t").ok())
         .unwrap_or(false);
-    let marked = row
-        .and_then(|r| r.try_get::<Option<String>>("", "d").ok().flatten())
-        .is_some_and(|d| d == queue_ddl_marker());
-    if !(table && marked) {
+    if !(table && queue_ddl().state(db).await?.0) {
         return Ok(false);
     }
     let have: Option<i32> = db
@@ -1158,6 +1168,10 @@ async fn queue_ddl_in<T: ConnectionTrait>(txn: &T) -> Result<bool, sea_orm::DbEr
         .await?
         .and_then(|r| r.try_get::<i32>("", "version").ok());
     let install = have.is_none_or(|v| v < COPY_DDL_VERSION);
+    // this version's functions, changed out of band (a body or a grant)
+    let drifted = have == Some(COPY_DDL_VERSION)
+        && functions_are_mine(txn).await?
+        && !queue_ddl().state(txn).await?.0;
     if install {
         txn.execute_unprepared(&queue_functions()).await?;
         txn.execute_raw(Statement::from_sql_and_values(
@@ -1175,6 +1189,12 @@ async fn queue_ddl_in<T: ConnectionTrait>(txn: &T) -> Result<bool, sea_orm::DbEr
             "copies: an older version's functions replaced these (an old process started after the upgrade); reinstalled"
         );
         txn.execute_unprepared(&queue_functions()).await?;
+    } else if drifted {
+        tracing::error!(
+            mine = COPY_DDL_VERSION,
+            "copies: the copy functions were changed out of band; reinstalled"
+        );
+        txn.execute_unprepared(&queue_functions()).await?;
     } else if have.is_some_and(|v| v > COPY_DDL_VERSION) {
         tracing::info!(
             installed = have,
@@ -1183,11 +1203,10 @@ async fn queue_ddl_in<T: ConnectionTrait>(txn: &T) -> Result<bool, sea_orm::DbEr
         );
     }
     txn.execute_unprepared(&set_functions()).await?;
-    txn.execute_unprepared(&format!(
-        "COMMENT ON FUNCTION {REVOKE_SET_SIGNATURE} IS '{}'",
-        queue_ddl_marker()
-    ))
-    .await?;
+    if have.is_none_or(|v| v <= COPY_DDL_VERSION) {
+        // this build's functions: marked with their fingerprints
+        queue_ddl().mark(txn).await?;
+    }
     Ok(install)
 }
 
@@ -1212,13 +1231,16 @@ async fn functions_are_mine<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm:
 
 /// Put this version's copy functions back if a process of a version from
 /// before the version table (which replaced them on every start, with no
-/// version check) replaced them after the upgrade. Only while this version
-/// is the one recorded; cheap (one catalog read) when nothing changed. The
-/// materializer runs it on every sweep.
+/// version check) replaced them after the upgrade, or one was changed out
+/// of band (its definition or grants no longer match its fingerprint).
+/// Only while this version is the one recorded; cheap (catalog reads) when
+/// nothing changed. The materializer runs it on every sweep.
 pub async fn repair_queue_functions<C: ConnectionTrait + TransactionTrait>(
     db: &C,
 ) -> Result<bool, sea_orm::DbErr> {
-    if db.get_database_backend() != DbBackend::Postgres || functions_are_mine(db).await? {
+    if db.get_database_backend() != DbBackend::Postgres
+        || (functions_are_mine(db).await? && queue_functions_intact(db).await?)
+    {
         return Ok(false);
     }
     let txn = db.begin().await?;
@@ -1231,17 +1253,51 @@ pub async fn repair_queue_functions<C: ConnectionTrait + TransactionTrait>(
         ))
         .await?
         .and_then(|r| r.try_get::<i32>("", "version").ok());
-    let repair = have == Some(COPY_DDL_VERSION) && !functions_are_mine(&txn).await?;
+    let repair = have == Some(COPY_DDL_VERSION)
+        && !(functions_are_mine(&txn).await? && queue_functions_intact(&txn).await?);
     if repair {
         tracing::error!(
             mine = COPY_DDL_VERSION,
-            "copies: an older version's functions replaced these (an old process started after the upgrade); reinstalled"
+            "copies: the copy functions were replaced (an old process started after the upgrade, \
+             or a change out of band); reinstalled"
         );
         txn.execute_unprepared(&queue_functions()).await?;
         txn.execute_unprepared(&set_functions()).await?;
+        queue_ddl().mark(&txn).await?;
     }
     txn.commit().await?;
     Ok(repair)
+}
+
+/// Whether the copy functions match the fingerprints they were marked with
+/// (unmarked, as before the marks: taken as intact, the version check
+/// decides).
+async fn queue_functions_intact<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
+    let ddl = queue_ddl();
+    if ddl.state(db).await?.0 {
+        return Ok(true);
+    }
+    // marked by another build (another marker) or never: not ours to judge
+    let marker = ddl.marker();
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT count(*) FILTER (WHERE starts_with(coalesce(obj_description(to_regprocedure(f), 'pg_proc'), ''), $2))::bigint AS n \
+             FROM unnest($1::text[]) f",
+            [
+                COPY_FUNCTIONS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .into(),
+                marker.into(),
+            ],
+        ))
+        .await?;
+    let marked = row
+        .and_then(|r| r.try_get::<i64>("", "n").ok())
+        .unwrap_or(0);
+    Ok(marked == 0)
 }
 
 /// The pending removals of copy `key` (for one resource, or all) no sync
@@ -1327,11 +1383,14 @@ pub fn trigger_name(source: &str, copy: &RelationCopy) -> String {
 /// syncs them. Idempotent; the triggers `source` installed earlier for
 /// copies no longer listed are dropped (with their queued rows). Postgres
 /// only (a no-op elsewhere).
-pub async fn install_triggers<C: ConnectionTrait + TransactionTrait>(
+pub async fn install_triggers<C>(
     db: &C,
     source: &str,
     copies: &[RelationCopy],
-) -> Result<(), SyncError> {
+) -> Result<(), SyncError>
+where
+    C: ConnectionTrait + TransactionTrait + Clone + Send + Sync + 'static,
+{
     if db.get_database_backend() != DbBackend::Postgres {
         return Ok(());
     }
@@ -1413,23 +1472,18 @@ pub async fn install_triggers<C: ConnectionTrait + TransactionTrait>(
             f = if c.filter.is_some() { "filtered" } else { "plain" },
             ft = c.filter.as_deref().unwrap_or_default().replace('\'', "''"),
         );
-        let outcome = StartupDdl::new(
+        // security DDL: an old trigger (other arguments, a filter added
+        // or dropped, disabled out of band) can leave a removal unrevoked,
+        // so a start that cannot apply it fails (or, allowed, is unhealthy
+        // until a background retry applies it: `parton_sea_orm::ddl`)
+        StartupDdl::new(
             format!("copy.{n}"),
             ddl,
             vec![DdlObject::trigger(c.table.clone(), n.clone())],
         )
-        .ensure(db)
+        .ensure_at_start(db)
         .await
         .map_err(|e| failed(&e))?;
-        if let DdlOutcome::Deferred(e) = outcome {
-            tracing::warn!(
-                table = %c.table,
-                trigger = %n,
-                error = %e,
-                "copies: the trigger is out of date and its table stayed locked; the installed one \
-                 is kept until a later start"
-            );
-        }
     }
     Ok(())
 }

@@ -1050,3 +1050,112 @@ async fn a_direct_grant_keeps_a_held_member_unless_the_revoke_deletes_it() {
     app.stop().await;
     scratch.drop().await;
 }
+
+/// The row policies' DDL under a lock timeout: a changed file whose policy
+/// table stays locked (a request's transaction open on it) is tried
+/// `DDL_ATTEMPTS` times, each waiting `DDL_LOCK_TIMEOUT`, then fails; the
+/// policies and `authz_file_state` are as they were, and a start that
+/// applies the file (`on_start`) is refused. Once the transaction ends the
+/// file applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_policy_table_fails_the_apply_and_the_start() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _one = SERIAL.lock().await;
+    let scratch = Scratch::new(&url, "authz_policylock").await;
+    let app = start(&scratch.url, &endpoint, &key, FILE).await;
+    let changed = FILE.replace("state <> 'Hidden'", "state <> 'Gone'");
+    assert_ne!(changed, FILE);
+    let policies = || async {
+        let db = &app.db;
+        db.query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT string_agg(tablename || '.' || policyname || ':' || coalesce(qual, '') || '/' || coalesce(with_check, ''), '|' ORDER BY tablename, policyname) AS p, \
+             (SELECT string_agg(source || '=' || policies_sha, ',' ORDER BY source) FROM authz_file_state) AS s \
+             FROM pg_policies",
+        ))
+        .await
+        .unwrap()
+        .map(|r| {
+            (
+                r.try_get::<String>("", "p").unwrap(),
+                r.try_get::<String>("", "s").unwrap(),
+            )
+        })
+        .unwrap()
+    };
+    let before = policies().await;
+    assert!(before.0.contains("'Hidden'"), "{}", before.0);
+
+    // a request's transaction, open on `locations`
+    let hold = app.db.begin().await.unwrap();
+    hold.execute_unprepared("INSERT INTO clients VALUES (9500, 'held'); INSERT INTO locations VALUES (95000, 9500, 'Visible')")
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let e = apply(&app.loaf, &changed, false)
+        .await
+        .expect_err("applied through the lock")
+        .to_string();
+    let took = t.elapsed();
+    assert!(
+        parton_sea_orm::ddl::is_lock_timeout_message(&e),
+        "not a lock timeout: {e}"
+    );
+    // every try waited its lock timeout
+    let least = parton_sea_orm::ddl::DDL_LOCK_TIMEOUT * parton_sea_orm::ddl::DDL_ATTEMPTS;
+    assert!(
+        took >= least && took < least + Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert_eq!(
+        policies().await,
+        before,
+        "the policies or their state changed"
+    );
+
+    // a start that applies the file is refused
+    // (the tables exist: the schema is not applied again)
+    let (second, report) = Jam::new("authz-policylock")
+        .slice(connect(&scratch.url, SchemaMode::None))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint.to_string(), key.to_string()))
+        .slice(PartonAuthzSlice)
+        .slice(common::App)
+        .slice(RoleMembershipSlice::default())
+        .slice(
+            AuthzFile::from_yaml(&changed)
+                .unwrap()
+                .materialize(MaterializerSlice::new()),
+        )
+        .slice(
+            AuthzFileSlice::new(AuthzFile::from_yaml(&changed).unwrap())
+                .on_start(true)
+                .follow_copies(false),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let e = second
+        .initialize()
+        .await
+        .expect_err("the start applied through the lock")
+        .to_string();
+    assert!(
+        parton_sea_orm::ddl::is_lock_timeout_message(&e),
+        "the start failed otherwise: {e}"
+    );
+    second.shutdown().await.ok();
+    assert_eq!(policies().await, before);
+
+    // the transaction ends: the file applies
+    hold.rollback().await.unwrap();
+    apply(&app.loaf, &changed, false).await.unwrap();
+    let after = policies().await;
+    assert!(after.0.contains("'Gone'"), "{}", after.0);
+    assert_ne!(after.1, before.1, "authz_file_state did not follow");
+    app.loaf.shutdown().await.ok();
+    scratch.drop().await;
+}

@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
+use parton_sea_orm::ddl::{self, DdlObject, DdlOutcome, StartupDdl};
 use parton_spicedb::copy::{
     ensure_queue_ddl, install_triggers, repair_queue_functions, RelationCopy, COPY_DDL_VERSION,
 };
@@ -119,18 +119,24 @@ async fn the_copy_ddl_installs_only_over_an_older_version() {
         .await
         .contains("authz_revoke_rules"));
 
-    // the same version installed already (by another process): never again
-    db.execute_unprepared(OTHER_ADD).await.unwrap();
+    // the same version installed already: not installed again (the
+    // version is not), but a function changed since (its definition no
+    // longer matches the fingerprint it was marked with) is put back
+    let installed = src(db, "parton_authz_add").await;
     assert!(
         !ensure_queue_ddl(db).await.unwrap(),
         "reinstalled over the same version"
     );
-    assert!(src(db, "parton_authz_add")
-        .await
-        .contains("another process"));
+    db.execute_unprepared(OTHER_ADD).await.unwrap();
+    assert!(
+        !ensure_queue_ddl(db).await.unwrap(),
+        "the version was installed again"
+    );
+    assert_eq!(src(db, "parton_authz_add").await, installed);
     assert_eq!(version(db).await, i64::from(COPY_DDL_VERSION));
 
     // a newer version's: left as they are, the version too
+    db.execute_unprepared(OTHER_ADD).await.unwrap();
     db.execute_unprepared(&format!(
         "UPDATE authz_copy_ddl SET version = {}",
         COPY_DDL_VERSION + 1
@@ -464,5 +470,167 @@ async fn a_start_where_nothing_changed_takes_no_table_lock() {
     assert!(src(db, "members_probe").await.contains("PERFORM 1;"));
     assert_eq!(fresh.ensure(db).await.unwrap(), DdlOutcome::Applied);
     assert_eq!(fresh.ensure(db).await.unwrap(), DdlOutcome::Current);
+    s.drop().await;
+}
+
+/// A copy function changed out of band, its version marker kept (a body
+/// edited by hand, or a grant to everyone on a security definer): the
+/// materializer's sweep (`repair_queue_functions`) and the next start
+/// (`ensure_queue_ddl`) put this build's back.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_functions_changed_out_of_band_are_put_back() {
+    let Some(url) = url() else { return };
+    let s = Scratch::new(&url).await;
+    let db = &s.db;
+    db.execute_unprepared(TABLES).await.unwrap();
+    assert!(ensure_queue_ddl(db).await.unwrap());
+    assert!(
+        !repair_queue_functions(db).await.unwrap(),
+        "nothing to repair"
+    );
+    let original = src(db, "parton_authz_revoke").await;
+
+    // a body edited by hand that still carries the version's marker
+    let edited = format!(
+        "CREATE OR REPLACE FUNCTION parton_authz_revoke(rt text, o text, rel text, ut text, u text) \
+         RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS \
+         $f$\n-- parton-copy-ddl {COPY_DDL_VERSION}\nBEGIN /* edited */ RETURN false; END $f$"
+    );
+    db.execute_unprepared(&edited).await.unwrap();
+    assert!(
+        repair_queue_functions(db).await.unwrap(),
+        "the sweep missed it"
+    );
+    assert_eq!(src(db, "parton_authz_revoke").await, original);
+    assert!(!repair_queue_functions(db).await.unwrap(), "repaired twice");
+    db.execute_unprepared(&edited).await.unwrap();
+    assert!(!ensure_queue_ddl(db).await.unwrap(), "not a new version");
+    assert_eq!(
+        src(db, "parton_authz_revoke").await,
+        original,
+        "the start missed it"
+    );
+
+    // a security definer made executable by everyone
+    let public = "SELECT has_function_privilege('public', \
+                  'parton_authz_revoke_set(text[], text[], text[], text, text[])', 'EXECUTE')::text";
+    assert_eq!(one_text(db, public).await.as_deref(), Some("false"));
+    db.execute_unprepared(
+        "GRANT EXECUTE ON FUNCTION parton_authz_revoke_set(text[], text[], text[], text, text[]) TO PUBLIC",
+    )
+    .await
+    .unwrap();
+    assert!(!ensure_queue_ddl(db).await.unwrap());
+    assert_eq!(one_text(db, public).await.as_deref(), Some("false"));
+    // and current again: a start reads the catalog only
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(
+        "INSERT INTO authz_copy_pending (copy, resource, subject) VALUES ('c', '1', '1')",
+    )
+    .await
+    .unwrap();
+    let t = Instant::now();
+    assert!(!ensure_queue_ddl(db).await.unwrap());
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    hold.rollback().await.unwrap();
+    s.drop().await;
+}
+
+/// A copy whose trigger arguments changed (a filter added) while its table
+/// is locked: a security DDL. The start fails after the deadline, the old
+/// trigger kept; allowed to start stale, it is listed as deferred (the
+/// process unhealthy) and applied in the background once the lock is gone.
+/// A disabled copy trigger is enabled again by the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_trigger_changed_while_its_table_is_locked_fails_closed() {
+    let Some(url) = url() else { return };
+    let s = Scratch::new(&url).await;
+    let db = &s.db;
+    db.execute_unprepared(TABLES).await.unwrap();
+    db.execute_unprepared(
+        "CREATE TABLE grants_t (id int PRIMARY KEY, client_id int, user_id int, on_list boolean)",
+    )
+    .await
+    .unwrap();
+    let plain = RelationCopy::new(
+        "grants_t",
+        "client_id",
+        "client",
+        "member",
+        "user",
+        "user_id",
+    );
+    let filtered = plain.clone().filter("on_list");
+    let n = parton_spicedb::copy::trigger_name("app", &plain);
+    assert_eq!(n, parton_spicedb::copy::trigger_name("app", &filtered));
+    install_triggers(db, "app", std::slice::from_ref(&plain))
+        .await
+        .unwrap();
+    let args_sql = format!("SELECT encode(tgargs, 'escape') FROM pg_trigger WHERE tgname = '{n}'");
+    let args = || one_text(db, &args_sql);
+    assert!(args().await.unwrap().contains("plain"));
+
+    // disabled out of band: the next start enables it again
+    db.execute_unprepared(&format!("ALTER TABLE grants_t DISABLE TRIGGER \"{n}\""))
+        .await
+        .unwrap();
+    install_triggers(db, "app", std::slice::from_ref(&plain))
+        .await
+        .unwrap();
+    assert_eq!(
+        one_text(
+            db,
+            &format!("SELECT tgenabled::text FROM pg_trigger WHERE tgname = '{n}'")
+        )
+        .await
+        .as_deref(),
+        Some("O")
+    );
+
+    // a request's transaction, open on the table
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared("INSERT INTO grants_t VALUES (1, 1, 1, true)")
+        .await
+        .unwrap();
+    ddl::set_deadline(Some(Duration::from_millis(1500)));
+    ddl::set_allow_stale(Some(false));
+    let t = Instant::now();
+    let e = install_triggers(db, "app", std::slice::from_ref(&filtered))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("start refused"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(
+        args().await.unwrap().contains("plain"),
+        "the old trigger is kept"
+    );
+    let name = format!("copy.{n}");
+    assert!(!ddl::deferred().iter().any(|d| d.name == name));
+
+    // allowed: deferred, listed (unhealthy), applied once the lock is gone
+    ddl::set_allow_stale(Some(true));
+    install_triggers(db, "app", std::slice::from_ref(&filtered))
+        .await
+        .unwrap();
+    ddl::set_deadline(None);
+    ddl::set_allow_stale(None);
+    assert!(
+        ddl::deferred_security().contains(&name),
+        "{:?}",
+        ddl::deferred()
+    );
+    assert!(args().await.unwrap().contains("plain"));
+    hold.rollback().await.unwrap();
+    let t = Instant::now();
+    while ddl::deferred().iter().any(|d| d.name == name) {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "not applied in the background"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let now = args().await.unwrap();
+    assert!(now.contains("filtered") && now.contains("on_list"), "{now}");
     s.drop().await;
 }

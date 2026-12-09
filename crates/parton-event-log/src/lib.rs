@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
+use parton_sea_orm::ddl::{DdlObject, StartupDdl};
 use parton_sea_orm::{Db, DB_READY};
 use sandwich::{slice, Error, ResultExt};
 use sea_orm::DbBackend;
@@ -71,7 +71,10 @@ pub fn ddl(table: &str) -> Result<String, Error> {
     ))
 }
 
-/// [`ddl`] as startup DDL (its functions and triggers carry its marker).
+/// [`ddl`] as startup DDL (its functions and triggers carry its marker), of
+/// the maintenance class: a log whose triggers cannot be had at a start
+/// keeps the installed version and is retried in the background (see
+/// `parton_sea_orm::ddl`).
 pub fn startup_ddl(table: &str) -> Result<StartupDdl, Error> {
     let t = ident(table)?;
     Ok(StartupDdl::new(
@@ -83,7 +86,8 @@ pub fn startup_ddl(table: &str) -> Result<StartupDdl, Error> {
             DdlObject::trigger(t, format!("{t}_log_write")),
             DdlObject::trigger(format!("{t}_log"), format!("{t}_log_append_only")),
         ],
-    ))
+    )
+    .maintenance())
 }
 
 #[slice(name = "event-log", depends(parton_sea_orm::SeaOrmSlice))]
@@ -106,17 +110,12 @@ impl EventLogSlice {
             return Ok(());
         }
         for t in &self.tables {
-            // skipped when the log's triggers and functions carry this
-            // text's marker (no lock on the logged table), else under a
-            // lock timeout; an out-of-date log that cannot be had stays as
-            // it is until a later start
-            if let DdlOutcome::Deferred(e) = startup_ddl(t)?.ensure(&*db).await.handler_err()? {
-                tracing::warn!(
-                    table = %t,
-                    error = %e,
-                    "event log: the triggers are out of date and the table stayed locked"
-                );
-            }
+            // skipped when the log's triggers and functions are current
+            // (no lock on the logged table), else under a lock timeout; an
+            // out-of-date log that cannot be had keeps the installed
+            // version and is retried in the background (logged, listed in
+            // `parton_sea_orm::ddl::deferred`)
+            startup_ddl(t)?.ensure_at_start(&*db).await.handler_err()?;
         }
         Ok(())
     }
