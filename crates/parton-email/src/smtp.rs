@@ -6,6 +6,7 @@ use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use sandwich::config::{Env, FromEnv};
 use sandwich::Error;
 
 use crate::entities::email_template_attachment;
@@ -82,34 +83,16 @@ impl SmtpConfig {
         self
     }
 
-    /// `SMTP_HOST` and `EMAIL_FROM` (required), `SMTP_PORT`,
-    /// `SMTP_SECURITY` (`none`, `starttls` (default), `tls`),
-    /// `SMTP_USERNAME`, `SMTP_PASSWORD`.
+    /// From the process environment ([`EmailConfig`](crate::EmailConfig)):
+    /// `PARTON_SMTP_HOST` and `PARTON_EMAIL_FROM` (required),
+    /// `PARTON_SMTP_PORT`, `PARTON_SMTP_SECURITY` (`none`, `starttls`
+    /// (default), `tls`), `PARTON_SMTP_USERNAME`, `PARTON_SMTP_PASSWORD`;
+    /// each also read under its old name without `PARTON_` (`SMTP_HOST`,
+    /// `EMAIL_FROM`, ...). Empty or only whitespace is unset.
     pub fn from_env() -> Result<Self, Error> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let host = var("SMTP_HOST").ok_or_else(|| Error::msg("SMTP_HOST is not set"))?;
-        let from = var("EMAIL_FROM").ok_or_else(|| Error::msg("EMAIL_FROM is not set"))?;
-        let mut c = SmtpConfig::new(host, from);
-        if let Some(p) = var("SMTP_PORT") {
-            c.port = Some(
-                p.parse()
-                    .map_err(|_| Error::msg(format!("SMTP_PORT is not a port: {p}")))?,
-            );
-        }
-        c.security = match var("SMTP_SECURITY").as_deref() {
-            None | Some("starttls") => SmtpSecurity::StartTls,
-            Some("tls") => SmtpSecurity::Tls,
-            Some("none") => SmtpSecurity::None,
-            Some(other) => {
-                return Err(Error::msg(format!(
-                    "SMTP_SECURITY must be none, starttls or tls, not {other}"
-                )))
-            }
-        };
-        c.username = var("SMTP_USERNAME");
-        c.password = var("SMTP_PASSWORD");
-        c.sender()?;
-        Ok(c)
+        let c = crate::EmailConfig::from_env(&Env::process()).map_err(Error::Section)?;
+        c.smtp()?
+            .ok_or_else(|| Error::msg(format!("{} is not set", crate::config::SMTP_HOST_VAR)))
     }
 
     pub(crate) fn sender(&self) -> Result<Mailbox, Error> {

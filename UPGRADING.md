@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [Email, files, auth-local and authz config sections](#email-files-auth-local-and-authz-config-sections-pr)
 - [axum, axum-oauth and cors config sections (#13)](#axum-axum-oauth-and-cors-config-sections-13)
 - [parton-config: PARTON_ENV and startup checks](#parton-config-parton_env-and-startup-checks-12)
 - [sandwich 7042a22 and config sections (#9)](#sandwich-7042a22-and-config-sections-9)
@@ -21,6 +22,69 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## Email, files, auth-local and authz config sections (#PR)
+
+Pull request #PR (merge commit: see `main`).
+
+**What changed.** The sandwich pin moves to `c179d64` (variable aliases,
+field metadata, `.env` files). `parton-email`, `parton-files`,
+`parton-auth-local` and `parton-authz` read their settings through config
+sections their slices declare, under `PARTON_*` names; the old names stay
+accepted as aliases (the canonical name wins when both are set):
+
+| Old (alias) | Canonical | Section |
+|---|---|---|
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USERNAME`, `SMTP_PASSWORD` | `PARTON_SMTP_*` | `EmailConfig` |
+| `EMAIL_FROM`, `EMAIL_TEMPLATES` | `PARTON_EMAIL_FROM`, `PARTON_EMAIL_TEMPLATES` | `EmailConfig` |
+| `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_*_TIMEOUT` | `PARTON_S3_*` | `FilesConfig` |
+| `RESET_URL` | `PARTON_RESET_URL` | `AuthLocalConfig` |
+| `AUTHZ_FILE` | `PARTON_AUTHZ_FILE` | `AuthzConfig` |
+
+New constructors read their section on `LOAD` (builder calls on top win):
+`EmailSlice::from_env()`, `FilesSlice::from_env()`,
+`AuthLocalSlice::from_env()`, `AuthzFileSlice::from_env_or(builtin_yaml)`.
+`new(..)` never reads the environment. `SmtpConfig::from_env()`,
+`S3Config::from_env()` and `StoreTimeouts::from_env()` keep their
+signatures and read the same names from the process environment.
+
+New startup checks (refused in production, a warning elsewhere): SMTP
+without TLS (`PARTON_SMTP_SECURITY=none`), an S3 endpoint or public
+endpoint over plain `http://`, and a reset page that is not `https://`,
+each only when the host is not `localhost`, `127.0.0.0/8` or `::1`. They
+apply to settings given in code too.
+
+**Who is affected.**
+
+- A bad value of any of these variables (a non-numeric
+  `SMTP_PORT`, an unknown `SMTP_SECURITY`, an S3 timeout that doesn't
+  parse, a `RESET_URL` that is not an absolute `http(s)://` URL) now fails
+  the slice at load, even when the app configures it in code.
+- Empty or whitespace-only values are unset. `S3Config::from_env` used to
+  take an empty `S3_ENDPOINT` as set.
+- A production deployment that sends SMTP in plain text, talks to S3 over
+  plain http, or links reset mails over http to another host refuses to
+  start once checks run (a slice contributing a check runs them).
+- `SmtpConfig::from_env` / `S3Config::from_env` errors name the canonical
+  variable (`PARTON_SMTP_HOST is not set`).
+
+**What to do.**
+
+- Optionally rename the variables to their `PARTON_*` names; the old ones
+  keep working.
+- Use TLS (`starttls` / `tls`) and `https://` across networks, or set
+  `PARTON_ENV` to `staging` / `local` where plain text is intended.
+- Tests that load these slices with such settings: set
+  `PARTON_ENV=testing` through the jam.
+- To drop an app's own environment reads, switch to the `from_env`
+  constructors.
+
+**What to search for:** `SMTP_SECURITY=none`, `S3_ENDPOINT=http://`,
+`RESET_URL=http://`, `SmtpConfig::from_env`, `S3Config::from_env`,
+`std::env::var("AUTHZ_FILE")`, `std::env::var("RESET_URL")`,
+`std::env::var("EMAIL_TEMPLATES")`.
 
 ---
 

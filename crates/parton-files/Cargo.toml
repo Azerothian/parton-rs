@@ -14,6 +14,7 @@ parton-data = { workspace = true }
 parton-sea-orm = { workspace = true, features = ["postgres"] }
 parton-axum = { workspace = true }
 parton-spicedb = { workspace = true }
+parton-config = { workspace = true }
 sandwich = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
 sea-orm = { workspace = true, features = ["postgres-array"] }
@@ -33,6 +34,7 @@ percent-encoding = "2"
 getrandom = "0.3"
 
 [dev-dependencies]
+sandwich = { workspace = true, features = ["testing"] }
 parton-clock = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "net", "io-util"] }
 parton-items = { path = "../parton-items" }

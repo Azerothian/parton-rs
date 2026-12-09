@@ -54,9 +54,26 @@
 //! The workflow's input is only the email id (and its schedule): anyone who
 //! can start workflows on the namespace can at most make a queued email go
 //! out early; a sent or failed email is never sent again by it.
+//!
+//! ## Configuration
+//!
+//! [`EmailSlice::new`] never reads the environment (an app with `SMTP_HOST`
+//! set for something else must not start sending mail);
+//! [`EmailSlice::from_env`] reads the [`EmailConfig`] section on `LOAD`:
+//! SMTP from `PARTON_SMTP_HOST`, `PARTON_SMTP_PORT`, `PARTON_SMTP_SECURITY`,
+//! `PARTON_SMTP_USERNAME`, `PARTON_SMTP_PASSWORD` and `PARTON_EMAIL_FROM`,
+//! templates from `PARTON_EMAIL_TEMPLATES` (each also under its old name
+//! without `PARTON_`). Builder calls on top win. [`SmtpConfig::from_env`]
+//! reads the same variables from the process environment. The slice
+//! declares the section, so a bad value fails the load with either
+//! constructor.
+//!
+//! Startup check (`parton-config`): SMTP without TLS
+//! (`PARTON_SMTP_SECURITY=none`) to a host other than `localhost`,
+//! `127.0.0.0/8` or `::1` is refused in production, a warning elsewhere.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -69,7 +86,7 @@ use parton_temporal::{
     ScheduleSpec, TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_SCHEDULES,
     TEMPORAL_WORKER,
 };
-use sandwich::{slice, Error, Loaf, ResultExt};
+use sandwich::{events, slice, Error, Loaf, ResultExt};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, SchemaBuilder, Set,
@@ -84,12 +101,17 @@ use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::{ActivityOptions, WorkflowContext, WorkflowContextView, WorkflowResult};
 
+mod config;
 pub mod entities;
 pub mod render;
 mod seed;
 mod smtp;
 mod transport;
 
+pub use config::{
+    EmailConfig, EMAIL_FROM_VAR, EMAIL_TEMPLATES_VAR, SMTP_HOST_VAR, SMTP_PASSWORD_VAR,
+    SMTP_PORT_VAR, SMTP_SECURITY_VAR, SMTP_USERNAME_VAR,
+};
 pub use entities::{email, email_template, email_template_attachment};
 pub use seed::{seed_templates, SeedReport};
 pub use smtp::{SmtpConfig, SmtpSecurity};
@@ -303,9 +325,16 @@ const DEFAULT_ATTEMPTS: u32 = 8;
 
 /// The email slice. See the [crate docs](crate).
 pub struct EmailSlice {
+    /// What the builder set ([`EmailSlice::smtp`], [`EmailSlice::transport`]).
     sender: Option<Transport>,
+    /// [`EmailSlice::from_env`]: read [`EmailConfig`] on `LOAD`.
+    from_env: bool,
+    /// The SMTP server [`EmailConfig`] named, when the builder set none.
+    env_sender: OnceLock<Transport>,
     queue: String,
     seed_dir: Option<PathBuf>,
+    /// `PARTON_EMAIL_TEMPLATES`, when the builder set no directory.
+    env_seed_dir: OnceLock<PathBuf>,
     max_attempts: u32,
     sweep: Option<String>,
     models: bool,
@@ -318,19 +347,38 @@ impl Default for EmailSlice {
     }
 }
 
-#[slice(name = NAME, depends(DataSlice))]
+#[slice(name = NAME, depends(DataSlice), sections(EmailConfig))]
 impl EmailSlice {
     /// Tables, models and the enqueue API. Add [`EmailSlice::smtp`] (and a
-    /// worker on [`EMAIL_QUEUE`]) in the process that sends.
+    /// worker on [`EMAIL_QUEUE`]) in the process that sends. Never reads the
+    /// environment (an app with `SMTP_HOST` set for something else does not
+    /// start sending); [`EmailSlice::from_env`] does.
     pub fn new() -> Self {
         EmailSlice {
             sender: None,
+            from_env: false,
+            env_sender: OnceLock::new(),
             queue: EMAIL_QUEUE.into(),
             seed_dir: None,
+            env_seed_dir: OnceLock::new(),
             max_attempts: DEFAULT_ATTEMPTS,
             sweep: Some("*/5 * * * *".into()),
             models: true,
             transport: Mutex::new(None),
+        }
+    }
+
+    /// [`EmailSlice::new`], configured on `LOAD` from the jam's
+    /// [`EmailConfig`]: SMTP from `PARTON_SMTP_*` / `PARTON_EMAIL_FROM` when
+    /// `PARTON_SMTP_HOST` is set (else no SMTP, as `new()`), templates seeded
+    /// from `PARTON_EMAIL_TEMPLATES`. Builder calls on top win
+    /// ([`EmailSlice::smtp`], [`EmailSlice::transport`],
+    /// [`EmailSlice::seed_dir`]). A host without a From address, or a bad
+    /// From address, fails the load.
+    pub fn from_env() -> Self {
+        EmailSlice {
+            from_env: true,
+            ..Self::new()
         }
     }
 
@@ -357,7 +405,7 @@ impl EmailSlice {
 
     /// The [`RecordingMailer`] this slice sends into, if it is a fake.
     pub fn recording(&self) -> Option<RecordingMailer> {
-        match &self.sender {
+        match self.sender() {
             Some(Transport::Recording(r)) => Some(r.clone()),
             _ => None,
         }
@@ -406,12 +454,77 @@ impl EmailSlice {
         Ok(id)
     }
 
+    /// The SMTP server this slice sends through: the builder's, else (after
+    /// `LOAD`, with [`EmailSlice::from_env`]) the environment's. `None`
+    /// without one, or with a fake transport.
+    pub fn smtp_config(&self) -> Option<&SmtpConfig> {
+        match self.sender() {
+            Some(Transport::Smtp(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The directory templates are seeded from on `DB_READY`, if any (the
+    /// environment's only after `LOAD`).
+    pub fn templates(&self) -> Option<&Path> {
+        self.templates_dir().map(PathBuf::as_path)
+    }
+
+    /// The transport: the builder's, else (after `LOAD`, with
+    /// [`EmailSlice::from_env`]) the one the environment named.
+    fn sender(&self) -> Option<&Transport> {
+        self.sender.as_ref().or_else(|| self.env_sender.get())
+    }
+
+    /// The directory templates are seeded from: the builder's, else
+    /// `PARTON_EMAIL_TEMPLATES` (with [`EmailSlice::from_env`]).
+    fn templates_dir(&self) -> Option<&PathBuf> {
+        self.seed_dir.as_ref().or_else(|| self.env_seed_dir.get())
+    }
+
+    /// With [`EmailSlice::from_env`], take the settings the builder left
+    /// unset from [`EmailConfig`]; then contribute the startup check: SMTP
+    /// without TLS to a host off this machine is refused in production.
+    #[on(events::LOAD)]
+    async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        if self.from_env {
+            let c = loaf.section::<EmailConfig>()?;
+            if self.sender.is_none() {
+                if let Some(smtp) = c.smtp()? {
+                    let _ = self.env_sender.set(Transport::Smtp(smtp));
+                }
+            }
+            if self.seed_dir.is_none() {
+                if let Some(dir) = &c.templates {
+                    let _ = self.env_seed_dir.set(dir.clone());
+                }
+            }
+        }
+        let plain = match self.sender() {
+            Some(Transport::Smtp(c)) if c.security == SmtpSecurity::None => Some(c.host.clone()),
+            _ => None,
+        };
+        parton_config::check(&loaf, NAME, move |c| {
+            if let Some(host) = &plain {
+                if !config::is_local_host(host) {
+                    c.refuse(
+                        SMTP_SECURITY_VAR,
+                        format!(
+                            "SMTP to `{host}` without TLS (`none`): the password and every \
+                             email cross the network in plain text; use `starttls` or `tls`"
+                        ),
+                    );
+                }
+            }
+        })
+    }
+
     fn smtp_transport(&self) -> Result<AsyncSmtpTransport<Tokio1Executor>, Error> {
         let mut t = self.transport.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = t.as_ref() {
             return Ok(t.clone());
         }
-        let Some(Transport::Smtp(smtp)) = &self.sender else {
+        let Some(Transport::Smtp(smtp)) = self.sender() else {
             return Err(Error::msg("email: no SMTP server is configured"));
         };
         let built = smtp.transport()?;
@@ -437,7 +550,7 @@ impl EmailSlice {
 
     #[on(DB_READY)]
     async fn seed(self: Arc<Self>, db: Db) -> Result<(), Error> {
-        if let Some(dir) = &self.seed_dir {
+        if let Some(dir) = self.templates_dir() {
             let r = seed_templates(&*db, dir).await?;
             tracing::info!(
                 inserted = r.inserted.len(),
@@ -458,7 +571,7 @@ impl EmailSlice {
         mut opts: WorkerOptions,
     ) -> Result<WorkerOptions, Error> {
         if opts.task_queue == self.queue {
-            let Some(sender) = &self.sender else {
+            let Some(sender) = self.sender() else {
                 return Err(Error::msg(format!(
                     "email: a worker on `{}` needs `EmailSlice::smtp`",
                     self.queue
@@ -476,7 +589,7 @@ impl EmailSlice {
     /// The activities' queue, in the process that sends.
     #[on(TEMPORAL_QUEUES)]
     async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
-        if self.sender.is_some() {
+        if self.sender().is_some() {
             q.push(self.queue.clone());
         }
         Ok(q)
@@ -488,7 +601,7 @@ impl EmailSlice {
         loaf: Loaf,
         mut specs: Vec<ScheduleSpec>,
     ) -> Result<Vec<ScheduleSpec>, Error> {
-        if let (Some(cron), true) = (&self.sweep, self.sender.is_some()) {
+        if let (Some(cron), true) = (&self.sweep, self.sender().is_some()) {
             specs.push(
                 ScheduleSpec::new(
                     SWEEP_SCHEDULE,
@@ -755,8 +868,7 @@ pub async fn deliver(loaf: &Loaf, email_id: i64) -> Result<Delivery, DeliveryErr
         .get::<EmailSlice>()
         .ok_or_else(|| DeliveryError::transient("the email slice is not loaded"))?;
     let sender = slice
-        .sender
-        .as_ref()
+        .sender()
         .ok_or_else(|| DeliveryError::transient("no SMTP server is configured"))?;
     let from = sender.sender().map_err(DeliveryError::transient)?;
     let msg = match smtp::message(from, &row.to, &rendered, &attachments) {
@@ -842,7 +954,7 @@ pub async fn send_queued(loaf: &Loaf) -> Result<Vec<(i64, QueuedOutcome)>, Error
     let slice = loaf
         .get::<EmailSlice>()
         .ok_or_else(|| Error::msg("email: the email slice is not loaded"))?;
-    if slice.sender.is_none() {
+    if slice.sender().is_none() {
         return Err(Error::msg(
             "email: send_queued needs a transport (`EmailSlice::smtp` or `EmailSlice::fake`)",
         ));

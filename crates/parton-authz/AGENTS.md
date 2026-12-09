@@ -16,3 +16,8 @@ workflow replay, checks before handing back): read that file too.
   reach SpiceDB and RLS with no sync call). A copy's table gets a row
   trigger that queues each write in the writing transaction; the slice
   drains the queue and deletes queued rows only after SpiceDB took them.
+- `AuthzFileSlice::new(file)` never reads the environment;
+  `AuthzFileSlice::from_env_or(builtin)` applies the file
+  `PARTON_AUTHZ_FILE` (alias `AUTHZ_FILE`, the `AuthzConfig` section) names,
+  else the built-in one, and a missing or bad file fails the load. Keep
+  `tests/config.rs`.

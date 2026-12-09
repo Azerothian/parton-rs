@@ -21,6 +21,7 @@ parton-workflows = { workspace = true }
 parton-graphql = { workspace = true }
 parton-email = { workspace = true }
 gqlize = { workspace = true }
+parton-config = { workspace = true }
 sandwich = { workspace = true }
 axum = { workspace = true }
 sea-orm = { workspace = true, features = ["with-chrono"] }
@@ -52,7 +53,7 @@ parton-sea-orm = { workspace = true, features = ["postgres"] }
 parton-spicedb = { workspace = true }
 # tests/startup_ddl.rs: health while a security DDL is deferred
 parton-healthz = { path = "../parton-healthz" }
-sandwich = { workspace = true }
+sandwich = { workspace = true, features = ["testing"] }
 tower ={ version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

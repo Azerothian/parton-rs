@@ -93,9 +93,17 @@
 //!
 //! **CSRF.** Every `POST` must be `application/json` (anything else is
 //! `415`): a cross-site form cannot send that without a CORS preflight.
+//!
+//! **Configuration.** [`AuthLocalSlice::new`] never reads the environment;
+//! [`AuthLocalSlice::from_env`] reads the [`AuthLocalConfig`] section on
+//! `LOAD`: `PARTON_RESET_URL` (alias `RESET_URL`) enables forgot / reset
+//! password unless [`AuthLocalSlice::reset_url`] set a page. Startup check
+//! (`parton-config`): a reset page that is not `https://` and leads to a
+//! host other than `localhost`, `127.0.0.0/8` or `::1` is refused in
+//! production, a warning elsewhere.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -133,6 +141,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod config;
 pub mod entities;
 pub mod hash;
 mod limit;
@@ -144,6 +153,7 @@ pub mod proxy {
     pub use parton_axum::{Cidr, CidrError};
 }
 
+pub use config::{AuthLocalConfig, RESET_URL_VAR};
 pub use entities::{password_reset, user_password};
 pub use hash::{HashParams, Hasher, Scheme, Verified};
 pub use limit::RateLimit;
@@ -221,6 +231,10 @@ pub struct AuthLocalSlice {
     prefix: String,
     session_ttl: Duration,
     reset_url: Option<String>,
+    /// [`AuthLocalSlice::from_env`]: read [`AuthLocalConfig`] on `LOAD`.
+    from_env: bool,
+    /// `PARTON_RESET_URL`, when the builder set none.
+    env_reset_url: OnceLock<String>,
     reset_template: String,
     reset_ttl: Duration,
     first_password: FirstPassword,
@@ -485,6 +499,7 @@ struct ResetBody {
 #[slice(
     name = NAME,
     depends(DataSlice, AxumSlice),
+    sections(AuthLocalConfig),
     // outside parton-graphql's ContextSlice, so its UserRef is seen there
     depends(on(HTTP_LAYERS).optional_before(["parton-context"]))
 )]
@@ -494,6 +509,8 @@ impl AuthLocalSlice {
             prefix: "/auth.api".into(),
             session_ttl: Duration::from_secs(8 * 3600),
             reset_url: None,
+            from_env: false,
+            env_reset_url: OnceLock::new(),
             reset_template: "forgot-password".into(),
             reset_ttl: Duration::from_secs(3600),
             first_password: FirstPassword::Never,
@@ -557,6 +574,51 @@ impl AuthLocalSlice {
     pub fn reset_url(mut self, url: impl Into<String>) -> Self {
         self.reset_url = Some(url.into());
         self
+    }
+
+    /// [`AuthLocalSlice::new`], configured on `LOAD` from the jam's
+    /// [`AuthLocalConfig`]: forgot / reset password enabled when
+    /// `PARTON_RESET_URL` (alias `RESET_URL`) is set. Builder calls on top
+    /// win ([`AuthLocalSlice::reset_url`]). [`AuthLocalSlice::new`] never
+    /// reads the environment.
+    pub fn from_env() -> Self {
+        AuthLocalSlice {
+            from_env: true,
+            ..Self::new()
+        }
+    }
+
+    /// The reset page: the builder's, else (after `LOAD`, with
+    /// [`AuthLocalSlice::from_env`]) `PARTON_RESET_URL`. `None`: forgot /
+    /// reset password is off.
+    pub fn reset_page(&self) -> Option<&str> {
+        self.reset_url
+            .as_deref()
+            .or_else(|| self.env_reset_url.get().map(String::as_str))
+    }
+
+    /// With [`AuthLocalSlice::from_env`], take the reset page from
+    /// [`AuthLocalConfig`] unless the builder set one; then contribute the
+    /// startup check: a reset page that is not `https://` and leads off this
+    /// machine is refused in production (the token in the link would cross
+    /// the network in plain text).
+    #[on(events::LOAD)]
+    async fn load_config(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        if self.from_env && self.reset_url.is_none() {
+            if let Some(u) = &loaf.section::<AuthLocalConfig>()?.reset_url {
+                let _ = self.env_reset_url.set(u.clone());
+            }
+        }
+        let insecure = self.reset_page().is_some_and(config::is_insecure_link);
+        parton_config::check(&loaf, NAME, move |c| {
+            if insecure {
+                c.refuse(
+                    RESET_URL_VAR,
+                    "the reset page is not https and leads off this machine: \
+                     reset tokens would cross the network in plain text",
+                );
+            }
+        })
     }
 
     /// The email template of the reset mail (default `forgot-password`). Its
@@ -1061,7 +1123,7 @@ impl AuthLocalSlice {
     }
 
     async fn send_reset(&self, loaf: &Loaf, account: &str) -> Result<(), Error> {
-        let Some(reset_url) = &self.reset_url else {
+        let Some(reset_url) = self.reset_page() else {
             return Ok(());
         };
         let db = SeaOrmSlice::from_loaf(loaf)?;
@@ -1329,7 +1391,7 @@ impl AuthLocalSlice {
         };
         match found {
             Ok(Some((u, local))) if !u.disabled => {
-                let reset = self.reset_url.is_some()
+                let reset = self.reset_page().is_some()
                     && matches!(
                         self.reset_for(&loaf, &u, local).await,
                         ResetFor::Link { .. }
@@ -1370,7 +1432,7 @@ impl AuthLocalSlice {
                  slice with `.session_backend(..)`",
             ));
         }
-        if let Some(u) = &self.reset_url {
+        if let Some(u) = self.reset_page() {
             url::Url::parse(u)
                 .map_err(|e| Error::msg(format!("auth-local: bad reset URL {u}: {e}")))?;
         }
@@ -1425,7 +1487,7 @@ impl AuthLocalSlice {
                 me.clone().password_options(loaf, req)
             }),
         );
-        if self.reset_url.is_some() {
+        if self.reset_page().is_some() {
             let me = self.clone();
             r = r.route(
                 &format!("{p}/forgot-password"),

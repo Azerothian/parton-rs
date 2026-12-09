@@ -20,3 +20,13 @@ workflow replay, checks before handing back): read that file too.
   store's presigned URLs are signed and refused when tampered, expired or
   used with another method). Keep `parton-email`'s `tests/fakes.rs` and
   `parton-files`' `tests/memory.rs`.
+- Settings come through the `EmailConfig` section (`PARTON_SMTP_*`,
+  `PARTON_EMAIL_FROM`, `PARTON_EMAIL_TEMPLATES`; the old names without
+  `PARTON_` are aliases). `EmailSlice::new()` never reads the environment
+  (an app with `SMTP_HOST` set for something else must not start sending);
+  `EmailSlice::from_env()` does, and builder calls on top win. Its startup
+  check refuses, in production, SMTP without TLS to a host off this
+  machine. Keep `tests/config.rs` (defaults, canonical names, aliases,
+  canonical beats alias, builder wins, `new()` ignores the environment, bad
+  values at load, whitespace as unset, the password never printed, the
+  check refusing in production and only warning in `local`).
