@@ -32,9 +32,13 @@ Pull request #15 (merge commit: see `main`).
 **What changed.** (The sandwich pin to `c179d64` came with #13.)
 `parton-email`, `parton-files`,
 `parton-auth-local` and `parton-authz` read their settings through config
-sections, under `PARTON_*` names; the old names stay accepted as aliases
-(the canonical name wins when both are set). Only the new `from_env`
-constructors read (and validate) them:
+sections, under `PARTON_*` names; the old names stay accepted as aliases.
+Precedence is by layer first (`Jam::with_env`, then the process
+environment, then `.env` files); only within one layer does the canonical
+name beat its alias, so an old name in the process environment still beats
+a new name in a `.env` file. A name set to only whitespace counts as unset
+and falls through to the next. Only the new `from_env` constructors read
+(and validate) them:
 
 | Old (alias) | Canonical | Section |
 |---|---|---|
