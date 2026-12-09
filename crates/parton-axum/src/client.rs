@@ -58,7 +58,24 @@ impl FromStr for Cidr {
     }
 }
 
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 impl Cidr {
+    /// The block's prefix length (`0`: every address of its family).
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Whether the block is every address of its family (`0.0.0.0/0`,
+    /// `::/0`): trusting it as a proxy lets any client choose its address.
+    pub fn is_any(&self) -> bool {
+        self.prefix == 0
+    }
+
     /// A comma- or space-separated list (`PARTON_TRUSTED_PROXIES`); empty:
     /// none.
     pub fn parse_list(s: &str) -> Result<Vec<Cidr>, CidrError> {

@@ -29,3 +29,15 @@ workflow replay, checks before handing back): read that file too.
   is logged; an `error_formatter` gets only the generic `OAuthError`), and
   only redirects to on-site paths after login. Its tests run against the in-process fake provider in
   `tests/oauth.rs`; keep the forgery and bad-callback cases.
+- `OAuthSlice::from_env` takes the provider from the `OidcConfig` section
+  (`PARTON_OIDC_ISSUER`, `PARTON_OIDC_CLIENT_ID`, `PARTON_OIDC_CLIENT_SECRET`
+  as a `Secret`, `PARTON_OIDC_REDIRECT`; the `OIDC_*` names are aliases),
+  settled at `LOAD`: a missing issuer or client id fails the load naming
+  the variable, and `new(..)`, `client_secret(..)` and `login(..)` beat
+  the variables. Its production checks refuse a plain `http` issuer or
+  redirect URL off this machine and only warn about a browser login with
+  no client secret (a public PKCE client is legitimate). Keep
+  `tests/config.rs` (defaults, the names and aliases, the builder winning,
+  missing and bad values failing the load, whitespace as unset, the secret
+  never printed, each check refused in production and only a warning in
+  `local`).

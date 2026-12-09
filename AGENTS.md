@@ -15,7 +15,8 @@ directory's `AGENTS.md`: it holds the rules (and the tests to keep) for that
 crate, which this file no longer repeats. Per-directory files:
 `crates/parton-auth-local/AGENTS.md`, `crates/parton-authz/AGENTS.md`,
 `crates/parton-axum/AGENTS.md`, `crates/parton-axum-oauth/AGENTS.md`,
-`crates/parton-cli/AGENTS.md`, `crates/parton-data/AGENTS.md`,
+`crates/parton-cli/AGENTS.md`, `crates/parton-cors/AGENTS.md`,
+`crates/parton-data/AGENTS.md`,
 `crates/parton-email/AGENTS.md`, `crates/parton-files/AGENTS.md`,
 `crates/parton-gqlize/AGENTS.md`, `crates/parton-gqljdt/AGENTS.md`,
 `crates/parton-graphql/AGENTS.md`, `crates/parton-items/AGENTS.md`,

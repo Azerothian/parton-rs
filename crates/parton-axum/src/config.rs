@@ -1,0 +1,138 @@
+//! [`AxumConfig`]: the axum slice's settings from the environment, a sandwich
+//! config section read through the jam (`Jam::with_env`, `Jam::configure`)
+//! and checked at load: a bad value fails the slice in the `LoadReport`,
+//! never a panic. A variable that is unset, empty or only whitespace is
+//! unset. The builder ([`AxumSlice::trusted_proxies`](crate::AxumSlice::trusted_proxies),
+//! [`max_connections`](crate::AxumSlice::max_connections),
+//! [`idle_timeout`](crate::AxumSlice::idle_timeout),
+//! [`sessions_from`](crate::AxumSlice::sessions_from)) beats it.
+
+use std::time::Duration;
+
+use sandwich::config::{Env, EnvValue, FieldInfo, FromEnv, SectionError, ValueKind};
+use sandwich::Secret;
+
+use crate::{Cidr, MAX_CONNECTIONS_LIMIT, MAX_IDLE_TIMEOUT};
+
+/// `PARTON_TRUSTED_PROXIES`: the trusted proxies (CIDR blocks, comma- or
+/// space-separated).
+pub const ENV_TRUSTED_PROXIES: &str = "PARTON_TRUSTED_PROXIES";
+/// The old name of [`ENV_TRUSTED_PROXIES`], still read as its alias (the
+/// name apps used with `parton-auth-local`).
+pub const ENV_TRUSTED_PROXIES_FALLBACK: &str = "TRUSTED_PROXIES";
+/// `PARTON_HTTP_MAX_CONNECTIONS`: the connection limit; `0`: none.
+pub const ENV_MAX_CONNECTIONS: &str = "PARTON_HTTP_MAX_CONNECTIONS";
+/// `PARTON_HTTP_IDLE_TIMEOUT`: the idle timeout, whole seconds (or a
+/// number with `ms`, `s`, `m`, `h`, `d`); `0`: none.
+pub const ENV_IDLE_TIMEOUT: &str = "PARTON_HTTP_IDLE_TIMEOUT";
+/// `PARTON_REDIS_URL`: where [`AxumSlice::sessions_from_env`](crate::AxumSlice::sessions_from_env)
+/// keeps sessions.
+pub const ENV_REDIS_URL: &str = "PARTON_REDIS_URL";
+/// The old name of [`ENV_REDIS_URL`], still read as its alias.
+pub const ENV_REDIS_URL_FALLBACK: &str = "REDIS_URL";
+
+const TRUSTED_PROXIES_NAMES: &[&str] = &[ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK];
+const REDIS_URL_NAMES: &[&str] = &[ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK];
+
+/// The axum slice's settings. Every field is `None` when its variable is
+/// unset (the builder's value, else the slice's default, applies).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AxumConfig {
+    /// [`ENV_TRUSTED_PROXIES`] (alias [`ENV_TRUSTED_PROXIES_FALLBACK`]).
+    pub trusted_proxies: Option<Vec<Cidr>>,
+    /// [`ENV_MAX_CONNECTIONS`], at most [`MAX_CONNECTIONS_LIMIT`].
+    pub max_connections: Option<usize>,
+    /// [`ENV_IDLE_TIMEOUT`], at most [`MAX_IDLE_TIMEOUT`]; zero: none.
+    pub idle_timeout: Option<Duration>,
+    /// [`ENV_REDIS_URL`] (alias [`ENV_REDIS_URL_FALLBACK`]); a [`Secret`]
+    /// (the URL can carry a password).
+    pub redis_url: Option<Secret<String>>,
+}
+
+impl AxumConfig {
+    /// The section's name in errors.
+    pub const NAME: &'static str = "axum";
+}
+
+/// The first of `names` that is set and not only whitespace (layer order,
+/// then canonical before alias: [`Env::get_any`]).
+pub(crate) fn first_set<'a>(env: &Env, names: &[&'a str]) -> Option<(&'a str, String)> {
+    env.get_any(names).filter(|(_, v)| !v.trim().is_empty())
+}
+
+fn invalid(variable: &str, why: impl std::fmt::Display) -> SectionError {
+    SectionError::variable(AxumConfig::NAME, variable, format!("{why}"))
+}
+
+const FIELDS: &[FieldInfo] = &[
+    FieldInfo::new(AxumConfig::NAME, "trusted_proxies", ENV_TRUSTED_PROXIES)
+        .with_aliases(&[ENV_TRUSTED_PROXIES_FALLBACK])
+        .with_kind(ValueKind::List)
+        .with_separator(",")
+        .with_doc("Proxies (CIDR blocks) whose X-Forwarded-For is believed; default none."),
+    FieldInfo::new(AxumConfig::NAME, "max_connections", ENV_MAX_CONNECTIONS)
+        .with_default("8192")
+        .with_kind(ValueKind::Int)
+        .with_doc("At most this many connections at once; 0: no limit."),
+    FieldInfo::new(AxumConfig::NAME, "idle_timeout", ENV_IDLE_TIMEOUT)
+        .with_default("75")
+        .with_kind(ValueKind::Time)
+        .with_doc("Close a connection with no request in flight after this long; 0: never."),
+    FieldInfo::new(AxumConfig::NAME, "redis_url", ENV_REDIS_URL)
+        .with_aliases(&[ENV_REDIS_URL_FALLBACK])
+        .with_secret(true)
+        .with_kind(ValueKind::Text)
+        .with_doc("Sessions in Redis here (sessions_from_env); unset: in memory."),
+];
+
+impl FromEnv for AxumConfig {
+    fn section_name() -> &'static str {
+        Self::NAME
+    }
+
+    fn from_env(env: &Env) -> Result<Self, SectionError> {
+        let mut c = AxumConfig::default();
+        c.apply_env(env)?;
+        Ok(c)
+    }
+
+    fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
+        if let Some((name, v)) = first_set(env, TRUSTED_PROXIES_NAMES) {
+            self.trusted_proxies = Some(Cidr::parse_list(&v).map_err(|e| invalid(name, e))?);
+        }
+        if let Some((name, v)) = first_set(env, &[ENV_MAX_CONNECTIONS]) {
+            let n: usize = v.trim().parse().map_err(|_| {
+                invalid(
+                    name,
+                    format!("`{}` is not a number of connections", v.trim()),
+                )
+            })?;
+            if n > MAX_CONNECTIONS_LIMIT {
+                return Err(invalid(
+                    name,
+                    format!("{n} connections is more than {MAX_CONNECTIONS_LIMIT}"),
+                ));
+            }
+            self.max_connections = Some(n);
+        }
+        if let Some((name, v)) = first_set(env, &[ENV_IDLE_TIMEOUT]) {
+            let t = Duration::parse_env(&v)
+                .map_err(|why| invalid(name, format!("`{}` is not a duration: {why}", v.trim())))?;
+            if t > MAX_IDLE_TIMEOUT {
+                return Err(invalid(
+                    name,
+                    format!("{t:?} is longer than {MAX_IDLE_TIMEOUT:?}"),
+                ));
+            }
+            self.idle_timeout = Some(t);
+        }
+        if let Some((_, v)) = first_set(env, REDIS_URL_NAMES) {
+            self.redis_url = Some(Secret::new(v.trim().to_string()));
+        }
+        Ok(())
+    }
+
+    fn fields() -> &'static [FieldInfo] {
+        FIELDS
+    }
+}

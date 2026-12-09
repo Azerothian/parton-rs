@@ -23,6 +23,14 @@
 //!   [`OAuthSlice::step_up_acrs`] / [`OAuthSlice::start_step_up`] support
 //!   `max_age=0` + `acr_values` step-up authentication.
 //!
+//! - **From the environment:** [`OAuthSlice::from_env`] reads the provider
+//!   from the [`OidcConfig`] section (`PARTON_OIDC_ISSUER`,
+//!   `PARTON_OIDC_CLIENT_ID`, `PARTON_OIDC_CLIENT_SECRET`,
+//!   `PARTON_OIDC_REDIRECT`; the old `OIDC_*` names are aliases) at `LOAD`.
+//!   In production ([`parton_config`]) a plain `http` issuer or redirect URL
+//!   off this machine is refused, and a login without a client secret is a
+//!   warning.
+//!
 //! Handlers take an [`AuthUser`] (or [`MaybeAuthUser`]) and get the caller
 //! from either source. `GET {prefix}/me` returns a [`PublicUser`] JSON view
 //! (omitting raw protocol claims; disable with [`OAuthSlice::disable_me`]).
@@ -99,6 +107,7 @@
 //! - **Algorithms.** `HS*` and `none` tokens are refused before anything
 //!   else looks at them, a [`BearerVerifier`] included.
 
+mod config;
 mod ext;
 mod provider;
 mod routes;
@@ -106,7 +115,7 @@ mod session;
 mod user;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use axum::http::header::AUTHORIZATION;
@@ -123,6 +132,7 @@ use url::Url;
 use ext::{session_get, session_set, TowerSessionHandle};
 use provider::{Provider, ProviderRegistry, RefreshError};
 
+pub use config::{OidcConfig, ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_ISSUER, ENV_REDIRECT};
 pub use ext::{
     BearerVerifier, BoxFuture, ClientConfig, ErrorFormatter, OAuthError, ProviderResolver,
     SessionBackend, SessionHandle,
@@ -275,6 +285,13 @@ impl Default for RefreshConfig {
 
 enum Resolver {
     Static(Box<ClientConfig>),
+    /// [`OAuthSlice::from_env`]: `base` holds what the builder set (an empty
+    /// issuer or client id is the section's to fill), `resolved` the client
+    /// `LOAD` settled on.
+    Env {
+        base: Box<ClientConfig>,
+        resolved: OnceLock<Box<ClientConfig>>,
+    },
     Dynamic(Arc<dyn ProviderResolver>),
 }
 
@@ -289,7 +306,8 @@ pub struct OAuthSlice {
     lazy_discovery: bool,
     http: Option<reqwest::Client>,
 
-    callback_path: Option<String>,
+    /// Set by the builder, or at `LOAD` from `PARTON_OIDC_REDIRECT`.
+    callback_path: OnceLock<String>,
     prefix: String,
     after_login: String,
     after_logout: Option<String>,
@@ -315,6 +333,7 @@ pub struct OAuthSlice {
 #[slice(
     name = NAME,
     depends(AxumSlice),
+    sections(OidcConfig),
     allow(OAUTH_LOGIN, OAUTH_AUTHENTICATE)
 )]
 impl OAuthSlice {
@@ -325,6 +344,22 @@ impl OAuthSlice {
         Self::from_resolver(Resolver::Static(Box::new(ClientConfig::new(
             issuer, client_id,
         ))))
+    }
+
+    /// A single-provider slice configured from the environment, read through
+    /// the jam at `LOAD` ([`OidcConfig`]): the issuer from
+    /// `PARTON_OIDC_ISSUER` and the client id from `PARTON_OIDC_CLIENT_ID`
+    /// (required: unset fails the load, naming the variable), the client
+    /// secret from `PARTON_OIDC_CLIENT_SECRET`, and the browser login from
+    /// `PARTON_OIDC_REDIRECT` (the callback URL) when it is set. The old
+    /// `OIDC_*` names are read as aliases. [`OAuthSlice::client_secret`]
+    /// and [`OAuthSlice::login`] beat the variables; the other builder
+    /// methods apply as with [`OAuthSlice::new`].
+    pub fn from_env() -> Self {
+        Self::from_resolver(Resolver::Env {
+            base: Box::new(ClientConfig::new("", "")),
+            resolved: OnceLock::new(),
+        })
     }
 
     /// Multi-tenant slice: resolves the issuer, client credentials, audiences,
@@ -343,7 +378,7 @@ impl OAuthSlice {
             metadata_ttl: Some(Duration::from_secs(600)),
             lazy_discovery: false,
             http: None,
-            callback_path: None,
+            callback_path: OnceLock::new(),
             prefix: "/auth".into(),
             after_login: "/".into(),
             after_logout: None,
@@ -369,13 +404,17 @@ impl OAuthSlice {
     fn static_config_mut(&mut self) -> Option<&mut ClientConfig> {
         match &mut self.resolver {
             Resolver::Static(c) => Some(c),
+            Resolver::Env { base, .. } => Some(base),
             Resolver::Dynamic(_) => None,
         }
     }
 
+    /// The single provider's client: [`OAuthSlice::new`]'s, or (from `LOAD`
+    /// on) [`OAuthSlice::from_env`]'s.
     fn static_config(&self) -> Option<&ClientConfig> {
         match &self.resolver {
             Resolver::Static(c) => Some(c),
+            Resolver::Env { resolved, .. } => resolved.get().map(|c| &**c),
             Resolver::Dynamic(_) => None,
         }
     }
@@ -442,7 +481,7 @@ impl OAuthSlice {
         if let Some(c) = self.static_config_mut() {
             c.redirect_url = Some(url);
         }
-        self.callback_path = Some(path);
+        self.callback_path = OnceLock::from(path);
         Ok(self)
     }
 
@@ -456,7 +495,7 @@ impl OAuthSlice {
         } else {
             format!("/{p}")
         };
-        self.callback_path = Some(path);
+        self.callback_path = OnceLock::from(path);
         self
     }
 
@@ -648,7 +687,7 @@ impl OAuthSlice {
 
     /// Whether browser login routes are enabled ([`OAuthSlice::login`] or [`OAuthSlice::login_path`]).
     pub fn login_enabled(&self) -> bool {
-        self.callback_path.is_some()
+        self.callback_path.get().is_some()
     }
 
     /// Whether the slice is ready to authenticate requests (for static slices,
@@ -656,7 +695,9 @@ impl OAuthSlice {
     /// `INITIALIZE` has completed).
     pub fn is_ready(&self) -> bool {
         match &self.resolver {
-            Resolver::Static(c) => self.registry.get(&c.issuer).is_some(),
+            Resolver::Static(_) | Resolver::Env { .. } => self
+                .static_config()
+                .is_some_and(|c| self.registry.get(&c.issuer).is_some()),
             Resolver::Dynamic(_) => self
                 .http_client
                 .read()
@@ -1007,11 +1048,94 @@ impl OAuthSlice {
         Ok(Some(s))
     }
 
-    /// The app's clock, unless [`Self::clock`] set one.
+    /// Adopts the app's clock (unless [`Self::clock`] set one), settles
+    /// [`OAuthSlice::from_env`]'s client from the section, and contributes
+    /// the production checks ([`parton_config::check`]): a plain `http`
+    /// issuer or redirect URL off this machine is refused, a browser login
+    /// with no client secret is a warning (a public PKCE client is
+    /// legitimate).
     #[on(events::LOAD)]
-    async fn load_clock(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+    async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         self.clock.adopt(&loaf);
-        Ok(())
+        let config = loaf.section::<OidcConfig>()?;
+        // which settings came from the environment (named by variable in
+        // the checks) rather than the builder (named by method)
+        let mut from_env = (false, false, false);
+        if let Resolver::Env { base, resolved } = &self.resolver {
+            let mut c = (**base).clone();
+            if c.issuer.is_empty() {
+                c.issuer = config
+                    .issuer
+                    .clone()
+                    .ok_or_else(|| missing(config::ISSUER_NAMES))?;
+                from_env.0 = true;
+            }
+            if c.client_id.is_empty() {
+                let id = config
+                    .client_id
+                    .clone()
+                    .ok_or_else(|| missing(config::CLIENT_ID_NAMES))?;
+                // the default audience follows the client id
+                if c.audiences.as_ref().is_some_and(|a| a == &[String::new()]) {
+                    c.audiences = Some(vec![id.clone()]);
+                }
+                c.client_id = id;
+            }
+            if c.client_secret.is_none() {
+                c.client_secret = config.client_secret.as_ref().map(|s| s.expose().clone());
+                from_env.2 = c.client_secret.is_some();
+            }
+            if c.redirect_url.is_none() && self.callback_path.get().is_none() {
+                if let Some(url) = &config.redirect {
+                    let _ = self.callback_path.set(url.path().to_owned());
+                    c.redirect_url = Some(url.clone());
+                    from_env.1 = true;
+                }
+            }
+            let _ = resolved.set(Box::new(c));
+        }
+        let Some(client) = self.static_config() else {
+            return Ok(());
+        };
+        let issuer_http = Url::parse(&client.issuer)
+            .is_ok_and(|u| config::plain_http_off_machine(&u))
+            .then_some(if from_env.0 {
+                ENV_ISSUER
+            } else {
+                "OAuthSlice::new"
+            });
+        let redirect_http = client
+            .redirect_url
+            .as_ref()
+            .is_some_and(config::plain_http_off_machine)
+            .then_some(if from_env.1 {
+                ENV_REDIRECT
+            } else {
+                "OAuthSlice::login"
+            });
+        let public_login = self.login_enabled() && client.client_secret.is_none();
+        parton_config::check(&loaf, NAME, move |c| {
+            if let Some(setting) = issuer_http {
+                c.refuse(
+                    setting,
+                    "the OIDC issuer is plain http off this machine: discovery and keys \
+                     can be tampered with",
+                );
+            }
+            if let Some(setting) = redirect_http {
+                c.refuse(
+                    setting,
+                    "the login redirect URL is plain http off this machine: the \
+                     authorization code and the session cookie travel unencrypted",
+                );
+            }
+            if public_login {
+                c.warn(
+                    ENV_CLIENT_SECRET,
+                    "is not set: the browser login runs as a public client (PKCE only)",
+                );
+            }
+        })
     }
 
     #[on(events::INITIALIZE)]
@@ -1076,6 +1200,10 @@ impl OAuthSlice {
     ) -> Result<ClientConfig, AuthRejection> {
         match &self.resolver {
             Resolver::Static(c) => Ok((**c).clone()),
+            Resolver::Env { resolved, .. } => resolved
+                .get()
+                .map(|c| (**c).clone())
+                .ok_or(AuthRejection::Unavailable),
             Resolver::Dynamic(r) => r.resolve(parts).await,
         }
     }
@@ -1231,4 +1359,10 @@ fn parse_bearer(headers: &HeaderMap) -> Result<Option<&str>, AuthRejection> {
         }
         _ => Err(AuthRejection::BadHeader),
     }
+}
+
+/// A required [`OidcConfig`] variable is unset: the error names it (and its
+/// alias).
+fn missing(names: &[&str]) -> Error {
+    Error::Section(sandwich::config::missing_any(OidcConfig::NAME, names))
 }

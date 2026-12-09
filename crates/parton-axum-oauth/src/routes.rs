@@ -31,7 +31,7 @@ pub(crate) fn add(me: Arc<OAuthSlice>, r: Router<Loaf>) -> Router<Loaf> {
     } else {
         r
     };
-    let Some(callback_path) = me.callback_path.clone() else {
+    let Some(callback_path) = me.callback_path.get().cloned() else {
         return r;
     };
     let login_me = me.clone();

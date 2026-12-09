@@ -13,6 +13,8 @@ redis = ["dep:tower-sessions-redis-store"]
 
 [dependencies]
 sandwich = { workspace = true }
+# the production checks (`parton_config::check`)
+parton-config = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }

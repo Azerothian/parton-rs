@@ -17,8 +17,10 @@ workflow replay, checks before handing back): read that file too.
   keeps its slot until it closes and is closed when the drain ends (the
   slot and the cut travel in the socket, `Socket`, which wakes reads and
   writes separately and counts a server gone without a cut as cut); an
-  h2c websocket waits out the timeout instead (documented). Limits out of
-  range fail `start()`, naming the builder method or the variable. The client address is the
+  h2c websocket waits out the timeout instead (documented). A builder
+  limit out of range fails `start()`, naming the builder method; a variable
+  out of range (or not a number) fails the load (`AxumConfig`,
+  `LoadError::Section`), naming the variable. The client address is the
   axum slice's `ClientIp`, taken from `X-Forwarded-For` only when the peer
   is in `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, else
   `TRUSTED_PROXIES`); slices read it rather than parsing the header
@@ -31,5 +33,17 @@ workflow replay, checks before handing back): read that file too.
   with the connection still reusable, 503 at the drain deadline with
   `axum:drain` first, limits out of range failing start) and `server.rs`'s
   test that a dropped cut sender closes sockets.
+- The slice's settings are a sandwich config section (`AxumConfig`:
+  `PARTON_TRUSTED_PROXIES` alias `TRUSTED_PROXIES`, `PARTON_HTTP_*`,
+  `PARTON_REDIS_URL` alias `REDIS_URL`, a `Secret`), read through the jam,
+  never `std::env`; `sessions_from_env` picks its store at `INITIALIZE`
+  from it. Its production checks (`parton_config::check` from `LOAD`)
+  refuse a session cookie that is not `Secure` (when the slice knows it:
+  `SessionCookie`, `sessions`, `redis_sessions`) and a `/0` trusted proxy
+  block, and only warn about sessions in memory. Keep `tests/config.rs`
+  (defaults, the `PARTON_*` names, aliases and the canonical name winning,
+  the builder winning, bad values failing the load, whitespace as unset,
+  the Redis URL never printed, each check refused in production and only a
+  warning in `local`).
 - Redis session tests need the `redis` feature and `REDIS_URL`, and skip
   without them. Use a throwaway Redis of your own, and remove it afterwards.

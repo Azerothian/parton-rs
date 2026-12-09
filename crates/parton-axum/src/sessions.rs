@@ -1,6 +1,6 @@
 //! Server-side sessions with [tower-sessions](https://docs.rs/tower-sessions).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use sandwich::Error;
@@ -74,6 +74,60 @@ pub(crate) enum Sessions {
     /// Redis, connected during `INITIALIZE`.
     #[cfg(feature = "redis")]
     Redis(redis::RedisSessions),
+    /// Redis or memory, picked at the first `INITIALIZE` from the jam's
+    /// `PARTON_REDIS_URL` ([`crate::AxumSlice::sessions_from_env`]).
+    FromEnv(FromEnvSessions),
+}
+
+/// [`Sessions::FromEnv`]: the cookie options, and the store once picked.
+pub(crate) struct FromEnvSessions {
+    cookie: SessionCookie,
+    picked: Mutex<Option<Arc<Sessions>>>,
+}
+
+impl FromEnvSessions {
+    pub(crate) fn new(cookie: SessionCookie) -> Self {
+        FromEnvSessions {
+            cookie,
+            picked: Mutex::new(None),
+        }
+    }
+
+    fn picked(&self) -> Option<Arc<Sessions>> {
+        lock(&self.picked).clone()
+    }
+
+    /// The store for `redis_url`, picked once (a restart keeps the store,
+    /// so memory sessions survive it like the app's own store would).
+    fn pick(&self, redis_url: Option<&str>) -> Arc<Sessions> {
+        let mut picked = lock(&self.picked);
+        if let Some(s) = picked.as_ref() {
+            return s.clone();
+        }
+        let cookie = self.cookie.clone();
+        let s = match redis_url {
+            #[cfg(feature = "redis")]
+            Some(url) => Sessions::Redis(redis::RedisSessions::new(
+                url.to_string(),
+                Box::new(move |l| cookie.apply(l)),
+            )),
+            #[cfg(not(feature = "redis"))]
+            Some(_) => Sessions::Unavailable(
+                "PARTON_REDIS_URL is set, but parton-axum was built without the `redis` feature"
+                    .into(),
+            ),
+            None => Sessions::Ready(apply(
+                cookie.apply(default_layer(tower_sessions::MemoryStore::default())),
+            )),
+        };
+        let s = Arc::new(s);
+        *picked = Some(s.clone());
+        s
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Sessions {
@@ -84,6 +138,7 @@ impl Sessions {
             Sessions::Ready(apply) => Some(apply.clone()),
             #[cfg(feature = "redis")]
             Sessions::Redis(r) => r.current(),
+            Sessions::FromEnv(f) => f.picked().and_then(|s| s.current()),
         }
     }
 
@@ -91,8 +146,14 @@ impl Sessions {
         !matches!(self, Sessions::Off)
     }
 
-    pub(crate) async fn connect(&self) -> Result<(), Error> {
+    /// Connect the store; `redis_url` is the section's, for
+    /// [`Sessions::FromEnv`].
+    pub(crate) async fn connect(&self, redis_url: Option<&str>) -> Result<(), Error> {
         match self {
+            Sessions::FromEnv(f) => {
+                let picked = f.pick(redis_url);
+                Box::pin(picked.connect(None)).await
+            }
             #[cfg(feature = "redis")]
             Sessions::Redis(r) => r.connect().await,
             Sessions::Unavailable(why) => Err(Error::msg(format!("axum sessions: {why}"))),
@@ -101,9 +162,15 @@ impl Sessions {
     }
 
     pub(crate) async fn close(&self) {
-        #[cfg(feature = "redis")]
-        if let Sessions::Redis(r) = self {
-            r.close().await;
+        match self {
+            #[cfg(feature = "redis")]
+            Sessions::Redis(r) => r.close().await,
+            Sessions::FromEnv(f) => {
+                if let Some(picked) = f.picked() {
+                    Box::pin(picked.close()).await;
+                }
+            }
+            _ => {}
         }
     }
 }
