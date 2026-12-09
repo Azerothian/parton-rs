@@ -26,6 +26,9 @@ rule was lost in the split; run it after editing any `AGENTS.md`.
 
 Downstream apps pinning parton-rs by `rev`: see `UPGRADING.md`.
 
+`crates/parton-config` (not a slice) is the app-level config any crate may
+use: the environment, the `PARTON_*` naming policy and the startup checks.
+
 - sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`
   (`7042a22`: typed config sections and the `testing` harness). Bump it on
   purpose and re-run every test. Tests take sandwich's `testing` feature as a
@@ -49,6 +52,29 @@ Downstream apps pinning parton-rs by `rev`: see `UPGRADING.md`.
   bad values at load, whitespace as unset, secrets never printed, and one
   jam's `PARTON_DDL_ALLOW_STALE` leaving another jam's locked security DDL
   refused).
+- App config and naming (`parton-config`: no slice, no parton
+  dependencies; any crate may use it, like `parton-clock`). `AppConfig`
+  holds the app-level settings: `PARTON_ENV` (`local`, `staging`,
+  `production`, `testing`; unset is production), `PARTON_DEBUG`,
+  `PARTON_URL`, `PARTON_SIGNING_KEY`. Every parton setting's canonical
+  variable is `PARTON_*`; a name read today without the prefix
+  (`DATABASE_URL`, `SPICEDB_ENDPOINT`, `SMTP_*`, ...) stays accepted as an
+  alias (the mapping is in the crate docs), and a new setting gets only a
+  `PARTON_*` name. A slice whose settings can be unsafe in production
+  contributes a startup check (`parton_config::check` from its `LOAD`,
+  reading its variables through the jam, never `std::env`, and never
+  putting a secret in a message): a `Refuse` fails the start in production
+  with every problem from every slice listed, before any slice's
+  `INITIALIZE`, and is a warning elsewhere. Apps call
+  `parton_config::enforce` after `load()` and before `start()` (the only
+  run of the built-in checks when no slice contributes one). A test that
+  starts a slice with checks sets `PARTON_ENV=testing` through the jam.
+  Keep `parton-config`'s `tests/config.rs` cases (production by default,
+  bad values at load, whitespace as unset, the refusal before any
+  `INITIALIZE`, a lone contributing slice with no crumb allowed, only
+  warnings elsewhere, several slices' problems together, the built-in
+  checks through `enforce` with no contributor, a panicking check, secrets
+  never printed).
 - Follow sandwich's rules: handlers take `self: Arc<Self>`; never hold a
   `std::sync::Mutex` guard across `.await` (`clippy::await_holding_lock` is
   denied); a bad slice must fail into `LoadReport::failures` or a returned

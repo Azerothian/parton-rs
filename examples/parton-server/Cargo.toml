@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 sandwich = { workspace = true }
+parton-config = { workspace = true }
 parton-data = { workspace = true }
 parton-sea-orm = { workspace = true, features = ["postgres"] }
 parton-axum = { workspace = true }

@@ -35,6 +35,11 @@
 //!   `parton.<Model>`, `parton.functions`, `parton.email` with SMTP), or the
 //!   subset `PARTON_TEMPORAL_QUEUES` names (`PARTON_TEMPORAL_WORKER_THREADS`:
 //!   their threads, default 1).
+//! - `PARTON_ENV` (`local`, `staging`, `production` (the default),
+//!   `testing`): the startup config checks (`parton-config`) run before
+//!   anything connects, and production refuses unsafe settings
+//!   (`PARTON_DEBUG` on, a `PARTON_SIGNING_KEY` under 32 bytes, and what
+//!   the slices check), listing every problem.
 //! - The database connects as the tables' owner (it bypasses RLS for the
 //!   system); requests run as `parton_app` under RLS.
 
@@ -198,13 +203,21 @@ async fn main() -> Result<(), Error> {
     for f in &report.failures {
         eprintln!("slice `{}` failed to load: {}", f.slice, f.error);
     }
+    // PARTON_ENV (production unless set) and the startup config checks,
+    // built in and the slices': production refuses unsafe settings
+    let app = parton_config::AppConfig::of(&loaf)?;
+    if let Err(e) = parton_config::enforce(&loaf).await {
+        eprintln!("config checks failed: {e}");
+        loaf.shutdown().await?;
+        return Err(e);
+    }
     if let Err(e) = loaf.start().await {
         eprintln!("start failed: {e}");
         loaf.shutdown().await?;
         return Err(e);
     }
     if let Some(addr) = loaf.get::<AxumSlice>().and_then(|a| a.local_addr()) {
-        println!("parton on http://{addr}/graphql.api");
+        println!("parton ({}) on http://{addr}/graphql.api", app.env);
     }
     tokio::signal::ctrl_c().await.ok();
     loaf.shutdown().await

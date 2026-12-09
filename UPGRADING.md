@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [parton-config: PARTON_ENV and startup checks](#parton-config-parton_env-and-startup-checks)
 - [sandwich 7042a22 and config sections (#9)](#sandwich-7042a22-and-config-sections-9)
 - [parton-clock (#10)](#parton-clock-10)
 - [parton-axum: client address, connection limit, idle timeout, 503 at the drain (#5, #8)](#parton-axum-client-address-connection-limit-idle-timeout-503-at-the-drain-5-8)
@@ -19,6 +20,42 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## parton-config: PARTON_ENV and startup checks
+
+Merge: this section's pull request (`t3/j-parton-config`).
+
+**What changed.** A new crate, `parton-config` (not a slice), holds the
+app-level settings (`AppConfig`: `PARTON_ENV`, `PARTON_DEBUG`, `PARTON_URL`,
+`PARTON_SIGNING_KEY`) and startup checks any slice or app can contribute
+(`parton_config::check` from `LOAD`). They run once at the front of
+`INITIALIZE`; in production a refused setting fails the start, listing every
+problem. Built in: `PARTON_DEBUG` on in production, a `PARTON_SIGNING_KEY`
+shorter than 32 bytes. The crate docs also set the naming policy: every
+parton setting's canonical name is `PARTON_*`, and today's unprefixed names
+stay accepted as aliases (no variable is renamed by this change).
+
+**Who is affected.** Nothing changes until a slice contributes a check or
+the app calls `enforce`. Then: `PARTON_ENV` unset means **production**, so a
+deployment with `PARTON_DEBUG` on, or a short `PARTON_SIGNING_KEY`, refuses
+to start; a bad `PARTON_ENV` (anything but `local`, `staging`,
+`production`, `testing`) or `PARTON_URL` (not an absolute `http(s)://`
+URL) fails the load. `parton-server` now runs the checks.
+
+**What to do.**
+
+- Set `PARTON_ENV` on every non-production deployment (`staging`, `local`).
+- Call `parton_config::enforce(&loaf).await` after `load()` and before
+  `start()`, shutting down and exiting on its error.
+- Tests that start slices with checks: `Jam::with_env("PARTON_ENV",
+  "testing")`; with nothing set, a test jam is production.
+- Settings of your own that can be unsafe in production: contribute a check
+  (`parton_config::check(&loaf, NAME, |c| ..)`) rather than panicking.
+
+**What to search for:** `PARTON_SIGNING_KEY` values shorter than 32 bytes,
+`PARTON_DEBUG` in deployment manifests, `loaf.start()` in your `main`.
 
 ---
 
