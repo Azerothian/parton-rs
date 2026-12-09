@@ -205,17 +205,31 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `-e PARTON_UI_FIXTURES=$PWD/packages/ui/__tests__/fixtures` in it to
   refresh the fixtures the UI's contract tests use).
 - Startup DDL on tables requests use goes through
-  `parton_sea_orm::ddl::StartupDdl::ensure_at_start`: skipped when every
-  object is current (marker plus a fingerprint of its definition, enabled
-  state and grants, so a change out of band is put back), else under a
-  lock timeout. Security DDL (the default class: the auth-local disable
-  trigger, copy triggers and functions, the materializer's triggers and
-  put-back, the temporalize fence) never runs stale: start fails after
-  `PARTON_DDL_DEADLINE` unless `PARTON_DDL_ALLOW_STALE` (then `/healthz`
-  is unhealthy until a background retry applies it); maintenance DDL (the
-  event log) is deferred and retried in the background. Keep the
-  deferred / drift cases in `startup_ddl`, `copy_ddl`, `fence_ddl`, the
-  event-log stack test and parton-authz's `held` policy-lock test.
+  `parton_sea_orm::ddl::StartupDdl::ensure_at_start` (or `ddl::run_at_start`
+  for DDL that is not a set of objects: the row policies, a dropped copy
+  trigger): skipped when every object is current (its part's marker plus a
+  fingerprint of its definition and its *expected* state: trigger enabled,
+  expected owner, exactly the expected grants for every grantee and every
+  column), else run part by part (only the parts whose objects changed)
+  under a 500 ms lock timeout with jittered backoff, and the run puts the
+  expected owner and grants back (revoking any grant made out of band) and
+  fails if it cannot. Triggers use `CREATE OR REPLACE TRIGGER` (constraint
+  triggers excepted). Each `StartupDdl` has a monotonic version (bump it
+  with its SQL) and a `compatible_from`: a build never installs over a
+  newer version (a security DDL refuses the start when it is not
+  compatible; `PARTON_DDL_ALLOW_DOWNGRADE` for a rollback) and puts its
+  own back over an older one. Security DDL (the default class: the
+  auth-local disable trigger, copy tables, triggers and functions, the
+  materializer's triggers and put-back, the temporalize fence, the row
+  policies) never runs stale: start fails after `PARTON_DDL_DEADLINE`
+  unless `PARTON_DDL_ALLOW_STALE` (then `/healthz` is unhealthy and the
+  Temporal workers are held, `temporal:hold`, until a background retry
+  applies it); maintenance DDL (the event log, a dropped copy trigger) is
+  deferred and retried in the background. Keep the deferred / drift /
+  grant / owner / version cases in `startup_ddl`, `copy_ddl` (and its
+  reader-wait test), `fence_ddl`, the event-log stack test,
+  parton-authz's `held` policy-lock test and parton-temporal's held
+  workers test.
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),
@@ -231,12 +245,9 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   and `-p parton-server --test ui_live` when `packages/ui` or its wire
   changed; plus `packages/ui`'s checks above.
 - DDL a slice runs on every start on tables requests use (triggers,
-  indexes, `ALTER TABLE`) goes through `parton_sea_orm::ddl::StartupDdl`
-  (skipped when its objects carry its marker, else under a lock timeout,
-  retried, deferred with a warning while the old objects exist), or sets
-  `SET LOCAL lock_timeout` and retries itself; never a bare `DROP TRIGGER`
-  on every start. Keep the lock tests in `parton-spicedb`'s `copy_ddl` and
-  `parton-auth-local`'s `startup_ddl`.
+  indexes, `ALTER TABLE`, policies) goes through
+  `parton_sea_orm::ddl::StartupDdl` or `ddl::run_at_start` (above); never a
+  bare `DROP TRIGGER` on every start, nor a hand-rolled lock-timeout retry.
   If you patch in sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
   cargo with a wrapper that mounts them (`CARGO_WRAPPER=...` for the stack
   script), and remove the patches before committing.

@@ -7,7 +7,9 @@
 //! and the fence still records; one changed out of band (the function's
 //! grant or body, the table's grants) is put back; a changed fence whose
 //! table stays locked is security DDL: the start fails after the deadline,
-//! and goes through once the lock is gone.
+//! and goes through once the lock is gone. Grants made to a named role (on
+//! the table, a column, the function) are revoked and an owner changed is
+//! given back by the next start.
 
 use std::time::{Duration, Instant};
 
@@ -163,9 +165,94 @@ async fn the_fence_ddl_restarts_without_a_lock_and_fails_closed() {
         DdlOutcome::Current
     );
 
+    // a named role (the request role, say) granted the table, one of its
+    // columns and the function by hand, and the table given to it: the
+    // next start revokes the grants and gives the table back
+    let role = format!("fence_ddl_probe_{}", std::process::id());
+    admin
+        .execute_unprepared(&format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN \
+             CREATE ROLE \"{role}\" NOLOGIN; END IF; END $$"
+        ))
+        .await
+        .unwrap();
+    let me = text(&db, "SELECT current_user::text AS v").await;
+    let checks = [
+        format!("SELECT has_table_privilege('{role}', 'parton_write_fences', 'SELECT')::text AS v"),
+        format!(
+            "SELECT has_column_privilege('{role}', 'parton_write_fences', 'state', 'UPDATE')::text AS v"
+        ),
+        format!(
+            "SELECT has_table_privilege('{role}', 'parton_write_fences', 'DELETE')::text AS v"
+        ),
+    ];
+    let owner = "SELECT pg_get_userbyid(relowner)::text AS v FROM pg_class WHERE relname = 'parton_write_fences'";
+    db.execute_unprepared(&format!(
+        "GRANT SELECT ON parton_write_fences TO \"{role}\"; \
+         GRANT UPDATE (state) ON parton_write_fences TO \"{role}\"; \
+         GRANT EXECUTE ON FUNCTION parton_write_committed(text, jsonb) TO \"{role}\" WITH GRANT OPTION"
+    ))
+    .await
+    .unwrap();
+    for q in &checks[..2] {
+        assert_eq!(text(&db, q).await, "true", "{q}");
+    }
+    assert!(
+        !current.state(&db).await.unwrap().0,
+        "a grant to a role is current"
+    );
+    assert_eq!(
+        current.ensure_at_start(&db).await.unwrap(),
+        DdlOutcome::Applied
+    );
+    for q in &checks {
+        assert_eq!(text(&db, q).await, "false", "{q}");
+    }
+    assert_eq!(
+        text(
+            &db,
+            &format!(
+                "SELECT count(*)::text AS v FROM pg_proc p, aclexplode(p.proacl) a \
+                 WHERE p.proname = 'parton_write_committed' AND a.grantee = '{role}'::regrole"
+            )
+        )
+        .await,
+        "0",
+        "the role's grant on the function is left"
+    );
+    // the table given away: the owner (as the new owner) holds every
+    // privilege on it, so it is the owner the start must take back
+    db.execute_unprepared(&format!(
+        "ALTER TABLE parton_write_fences OWNER TO \"{role}\""
+    ))
+    .await
+    .unwrap();
+    assert_eq!(text(&db, owner).await, role);
+    assert!(
+        !current.state(&db).await.unwrap().0,
+        "a changed owner is current"
+    );
+    assert_eq!(
+        current.ensure_at_start(&db).await.unwrap(),
+        DdlOutcome::Applied
+    );
+    assert_eq!(text(&db, owner).await, me);
+    for q in &checks {
+        assert_eq!(text(&db, q).await, "false", "{q}");
+    }
+    assert_eq!(
+        current.ensure_at_start(&db).await.unwrap(),
+        DdlOutcome::Current
+    );
+    record("d").await.unwrap();
+
     db.close().await.ok();
     admin
         .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+    admin
+        .execute_unprepared(&format!("DROP ROLE IF EXISTS \"{role}\""))
         .await
         .unwrap();
 }

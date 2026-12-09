@@ -43,7 +43,8 @@ fn ident(s: &str) -> Result<&str, Error> {
     }
 }
 
-/// The DDL for `table`'s log (idempotent).
+/// The DDL for `table`'s log table and functions (idempotent; the
+/// triggers are parts of their own in [`startup_ddl`]).
 pub fn ddl(table: &str) -> Result<String, Error> {
     let t = ident(table)?;
     Ok(format!(
@@ -62,13 +63,26 @@ pub fn ddl(table: &str) -> Result<String, Error> {
            RETURN NULL; END $$;\n\
          CREATE OR REPLACE FUNCTION \"{t}_log_append_only\"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
            RAISE EXCEPTION '{t}_log is append-only'; END $$;\n\
-         DROP TRIGGER IF EXISTS \"{t}_log_write\" ON \"{t}\";\n\
-         CREATE TRIGGER \"{t}_log_write\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
-           FOR EACH ROW EXECUTE FUNCTION \"{t}_log_write\"();\n\
-         DROP TRIGGER IF EXISTS \"{t}_log_append_only\" ON \"{t}_log\";\n\
-         CREATE TRIGGER \"{t}_log_append_only\" BEFORE UPDATE OR DELETE ON \"{t}_log\" \
-           FOR EACH ROW EXECUTE FUNCTION \"{t}_log_append_only\"();\n"
+         REVOKE ALL ON FUNCTION \"{t}_log_write\"() FROM PUBLIC;\n\
+         REVOKE ALL ON FUNCTION \"{t}_log_append_only\"() FROM PUBLIC;\n"
     ))
+}
+
+/// The trigger that logs `t`'s writes (`CREATE OR REPLACE TRIGGER`: it
+/// holds up writers while it waits, never readers).
+fn write_trigger(t: &str) -> String {
+    format!(
+        "CREATE OR REPLACE TRIGGER \"{t}_log_write\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
+           FOR EACH ROW EXECUTE FUNCTION \"{t}_log_write\"();"
+    )
+}
+
+/// The trigger that keeps `t`'s log append-only.
+fn append_only_trigger(t: &str) -> String {
+    format!(
+        "CREATE OR REPLACE TRIGGER \"{t}_log_append_only\" BEFORE UPDATE OR DELETE ON \"{t}_log\" \
+           FOR EACH ROW EXECUTE FUNCTION \"{t}_log_append_only\"();"
+    )
 }
 
 /// [`ddl`] as startup DDL (its functions and triggers carry its marker), of
@@ -83,9 +97,18 @@ pub fn startup_ddl(table: &str) -> Result<StartupDdl, Error> {
         vec![
             DdlObject::function(format!("\"{t}_log_write\"()")),
             DdlObject::function(format!("\"{t}_log_append_only\"()")),
-            DdlObject::trigger(t, format!("{t}_log_write")),
-            DdlObject::trigger(format!("{t}_log"), format!("{t}_log_append_only")),
         ],
+    )
+    .then(
+        write_trigger(t),
+        vec![DdlObject::trigger(t, format!("{t}_log_write"))],
+    )
+    .then(
+        append_only_trigger(t),
+        vec![DdlObject::trigger(
+            format!("{t}_log"),
+            format!("{t}_log_append_only"),
+        )],
     )
     .maintenance())
 }

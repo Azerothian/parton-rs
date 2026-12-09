@@ -135,11 +135,15 @@ pub struct SeaOrmSlice {
 /// ([`ddl::deferred_security`]).
 const HEALTHZ_CHECK: Event<bool> = Event::new("healthz:check");
 
+/// `parton-temporal`'s hold chain, by name: the reasons not to start the
+/// Temporal workers yet (a deferred security startup DDL; see [`ddl`]).
+const TEMPORAL_HOLD: Event<Vec<String>> = Event::new("temporal:hold");
+
 /// `parton-metrics`' registry signal, by name: the deferred startup DDL
 /// gauges ([`ddl`]).
 const METRICS_REGISTRY: Signal<prometheus::Registry> = Signal::new("metrics:registry");
 
-#[slice(name = NAME, allow(DB_CONNECTED, DB_SCHEMA, DB_READY))]
+#[slice(name = NAME, allow(DB_CONNECTED, DB_SCHEMA, DB_READY, TEMPORAL_HOLD))]
 impl SeaOrmSlice {
     /// A slice that connects with `opts` during `INITIALIZE`.
     pub fn new(opts: impl Into<ConnectOptions>) -> Self {
@@ -263,6 +267,18 @@ impl SeaOrmSlice {
             tracing::warn!(ddl = ?stale, "healthz: security startup DDL deferred");
         }
         Ok(ok && stale.is_empty())
+    }
+
+    /// Hold the Temporal workers while a security startup DDL is deferred
+    /// (they would run activities against the old version).
+    #[on(TEMPORAL_HOLD)]
+    async fn temporal_hold(self: Arc<Self>, mut why: Vec<String>) -> Result<Vec<String>, Error> {
+        why.extend(
+            ddl::deferred_security()
+                .into_iter()
+                .map(|n| format!("security startup DDL `{n}` is deferred")),
+        );
+        Ok(why)
     }
 
     /// `parton_ddl_deferred{name,security}` (1 per deferred startup DDL)

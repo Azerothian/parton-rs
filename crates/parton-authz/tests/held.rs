@@ -1051,9 +1051,9 @@ async fn a_direct_grant_keeps_a_held_member_unless_the_revoke_deletes_it() {
     scratch.drop().await;
 }
 
-/// The row policies' DDL under a lock timeout: a changed file whose policy
-/// table stays locked (a request's transaction open on it) is tried
-/// `DDL_ATTEMPTS` times, each waiting `DDL_LOCK_TIMEOUT`, then fails; the
+/// The row policies' DDL as security startup DDL: a changed file whose
+/// policy table stays locked (a request's transaction open on it) is tried
+/// under `DDL_LOCK_TIMEOUT` with backoff until its deadline, then fails; the
 /// policies and `authz_file_state` are as they were, and a start that
 /// applies the file (`on_start`) is refused. Once the transaction ends the
 /// file applies.
@@ -1093,20 +1093,23 @@ async fn a_locked_policy_table_fails_the_apply_and_the_start() {
     hold.execute_unprepared("INSERT INTO clients VALUES (9500, 'held'); INSERT INTO locations VALUES (95000, 9500, 'Visible')")
         .await
         .unwrap();
+    // security startup DDL: retried until its deadline (2 s here, for
+    // these calls only), then refused
+    let settings = parton_sea_orm::ddl::DdlSettings::default()
+        .deadline(Duration::from_secs(2))
+        .allow_stale(false);
     let t = Instant::now();
-    let e = apply(&app.loaf, &changed, false)
+    let e = parton_sea_orm::ddl::scoped(settings, apply(&app.loaf, &changed, false))
         .await
         .expect_err("applied through the lock")
         .to_string();
     let took = t.elapsed();
     assert!(
-        parton_sea_orm::ddl::is_lock_timeout_message(&e),
+        parton_sea_orm::ddl::is_lock_timeout_message(&e) && e.contains("start refused"),
         "not a lock timeout: {e}"
     );
-    // every try waited its lock timeout
-    let least = parton_sea_orm::ddl::DDL_LOCK_TIMEOUT * parton_sea_orm::ddl::DDL_ATTEMPTS;
     assert!(
-        took >= least && took < least + Duration::from_secs(10),
+        took >= Duration::from_millis(1500) && took < Duration::from_secs(12),
         "{took:?}"
     );
     assert_eq!(
@@ -1132,7 +1135,8 @@ async fn a_locked_policy_table_fails_the_apply_and_the_start() {
         .slice(
             AuthzFileSlice::new(AuthzFile::from_yaml(&changed).unwrap())
                 .on_start(true)
-                .follow_copies(false),
+                .follow_copies(false)
+                .ddl_settings(settings),
         )
         .load()
         .await
