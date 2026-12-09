@@ -29,8 +29,8 @@ The starting point is `a194352` (snp-support merged into main).
 
 Pull request #15 (merge commit: see `main`).
 
-**What changed.** The sandwich pin moves to `c179d64` (variable aliases,
-field metadata, `.env` files). `parton-email`, `parton-files`,
+**What changed.** (The sandwich pin to `c179d64` came with #13.)
+`parton-email`, `parton-files`,
 `parton-auth-local` and `parton-authz` read their settings through config
 sections, under `PARTON_*` names; the old names stay accepted as aliases
 (the canonical name wins when both are set). Only the new `from_env`

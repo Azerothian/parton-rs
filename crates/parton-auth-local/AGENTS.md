@@ -4,6 +4,13 @@ Rules for `crates/parton-auth-local/`. They add to the workspace rules in the ro
 (sandwich, slice dependencies, authorization, queues, startup DDL, clocks,
 workflow replay, checks before handing back): read that file too.
 
+- The reset page comes through the `AuthLocalConfig` section
+  (`PARTON_RESET_URL`, alias `RESET_URL`): `AuthLocalSlice::new()` never
+  reads or validates it, `AuthLocalSlice::from_env()` does, and
+  `reset_url(..)` wins. A bad URL fails `from_env`'s load; errors and
+  reports show the URL with any `user:pass@` redacted (`redact_url`). The startup check refuses, in
+  production, a reset page that is not `https://` and leads off this
+  machine. Keep `tests/config.rs`.
 - Browser login keeps its state in the axum slice's tower-sessions
   `Session` (`parton.oauth.*` keys). Keep the session cookie `SameSite=Lax`
   by default (`Strict` breaks the provider's redirect back), the id change at
@@ -38,10 +45,3 @@ workflow replay, checks before handing back): read that file too.
   the hash, never the password. Its layer must stay outside `ContextSlice`'s
   (`on(HTTP_LAYERS).optional_before(["parton-context"])`) and drops a
   disabled user's session. Keep `tests/auth_local.rs`'s cases.
-- The reset page comes through the `AuthLocalConfig` section
-  (`PARTON_RESET_URL`, alias `RESET_URL`): `AuthLocalSlice::new()` never
-  reads or validates it, `AuthLocalSlice::from_env()` does, and
-  `reset_url(..)` wins. A bad URL fails `from_env`'s load; errors and
-  reports show the URL with any `user:pass@` redacted (`redact_url`). The startup check refuses, in
-  production, a reset page that is not `https://` and leads off this
-  machine. Keep `tests/config.rs`.
