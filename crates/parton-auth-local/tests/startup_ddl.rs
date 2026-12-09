@@ -13,17 +13,24 @@
 //! start, and so are a grant to a named role and an owner changed. A
 //! security DDL that stays locked at a start refuses it, or (allowed)
 //! starts it unhealthy until the background retry applies it. An older
-//! build never replaces a newer version; a newer one restores itself.
+//! build never replaces a newer version; a newer one restores itself, and
+//! a process held on a deferred DDL that finds a newer version it cannot
+//! run with stays held. A function changed alone applies while its table
+//! is locked (each part is current by its own SQL).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parton_auth_local::disable_trigger_ddl;
 use parton_healthz::HealthzSlice;
-use parton_sea_orm::ddl::{self, DdlOutcome, DdlStatus, StartupDdl};
+use parton_sea_orm::ddl::{self, DdlObject, DdlOutcome, DdlStatus, StartupDdl};
 use parton_sea_orm::{Db, SeaOrmSlice, DB_READY};
 use sandwich::{slice, Error, Jam, ResultExt};
 use sea_orm::{ConnectionTrait, Database, DbBackend, Statement, TransactionTrait};
+
+/// The tests that start with a DDL deferred, or refuse one, share the
+/// process's list of deferred DDL (and the health it gives): one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A scratch database with the tables: `(admin, db, url, name)`.
 async fn scratch(
@@ -326,6 +333,7 @@ async fn a_restart_puts_back_a_disabled_trigger_or_a_replaced_function() {
 /// before versions, or a rollback that allowed it) puts its own back.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_build_never_downgrades_and_a_newer_one_restores() {
+    let _one = SERIAL.lock().await;
     let Some((admin, db, _, name)) = scratch("versions").await else {
         return;
     };
@@ -356,7 +364,7 @@ async fn an_older_build_never_downgrades_and_a_newer_one_restores() {
         .unwrap_err()
         .to_string();
     assert!(
-        e.contains("not compatible") && e.contains("start refused"),
+        e.contains("not compatible") && e.contains("replace this process"),
         "{e}"
     );
     assert!(is(trigger_marker().await, &new_marker));
@@ -367,9 +375,18 @@ async fn an_older_build_never_downgrades_and_a_newer_one_restores() {
             compatible_from: 2
         }
     );
-    // a version 2 that lets version 1 run: the old build starts, and
-    // leaves it as it is
-    let lenient = new.clone().compatible_from(1);
+    // `compatible from` changed alone (no SQL changed): nothing to install
+    // (a part is current by its SQL; the version goes with the SQL)
+    assert_eq!(
+        new.clone().compatible_from(1).ensure(&db).await.unwrap(),
+        DdlOutcome::Current
+    );
+    // a version 2 (another build's text) that lets version 1 run: the old
+    // build starts, and leaves it as it is
+    let lenient = new
+        .clone()
+        .with_sql(format!("{}\n-- lenient", new.sql()))
+        .compatible_from(1);
     assert_eq!(lenient.ensure(&db).await.unwrap(), DdlOutcome::Applied);
     assert_eq!(
         old.clone().ensure_at_start(&db).await.unwrap(),
@@ -441,6 +458,7 @@ async fn app(url: &str, ddl: StartupDdl) -> Result<sandwich::Loaf, Error> {
 /// lock is gone, when the app turns healthy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deferred_security_ddl_refuses_the_start_or_starts_unhealthy() {
+    let _one = SERIAL.lock().await;
     let Some((admin, db, url, name)) = scratch("deferred").await else {
         return;
     };
@@ -549,5 +567,175 @@ async fn a_deferred_security_ddl_refuses_the_start_or_starts_unhealthy() {
     assert!(held.is_empty(), "still held: {held:?}");
     assert_eq!(changed.ensure(&db).await.unwrap(), DdlOutcome::Current);
     loaf.shutdown().await.unwrap();
+    drop_db(&admin, db, &name).await;
+}
+
+/// A process started with a security DDL deferred (stale allowed) whose
+/// background retry then finds a newer version it cannot run with
+/// (installed meanwhile by a newer build) stays deferred, as a start that
+/// found it would be refused: unhealthy, its Temporal workers held, the
+/// reason saying to replace it; the newer version is left as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_process_that_finds_an_incompatible_newer_version_stays_held() {
+    let _one = SERIAL.lock().await;
+    let Some((admin, db, url, name)) = scratch("incompatible").await else {
+        return;
+    };
+    let v1 = disable_trigger_ddl();
+    assert_eq!(v1.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    let v2 = v1
+        .clone()
+        .with_sql(format!("{}\n-- version 2", v1.sql()))
+        .version(2)
+        .lock_timeout(Duration::from_millis(300))
+        .attempts(1)
+        .deadline(Duration::from_millis(1000))
+        .allow_stale(true);
+    let v3 = v1
+        .clone()
+        .with_sql(format!("{}\n-- version 3", v1.sql()))
+        .version(3)
+        .compatible_from(3);
+
+    // another process (a newer build's start) has the DDL's advisory lock:
+    // version 2's start is deferred
+    let other = db.begin().await.unwrap();
+    other
+        .execute_unprepared(&format!(
+            "SELECT pg_advisory_xact_lock(hashtext('parton.ddl.{}'))",
+            v1.name()
+        ))
+        .await
+        .unwrap();
+    let loaf = app(&url, v2.clone()).await.unwrap();
+    assert!(
+        ddl::deferred_security().contains(&v2.name().to_string()),
+        "{:?}",
+        ddl::deferred()
+    );
+    assert!(!parton_healthz::check(&loaf).await, "healthy while stale");
+
+    // and installs version 3, which version 2 cannot run with
+    other.execute_unprepared(&v3.sql()).await.unwrap();
+    v3.mark(&other).await.unwrap();
+    other.commit().await.unwrap();
+    assert_eq!(
+        v2.status(&db).await.unwrap(),
+        DdlStatus::Newer {
+            installed: 3,
+            compatible_from: 3
+        }
+    );
+
+    // the background retries (after about 1 s, then 2 s) find it: still
+    // deferred, unhealthy and held, with the reason
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let d = ddl::deferred()
+        .into_iter()
+        .find(|d| d.name == v2.name())
+        .expect("released against an incompatible newer version");
+    assert!(
+        d.security
+            && d.error.contains("not compatible")
+            && d.error.contains("replace this process"),
+        "{d:?}"
+    );
+    assert!(
+        !parton_healthz::check(&loaf).await,
+        "healthy against an incompatible newer version"
+    );
+    let held = loaf
+        .execute(
+            sandwich::Event::<Vec<String>>::new("temporal:hold"),
+            Vec::new(),
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(
+        held.iter().any(|w| w.contains(v2.name())),
+        "workers released: {held:?}"
+    );
+    assert_eq!(v3.status(&db).await.unwrap(), DdlStatus::Current);
+
+    // stopped: the retry ends with the pool
+    loaf.shutdown().await.unwrap();
+    let t = Instant::now();
+    while ddl::deferred().iter().any(|d| d.name == v2.name()) {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the retry outlived the process"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop_db(&admin, db, &name).await;
+}
+
+/// A function changed alone (with a version bump; the trigger that calls
+/// it unchanged) is replaced while its table stays locked: only its part
+/// runs (`CREATE OR REPLACE FUNCTION` takes no table lock) and the trigger
+/// keeps the marker it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_changed_alone_applies_while_its_table_is_locked() {
+    let Some((admin, db, _, name)) = scratch("function").await else {
+        return;
+    };
+    const TRIGGER: &str = "CREATE OR REPLACE TRIGGER c2_probe AFTER UPDATE ON users \
+                           FOR EACH ROW EXECUTE FUNCTION c2_probe()";
+    let build = |body: &str, version: u32| {
+        StartupDdl::new(
+            "test.function-alone",
+            format!(
+                "CREATE OR REPLACE FUNCTION c2_probe() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN {body} RETURN NULL; END $$"
+            ),
+            vec![DdlObject::function("c2_probe()")],
+        )
+        .then(TRIGGER, vec![DdlObject::trigger("users", "c2_probe")])
+        .version(version)
+        .lock_timeout(Duration::from_millis(300))
+        .attempts(1)
+    };
+    let v1 = build("", 1);
+    assert_eq!(v1.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    let trigger = || {
+        text(
+            &db,
+            "SELECT obj_description(t.oid, 'pg_trigger') AS v FROM pg_trigger t \
+             WHERE tgname = 'c2_probe'",
+        )
+    };
+    let before = trigger().await;
+    assert!(before.contains(" v1/1 "), "{before}");
+
+    // a login's transaction, open on `users` (the trigger's part could not
+    // have its lock: one try of 300 ms, then deferred)
+    let login = db.begin().await.unwrap();
+    login
+        .execute_unprepared("UPDATE users SET user_name = user_name WHERE id = 1")
+        .await
+        .unwrap();
+    let v2 = build("PERFORM 2;", 2);
+    let t = Instant::now();
+    assert_eq!(v2.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(text(
+        &db,
+        "SELECT prosrc AS v FROM pg_proc WHERE proname = 'c2_probe'"
+    )
+    .await
+    .contains("PERFORM 2"));
+    assert_eq!(trigger().await, before, "the trigger's part ran");
+    assert_eq!(v2.ensure(&db).await.unwrap(), DdlOutcome::Current);
+    assert_eq!(v2.status(&db).await.unwrap(), DdlStatus::Current);
+    // an older build (version 1) is not compatible with it: left as it is
+    assert_eq!(
+        v1.status(&db).await.unwrap(),
+        DdlStatus::Newer {
+            installed: 2,
+            compatible_from: 2
+        }
+    );
+    login.rollback().await.unwrap();
     drop_db(&admin, db, &name).await;
 }

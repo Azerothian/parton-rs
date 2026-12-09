@@ -870,7 +870,10 @@ impl AuthzFile {
                 // deadline, so a long transaction on one makes this start
                 // fail (or, with PARTON_DDL_ALLOW_STALE, start unhealthy with
                 // the old policies and retry in the background) rather than
-                // queue every request behind it
+                // queue every request behind it. Their text comes from
+                // the file, not the build: no version, the last start to
+                // apply a file wins (a rollout must not mix processes whose
+                // files differ)
                 let (db, sql, source, sha) = (
                     env.db.clone(),
                     sql.clone(),

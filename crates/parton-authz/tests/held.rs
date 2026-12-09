@@ -1160,6 +1160,10 @@ async fn a_locked_policy_table_fails_the_apply_and_the_start() {
     let after = policies().await;
     assert!(after.0.contains("'Gone'"), "{}", after.0);
     assert_ne!(after.1, before.1, "authz_file_state did not follow");
+    // config-driven DDL has no version: the last file applied wins, so the
+    // first file applied again puts its policies back (nothing refuses it)
+    apply(&app.loaf, FILE, false).await.unwrap();
+    assert_eq!(policies().await, before, "the first file's policies");
     app.loaf.shutdown().await.ok();
     scratch.drop().await;
 }

@@ -201,26 +201,31 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   trigger): skipped when every object is current (its part's marker plus a
   fingerprint of its definition and its *expected* state: trigger enabled,
   expected owner, exactly the expected grants for every grantee and every
-  column), else run part by part (only the parts whose objects changed)
-  under a 500 ms lock timeout with jittered backoff, and the run puts the
+  column), else run part by part (only the parts whose objects changed:
+  a part is current by its own SQL's digest, whatever version wrote it)
+  under a 500 ms lock timeout with jittered backoff (each pause at least
+  the lock timeout), and the run puts the
   expected owner and grants back (revoking any grant made out of band) and
-  fails if it cannot. Triggers use `CREATE OR REPLACE TRIGGER` (constraint
-  triggers excepted). Each `StartupDdl` has a monotonic version (bump it
-  with its SQL) and a `compatible_from`: a build never installs over a
-  newer version (a security DDL refuses the start when it is not
-  compatible; `PARTON_DDL_ALLOW_DOWNGRADE` for a rollback) and puts its
-  own back over an older one. Security DDL (the default class: the
+  fails if it cannot. Triggers use `CREATE OR REPLACE TRIGGER` (Postgres
+  14+; constraint triggers excepted). Each `StartupDdl` has a monotonic
+  version (bump it with its SQL) and a `compatible_from`: a build never
+  installs over a newer version (a security DDL refuses the start when it
+  is not compatible, and a held process that finds one at a background
+  retry stays held; `PARTON_DDL_ALLOW_DOWNGRADE` for a rollback) and puts
+  its own back over an older one. Configuration-driven DDL (the row
+  policies, copy triggers) has no version: the last writer wins. Security DDL (the default class: the
   auth-local disable trigger, copy tables, triggers and functions, the
   materializer's triggers and put-back, the temporalize fence, the row
   policies) never runs stale: start fails after `PARTON_DDL_DEADLINE`
   unless `PARTON_DDL_ALLOW_STALE` (then `/healthz` is unhealthy and the
   Temporal workers are held, `temporal:hold`, until a background retry
-  applies it); maintenance DDL (the event log, a dropped copy trigger) is
+  applies it; held workers that then fail to start exit the process);
+  maintenance DDL (the event log, a dropped copy trigger) is
   deferred and retried in the background. Keep the deferred / drift /
   grant / owner / version cases in `startup_ddl`, `copy_ddl` (and its
   reader-wait test), `fence_ddl`, the event-log stack test,
-  parton-authz's `held` policy-lock test and parton-temporal's held
-  workers test.
+  parton-authz's `held` policy-lock test, parton-temporal's held
+  workers tests and `fence_ddl`'s end-to-end held-workers test.
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),

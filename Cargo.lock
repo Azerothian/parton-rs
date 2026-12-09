@@ -3686,6 +3686,7 @@ name = "parton-temporal"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "prometheus",
  "sandwich",
  "serde",
  "serde_json",

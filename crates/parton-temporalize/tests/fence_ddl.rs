@@ -10,12 +10,24 @@
 //! and goes through once the lock is gone. Grants made to a named role (on
 //! the table, a column, the function) are revoked and an owner changed is
 //! given back by the next start.
+//!
+//! End to end with a real `TemporalSlice` (and `TEMPORAL_ADDRESS`): a
+//! security startup DDL deferred at `SeaOrmSlice`'s start holds the
+//! process's Temporal workers, so a workflow queued meanwhile runs only
+//! once the background retry has applied the DDL.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parton_sea_orm::ddl::{self, DdlOutcome};
+use parton_sea_orm::ddl::{self, DdlObject, DdlOutcome, DdlStatus, StartupDdl};
+use parton_sea_orm::{Db, SeaOrmSlice, DB_READY};
+use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_WORKER};
 use parton_temporalize::fence::startup_ddl;
+use sandwich::{slice, Error, Jam, ResultExt};
 use sea_orm::{ConnectionTrait, Database, DbBackend, Statement, TransactionTrait};
+use temporalio_client::{WorkflowGetResultOptions, WorkflowStartOptions};
+use temporalio_macros::{workflow, workflow_methods};
+use temporalio_sdk::{WorkflowContext, WorkflowContextView, WorkflowResult};
 
 async fn text(db: &sea_orm::DatabaseConnection, q: &str) -> String {
     db.query_one_raw(Statement::from_string(DbBackend::Postgres, q.to_string()))
@@ -253,6 +265,194 @@ async fn the_fence_ddl_restarts_without_a_lock_and_fails_closed() {
         .unwrap();
     admin
         .execute_unprepared(&format!("DROP ROLE IF EXISTS \"{role}\""))
+        .await
+        .unwrap();
+}
+
+/// A workflow with no activity: it runs as soon as a worker polls its queue.
+#[workflow]
+pub struct EchoWorkflow {
+    input: String,
+}
+
+#[workflow_methods]
+impl EchoWorkflow {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: String) -> Self {
+        Self { input }
+    }
+
+    #[run]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
+        Ok(ctx.state(|s| s.input.clone()))
+    }
+}
+
+/// Runs a startup DDL on `DB_READY` with `ensure_at_start`, as parton's
+/// slices do.
+struct Installs(StartupDdl);
+
+#[slice(name = "installs", depends(SeaOrmSlice))]
+impl Installs {
+    #[on(DB_READY)]
+    async fn ready(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        self.0.ensure_at_start(&*db).await.handler_err()?;
+        Ok(())
+    }
+}
+
+/// Registers [`EchoWorkflow`] on its queue.
+struct Echo(String);
+
+#[slice(name = "echo", depends(TemporalSlice))]
+impl Echo {
+    #[on(TEMPORAL_WORKER)]
+    async fn worker(self: Arc<Self>, mut opts: WorkerOptions) -> Result<WorkerOptions, Error> {
+        if opts.task_queue == self.0 {
+            opts.register_workflow::<EchoWorkflow>().handler_err()?;
+        }
+        Ok(opts)
+    }
+}
+
+/// A security startup DDL deferred at the start (stale allowed: a writer's
+/// transaction holds its table) holds the real Temporal workers: they do
+/// not poll, and a workflow queued meanwhile waits; once the transaction
+/// ends the background retry applies the DDL, the workers start, and the
+/// workflow runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_security_ddl_holds_the_temporal_workers_until_applied() {
+    let (Ok(url), Ok(address)) = (
+        std::env::var("DATABASE_URL"),
+        std::env::var("TEMPORAL_ADDRESS"),
+    ) else {
+        eprintln!("skipped: set DATABASE_URL (Postgres) and TEMPORAL_ADDRESS to run");
+        return;
+    };
+    if !url.starts_with("postgres") || address.is_empty() {
+        eprintln!("skipped: set DATABASE_URL (Postgres) and TEMPORAL_ADDRESS to run");
+        return;
+    }
+    let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".into());
+    let admin = Database::connect(&url).await.unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("held_ddl_{:x}_{}", nanos, std::process::id());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let db_url = format!("{base}/{name}");
+    let db = Database::connect(&db_url).await.unwrap();
+    db.execute_unprepared("CREATE TABLE held_t (id int PRIMARY KEY)")
+        .await
+        .unwrap();
+    let sql = "CREATE OR REPLACE FUNCTION held_probe() RETURNS trigger LANGUAGE plpgsql \
+               AS $$ BEGIN RETURN NULL; END $$; \
+               CREATE OR REPLACE TRIGGER held_probe AFTER INSERT ON held_t \
+               FOR EACH ROW EXECUTE FUNCTION held_probe()";
+    let objects = vec![
+        DdlObject::function("held_probe()"),
+        DdlObject::trigger("held_t", "held_probe"),
+    ];
+    let installed = StartupDdl::new("test.held-workers", sql, objects);
+    assert_eq!(installed.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    let changed = installed
+        .clone()
+        .with_sql(format!("{sql};\n-- another build"))
+        .lock_timeout(Duration::from_millis(300))
+        .attempts(1)
+        .deadline(Duration::from_millis(1000))
+        .allow_stale(true);
+
+    // a writer's transaction, open on the table
+    let write = db.begin().await.unwrap();
+    write
+        .execute_unprepared("INSERT INTO held_t VALUES (1)")
+        .await
+        .unwrap();
+
+    let queue = format!("parton-held-ddl-{nanos:x}");
+    let (loaf, report) = Jam::new("held-ddl")
+        .slice(SeaOrmSlice::from_url(&db_url))
+        .slice(Installs(changed.clone()))
+        .slice(Echo(queue.clone()))
+        .slice(
+            TemporalSlice::connect(&address, namespace)
+                .unwrap()
+                .worker(&queue)
+                .shutdown_timeout(Duration::from_secs(10)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let deferred = || ddl::deferred_security().iter().any(|n| n == changed.name());
+    assert!(deferred(), "{:?}", ddl::deferred());
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+
+    // a workflow queued while the DDL is deferred: not run
+    let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+    let handle = client
+        .start_workflow(
+            EchoWorkflow::run,
+            "queued while held".to_string(),
+            WorkflowStartOptions::new(queue.as_str(), format!("held-ddl-{nanos:x}")).build(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(temporal.running_workers().is_empty(), "polling while held");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle.get_result(WorkflowGetResultOptions::default())
+        )
+        .await
+        .is_err(),
+        "the workflow ran while the DDL was deferred"
+    );
+    assert!(deferred());
+
+    // the write ends: the DDL applies in the background, then the workers
+    // start and the queued workflow runs (never while it is deferred)
+    write.rollback().await.unwrap();
+    let t = Instant::now();
+    let result = loop {
+        if deferred() {
+            assert!(
+                temporal.running_workers().is_empty(),
+                "polling while the DDL is deferred"
+            );
+        }
+        if let Ok(r) = tokio::time::timeout(
+            Duration::from_millis(500),
+            handle.get_result(WorkflowGetResultOptions::default()),
+        )
+        .await
+        {
+            break r.unwrap();
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "never ran: deferred {:?}, workers {:?}",
+            ddl::deferred(),
+            temporal.running_workers()
+        );
+    };
+    assert_eq!(result, "queued while held");
+    assert!(!deferred(), "ran while the DDL was deferred");
+    assert_eq!(changed.status(&db).await.unwrap(), DdlStatus::Current);
+    assert_eq!(temporal.running_workers(), std::slice::from_ref(&queue));
+
+    loaf.shutdown().await.unwrap();
+    db.close().await.ok();
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .await
         .unwrap();
 }
