@@ -35,7 +35,8 @@ use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
 use temporalio_client::{
-    Client, UntypedWorkflow, WorkflowFetchHistoryOptions, WorkflowHistory, WorkflowListOptions,
+    Client, NamespacedClient, UntypedWorkflow, WorkflowFetchHistoryOptions, WorkflowHistory,
+    WorkflowListOptions,
 };
 use temporalio_common::protos::temporal::api::history::v1::{history_event::Attributes, History};
 use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
@@ -212,27 +213,85 @@ fn workflow_type(history: &History) -> Option<String> {
 }
 
 /// With `PARTON_RECORD_HISTORIES=<dir>` set, write the history of every
-/// closed workflow in the client's namespace to
+/// closed workflow that ran on one of `task_queues` to
 /// `<dir>/<workflowType>-<workflowId>.json`; without it, do nothing. Call
-/// it at the end of a stack test that ran on a namespace of its own, then
-/// pick and rename the cases worth keeping (`<workflow>-<case>.json`).
-pub async fn record_from_env(client: &Client) -> Result<Vec<PathBuf>, ReplayError> {
-    match std::env::var(RECORD_ENV) {
-        Ok(dir) if !dir.is_empty() => record(client, Path::new(&dir)).await,
-        _ => Ok(Vec::new()),
+/// it at the end of a stack test, with the test's own workflow queue(s),
+/// then pick and rename the cases worth keeping (`<workflow>-<case>.json`).
+///
+/// Refused (an error, nothing written) unless `TEMPORAL_NAMESPACE` names
+/// the client's namespace explicitly (a namespace of the test run's own,
+/// never a fallback such as `default` on a shared server), and without a
+/// task queue: other projects' histories must never land in
+/// `tests/histories`.
+pub async fn record_from_env(
+    client: &Client,
+    task_queues: &[&str],
+) -> Result<Vec<PathBuf>, ReplayError> {
+    let Some(dir) = recording_dir(
+        std::env::var(RECORD_ENV).ok(),
+        std::env::var("TEMPORAL_NAMESPACE").ok(),
+        client.namespace().as_str(),
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    record(client, &dir, task_queues).await
+}
+
+/// [`record_from_env`]'s checks: `Ok(None)` when not recording
+/// (`record` unset or empty); the directory when `namespace` (the
+/// `TEMPORAL_NAMESPACE` value) is set and is the client's
+/// `client_namespace`; otherwise refused.
+pub fn recording_dir(
+    record: Option<String>,
+    namespace: Option<String>,
+    client_namespace: &str,
+) -> Result<Option<PathBuf>, ReplayError> {
+    let Some(dir) = record.filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    match namespace.filter(|n| !n.is_empty()) {
+        None => Err(err(format!(
+            "{RECORD_ENV} needs an explicit TEMPORAL_NAMESPACE (a namespace of the run's own)"
+        ))),
+        Some(ns) if ns != client_namespace => Err(err(format!(
+            "{RECORD_ENV}: TEMPORAL_NAMESPACE `{ns}` is not the client's namespace `{client_namespace}`"
+        ))),
+        Some(_) => Ok(Some(PathBuf::from(dir))),
     }
 }
 
-/// [`record_from_env`] into `dir`.
-pub async fn record(client: &Client, dir: &Path) -> Result<Vec<PathBuf>, ReplayError> {
+/// The visibility query for the closed workflows on `task_queues`; refused
+/// without a queue, or with one that could break out of the quotes.
+pub fn record_query(task_queues: &[&str]) -> Result<String, ReplayError> {
+    if task_queues.is_empty() {
+        return Err(err("recording needs the test's task queue(s)"));
+    }
+    let mut ors = Vec::new();
+    for q in task_queues {
+        if q.is_empty() || q.contains(['\'', '"', '\\']) {
+            return Err(err(format!("not a recordable task queue: `{q}`")));
+        }
+        ors.push(format!("TaskQueue = '{q}'"));
+    }
+    Ok(format!(
+        "ExecutionStatus != 'Running' AND ({})",
+        ors.join(" OR ")
+    ))
+}
+
+/// [`record_from_env`] into `dir`, without the environment checks.
+pub async fn record(
+    client: &Client,
+    dir: &Path,
+    task_queues: &[&str],
+) -> Result<Vec<PathBuf>, ReplayError> {
+    let query = record_query(task_queues)?;
     std::fs::create_dir_all(dir).map_err(|e| err(format!("{}: {e}", dir.display())))?;
     // visibility lags the close; list until the count holds still
     let mut closed = Vec::new();
     for _ in 0..10 {
-        let mut stream = client.list_workflows(
-            "ExecutionStatus != 'Running'",
-            WorkflowListOptions::default(),
-        );
+        let mut stream = client.list_workflows(query.as_str(), WorkflowListOptions::default());
         let mut now = Vec::new();
         while let Some(wf) = stream.next().await {
             let wf = wf.map_err(|e| err(format!("list workflows: {e}")))?;

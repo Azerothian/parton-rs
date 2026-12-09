@@ -1064,7 +1064,7 @@ async fn set_password_is_a_system_only_workflow() {
         StatusCode::OK
     );
     // with PARTON_RECORD_HISTORIES: every history for tests/replay.rs
-    parton_temporal::replay::record_from_env(&client)
+    parton_temporal::replay::record_from_env(&client, &[&queue])
         .await
         .unwrap();
     loaf.shutdown().await.unwrap();

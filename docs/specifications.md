@@ -773,11 +773,16 @@ randomness, the environment, a database read outside an activity).
    after. This only works for short workflows on a queue you can stop.
 
 **Recording.** `PARTON_RECORD_HISTORIES=<dir>` makes the recording tests
-above write the history of every closed workflow in their namespace to
-`<dir>/<workflowType>-<workflowId>.json`
-(`parton_temporal::replay::record_from_env`). Run them on the stack, which
-gives each run a namespace of its own, with the directory inside the
-checkout:
+above write the history of every closed workflow that ran on the test's
+own task queue(s) to `<dir>/<workflowType>-<workflowId>.json`
+(`parton_temporal::replay::record_from_env(client, task_queues)`).
+Recording is refused unless `TEMPORAL_NAMESPACE` explicitly names the
+client's namespace. A fallback to `default` on a shared server is never
+accepted, so other projects' histories can't land in `tests/histories`.
+Register workflows only through the crate's `register_workflows`: a
+direct `opts.register_workflow::<X>()` bypasses the replay test's drift
+check. Run the recording tests on the stack, which gives each run a
+namespace of its own, with the directory inside the checkout:
 
 ```text
 PARTON_DOCKER_EXTRA="-e PARTON_RECORD_HISTORIES=$PWD/.histories-rec" \

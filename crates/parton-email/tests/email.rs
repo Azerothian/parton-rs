@@ -575,7 +575,7 @@ async fn queued_emails_go_out_through_the_workflow() {
             .await
             .unwrap();
         eprintln!("swept {swept}");
-        parton_temporal::replay::record_from_env(&client)
+        parton_temporal::replay::record_from_env(&client, &[&queue])
             .await
             .unwrap();
     }

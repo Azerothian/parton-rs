@@ -180,6 +180,42 @@ fn the_replayer_must_register_what_the_slice_registers() {
     );
 }
 
+#[test]
+fn recording_refuses_without_an_explicit_namespace() {
+    use parton_temporal::replay::recording_dir;
+    let dir = || Some("/tmp/h".to_string());
+    // not recording: nothing to check
+    assert_eq!(recording_dir(None, None, "default"), Ok(None));
+    assert_eq!(
+        recording_dir(Some(String::new()), None, "default"),
+        Ok(None)
+    );
+    // recording without TEMPORAL_NAMESPACE (the client fell back to
+    // `default`), or with an empty one: refused
+    let e = recording_dir(dir(), None, "default").unwrap_err();
+    assert!(e.0[0].contains("explicit TEMPORAL_NAMESPACE"), "{e}");
+    assert!(recording_dir(dir(), Some(String::new()), "default").is_err());
+    // a namespace other than the client's: refused
+    let e = recording_dir(dir(), Some("run-1".into()), "default").unwrap_err();
+    assert!(e.0[0].contains("is not the client's namespace"), "{e}");
+    assert_eq!(
+        recording_dir(dir(), Some("run-1".into()), "run-1"),
+        Ok(Some("/tmp/h".into()))
+    );
+}
+
+#[test]
+fn recording_lists_only_the_tests_own_task_queues() {
+    use parton_temporal::replay::record_query;
+    assert!(record_query(&[]).is_err());
+    assert!(record_query(&[""]).is_err());
+    assert!(record_query(&["q' OR TaskQueue != '"]).is_err());
+    assert_eq!(
+        record_query(&["a", "b"]).unwrap(),
+        "ExecutionStatus != 'Running' AND (TaskQueue = 'a' OR TaskQueue = 'b')"
+    );
+}
+
 // ----- recording (server) --------------------------------------------------------
 
 struct Stepper {
@@ -202,14 +238,16 @@ impl Stepper {
 /// [`record_from_env`]; rename the file to `steps-two-activities.json`.
 #[tokio::test(flavor = "multi_thread")]
 async fn records_the_steps_history() {
-    let (Ok(address), Ok(_)) = (
+    // recording needs an explicit namespace of the run's own (never
+    // `default`): record_from_env refuses without one
+    let (Ok(address), Ok(namespace), Ok(_)) = (
         std::env::var("TEMPORAL_ADDRESS"),
+        std::env::var("TEMPORAL_NAMESPACE"),
         std::env::var(parton_temporal::replay::RECORD_ENV),
     ) else {
         eprintln!("skipped: set TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE and PARTON_RECORD_HISTORIES to record");
         return;
     };
-    let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".into());
     let queue = "parton-replay-steps".to_string();
     let (loaf, report) = Jam::new("t")
         .slice(Stepper {
@@ -242,7 +280,7 @@ async fn records_the_steps_history() {
     .expect("workflow finished in time")
     .unwrap();
     assert_eq!(out, "one:ziggy two:ziggy");
-    let written = record_from_env(&client).await.unwrap();
+    let written = record_from_env(&client, &[&queue]).await.unwrap();
     eprintln!("recorded {written:?}");
     loaf.shutdown().await.unwrap();
 }

@@ -811,14 +811,16 @@ async fn functions_are_granted_run_as_the_caller_and_audited() {
 async fn records_every_generic_workflow() {
     use parton_temporalize::temporalize::temporal::TemporalizeClient;
 
-    let (Ok(address), Ok(_)) = (
+    // recording needs an explicit namespace of the run's own (never
+    // `default`): record_from_env refuses without one
+    let (Ok(address), Ok(namespace), Ok(_)) = (
         std::env::var("TEMPORAL_ADDRESS"),
+        std::env::var("TEMPORAL_NAMESPACE"),
         std::env::var(parton_temporal::replay::RECORD_ENV),
     ) else {
         eprintln!("skipped: set TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE and PARTON_RECORD_HISTORIES to record");
         return;
     };
-    let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".into());
     let queue = unique("parton-record-test");
     let loaf = app_on(Some((&address, &namespace, &queue))).await;
     let root = user_id(&loaf, "root").await;
@@ -900,7 +902,7 @@ async fn records_every_generic_workflow() {
                 .expect("the call finished");
                 eprintln!("{case}: {r:?}");
             }
-            let written = parton_temporal::replay::record_from_env(&client)
+            let written = parton_temporal::replay::record_from_env(&client, &[&queue])
                 .await
                 .unwrap();
             eprintln!("recorded {} histories", written.len());

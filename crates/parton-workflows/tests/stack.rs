@@ -723,8 +723,11 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         .await
         .unwrap()
         .unwrap();
-        parton_temporal::replay::record_from_env(&client)
-            .await
-            .unwrap();
+        parton_temporal::replay::record_from_env(
+            &client,
+            &[&parton_temporal::workflow_queue(&loaf)],
+        )
+        .await
+        .unwrap();
     }
 }
