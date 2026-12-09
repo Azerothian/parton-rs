@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/parton-core",
+    "crates/parton-clock",
     "crates/parton-data",
     "crates/parton-temporalize",
     "crates/parton-spicedb",
@@ -42,6 +43,7 @@ publish = false
 # The engine. Pinned to a commit: sandwich-rs is not on crates.io.
 sandwich = { git = "https://github.com/Azerothian/sandwich-rs", rev = "c715ca46695cd9a37925c629be2f373257a4adba", features = ["macros"] }
 parton-core = { path = "crates/parton-core" }
+parton-clock = { path = "crates/parton-clock" }
 parton-data = { path = "crates/parton-data" }
 parton-sea-orm = { path = "crates/parton-sea-orm" }
 parton-axum = { path = "crates/parton-axum" }

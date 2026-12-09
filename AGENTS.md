@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
+Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-clock` (not a slice), `crates/parton-data`,
 `crates/parton-temporalize`, `crates/parton-spicedb`, `crates/parton-workflows`,
 `crates/parton-graphql`, `crates/parton-gqljdt`, `crates/parton-items`,
 `crates/parton-event-log`, `crates/parton-cors`, `crates/parton-healthz`,
@@ -68,7 +68,8 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   (415) leave the session. Every login slice logs in through
   `begin_session` / `begin_session_with` on `request_session` (the axum
   session, or `OAuthSlice::session_backend`'s) and reads it through
-  `session_user` (expiry and the idle timeout), so a custom `SessionBackend`
+  `session_user` (expiry and the idle timeout; `begin_session_in` stamps
+  the login's activity on `session_clock`), so a custom `SessionBackend`
   keeps local and OIDC sessions identical; keep
   `other_login_slices_share_the_session_whatever_its_backend`. `/me` answers
   a `PublicUser` (no `claims`); provider tokens and the ID token stay
@@ -78,7 +79,8 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `HttpError`), and `parton-gqlize`, which uses `parton-sea-orm` and serves
   through `parton-axum` (`GqlizeSlice`). The ported parton modules (see
   `docs/porting-plan.md`) may depend on `parton-core` (types and events, no
-  slice dependencies of its own) and `parton-data` (`DataSlice`, which uses
+  slice dependencies of its own), `parton-clock` (no slice, no parton
+  dependencies; any crate may use it) and `parton-data` (`DataSlice`, which uses
   `parton-sea-orm` and gqlize's model layer); `parton-temporalize`,
   `parton-workflows`, `parton-graphql`, `parton-gqljdt` and `parton-items`
   build on the slices they extend (temporal, spicedb, axum, axum-oauth,
@@ -213,6 +215,31 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   templates and ones unedited since their last seed are written.
   MailHog tests (`MAILHOG_SMTP`, `MAILHOG_API`) use a MailHog of your own,
   bound to 127.0.0.1 and removed afterwards; never the foundation's.
+- Security expiries read the slice's `Clock` (`parton-clock`), never the
+  system time: temporalize's signed `iat` / `exp`, auth-local's reset-token
+  expiry, rate-limit windows and session end, axum-oauth's session end,
+  idle timeout and login-flow limit, and the files store's presigned URLs.
+  A slice takes its `.clock(..)`, else the app's (`Jam::context(clock)`,
+  adopted on `LOAD` / `INITIALIZE` through `SliceClock`), else the system
+  clock; a missing clock never fails a load. Set the clock on the jam:
+  auth-local without its own follows the OAuth slice's
+  (`parton_axum_oauth::session_clock`), and login slices log in through
+  `begin_session_in` so a session's times and its checks share one clock.
+  A `FakeClock` is made only by
+  an explicit `FakeClock::new` / `frozen_now` (never from the environment
+  or a default). Requests to outside services stay on system time (S3
+  request signing, provider tokens' `exp` checked by jsonwebtoken). Keep
+  the travel tests: temporalize's `signer::clock_tests` and
+  `a_context_expires_on_the_app_clock`, auth-local's
+  `a_reset_token_expires_on_the_slices_clock`,
+  `a_login_rate_limit_window_reopens_after_travel`,
+  `a_local_session_ends_at_its_ttl_on_the_slices_clock` and
+  `limit::tests::a_window_reopens_when_the_clock_travels_past_it`,
+  axum-oauth's `idle_timeout_reads_the_slices_clock`,
+  `a_session_ends_at_its_ttl_on_the_app_clock`,
+  `other_login_slices_sessions_are_timed_on_the_app_clock` and
+  `a_login_flow_expires_on_the_slices_clock`, and parton-files'
+  `presigned_urls_expire_on_the_stores_clock`.
 - Fakes for outside services (`EmailSlice::fake` / `RecordingMailer`,
   `Store::memory` / `FilesSlice::memory`) are for plain `cargo test` and
   never replace the live MailHog / RustFS tests; keep both. A fake is chosen

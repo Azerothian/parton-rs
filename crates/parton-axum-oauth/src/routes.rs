@@ -166,7 +166,7 @@ async fn start_auth_flow(
             .issuer
             .as_deref()
             .is_none_or(|i| i == config.normalized_issuer());
-        if !issuer_ok || existing.tenant != config.tenant || existing.expires <= session::now() {
+        if !issuer_ok || existing.tenant != config.tenant || existing.expires <= me.now() {
             return Err(OAuthError {
                 status: StatusCode::UNAUTHORIZED,
                 code: "unauthenticated",
@@ -181,7 +181,7 @@ async fn start_auth_flow(
         nonce: session::random_token(24),
         verifier: session::random_token(32),
         return_to: session::safe_return_to(return_to, &me.after_login),
-        created: session::now(),
+        created: me.now(),
         step_up_acr: step_up_acr.map(str::to_owned),
     };
     let mut url = Url::parse(endpoint)
@@ -205,7 +205,7 @@ async fn start_auth_flow(
     }
 
     let mut pending = pending_flows(session.as_ref()).await?;
-    pending.push(flow, session::now(), FLOW_TTL);
+    pending.push(flow, me.now(), FLOW_TTL);
     session_set(session.as_ref(), FLOW_KEY, &pending)
         .await
         .map_err(store_error)?;
@@ -307,7 +307,7 @@ async fn callback_inner(
             return Err(bad_request("the login state doesn't match; try again"));
         }
     };
-    if session::now().saturating_sub(flow.created) > FLOW_TTL {
+    if me.now().saturating_sub(flow.created) > FLOW_TTL {
         return Err(bad_request("the login expired; try again"));
     }
     let code = q
@@ -350,7 +350,7 @@ async fn callback_inner(
         _ => {}
     }
 
-    let now = session::now();
+    let now = me.now();
 
     // Step-up flow: verify `acr` and fresh `auth_time` and update the existing
     // session in place rather than replacing it.
@@ -468,6 +468,7 @@ async fn callback_inner(
             expires,
             id_token: Some(id_token),
             touched_at: now,
+            active_set: true,
             tokens: session_tokens,
             issuer: Some(config.normalized_issuer().to_owned()),
             tenant: config.tenant.clone(),

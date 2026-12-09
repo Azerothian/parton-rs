@@ -427,12 +427,14 @@ async fn admin(user: AuthUser) -> Result<&'static str, HttpError> {
 }
 
 /// What `parton-auth-local` does at a password login: the request's session
-/// (whichever backend keeps it), logged in through `begin_session_with`.
+/// (whichever backend keeps it), logged in through `begin_session_in`, its
+/// times on the sessions' clock.
 async fn local_login(State(loaf): State<Loaf>, parts: Parts) -> Response {
     let session = parton_axum_oauth::request_session(&loaf, &parts)
         .await
         .unwrap()
         .expect("a session");
+    let now = || parton_axum_oauth::session_clock(&loaf).unix_secs();
     let expires = now() + 3600;
     let user = AuthUser {
         subject: "local:7".into(),
@@ -446,7 +448,8 @@ async fn local_login(State(loaf): State<Loaf>, parts: Parts) -> Response {
         source: AuthSource::Session,
         claims: json!({"sub": "local:7", "parton:auth": "local"}),
     };
-    parton_axum_oauth::begin_session_with(
+    parton_axum_oauth::begin_session_in(
+        &loaf,
         session.as_ref(),
         parton_axum_oauth::SessionUser::new(user, expires),
     )
@@ -499,10 +502,31 @@ async fn app_with(
     sessions: impl FnOnce(AxumSlice) -> AxumSlice,
     configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice,
 ) -> App {
+    app_clocked(idp, sessions, configure, None).await
+}
+
+/// [`app`] on the app clock `clock` (`Jam::context`).
+async fn app_at(
+    clock: parton_clock::Clock,
+    configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice,
+) -> App {
+    app_clocked(Idp::start().await, memory_sessions, configure, Some(clock)).await
+}
+
+async fn app_clocked(
+    idp: Arc<Idp>,
+    sessions: impl FnOnce(AxumSlice) -> AxumSlice,
+    configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice,
+    clock: Option<parton_clock::Clock>,
+) -> App {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let oauth = OAuthSlice::new(&idp.issuer, "my-app").jwks_refresh_interval(Duration::ZERO);
-    let (loaf, report) = Jam::new("t")
+    let mut jam = Jam::new("t");
+    if let Some(clock) = clock {
+        jam = jam.context(clock);
+    }
+    let (loaf, report) = jam
         .slice(sessions(AxumSlice::from_listener(listener)))
         .slice(configure(oauth, addr))
         .slice(Api)
@@ -1333,6 +1357,78 @@ async fn idle_timeout_expires_inactive_sessions() {
         app.get("/private", &[("cookie", &cookie)]).await.status(),
         401,
         "session should expire after idle timeout"
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// The idle timeout on the slice's clock: activity keeps the session, a
+/// whole timeout without any logs it out, with no sleeping.
+#[tokio::test]
+async fn idle_timeout_reads_the_slices_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let clock = fake.clock();
+    let app = app(move |o, a| {
+        with_login(o, a)
+            .idle_timeout(Duration::from_secs(600))
+            .clock(clock)
+    })
+    .await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    let headers = [("cookie", cookie.as_str())];
+    let private = || app.get("/private", &headers);
+    fake.travel(Duration::from_secs(599));
+    assert_eq!(private().await.status(), 200);
+    // that request was activity: another 599 s is still inside the timeout
+    fake.travel(Duration::from_secs(599));
+    assert_eq!(private().await.status(), 200);
+    fake.travel(Duration::from_secs(600));
+    assert_eq!(private().await.status(), 401, "idle for the whole timeout");
+    // and it stays logged out
+    fake.travel_back(Duration::from_secs(600));
+    assert_eq!(private().await.status(), 401);
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// A session ends at `session_ttl` on the app's clock (`Jam::context`)
+/// however active it is.
+#[tokio::test]
+async fn a_session_ends_at_its_ttl_on_the_app_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let app = app_at(fake.clock(), |o, a| {
+        with_login(o, a).session_ttl(Duration::from_secs(3600))
+    })
+    .await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    let headers = [("cookie", cookie.as_str())];
+    let private = || app.get("/private", &headers);
+    fake.travel(Duration::from_secs(3599));
+    assert_eq!(private().await.status(), 200);
+    fake.travel(Duration::from_secs(1));
+    assert_eq!(private().await.status(), 401, "past the session's end");
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// A login must come back within its flow's limit (10 minutes) on the
+/// slice's clock.
+#[tokio::test]
+async fn a_login_flow_expires_on_the_slices_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let clock = fake.clock();
+    let app = app(move |o, a| with_login(o, a).clock(clock)).await;
+
+    let (cookie, callback) = app.start_login("/").await;
+    fake.travel(Duration::from_secs(600));
+    let done = app.callback(&callback, Some(&cookie)).await;
+    assert_eq!(done.status(), 303, "back at the limit: still good");
+
+    let (cookie, callback) = app.start_login("/").await;
+    fake.travel(Duration::from_secs(601));
+    assert_eq!(
+        app.callback(&callback, Some(&cookie)).await.status(),
+        400,
+        "back after the limit"
     );
     app.loaf.shutdown().await.unwrap();
 }
@@ -2189,6 +2285,29 @@ async fn other_login_slices_share_the_session_whatever_its_backend() {
         .unwrap();
     assert_eq!(page.text().await.unwrap(), r#"Local Session []"#);
     loaf.shutdown().await.unwrap();
+}
+
+/// Another login slice's session (`begin_session_in`) is timed on the app's
+/// clock, even a day ahead of the system's: live inside the idle timeout,
+/// ended after it, never idle at once.
+#[tokio::test]
+async fn other_login_slices_sessions_are_timed_on_the_app_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    fake.travel(Duration::from_secs(24 * 3600));
+    let app = app_at(fake.clock(), |o, a| {
+        with_login(o, a).idle_timeout(Duration::from_secs(600))
+    })
+    .await;
+    let res = app.post_json("/local-login", &[]).await;
+    let cookie = cookie_pairs(&res);
+    let headers = [("cookie", cookie.as_str())];
+    let user = || async { app.get("/local-user", &headers).await.text().await.unwrap() };
+    assert_eq!(user().await, "local:7", "not idle at once");
+    fake.travel(Duration::from_secs(599));
+    assert_eq!(user().await, "local:7");
+    fake.travel(Duration::from_secs(600));
+    assert_eq!(user().await, "none", "idle for the whole timeout");
+    app.loaf.shutdown().await.unwrap();
 }
 
 /// The idle timeout holds for another login slice's session too, read the

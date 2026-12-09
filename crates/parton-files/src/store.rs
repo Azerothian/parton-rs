@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::http::{header, StatusCode};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use parton_clock::{Clock, SliceClock};
 use rusty_s3::actions::{
     CreateBucket, DeleteObject, GetObject, HeadBucket, ListObjectsV2, ObjectIdentifier, PutObject,
     S3Action,
@@ -262,6 +263,10 @@ pub struct Store {
     http: reqwest::Client,
     stable: StableSigning,
     timeouts: StoreTimeouts,
+    /// The time presigned URLs are signed at and (in memory) checked
+    /// against. Requests the store itself sends are signed at the system
+    /// time: the S3 service checks them against its own.
+    clock: SliceClock,
 }
 
 const SIGNED_FOR: Duration = Duration::from_secs(60);
@@ -450,6 +455,7 @@ impl Store {
                 .map_err(Error::handler)?,
             stable: StableSigning::default(),
             timeouts: c.timeouts,
+            clock: SliceClock::default(),
         })
     }
 
@@ -501,7 +507,7 @@ impl Store {
         let m = self.memory.as_ref().ok_or_else(|| {
             Error::msg("object store: only an in-memory store resolves presigned URLs itself")
         })?;
-        Ok(m.resolve(method, url, headers, body.into(), now_secs()))
+        Ok(m.resolve(method, url, headers, body.into(), self.now_secs()))
     }
 
     /// The timeouts its requests run with.
@@ -512,6 +518,24 @@ impl Store {
     /// A request whose answer is read whole: bounded as a whole too.
     fn bounded(&self, r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         r.timeout(self.timeouts.request)
+    }
+
+    /// Sign presigned URLs (and check a memory store's) at `clock`'s time
+    /// instead of the app's (`FilesSlice` adopts `Jam::context(clock)` on
+    /// `INITIALIZE`, and clones share that), else the system time. Set it
+    /// before cloning: a clone made earlier keeps the clock it had.
+    pub fn clock(mut self, clock: Clock) -> Self {
+        self.clock = SliceClock::fixed(clock);
+        self
+    }
+
+    /// Take the app's clock unless [`Store::clock`] set one.
+    pub(crate) fn adopt_clock(&self, loaf: &sandwich::Loaf) {
+        self.clock.adopt(loaf);
+    }
+
+    fn now_secs(&self) -> u64 {
+        self.clock.get().unix_secs()
     }
 
     /// How [`Store::presign_get_stable`] signs (default
@@ -764,7 +788,7 @@ impl Store {
         expires_in: Duration,
         options: &GetOptions,
     ) -> Result<Presigned, Error> {
-        self.presign_get_at(key, expiry(expires_in)?, options, now_secs())
+        self.presign_get_at(key, expiry(expires_in)?, options, self.now_secs())
     }
 
     /// Like [`Store::presign_get`], but the same `key` and `options` give
@@ -774,7 +798,7 @@ impl Store {
     /// `expires - bucket` (45 minutes by default). Signing is a local HMAC;
     /// nothing is cached.
     pub fn presign_get_stable(&self, key: &str, options: &GetOptions) -> Result<Presigned, Error> {
-        self.presign_get_stable_at(key, options, now_secs())
+        self.presign_get_stable_at(key, options, self.now_secs())
     }
 
     /// [`Store::presign_get_stable`] as if it were `now` (unix seconds).
@@ -845,6 +869,7 @@ impl Store {
         options: &PutOptions,
     ) -> Result<Presigned, Error> {
         let expires_in = expiry(expires_in)?;
+        let at = self.now_secs();
         if let Some(m) = &self.memory {
             let mut headers = Vec::new();
             if let Some(v) = &options.content_disposition {
@@ -855,7 +880,7 @@ impl Store {
                 header_value("content type", v)?;
                 headers.push(("content-type".to_string(), v.clone()));
             }
-            let expires_at = now_secs() + expires_in.as_secs();
+            let expires_at = at + expires_in.as_secs();
             return Ok(Presigned {
                 url: m.presign("PUT", key, expires_at, &[], &headers),
                 headers,
@@ -876,10 +901,12 @@ impl Store {
             action.headers_mut().insert("content-type", v.clone());
             headers.push(("content-type".to_string(), v.clone()));
         }
+        let time = jiff::Timestamp::from_second(i64::try_from(at).map_err(Error::handler)?)
+            .map_err(Error::handler)?;
         Ok(Presigned {
-            url: action.sign(expires_in).to_string(),
+            url: action.sign_with_time(expires_in, &time).to_string(),
             headers,
-            expires_at: now_secs() + expires_in.as_secs(),
+            expires_at: at + expires_in.as_secs(),
         })
     }
 

@@ -80,6 +80,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use parton_clock::{Clock, SliceClock};
 use parton_core::{ContextRequest, PartonContext, UserRef};
 use parton_data::{user, DataSlice};
 use parton_sea_orm::{SeaOrmSlice, DB_READY};
@@ -225,6 +226,7 @@ type Configure = Arc<dyn Fn(temporalize::Options) -> temporalize::Options + Send
 /// The slice. See the [crate docs](crate).
 pub struct TemporalizeSlice {
     signer: ContextSigner,
+    clock: SliceClock,
     queue: Option<String>,
     configure: Option<Configure>,
     permissions: SpiceDbPermissions,
@@ -341,8 +343,10 @@ impl TemporalizeSlice {
     /// Signing with `key` (at least 32 random bytes, the same in every
     /// process that starts workflows or runs workers).
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
+        let clock = SliceClock::default();
         TemporalizeSlice {
-            signer: ContextSigner::new(key),
+            signer: ContextSigner::new(key).slice_clock(clock.clone()),
+            clock,
             queue: None,
             configure: None,
             permissions: SpiceDbPermissions::new(),
@@ -358,6 +362,14 @@ impl TemporalizeSlice {
     /// 24 hours): longer than any workflow's retries.
     pub fn max_age(mut self, d: std::time::Duration) -> Self {
         self.signer = self.signer.max_age(d);
+        self
+    }
+
+    /// Read the time (a signed context's `iat` / `exp`) from `clock`
+    /// instead of the app's (`Jam::context(clock)`, else the system clock).
+    pub fn clock(mut self, clock: Clock) -> Self {
+        self.clock = SliceClock::fixed(clock);
+        self.signer = self.signer.slice_clock(self.clock.clone());
         self
     }
 
@@ -534,6 +546,13 @@ impl TemporalizeSlice {
             .refresh(&authz, &roles)
             .await
             .map_err(Error::handler)
+    }
+
+    /// The app's clock, unless [`Self::clock`] set one.
+    #[on(events::LOAD)]
+    async fn load_clock(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        self.clock.adopt(&loaf);
+        Ok(())
     }
 
     #[on(DB_READY)]

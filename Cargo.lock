@@ -3337,6 +3337,7 @@ dependencies = [
  "http-body-util",
  "parton-axum",
  "parton-axum-oauth",
+ "parton-clock",
  "parton-core",
  "parton-data",
  "parton-email",
@@ -3416,6 +3417,7 @@ dependencies = [
  "jsonwebtoken",
  "p256 0.13.2",
  "parton-axum",
+ "parton-clock",
  "rand 0.10.4",
  "reqwest",
  "sandwich",
@@ -3434,6 +3436,15 @@ dependencies = [
  "clap",
  "sandwich",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "parton-clock"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "sandwich",
  "tokio",
 ]
 
@@ -3528,6 +3539,7 @@ dependencies = [
  "hmac 0.13.0",
  "jiff",
  "parton-axum",
+ "parton-clock",
  "parton-core",
  "parton-data",
  "parton-graphql",
@@ -3773,6 +3785,7 @@ version = "0.1.0"
 dependencies = [
  "gqlize",
  "hmac 0.12.1",
+ "parton-clock",
  "parton-core",
  "parton-data",
  "parton-sea-orm",

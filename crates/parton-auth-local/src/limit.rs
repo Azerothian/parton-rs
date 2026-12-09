@@ -1,10 +1,13 @@
 //! Rate limits in the database: at most `max` events per key in a fixed
 //! window, counted in `auth_rate_limits` so every replica shares the counts
-//! and a restart keeps them. Each count is one atomic upsert.
+//! and a restart keeps them. Each count is one atomic upsert. Windows are
+//! timed on the slice's clock (`parton_clock`), so a test can travel past
+//! one.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use parton_clock::SliceClock;
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, EntityTrait, Statement, Value};
 
 use crate::entities::auth_rate_limit;
@@ -25,13 +28,6 @@ impl RateLimit {
 /// Expired windows are deleted every this many counts (per process).
 const PRUNE_EVERY: u32 = 256;
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or_default()
-}
-
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 4)
 }
@@ -48,9 +44,22 @@ fn ph(backend: DbBackend, n: usize) -> String {
 #[derive(Debug, Default)]
 pub(crate) struct Limiter {
     counted: AtomicU32,
+    clock: SliceClock,
 }
 
 impl Limiter {
+    /// Counting on `clock` ([`Default`]: the system clock).
+    pub fn new(clock: SliceClock) -> Self {
+        Limiter {
+            counted: AtomicU32::new(0),
+            clock,
+        }
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.clock.get().unix_millis()
+    }
+
     /// How long until `key` may try again, if it is over its limit.
     pub async fn blocked<C: ConnectionTrait>(
         &self,
@@ -63,7 +72,7 @@ impl Limiter {
         else {
             return Ok(None);
         };
-        let left = w.window_start + w.window_ms - now_ms();
+        let left = w.window_start + w.window_ms - self.now_ms();
         if left <= 0 || w.count < w.max_count {
             return Ok(None);
         }
@@ -98,7 +107,7 @@ impl Limiter {
         let max = i32::try_from(limit.max).unwrap_or(i32::MAX);
         let values: [Value; 4] = [
             key.into(),
-            now_ms().into(),
+            self.now_ms().into(),
             ms(limit.window).into(),
             max.into(),
         ];
@@ -110,7 +119,11 @@ impl Limiter {
         if self.counted.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY == PRUNE_EVERY - 1 {
             let prune = format!("DELETE FROM {t} WHERE window_start + window_ms < {p1}");
             let _ = db
-                .execute_raw(Statement::from_sql_and_values(b, prune, [now_ms().into()]))
+                .execute_raw(Statement::from_sql_and_values(
+                    b,
+                    prune,
+                    [self.now_ms().into()],
+                ))
                 .await;
         }
         Ok(u32::try_from(count).unwrap_or(0))
@@ -171,5 +184,34 @@ mod tests {
         assert!(l.take(&db, "c", lim).await.unwrap());
         assert!(l.take(&db, "c", lim).await.unwrap());
         assert!(!l.take(&db, "c", lim).await.unwrap());
+    }
+
+    /// The window on the limiter's clock: blocked until one millisecond
+    /// before it ends, open at its end, with no sleeping.
+    #[tokio::test]
+    async fn a_window_reopens_when_the_clock_travels_past_it() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let schema = Schema::new(db.get_database_backend());
+        db.execute(&schema.create_table_from_entity(auth_rate_limit::Entity))
+            .await
+            .unwrap();
+        let fake = parton_clock::FakeClock::frozen_now();
+        let l = Limiter::new(SliceClock::fixed(fake.clock()));
+        let lim = RateLimit::new(2, Duration::from_secs(15 * 60));
+        assert!(l.take(&db, "a", lim).await.unwrap());
+        assert!(l.take(&db, "a", lim).await.unwrap());
+        assert!(!l.take(&db, "a", lim).await.unwrap());
+        assert_eq!(
+            l.blocked(&db, "a").await.unwrap(),
+            Some(Duration::from_secs(15 * 60))
+        );
+        fake.travel(Duration::from_secs(15 * 60) - Duration::from_millis(1));
+        assert_eq!(
+            l.blocked(&db, "a").await.unwrap(),
+            Some(Duration::from_millis(1))
+        );
+        fake.travel(Duration::from_millis(1));
+        assert!(l.blocked(&db, "a").await.unwrap().is_none());
+        assert_eq!(l.hit(&db, "a", lim).await.unwrap(), 1, "a new window");
     }
 }

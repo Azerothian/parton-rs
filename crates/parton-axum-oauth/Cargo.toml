@@ -18,6 +18,7 @@ redis = ["parton-axum/redis"]
 
 [dependencies]
 sandwich = { workspace = true }
+parton-clock = { workspace = true }
 # extends the axum slice: contributes to its HTTP_ROUTES and uses HttpError
 parton-axum = { workspace = true }
 axum = { workspace = true, features = ["query"] }
@@ -35,6 +36,7 @@ sha2 = "0.11"
 base64 = "0.22"
 
 [dev-dependencies]
+parton-clock = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "net"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem", "jwk"] }

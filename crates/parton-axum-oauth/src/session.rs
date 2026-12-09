@@ -83,6 +83,11 @@ pub struct SessionUser {
     /// Last activity timestamp (unix seconds), used for idle timeouts.
     #[serde(default)]
     pub(crate) touched_at: u64,
+    /// Whether `touched_at` was given ([`SessionUser::active_at`]) rather
+    /// than taken from the system time by [`SessionUser::new`]: then
+    /// [`crate::begin_session_in`] keeps it. Not stored.
+    #[serde(skip)]
+    pub(crate) active_set: bool,
     /// Server-side access/refresh tokens (never serialized to `/me`).
     #[serde(default)]
     pub(crate) tokens: Option<SessionTokens>,
@@ -103,10 +108,20 @@ impl SessionUser {
             expires,
             id_token: None,
             touched_at: now(),
+            active_set: false,
             tokens: None,
             issuer: None,
             tenant: None,
         }
+    }
+
+    /// Record its last activity (for the idle timeout) as `at` (unix
+    /// seconds) instead of the system time: a login slice reading its own
+    /// clock passes that clock's now.
+    pub fn active_at(mut self, at: u64) -> Self {
+        self.touched_at = at;
+        self.active_set = true;
+        self
     }
 }
 

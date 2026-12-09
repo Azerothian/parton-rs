@@ -113,6 +113,7 @@ use gqlize::schema::ExtendField;
 use gqlize::SchemaOptions;
 use parton_axum::{AxumSlice, HTTP_LAYERS, HTTP_ROUTES};
 use parton_axum_oauth::{AuthSource, AuthUser, OAuthSlice, SessionHandle, SessionUser};
+use parton_clock::{Clock, SliceClock};
 use parton_core::{ContextRequest, PartonContext, RoleRef, UserRef};
 use parton_data::{user, DataSlice};
 use parton_email::{EmailSlice, NewEmail};
@@ -236,6 +237,7 @@ pub struct AuthLocalSlice {
     queue: String,
     hasher: Hasher,
     limiter: limit::Limiter,
+    clock: SliceClock,
 }
 
 impl Default for AuthLocalSlice {
@@ -352,13 +354,6 @@ fn sha256_hex(s: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
 }
 
 /// `lower(trim(<col>))`: how a stored user name / email is compared with a
@@ -515,7 +510,31 @@ impl AuthLocalSlice {
             queue: CORE_QUEUE.into(),
             hasher: Hasher::default(),
             limiter: limit::Limiter::default(),
+            clock: SliceClock::default(),
         }
+        .on_clock(SliceClock::default())
+    }
+
+    fn on_clock(mut self, clock: SliceClock) -> Self {
+        self.limiter = limit::Limiter::new(clock.clone());
+        self.clock = clock;
+        self
+    }
+
+    /// Read the time (session expiry, reset-link expiry, rate-limit
+    /// windows) from `clock`. Without it, the slice takes the OAuth slice's
+    /// clock ([`parton_axum_oauth::session_clock`]: its own, else the app's
+    /// `Jam::context(clock)`, else the system clock), so the sessions it
+    /// writes are judged on the clock they were written on. Prefer setting
+    /// the clock on the jam; set it here only with the same clock on the
+    /// OAuth slice.
+    pub fn clock(self, clock: Clock) -> Self {
+        self.on_clock(SliceClock::fixed(clock))
+    }
+
+    /// Now in Unix seconds, on the slice's clock.
+    fn now_secs(&self) -> u64 {
+        self.clock.get().unix_secs()
     }
 
     /// Where the routes are served (default `/auth.api`, as `@parton/ui`
@@ -931,7 +950,8 @@ impl AuthLocalSlice {
             tracing::warn!(error = %e, "auth-local: clearing a rate limit");
         }
 
-        let expires = now_secs() + self.session_ttl.as_secs();
+        let now = self.now_secs();
+        let expires = now + self.session_ttl.as_secs();
         let id = i64::from(user.id);
         let name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
@@ -950,7 +970,7 @@ impl AuthLocalSlice {
             username: Some(user.user_name.clone()),
             roles: Vec::new(),
             expires_at: Some(expires),
-            auth_time: Some(now_secs()),
+            auth_time: Some(now),
             acr: None,
             source: AuthSource::Session,
             claims: json!({
@@ -967,9 +987,12 @@ impl AuthLocalSlice {
                 SESSION_GENERATION_CLAIM: generation,
             }),
         };
-        if let Err(e) =
-            parton_axum_oauth::begin_session_with(session.as_ref(), SessionUser::new(auth, expires))
-                .await
+        if let Err(e) = parton_axum_oauth::begin_session_in(
+            &loaf,
+            session.as_ref(),
+            SessionUser::new(auth, expires).active_at(now),
+        )
+        .await
         {
             tracing::error!(error = %e, "auth-local: the session store failed");
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
@@ -1111,7 +1134,7 @@ impl AuthLocalSlice {
         let mut raw = [0u8; 32];
         rand::fill(&mut raw[..]);
         let token = URL_SAFE_NO_PAD.encode(raw);
-        let now = Utc::now();
+        let now = self.clock.get().now_utc();
         let ttl = chrono::Duration::from_std(self.reset_ttl).handler_err()?;
         password_reset::ActiveModel {
             user_id: Set(u.id),
@@ -1193,7 +1216,7 @@ impl AuthLocalSlice {
             .await
             .handler_err()?
             .map_err(Error::msg)?;
-        let now = Utc::now();
+        let now = self.clock.get().now_utc();
         let txn = db.begin().await.handler_err()?;
         let Some(row) = password_reset::Entity::find()
             .filter(password_reset::Column::TokenHash.eq(sha256_hex(token)))
@@ -1330,6 +1353,10 @@ impl AuthLocalSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        // the sessions' clock, unless `clock` set one (every slice's LOAD,
+        // where the OAuth slice settles its own, has run by now)
+        self.clock
+            .adopt_clock(parton_axum_oauth::session_clock(&loaf));
         let axum = loaf
             .get::<AxumSlice>()
             .ok_or_else(|| Error::missing("axum"))?;
@@ -1542,7 +1569,11 @@ async fn session_user(
     if claims.get(AUTH_CLAIM).and_then(Value::as_str) != Some("local") {
         return None;
     }
-    if stored.expires <= now_secs() {
+    let now = match loaf.get::<AuthLocalSlice>() {
+        Some(me) => me.now_secs(),
+        None => Clock::of(loaf).unix_secs(),
+    };
+    if stored.expires <= now {
         return None;
     }
     let id = claims

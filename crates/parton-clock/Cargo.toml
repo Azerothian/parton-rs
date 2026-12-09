@@ -1,0 +1,22 @@
+[package]
+name = "parton-clock"
+description = "parton's clock: the one place security expiries read the time from, with a fake clock tests can move (travel, freeze) and never chosen by accident."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# `Clock::now_utc` as a `chrono::DateTime<Utc>`.
+chrono = ["dep:chrono"]
+
+[dependencies]
+sandwich = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true
