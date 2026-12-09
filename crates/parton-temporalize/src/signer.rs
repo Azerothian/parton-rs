@@ -134,7 +134,8 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 
 impl ContextSigner {
     /// `key`: a secret of at least 32 random bytes, shared by every process
-    /// that starts workflows or runs workers.
+    /// that starts workflows or runs workers. An empty (or whitespace-only)
+    /// key verifies nothing.
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
         ContextSigner {
             key: Arc::new(key.into()),
@@ -212,8 +213,31 @@ impl ContextSigner {
         Value::Object(body)
     }
 
-    /// The caller a signed context names.
+    /// Whether the key is unusable: empty or only whitespace. Such a signer
+    /// trusts nothing ([`Self::verify`] refuses every context), and
+    /// [`TemporalizeSlice`](crate::TemporalizeSlice) refuses to load with it.
+    pub fn key_is_empty(&self) -> bool {
+        self.key.iter().all(u8::is_ascii_whitespace)
+    }
+
+    /// The key's length in bytes (never the key).
+    pub fn key_len(&self) -> usize {
+        self.key.len()
+    }
+
+    /// Whether the key has whitespace at either end (a trailing newline
+    /// from a key file, say), which another process may not have.
+    pub fn key_has_surrounding_whitespace(&self) -> bool {
+        self.key.first().is_some_and(u8::is_ascii_whitespace)
+            || self.key.last().is_some_and(u8::is_ascii_whitespace)
+    }
+
+    /// The caller a signed context names. With an empty key
+    /// ([`Self::key_is_empty`]) every context is refused.
     pub fn verify(&self, context: &Value) -> Result<Caller, Untrusted> {
+        if self.key_is_empty() {
+            return Err(Untrusted::BadSignature);
+        }
         let Some(o) = context.as_object() else {
             return Err(Untrusted::NotSigned);
         };

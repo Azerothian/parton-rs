@@ -44,6 +44,13 @@ to start; a bad `PARTON_ENV` (anything but `local`, `staging`,
 `production`, `testing`) or `PARTON_URL` (not an absolute `http(s)://`
 URL) fails the load. `parton-server` now runs the checks.
 
+`parton-temporalize` now refuses an empty or whitespace-only signing key
+at load (in every environment; `ContextSigner::verify` refuses every
+context with one), and contributes a check refusing, in production, a key
+shorter than 32 bytes or with whitespace at either end (a key file's
+trailing newline). `parton-server` takes the key from `AppConfig` and fails
+when it is unset.
+
 **What to do.**
 
 - Set `PARTON_ENV` on every non-production deployment (`staging`, `local`).
@@ -54,7 +61,8 @@ URL) fails the load. `parton-server` now runs the checks.
 - Settings of your own that can be unsafe in production: contribute a check
   (`parton_config::check(&loaf, NAME, |c| ..)`) rather than panicking.
 
-**What to search for:** `PARTON_SIGNING_KEY` values shorter than 32 bytes,
+**What to search for:** `PARTON_SIGNING_KEY` values shorter than 32 bytes
+or read from a file with a trailing newline, `TemporalizeSlice::new(` keys,
 `PARTON_DEBUG` in deployment manifests, `loaf.start()` in your `main`.
 
 ---

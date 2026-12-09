@@ -49,6 +49,7 @@ use parton_auth_local::AuthLocalSlice;
 use parton_authz::{AuthzFile, AuthzFileSlice};
 use parton_axum::{AxumSlice, MemoryStore};
 use parton_axum_oauth::OAuthSlice;
+use parton_config::AppConfig;
 use parton_cors::CorsSlice;
 use parton_data::{DataSlice, FieldHashSlice};
 use parton_email::{EmailSlice, SmtpConfig};
@@ -88,6 +89,13 @@ async fn main() -> Result<(), Error> {
     let db_config = DbConfig::from_env(&process).map_err(Error::Section)?;
     let temporal_config = TemporalConfig::from_env(&process).map_err(Error::Section)?;
     let unset = |k: &str| Error::msg(format!("{k} is not set"));
+    // PARTON_ENV, PARTON_SIGNING_KEY, ... (parton-config): the signing key
+    // is required; empty or only whitespace is unset
+    let app = AppConfig::from_env(&process).map_err(Error::Section)?;
+    let signing_key = app
+        .signing_key
+        .clone()
+        .ok_or_else(|| unset("PARTON_SIGNING_KEY"))?;
     let url = db_config.url.ok_or_else(|| unset("DATABASE_URL"))?;
     let mut db = ConnectOptions::new(url.into_inner());
     db.sqlx_logging(false);
@@ -153,9 +161,7 @@ async fn main() -> Result<(), Error> {
         }))
         .slice(temporal)
         // every call under RLS as parton_app (the default)
-        .slice(TemporalizeSlice::new(
-            env("PARTON_SIGNING_KEY")?.into_bytes(),
-        ))
+        .slice(TemporalizeSlice::new(signing_key.into_inner().into_bytes()))
         .slice(WorkflowsSlice::new())
         // core models' writes run as workflows (an ormize plugin)
         .slice(WorkflowMutationsSlice::new([
@@ -205,7 +211,6 @@ async fn main() -> Result<(), Error> {
     }
     // PARTON_ENV (production unless set) and the startup config checks,
     // built in and the slices': production refuses unsafe settings
-    let app = parton_config::AppConfig::of(&loaf)?;
     if let Err(e) = parton_config::enforce(&loaf).await {
         eprintln!("config checks failed: {e}");
         loaf.shutdown().await?;

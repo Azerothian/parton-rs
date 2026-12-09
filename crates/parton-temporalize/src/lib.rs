@@ -548,11 +548,39 @@ impl TemporalizeSlice {
             .map_err(Error::handler)
     }
 
-    /// The app's clock, unless [`Self::clock`] set one.
+    /// The app's clock, unless [`Self::clock`] set one; and the signing
+    /// key's rules: an empty (or whitespace-only) key fails the load
+    /// everywhere, and a key shorter than
+    /// [`parton_config::MIN_SIGNING_KEY_LEN`] bytes or with surrounding
+    /// whitespace is refused in production (a startup check, a warning
+    /// elsewhere).
     #[on(events::LOAD)]
     async fn load_clock(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        if self.signer.key_is_empty() {
+            return Err(Error::msg(
+                "temporalize: the signing key (PARTON_SIGNING_KEY) is empty",
+            ));
+        }
         self.clock.adopt(&loaf);
-        Ok(())
+        let len = self.signer.key_len();
+        let padded = self.signer.key_has_surrounding_whitespace();
+        parton_config::check(&loaf, NAME, move |c| {
+            if len < parton_config::MIN_SIGNING_KEY_LEN {
+                c.refuse(
+                    parton_config::SIGNING_KEY_VAR,
+                    format!(
+                        "the context signing key is shorter than {} bytes",
+                        parton_config::MIN_SIGNING_KEY_LEN
+                    ),
+                );
+            }
+            if padded {
+                c.refuse(
+                    parton_config::SIGNING_KEY_VAR,
+                    "the context signing key has whitespace at either end",
+                );
+            }
+        })
     }
 
     #[on(DB_READY)]

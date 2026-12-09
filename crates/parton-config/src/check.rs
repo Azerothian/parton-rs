@@ -262,11 +262,20 @@ fn builtin(app: &AppConfig) -> Vec<Problem> {
         );
     }
     if let Some(key) = &app.signing_key {
-        if key.expose().len() < MIN_SIGNING_KEY_LEN {
+        let key = key.expose();
+        // surrounding whitespace (a key file's trailing newline) doesn't count
+        if key.trim().len() < MIN_SIGNING_KEY_LEN {
             add(
                 Severity::Refuse,
                 SIGNING_KEY_VAR,
                 format!("is shorter than {MIN_SIGNING_KEY_LEN} bytes"),
+            );
+        }
+        if key.trim().len() != key.len() {
+            add(
+                Severity::Refuse,
+                SIGNING_KEY_VAR,
+                "has whitespace at either end; another process may read it without".into(),
             );
         }
     }

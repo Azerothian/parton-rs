@@ -3796,6 +3796,7 @@ dependencies = [
  "gqlize",
  "hmac 0.12.1",
  "parton-clock",
+ "parton-config",
  "parton-core",
  "parton-data",
  "parton-sea-orm",

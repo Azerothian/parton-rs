@@ -170,12 +170,9 @@ impl FromEnv for AppConfig {
             self.debug = v;
         }
         if let Some(raw) = read::<String>(env, URL_VAR)? {
+            // the value is never printed: a URL can carry credentials
             let url = parse_url(&raw).map_err(|why| {
-                SectionError::variable(
-                    Self::NAME,
-                    URL_VAR,
-                    format!("has an invalid value {raw:?}: {why}"),
-                )
+                SectionError::variable(Self::NAME, URL_VAR, format!("has an invalid value: {why}"))
             })?;
             self.url = Some(url);
         }

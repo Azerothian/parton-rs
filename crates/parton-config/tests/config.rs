@@ -273,3 +273,37 @@ async fn secrets_are_never_printed() {
     assert!(err.to_string().contains("PARTON_SIGNING_KEY"));
     assert!(!err.to_string().contains(short), "{err}");
 }
+
+#[tokio::test]
+async fn a_short_key_padded_with_whitespace_is_refused() {
+    // 31 bytes plus a key file's trailing newline: still too short
+    let padded = format!("{}\n", "k".repeat(31));
+    let loaf = testing::load(jam().slice(Plain).with_env("PARTON_SIGNING_KEY", padded)).await;
+    let err = parton_config::enforce(&loaf).await.unwrap_err().to_string();
+    assert!(
+        err.contains("PARTON_SIGNING_KEY: is shorter than 32 bytes"),
+        "{err}"
+    );
+    assert!(
+        err.contains("PARTON_SIGNING_KEY: has whitespace at either end"),
+        "{err}"
+    );
+
+    // long enough, but padded: refused too (another process may trim it)
+    let padded = format!(" {SECRET}");
+    let loaf = testing::load(jam().slice(Plain).with_env("PARTON_SIGNING_KEY", padded)).await;
+    let report = parton_config::report(&loaf).await.unwrap();
+    assert_eq!(report.problems.len(), 1, "{report}");
+    assert!(report.is_refused());
+}
+
+#[tokio::test]
+async fn a_bad_url_is_never_printed() {
+    let url = "postgres://user:pa55word@db/app";
+    let failures =
+        testing::load_fails(jam().slice(Axum::default()).with_env("PARTON_URL", url)).await;
+    let msg = failures[0].error.to_string();
+    assert!(msg.contains("PARTON_URL"), "{msg}");
+    assert!(!msg.contains("pa55word"), "{msg}");
+    assert!(!format!("{:?}", failures[0].error).contains("pa55word"));
+}
