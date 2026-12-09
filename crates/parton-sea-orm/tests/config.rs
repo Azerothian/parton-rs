@@ -1,13 +1,16 @@
 //! `SeaOrmSlice`'s config sections (`DbConfig`, `DdlConfig`), read through
 //! the jam: defaults, overrides, bad values (a load failure, not a panic),
-//! the URL never printed, and the startup DDL reading the jam's policy.
+//! the URL never printed, and the startup DDL policy never taken from a jam
+//! (one jam's `PARTON_DDL_ALLOW_STALE` must not let another's locked
+//! security DDL start stale).
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use parton_sea_orm::{ddl, DbConfig, DdlConfig, PositiveDuration, SeaOrmSlice};
+use parton_sea_orm::ddl::{self, DdlClass, DdlSettings};
+use parton_sea_orm::{DbConfig, DdlConfig, PositiveDuration, SeaOrmSlice};
+use sandwich::config::{Env, FromEnv};
 use sandwich::{testing, Jam, LoadError, Loaf};
-use sea_orm::ConnectOptions;
+use sea_orm::{ConnectOptions, DbErr};
 
 fn memory() -> SeaOrmSlice {
     let mut o = ConnectOptions::new("sqlite::memory:");
@@ -15,17 +18,12 @@ fn memory() -> SeaOrmSlice {
     SeaOrmSlice::new(o)
 }
 
-/// The tests that start a jam: each sets the process's startup DDL policy
-/// level ([`ddl::use_config`]) while it runs.
-static STARTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn jam() -> Jam {
     Jam::new("t").isolated_env().slice(memory())
 }
 
 #[tokio::test]
 async fn defaults_without_variables() {
-    let _one = STARTED.lock().await;
     testing::run(jam(), |loaf: Loaf| async move {
         let db = loaf.section::<DbConfig>().unwrap();
         assert!(db.url.is_none());
@@ -42,7 +40,6 @@ async fn defaults_without_variables() {
 
 #[tokio::test]
 async fn variables_override_and_the_builder_beats_them() {
-    let _one = STARTED.lock().await;
     let jam = Jam::new("t")
         .isolated_env()
         .with_envs([
@@ -53,7 +50,7 @@ async fn variables_override_and_the_builder_beats_them() {
             ("PARTON_DDL_ALLOW_DOWNGRADE", "0"),
         ])
         .slice(memory().connect_timeout(Duration::from_secs(5)));
-    let ddl_config = testing::run(jam, |loaf: Loaf| async move {
+    testing::run(jam, |loaf: Loaf| async move {
         let db = loaf.section::<DbConfig>().unwrap();
         assert_eq!(
             db.url.as_ref().map(|u| u.expose().as_str()),
@@ -67,25 +64,63 @@ async fn variables_override_and_the_builder_beats_them() {
         let slice = loaf.get::<SeaOrmSlice>().unwrap();
         assert_eq!(slice.connect_timeout_from(&db), Duration::from_secs(5));
         assert_eq!(memory().connect_timeout_from(&db), Duration::from_secs(120));
-
-        let ddl_config = loaf.section::<DdlConfig>().unwrap();
+        // the jam's DDL section is read and checked...
         assert_eq!(
-            *ddl_config,
+            *loaf.section::<DdlConfig>().unwrap(),
             DdlConfig {
                 deadline: Some(PositiveDuration(Duration::from_secs(3600))),
                 allow_stale: true,
                 allow_downgrade: false,
             }
         );
-        // the startup DDL of this jam reads the jam's policy
-        assert!(Arc::ptr_eq(&ddl::env_config().unwrap(), &ddl_config));
-        ddl_config
     })
     .await;
-    // until it shuts down: then the process environment again
-    if let Ok(after) = ddl::env_config() {
-        assert!(!Arc::ptr_eq(&after, &ddl_config));
+}
+
+/// The process environment's `PARTON_DDL_ALLOW_STALE` (normally unset).
+fn process_allows_stale() -> bool {
+    DdlConfig::from_env(&Env::process()).is_ok_and(|c| c.allow_stale)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_jams_ddl_settings_never_reach_another_jams_startup_ddl() {
+    if process_allows_stale() {
+        eprintln!("skipped: PARTON_DDL_ALLOW_STALE is set in this process");
+        return;
     }
+    // a jam that says "start stale", running
+    let stale = jam().with_envs([
+        ("PARTON_DDL_ALLOW_STALE", "1"),
+        ("PARTON_DDL_DEADLINE", "1h"),
+    ]);
+    testing::run(stale, |stale_loaf: Loaf| async move {
+        assert!(stale_loaf.section::<DdlConfig>().unwrap().allow_stale);
+        // ...but the startup DDL's environment level is still the process's
+        let level = ddl::env_config().unwrap();
+        assert!(!level.allow_stale);
+        assert_eq!(level, DdlConfig::from_env(&Env::process()).unwrap());
+
+        // another jam in the same process: its locked security DDL still
+        // fails (start refused), it does not defer
+        testing::run(jam(), |_other: Loaf| async move {
+            let out = ddl::scoped(
+                DdlSettings::default().deadline(Duration::from_millis(50)),
+                ddl::run_at_start("test.two-jams", DdlClass::Security, || async {
+                    Err::<(), _>(DbErr::Custom(
+                        "canceling statement due to lock timeout".into(),
+                    ))
+                }),
+            )
+            .await;
+            let e = out.expect_err("a locked security DDL is refused, not deferred");
+            assert!(e.to_string().contains("test.two-jams"), "{e}");
+            assert!(!ddl::deferred_security().contains(&"test.two-jams".to_string()));
+        })
+        .await;
+    })
+    .await;
+    // and nothing of the stale jam is left behind
+    assert!(!ddl::env_config().unwrap().allow_stale);
 }
 
 #[tokio::test]
@@ -108,6 +143,19 @@ async fn bad_values_fail_the_slice_at_load() {
             other => panic!("{var}: {other}"),
         }
     }
+}
+
+#[tokio::test]
+async fn whitespace_only_values_are_unset() {
+    let jam = jam().with_envs([
+        ("PARTON_DB_CONNECT_TIMEOUT", "  "),
+        ("PARTON_DDL_DEADLINE", " "),
+        ("PARTON_DDL_ALLOW_STALE", "\t"),
+    ]);
+    let (loaf, report) = jam.load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(loaf.section::<DbConfig>().unwrap().connect_timeout, None);
+    assert_eq!(*loaf.section::<DdlConfig>().unwrap(), DdlConfig::default());
 }
 
 #[test]

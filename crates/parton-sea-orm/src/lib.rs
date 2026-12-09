@@ -132,8 +132,6 @@ pub struct SeaOrmSlice {
     schema: SchemaMode,
     connect_timeout: Option<Duration>,
     db: Mutex<Option<DatabaseConnection>>,
-    /// The jam's [`DdlConfig`], handed to [`ddl`] while this slice runs.
-    ddl_config: Mutex<Option<Arc<DdlConfig>>>,
 }
 
 /// `parton-healthz`'s check chain, by name (this crate does not depend on
@@ -162,7 +160,6 @@ impl SeaOrmSlice {
             schema: SchemaMode::default(),
             connect_timeout: None,
             db: Mutex::new(None),
-            ddl_config: Mutex::new(None),
         }
     }
 
@@ -268,12 +265,10 @@ impl SeaOrmSlice {
         self: Arc<Self>,
         loaf: Loaf,
         config: Section<DbConfig>,
-        ddl_config: Section<DdlConfig>,
     ) -> Result<(), Error> {
-        // the startup DDL of every slice in this jam reads the jam's policy
-        let ddl_config = ddl_config.into_arc();
-        ddl::use_config(Some(ddl_config.clone()));
-        *self.ddl_config.lock().unwrap_or_else(|e| e.into_inner()) = Some(ddl_config);
+        // `DdlConfig` is declared so a bad value fails this slice at load;
+        // the startup DDL reads it from the process environment only
+        // (`ddl::env_config`), so no jam's settings reach another's DDL
         let db = self.connect(self.connect_timeout_from(&config)).await?;
         // available to DB_CONNECTED handlers; a temporary guard, dropped at
         // the `;`: never held across `.await`
@@ -325,14 +320,6 @@ impl SeaOrmSlice {
 
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
-        let mine = self
-            .ddl_config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(mine) = mine {
-            ddl::forget_config(&mine);
-        }
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(db) = db {
             db.close().await.handler_err()?;

@@ -62,6 +62,19 @@ async fn variables_override_and_the_builder_beats_them() {
 }
 
 #[tokio::test]
+async fn whitespace_only_values_are_unset() {
+    let jam = jam().with_envs([
+        ("SPICEDB_ENDPOINT", "  "),
+        ("PARTON_SPICEDB_CONNECT_TIMEOUT", " \t "),
+    ]);
+    let (loaf, report) = jam.load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let config = loaf.section::<SpiceDbConfig>().unwrap();
+    assert_eq!(config.endpoint, None);
+    assert_eq!(config.connect_timeout, None);
+}
+
+#[tokio::test]
 async fn a_bad_timeout_fails_the_slice_at_load() {
     for value in ["soon", "0", "-5s"] {
         let failures = testing::load_fails(jam().with_envs([

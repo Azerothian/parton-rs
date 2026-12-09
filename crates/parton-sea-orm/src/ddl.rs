@@ -114,7 +114,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionSession, TransactionTrait};
@@ -137,9 +137,10 @@ pub const DDL_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Sets [`DDL_DEADLINE`] (`30`, `30s`, `500ms`, `2m`, `1h`). Read, with
 /// [`ALLOW_STALE_ENV`] and [`ALLOW_DOWNGRADE_ENV`], as the
-/// [`DdlConfig`] section ([`env_config`]): a value that is not a duration
-/// above zero (or, for those two, a boolean: `1`/`0`, `true`/`false`,
-/// `yes`/`no`, `on`/`off`) is an error, never the default.
+/// [`DdlConfig`] section from the **process** environment ([`env_config`];
+/// a jam's `with_env` is checked at load but never applied): a value that
+/// is not a duration above zero (or, for those two, a boolean: `1`/`0`,
+/// `true`/`false`, `yes`/`no`, `on`/`off`) is an error, never the default.
 pub const DEADLINE_ENV: &str = "PARTON_DDL_DEADLINE";
 
 /// `1` / `true`: start although a security DDL could not be applied
@@ -221,35 +222,12 @@ fn scoped_settings() -> DdlSettings {
     SCOPED.try_with(|s| *s).unwrap_or_default()
 }
 
-/// The jam's [`DdlConfig`] while a [`SeaOrmSlice`](crate::SeaOrmSlice) of it
-/// runs ([`use_config`]); else the process environment is read.
-static JAM_CONFIG: RwLock<Option<Arc<DdlConfig>>> = RwLock::new(None);
-
-/// Make `config` the environment level of every startup DDL setting in this
-/// process (below [`StartupDdl::deadline`], [`scoped`] and [`set_deadline`] /
-/// [`set_allow_stale`]); `None` goes back to the process environment.
-/// [`SeaOrmSlice`](crate::SeaOrmSlice) sets its jam's on `INITIALIZE` and
-/// unsets it on `SHUTDOWN`.
-pub fn use_config(config: Option<Arc<DdlConfig>>) {
-    *JAM_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = config;
-}
-
-/// Unset the environment level ([`use_config`]) if it is still `config`.
-pub(crate) fn forget_config(config: &Arc<DdlConfig>) {
-    let mut cur = JAM_CONFIG.write().unwrap_or_else(|e| e.into_inner());
-    if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, config)) {
-        *cur = None;
-    }
-}
-
-/// The environment level of the settings: the jam's [`DdlConfig`], else the
-/// process environment's. A bad value is an error, never the default.
-pub fn env_config() -> Result<Arc<DdlConfig>, DbErr> {
-    if let Some(c) = JAM_CONFIG.read().unwrap_or_else(|e| e.into_inner()).clone() {
-        return Ok(c);
-    }
+/// The environment level of the settings: [`DdlConfig`] read from the
+/// **process** environment, never a jam's (see [`DdlConfig`]: one jam's
+/// settings must never reach another jam's startup DDL). A bad value is an
+/// error, never the default.
+pub fn env_config() -> Result<DdlConfig, DbErr> {
     DdlConfig::from_env(&Env::process())
-        .map(Arc::new)
         .map_err(|e| DbErr::Custom(format!("startup DDL settings: {e}")))
 }
 

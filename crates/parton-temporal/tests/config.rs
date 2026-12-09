@@ -100,6 +100,42 @@ async fn bad_values_fail_the_slice_at_load() {
     }
 }
 
+#[tokio::test]
+async fn whitespace_only_values_are_unset() {
+    let jam = jam().with_envs([
+        ("PARTON_TEMPORAL_QUEUES", "  "),
+        ("PARTON_TEMPORAL_CALL_TIMEOUT", " "),
+        ("PARTON_TEMPORAL_CONNECT_TIMEOUT", "\t"),
+        ("PARTON_TEMPORAL_WORKER_THREADS", "   "),
+    ]);
+    let (loaf, report) = jam.load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let config = loaf.section::<TemporalConfig>().unwrap();
+    assert_eq!(*config, TemporalConfig::default());
+    assert_eq!(
+        slice().poll_from_config(&config).queue_set(),
+        &QueueSet::All
+    );
+}
+
+#[tokio::test]
+async fn the_jams_queue_settings_apply_only_through_poll_from_config() {
+    // checked at load, but a jam's queue variables alone change nothing
+    let jam = Jam::new("t")
+        .isolated_env()
+        .with_env("PARTON_TEMPORAL_QUEUES", "none")
+        .slice(slice());
+    let (loaf, report) = jam.load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let s = loaf.get::<TemporalSlice>().unwrap();
+    assert_eq!(s.queue_set(), &QueueSet::Listed);
+    let config = loaf.section::<TemporalConfig>().unwrap();
+    assert_eq!(
+        slice().poll_from_config(&config).queue_set(),
+        &QueueSet::None
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn initialize_uses_the_jams_connect_timeout() {
     let jam = jam().with_env("PARTON_TEMPORAL_CONNECT_TIMEOUT", "1500ms");

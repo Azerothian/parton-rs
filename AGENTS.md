@@ -22,10 +22,17 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-clock` (not a
   `from_env` / builder entry points stay as thin wrappers over the section
   (same names, same defaults); a builder value beats the environment. Tests
   set variables with `Jam::with_env(s)` / `isolated_env`, never
-  `std::env::set_var`. Keep the `tests/config.rs` cases of `parton-temporal`,
+  `std::env::set_var`. A variable that is only whitespace is unset. The
+  startup DDL policy (`PARTON_DDL_*`) is the exception: `SeaOrmSlice`
+  declares `DdlConfig` so a bad value fails load, but the DDL reads it from
+  the process environment only (`ddl::env_config`), never a jam's, so one
+  jam's settings can't loosen another's DDL in the same process. Tests set
+  it with `ddl::scoped` / `set_deadline` / `set_allow_stale`, never through
+  `with_env`. Keep the `tests/config.rs` cases of `parton-temporal`,
   `parton-spicedb` and `parton-sea-orm` (defaults, overrides, builder wins,
-  bad values at load, secrets never printed, the DDL policy read from the
-  jam).
+  bad values at load, whitespace as unset, secrets never printed, and one
+  jam's `PARTON_DDL_ALLOW_STALE` leaving another jam's locked security DDL
+  refused).
 - Follow sandwich's rules: handlers take `self: Arc<Self>`; never hold a
   `std::sync::Mutex` guard across `.await` (`clippy::await_holding_lock` is
   denied); a bad slice must fail into `LoadReport::failures` or a returned

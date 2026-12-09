@@ -3,8 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use parton_sea_orm::config::read_setting;
 use parton_sea_orm::PositiveDuration;
-use sandwich::config::{Env, FromEnv};
+use sandwich::config::{Env, FromEnv, SectionError};
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, Secret, Section, Signal};
 
 use crate::client::{Authz, AuthzOptions};
@@ -39,20 +40,41 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// through the jam (`Jam::with_env`, `Jam::configure`); a bad value fails
 /// [`SpiceDbSlice`] at load. The endpoint and key are optional here: a slice
 /// built with [`SpiceDbSlice::new`] needs neither ([`SpiceDbSlice::from_env`]
-/// requires both).
-#[derive(Debug, Clone, Default, Section)]
-#[section(name = "spicedb")]
+/// requires both). Unset, empty or whitespace is unset.
+#[derive(Debug, Clone, Default)]
 pub struct SpiceDbConfig {
     /// `SPICEDB_ENDPOINT` (`http://spicedb:50051`).
-    #[env("SPICEDB_ENDPOINT")]
     pub endpoint: Option<String>,
     /// `SPICEDB_PRESHARED_KEY`: never printed, nor in an error.
-    #[env("SPICEDB_PRESHARED_KEY")]
     pub preshared_key: Option<Secret<String>>,
     /// [`CONNECT_TIMEOUT_ENV`] (`PARTON_SPICEDB_CONNECT_TIMEOUT`), when
     /// [`SpiceDbSlice::connect_timeout`] was not set.
-    #[env("PARTON_SPICEDB_CONNECT_TIMEOUT")]
     pub connect_timeout: Option<PositiveDuration>,
+}
+
+impl FromEnv for SpiceDbConfig {
+    fn section_name() -> &'static str {
+        NAME
+    }
+
+    fn from_env(env: &Env) -> Result<Self, SectionError> {
+        let mut c = SpiceDbConfig::default();
+        c.apply_env(env)?;
+        Ok(c)
+    }
+
+    fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
+        if let Some(v) = read_setting(env, NAME, "SPICEDB_ENDPOINT")? {
+            self.endpoint = Some(v);
+        }
+        if let Some(v) = read_setting(env, NAME, "SPICEDB_PRESHARED_KEY")? {
+            self.preshared_key = Some(v);
+        }
+        if let Some(v) = read_setting(env, NAME, CONNECT_TIMEOUT_ENV)? {
+            self.connect_timeout = Some(v);
+        }
+        Ok(())
+    }
 }
 
 /// Owns the SpiceDB connection and writes the schema the slices declare.

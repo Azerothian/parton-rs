@@ -87,6 +87,13 @@
 //!   so a deployment can split its workers over processes. Work for a queue
 //!   no process polls waits on the server until one does.
 //!
+//! The queue settings (`PARTON_TEMPORAL_QUEUES`, `_CALL_TIMEOUT`,
+//! `_WORKER_THREADS`) are part of the [`TemporalConfig`] section: checked
+//! whenever the jam loads (a bad value fails the slice, even if the app
+//! never asks for them), but applied only by
+//! [`TemporalSlice::poll_from_env`] (the process environment) or
+//! [`TemporalSlice::poll_from_config`].
+//!
 //! `PARTON_TEMPORAL_QUEUES=none` ([`QueueSet::None`]) polls nothing: an
 //! **API-only** process, whose requests' calls are run by workers in other
 //! processes.
