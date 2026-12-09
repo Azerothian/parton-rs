@@ -3438,6 +3438,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "parton-clock"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "sandwich",
+ "tokio",
+]
+
+[[package]]
 name = "parton-core"
 version = "0.1.0"
 dependencies = [
@@ -3773,6 +3782,7 @@ version = "0.1.0"
 dependencies = [
  "gqlize",
  "hmac 0.12.1",
+ "parton-clock",
  "parton-core",
  "parton-data",
  "parton-sea-orm",

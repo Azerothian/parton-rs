@@ -13,7 +13,10 @@
 //! stops working: [`ContextSigner::max_age`] (default 24 hours, long enough
 //! for a workflow's retries) sets `exp`, and the verifier refuses a context
 //! past its `exp`, older than its own `max_age`, or issued in the future
-//! (beyond a few minutes of clock skew).
+//! (beyond a few minutes of clock skew). Both sides read the time from the
+//! signer's clock ([`ContextSigner::clock`]; the slice's, see
+//! [`TemporalizeSlice::clock`](crate::TemporalizeSlice::clock)), so a test
+//! can move time instead of forging timestamps.
 //!
 //! ```json
 //! { "parton": 1, "userId": 7, "hostname": "www.example", "siteId": 1, "override": false,
@@ -25,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
+use parton_clock::{Clock, SliceClock};
 use parton_core::PartonContext;
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
@@ -69,6 +73,7 @@ impl std::fmt::Display for Untrusted {
 pub struct ContextSigner {
     key: Arc<Vec<u8>>,
     max_age: Duration,
+    clock: SliceClock,
 }
 
 /// The default [`ContextSigner::max_age`]: 24 hours.
@@ -76,13 +81,6 @@ pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How far in the future an `iat` may be (clock skew between processes).
 const SKEW: u64 = 300;
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
-}
 
 impl std::fmt::Debug for ContextSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,7 +139,21 @@ impl ContextSigner {
         ContextSigner {
             key: Arc::new(key.into()),
             max_age: DEFAULT_MAX_AGE,
+            clock: SliceClock::default(),
         }
+    }
+
+    /// Read the time from `clock` (default: the system clock, or the app's
+    /// when the signer belongs to a loaded [`TemporalizeSlice`](crate::TemporalizeSlice)).
+    pub fn clock(mut self, clock: Clock) -> Self {
+        self.clock = SliceClock::fixed(clock);
+        self
+    }
+
+    /// Share `clock` (the slice's, adopted at `LOAD`).
+    pub(crate) fn slice_clock(mut self, clock: SliceClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// How long a signed context is valid (default [`DEFAULT_MAX_AGE`]):
@@ -189,7 +201,7 @@ impl ContextSigner {
         if let Some(id) = site_id {
             body.insert("siteId".into(), json!(id));
         }
-        let iat = now_secs();
+        let iat = self.clock.get().unix_secs();
         body.insert("iat".into(), json!(iat));
         body.insert(
             "exp".into(),
@@ -242,7 +254,7 @@ impl ContextSigner {
             .get("exp")
             .and_then(Value::as_u64)
             .ok_or(Untrusted::Malformed("exp"))?;
-        let now = now_secs();
+        let now = self.clock.get().unix_secs();
         if iat > now + SKEW {
             return Err(Untrusted::Malformed("issued in the future"));
         }
@@ -255,5 +267,75 @@ impl ContextSigner {
             site_id,
             system,
         })
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use parton_clock::FakeClock;
+    use std::time::UNIX_EPOCH;
+
+    const HOUR: u64 = 3600;
+
+    fn signer(fake: &FakeClock) -> ContextSigner {
+        ContextSigner::new(b"a key of at least thirty-two bytes!!".to_vec())
+            .max_age(Duration::from_secs(HOUR))
+            .clock(fake.clock())
+    }
+
+    #[test]
+    fn a_context_is_valid_until_its_exp_and_refused_after() {
+        let fake = FakeClock::new(UNIX_EPOCH + Duration::from_secs(1_767_225_600));
+        let s = signer(&fake);
+        let ctx = s.sign(&PartonContext::system(), Some("www.example"));
+        assert_eq!(ctx["iat"], json!(1_767_225_600u64));
+        assert_eq!(ctx["exp"], json!(1_767_225_600u64 + HOUR));
+
+        fake.travel(Duration::from_secs(HOUR - 1));
+        let caller = s.verify(&ctx).expect("valid one second before exp");
+        assert!(caller.system);
+        fake.travel(Duration::from_secs(1));
+        assert_eq!(s.verify(&ctx), Err(Untrusted::Expired));
+        fake.travel(Duration::from_secs(1));
+        assert_eq!(s.verify(&ctx), Err(Untrusted::Expired));
+    }
+
+    #[test]
+    fn a_context_older_than_the_verifiers_max_age_is_refused() {
+        let fake = FakeClock::new(UNIX_EPOCH + Duration::from_secs(1_767_225_600));
+        // signed to last a day, verified by a signer allowing an hour
+        let long = ContextSigner::new(b"a key of at least thirty-two bytes!!".to_vec())
+            .clock(fake.clock())
+            .sign(&PartonContext::system(), None);
+        let s = signer(&fake);
+        fake.travel(Duration::from_secs(HOUR - 1));
+        assert!(s.verify(&long).is_ok());
+        fake.travel(Duration::from_secs(1));
+        assert_eq!(s.verify(&long), Err(Untrusted::Expired));
+    }
+
+    #[test]
+    fn a_context_issued_in_the_future_is_refused() {
+        let fake = FakeClock::new(UNIX_EPOCH + Duration::from_secs(1_767_225_600));
+        let s = signer(&fake);
+        let ctx = s.sign(&PartonContext::system(), None);
+        // the verifier's clock behind the signer's by more than the skew
+        fake.travel_back(Duration::from_secs(SKEW + 1));
+        assert_eq!(
+            s.verify(&ctx),
+            Err(Untrusted::Malformed("issued in the future"))
+        );
+        fake.travel(Duration::from_secs(1));
+        assert!(s.verify(&ctx).is_ok());
+    }
+
+    #[test]
+    fn a_signer_reads_its_slices_clock_adopted_later() {
+        let fake = FakeClock::new(UNIX_EPOCH + Duration::from_secs(10_000));
+        let shared = SliceClock::fixed(fake.clock());
+        let s = ContextSigner::new(b"k".to_vec()).slice_clock(shared);
+        let ctx = s.sign(&PartonContext::system(), None);
+        assert_eq!(ctx["iat"], json!(10_000u64));
     }
 }

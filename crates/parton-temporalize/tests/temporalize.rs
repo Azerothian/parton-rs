@@ -180,6 +180,15 @@ async fn app() -> Loaf {
 /// [`app`], and with `temporal` (`(address, namespace, queue)`) a worker
 /// on `queue` serving every model there, plus [`Calls`]'s workflow.
 async fn app_on(temporal: Option<(&str, &str, &str)>) -> Loaf {
+    build(temporal, None).await
+}
+
+/// [`app`] on the app clock `clock` (`Jam::context`).
+async fn app_at(clock: parton_clock::Clock) -> Loaf {
+    build(None, Some(clock)).await
+}
+
+async fn build(temporal: Option<(&str, &str, &str)>, clock: Option<parton_clock::Clock>) -> Loaf {
     let perms = SpiceDbPermissions::new();
     let mut opts = ConnectOptions::new("sqlite::memory:");
     opts.max_connections(1).sqlx_logging(false);
@@ -189,6 +198,9 @@ async fn app_on(temporal: Option<(&str, &str, &str)>) -> Loaf {
         .slice(DataSlice::new())
         .slice(RoleUpsertSlice::new().role("admin").role("member"))
         .slice(Seed);
+    if let Some(clock) = clock {
+        jam = jam.context(clock);
+    }
     if let Some((address, namespace, queue)) = temporal {
         tz = tz.queue(queue);
         jam = jam
@@ -387,6 +399,48 @@ async fn unsigned_forged_expired_and_disabled_contexts_are_refused() {
     assert_eq!(kind(anon), Some(ErrorType::UnknownModel));
     let sites = run(&loaf, Op::Count, Request::new("Site", signed(&loaf, None))).await;
     assert_eq!(sites.unwrap(), json!(1));
+    loaf.shutdown().await.unwrap();
+}
+
+/// The slice signs and verifies on the app's clock: a context works up to
+/// one second before its `exp` and is refused from it on, with no sleeping.
+#[tokio::test]
+async fn a_context_expires_on_the_app_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let loaf = app_at(fake.clock()).await;
+    let root = user_id(&loaf, "root").await;
+    let ctx = signed(&loaf, Some(root));
+    let exp = ctx["exp"].as_u64().unwrap();
+    assert_eq!(exp, fake.clock().unix_secs() + 24 * 3600);
+
+    fake.travel(std::time::Duration::from_secs(24 * 3600 - 1));
+    assert_eq!(
+        run(&loaf, Op::Count, Request::new("User", ctx.clone()))
+            .await
+            .unwrap(),
+        json!(4)
+    );
+    fake.travel(std::time::Duration::from_secs(1));
+    assert_eq!(fake.clock().unix_secs(), exp);
+    assert_eq!(
+        kind(run(&loaf, Op::Count, Request::new("User", ctx.clone())).await),
+        Some(ErrorType::Forbidden)
+    );
+    assert_eq!(
+        loaf.get::<TemporalizeSlice>()
+            .unwrap()
+            .signer()
+            .verify(&ctx),
+        Err(parton_temporalize::Untrusted::Expired)
+    );
+    // a context signed now is good again
+    assert!(run(
+        &loaf,
+        Op::Count,
+        Request::new("User", signed(&loaf, Some(root)))
+    )
+    .await
+    .is_ok());
     loaf.shutdown().await.unwrap();
 }
 
