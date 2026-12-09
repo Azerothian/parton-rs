@@ -3539,6 +3539,7 @@ dependencies = [
  "hmac 0.13.0",
  "jiff",
  "parton-axum",
+ "parton-clock",
  "parton-core",
  "parton-data",
  "parton-graphql",

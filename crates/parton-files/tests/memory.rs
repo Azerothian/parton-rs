@@ -288,6 +288,52 @@ async fn presigns_lists_streams_and_deletes_by_prefix() {
     assert!(store.list(root).await.unwrap().is_empty());
 }
 
+/// Presigned URLs expire on the store's clock: good up to their expiry
+/// second, refused one second after it (as S3), with no sleeping. A clone made
+/// before the clock was set follows it.
+#[tokio::test]
+async fn presigned_urls_expire_on_the_stores_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let store = Store::memory().clock(fake.clock());
+    let reader = store.clone();
+    store
+        .put("a.txt", "text/plain", b"hello".to_vec())
+        .await
+        .unwrap();
+    let get = store
+        .presign_get("a.txt", Duration::from_secs(60), &GetOptions::default())
+        .unwrap();
+    assert_eq!(get.expires_at, fake.clock().unix_secs() + 60);
+    let put = store
+        .presign_put("b.txt", Duration::from_secs(60), &PutOptions::default())
+        .unwrap();
+    let status = |method: &str, url: &str| {
+        reader
+            .resolve_presigned(method, url, &[], b"x".to_vec())
+            .unwrap()
+            .status
+    };
+
+    fake.travel(Duration::from_secs(60));
+    assert_eq!(status("GET", &get.url), 200, "at its expiry");
+    assert_eq!(status("PUT", &put.url), 200);
+    fake.travel(Duration::from_secs(1));
+    assert_eq!(status("GET", &get.url), 403, "one second after it");
+    assert_eq!(status("PUT", &put.url), 403);
+    fake.travel(Duration::from_secs(3600));
+    assert_eq!(status("GET", &get.url), 403);
+
+    // a stable URL lasts its bucket's expiry from the bucket's start
+    let stable = store
+        .presign_get_stable("a.txt", &GetOptions::default())
+        .unwrap();
+    let left = stable.expires_at - fake.clock().unix_secs();
+    fake.travel(Duration::from_secs(left));
+    assert_eq!(status("GET", &stable.url), 200);
+    fake.travel(Duration::from_secs(1));
+    assert_eq!(status("GET", &stable.url), 403);
+}
+
 #[tokio::test]
 async fn keys_with_odd_characters_round_trip_through_presigned_urls() {
     let store = Store::memory();

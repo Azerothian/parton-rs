@@ -175,11 +175,12 @@ impl FilesSlice {
     }
 
     #[on(events::INITIALIZE)]
-    async fn initialize(self: Arc<Self>) -> Result<(), Error> {
+    async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         let store = match &self.config {
             Some(c) => Store::new(c)?,
             None => self.store()?,
         };
+        store.adopt_clock(&loaf);
         // the store may still be starting: a few tries before failing start
         let mut tries = 0;
         loop {
