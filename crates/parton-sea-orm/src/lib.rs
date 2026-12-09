@@ -78,7 +78,7 @@ use sandwich::config::{Env, FromEnv};
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Section, Signal};
 use sea_orm::Database;
 
-pub use config::{DbConfig, DdlConfig, PositiveDuration};
+pub use config::{DbConfig, DdlConfig, PositiveDuration, DATABASE_URL_ALIAS, DATABASE_URL_ENV};
 pub use sea_orm::{ConnectOptions, DatabaseConnection, SchemaBuilder};
 
 /// The slice name.
@@ -125,10 +125,13 @@ pub const CONNECT_TIMEOUT_ENV: &str = "PARTON_DB_CONNECT_TIMEOUT";
 /// connecting, by default ([`SeaOrmSlice::connect_timeout`]).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The slice. Build it with [`SeaOrmSlice::new`] or
-/// [`SeaOrmSlice::from_url`] and add it to the `Jam`.
+/// The slice. Build it with [`SeaOrmSlice::new`],
+/// [`SeaOrmSlice::from_url`] or [`SeaOrmSlice::from_env`] and add it to the
+/// `Jam`.
 pub struct SeaOrmSlice {
-    opts: ConnectOptions,
+    /// `None`: [`SeaOrmSlice::from_env`], resolved at `LOAD` into `resolved`.
+    opts: Option<ConnectOptions>,
+    resolved: Mutex<Option<ConnectOptions>>,
     schema: SchemaMode,
     connect_timeout: Option<Duration>,
     db: Mutex<Option<DatabaseConnection>>,
@@ -156,21 +159,25 @@ impl SeaOrmSlice {
     /// A slice that connects with `opts` during `INITIALIZE`.
     pub fn new(opts: impl Into<ConnectOptions>) -> Self {
         SeaOrmSlice {
-            opts: opts.into(),
+            opts: Some(opts.into()),
+            resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
             db: Mutex::new(None),
         }
     }
 
-    /// [`SeaOrmSlice::from_url`] with `DATABASE_URL` ([`DbConfig::url`],
-    /// read from the process environment); an error when it is not set.
+    /// A slice that connects to [`DbConfig::url`] (`PARTON_DATABASE_URL`,
+    /// or the old `DATABASE_URL`), read from the jam's environment at `LOAD`
+    /// (the process, a `.env` file, `Jam::with_env`), as
+    /// [`SeaOrmSlice::from_url`]. Unset, the slice fails to load naming
+    /// `PARTON_DATABASE_URL`. Never fails here (the `Result` is kept for
+    /// callers of the earlier, eager version).
     pub fn from_env() -> Result<Self, Error> {
-        let config = DbConfig::from_env(&Env::process()).map_err(Error::Section)?;
-        let url = config
-            .url
-            .ok_or_else(|| Error::msg("DATABASE_URL is not set"))?;
-        Ok(Self::from_url(url.into_inner()))
+        Ok(SeaOrmSlice {
+            opts: None,
+            ..Self::new(ConnectOptions::new(String::new()))
+        })
     }
 
     /// A slice that connects to `url` with SeaORM's default pool options
@@ -225,7 +232,7 @@ impl SeaOrmSlice {
         let mut attempts = 0u32;
         loop {
             attempts += 1;
-            let e = match Database::connect(self.opts.clone()).await {
+            let e = match Database::connect(self.options()?).await {
                 Ok(db) => return Ok(db),
                 Err(e) if !transient(&e) => return Err(Error::handler(e)),
                 Err(e) => e,
@@ -258,6 +265,37 @@ impl SeaOrmSlice {
         loaf.get::<SeaOrmSlice>()
             .ok_or_else(|| Error::missing(NAME))?
             .db()
+    }
+
+    /// The options to connect with: the builder's, else those resolved at
+    /// `LOAD`.
+    fn options(&self) -> Result<ConnectOptions, Error> {
+        if let Some(o) = &self.opts {
+            return Ok(o.clone());
+        }
+        self.resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| Error::NotReady("the sea-orm connection options".into()))
+    }
+
+    /// [`SeaOrmSlice::from_env`]: the URL from the jam's [`DbConfig`].
+    #[on(events::LOAD)]
+    async fn load(self: Arc<Self>, config: Section<DbConfig>) -> Result<(), Error> {
+        if self.opts.is_some() {
+            return Ok(());
+        }
+        let url = config.url.as_ref().ok_or_else(|| {
+            Error::Section(sandwich::SectionError::missing(
+                DbConfig::NAME,
+                DATABASE_URL_ENV,
+            ))
+        })?;
+        let mut opts = ConnectOptions::new(url.expose().clone());
+        opts.sqlx_logging(false);
+        *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = Some(opts);
+        Ok(())
     }
 
     #[on(events::INITIALIZE)]

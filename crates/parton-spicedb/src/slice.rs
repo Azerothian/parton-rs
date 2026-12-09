@@ -3,9 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use parton_sea_orm::config::read_setting;
+use parton_sea_orm::config::{read_setting, read_setting_any};
 use parton_sea_orm::PositiveDuration;
-use sandwich::config::{Env, FromEnv, SectionError};
+use sandwich::config::{Env, FieldInfo, FieldValue, FromEnv, SectionError, ValueKind};
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, Secret, Section, Signal};
 
 use crate::client::{Authz, AuthzOptions};
@@ -36,6 +36,33 @@ pub const CONNECT_TIMEOUT_ENV: &str = "PARTON_SPICEDB_CONNECT_TIMEOUT";
 /// ([`SpiceDbSlice::connect_timeout`]).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// `PARTON_SPICEDB_ENDPOINT`: the SpiceDB server ([`SpiceDbConfig::endpoint`]).
+pub const ENDPOINT_ENV: &str = "PARTON_SPICEDB_ENDPOINT";
+/// `PARTON_SPICEDB_PRESHARED_KEY`: its preshared key.
+pub const PRESHARED_KEY_ENV: &str = "PARTON_SPICEDB_PRESHARED_KEY";
+/// The old name of [`ENDPOINT_ENV`], still read when it is unset.
+pub const ENDPOINT_ALIAS: &str = "SPICEDB_ENDPOINT";
+/// The old name of [`PRESHARED_KEY_ENV`], still read when it is unset.
+pub const PRESHARED_KEY_ALIAS: &str = "SPICEDB_PRESHARED_KEY";
+
+const FIELDS: &[FieldInfo] = &[
+    FieldInfo::new(NAME, "endpoint", ENDPOINT_ENV)
+        .with_aliases(&[ENDPOINT_ALIAS])
+        .with_kind(ValueKind::Text)
+        .with_doc(
+            "The SpiceDB server (`http://spicedb:50051`). Required by `SpiceDbSlice::from_env`.",
+        ),
+    FieldInfo::new(NAME, "preshared_key", PRESHARED_KEY_ENV)
+        .with_aliases(&[PRESHARED_KEY_ALIAS])
+        .with_secret(true)
+        .with_kind(ValueKind::Text)
+        .with_doc("SpiceDB's preshared key. Required by `SpiceDbSlice::from_env`."),
+    FieldInfo::new(NAME, "connect_timeout", CONNECT_TIMEOUT_ENV)
+        .with_default("30s")
+        .with_kind(ValueKind::Time)
+        .with_doc("How long the first connection keeps retrying a transient failure."),
+];
+
 /// The SpiceDB connection's settings, a sandwich config section read
 /// through the jam (`Jam::with_env`, `Jam::configure`); a bad value fails
 /// [`SpiceDbSlice`] at load. The endpoint and key are optional here: a slice
@@ -43,9 +70,11 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// requires both). Unset, empty or whitespace is unset.
 #[derive(Debug, Clone, Default)]
 pub struct SpiceDbConfig {
-    /// `SPICEDB_ENDPOINT` (`http://spicedb:50051`).
+    /// [`ENDPOINT_ENV`] (`PARTON_SPICEDB_ENDPOINT`, or the old
+    /// `SPICEDB_ENDPOINT`): `http://spicedb:50051`.
     pub endpoint: Option<String>,
-    /// `SPICEDB_PRESHARED_KEY`: never printed, nor in an error.
+    /// [`PRESHARED_KEY_ENV`] (`PARTON_SPICEDB_PRESHARED_KEY`, or the old
+    /// `SPICEDB_PRESHARED_KEY`): never printed, nor in an error.
     pub preshared_key: Option<Secret<String>>,
     /// [`CONNECT_TIMEOUT_ENV`] (`PARTON_SPICEDB_CONNECT_TIMEOUT`), when
     /// [`SpiceDbSlice::connect_timeout`] was not set.
@@ -57,6 +86,21 @@ impl FromEnv for SpiceDbConfig {
         NAME
     }
 
+    fn fields() -> &'static [FieldInfo] {
+        FIELDS
+    }
+
+    fn field_values(&self) -> Vec<FieldValue> {
+        vec![
+            FieldValue::shown(self.endpoint.clone()),
+            FieldValue::secret(self.preshared_key.as_ref().map(|k| k.expose().clone())),
+            FieldValue::shown(Some(sandwich::config::format_duration(
+                self.connect_timeout
+                    .map_or(DEFAULT_CONNECT_TIMEOUT, PositiveDuration::get),
+            ))),
+        ]
+    }
+
     fn from_env(env: &Env) -> Result<Self, SectionError> {
         let mut c = SpiceDbConfig::default();
         c.apply_env(env)?;
@@ -64,10 +108,10 @@ impl FromEnv for SpiceDbConfig {
     }
 
     fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
-        if let Some(v) = read_setting(env, NAME, "SPICEDB_ENDPOINT")? {
+        if let Some(v) = read_setting_any(env, NAME, &[ENDPOINT_ENV, ENDPOINT_ALIAS])? {
             self.endpoint = Some(v);
         }
-        if let Some(v) = read_setting(env, NAME, "SPICEDB_PRESHARED_KEY")? {
+        if let Some(v) = read_setting_any(env, NAME, &[PRESHARED_KEY_ENV, PRESHARED_KEY_ALIAS])? {
             self.preshared_key = Some(v);
         }
         if let Some(v) = read_setting(env, NAME, CONNECT_TIMEOUT_ENV)? {
@@ -79,8 +123,10 @@ impl FromEnv for SpiceDbConfig {
 
 /// Owns the SpiceDB connection and writes the schema the slices declare.
 pub struct SpiceDbSlice {
-    endpoint: String,
-    key: String,
+    /// `None`: [`SpiceDbSlice::from_env`], resolved at `LOAD`.
+    endpoint: Option<String>,
+    key: Option<String>,
+    resolved: std::sync::OnceLock<(String, String)>,
     write_schema: bool,
     options: AuthzOptions,
     connect_timeout: Option<Duration>,
@@ -97,8 +143,9 @@ impl SpiceDbSlice {
     /// `endpoint`: `http://spicedb:50051`.
     pub fn new(endpoint: impl Into<String>, preshared_key: impl Into<String>) -> Self {
         SpiceDbSlice {
-            endpoint: endpoint.into(),
-            key: preshared_key.into(),
+            endpoint: Some(endpoint.into()),
+            key: Some(preshared_key.into()),
+            resolved: std::sync::OnceLock::new(),
             write_schema: true,
             options: AuthzOptions::default(),
             connect_timeout: None,
@@ -107,26 +154,57 @@ impl SpiceDbSlice {
         }
     }
 
-    /// From `SPICEDB_ENDPOINT` and `SPICEDB_PRESHARED_KEY` in the process
-    /// environment ([`SpiceDbConfig`]).
+    /// From `PARTON_SPICEDB_ENDPOINT` and `PARTON_SPICEDB_PRESHARED_KEY` (or
+    /// the old `SPICEDB_*` names) in the jam's environment ([`SpiceDbConfig`]:
+    /// the process, a `.env` file, `Jam::with_env`), read at `LOAD`; the
+    /// slice fails to load naming the variable when either is unset. Never
+    /// fails here (the `Result` is kept for callers of the earlier, eager
+    /// version).
     pub fn from_env() -> Result<Self, Error> {
-        let config = SpiceDbConfig::from_env(&Env::process()).map_err(Error::Section)?;
-        Self::from_config(&config)
+        Ok(SpiceDbSlice {
+            endpoint: None,
+            key: None,
+            ..Self::new("", "")
+        })
     }
 
     /// From `config`'s endpoint and key; an error naming the variable when
     /// either is unset.
     pub fn from_config(config: &SpiceDbConfig) -> Result<Self, Error> {
-        let unset = |k: &str| Error::msg(format!("{k} is not set"));
+        let (endpoint, key) = Self::connection_from(config).map_err(Error::Section)?;
+        Ok(Self::new(endpoint, key))
+    }
+
+    fn connection_from(config: &SpiceDbConfig) -> Result<(String, String), SectionError> {
         let endpoint = config
             .endpoint
             .clone()
-            .ok_or_else(|| unset("SPICEDB_ENDPOINT"))?;
+            .ok_or_else(|| SectionError::missing(NAME, ENDPOINT_ENV))?;
         let key = config
             .preshared_key
             .as_ref()
-            .ok_or_else(|| unset("SPICEDB_PRESHARED_KEY"))?;
-        Ok(Self::new(endpoint, key.expose().clone()))
+            .ok_or_else(|| SectionError::missing(NAME, PRESHARED_KEY_ENV))?;
+        Ok((endpoint, key.expose().clone()))
+    }
+
+    /// The endpoint and key `INITIALIZE` connects with.
+    fn connection(&self) -> (&str, &str) {
+        match (&self.endpoint, &self.key, self.resolved.get()) {
+            (Some(e), Some(k), _) => (e, k),
+            (_, _, Some((e, k))) => (e, k),
+            _ => ("", ""),
+        }
+    }
+
+    /// [`SpiceDbSlice::from_env`]: the endpoint and key from the jam.
+    #[on(events::LOAD)]
+    async fn load(self: Arc<Self>, config: Section<SpiceDbConfig>) -> Result<(), Error> {
+        if self.endpoint.is_some() {
+            return Ok(());
+        }
+        let connection = Self::connection_from(&config).map_err(Error::Section)?;
+        let _ = self.resolved.set(connection);
+        Ok(())
     }
 
     /// Write the declared schema on `INITIALIZE` (default on). Turn it off
@@ -218,8 +296,8 @@ impl SpiceDbSlice {
         let authz = loop {
             attempts += 1;
             let attempt = async {
-                let authz =
-                    Authz::connect_with(&self.endpoint, &self.key, self.options.clone()).await?;
+                let (endpoint, key) = self.connection();
+                let authz = Authz::connect_with(endpoint, key, self.options.clone()).await?;
                 if let Some(zed) = &zed {
                     authz.write_schema(zed).await?;
                 }
@@ -237,7 +315,7 @@ impl SpiceDbSlice {
                      {CONNECT_TIMEOUT_ENV} sets how long to retry): {e}"
                 )));
             }
-            tracing::warn!(endpoint = %self.endpoint, attempt = attempts, retry_in = ?backoff.min(left),
+            tracing::warn!(endpoint = %self.connection().0, attempt = attempts, retry_in = ?backoff.min(left),
                 error = %e, "spicedb: connecting failed; retrying");
             tokio::time::sleep(backoff.min(left)).await;
             backoff = (backoff * 2).min(Duration::from_secs(2));

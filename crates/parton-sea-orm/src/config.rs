@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use sandwich::config::{Env, EnvValue, FromEnv, SectionError};
+use sandwich::config::{Env, EnvValue, FieldInfo, FieldValue, FromEnv, SectionError, ValueKind};
 use sandwich::Secret;
 
 /// A duration in config that must be above zero: whole seconds (`30`), or a
@@ -62,10 +62,38 @@ pub fn read_setting<T: EnvValue>(
     }
 }
 
+/// [`read_setting`] for the first of `names` that is set (the canonical
+/// name, then its aliases): by layer, so `Jam::with_env` beats the process
+/// and the process beats a `.env` file whatever the name; within a layer
+/// the canonical name wins. A value that is only whitespace is unset: the
+/// next name (or layer) is read.
+pub fn read_setting_any<T: EnvValue>(
+    env: &Env,
+    section: &'static str,
+    names: &[&str],
+) -> Result<Option<T>, SectionError> {
+    // a blank value counts as unset and never hides a lower name or layer
+    let mut names: Vec<&str> = names.to_vec();
+    while let Some((name, raw)) = env.get_any(&names) {
+        if !raw.trim().is_empty() {
+            return sandwich::config::parse(section, name, &raw).map(Some);
+        }
+        names.retain(|n| *n != name);
+    }
+    Ok(None)
+}
+
+/// `PARTON_DATABASE_URL`: the database URL ([`DbConfig::url`]).
+pub const DATABASE_URL_ENV: &str = "PARTON_DATABASE_URL";
+
+/// The old name of [`DATABASE_URL_ENV`], still read when it is unset.
+pub const DATABASE_URL_ALIAS: &str = "DATABASE_URL";
+
 /// The database connection's settings.
 #[derive(Debug, Clone, Default)]
 pub struct DbConfig {
-    /// `DATABASE_URL`: where [`SeaOrmSlice::from_env`](crate::SeaOrmSlice::from_env)
+    /// [`DATABASE_URL_ENV`] (`PARTON_DATABASE_URL`, or the old
+    /// `DATABASE_URL`): where [`SeaOrmSlice::from_env`](crate::SeaOrmSlice::from_env)
     /// connects. Optional here: a slice built with a URL in code needs none.
     pub url: Option<Secret<String>>,
     /// [`CONNECT_TIMEOUT_ENV`](crate::CONNECT_TIMEOUT_ENV)
@@ -76,12 +104,49 @@ pub struct DbConfig {
 }
 
 impl DbConfig {
-    const NAME: &'static str = "sea-orm";
+    /// The section's name in errors and reports.
+    pub const NAME: &'static str = "sea-orm";
 }
+
+const DB_FIELDS: &[FieldInfo] = &[
+    FieldInfo::new(DbConfig::NAME, "url", DATABASE_URL_ENV)
+        .with_aliases(&[DATABASE_URL_ALIAS])
+        .with_secret(true)
+        .with_kind(ValueKind::Text)
+        .with_doc(
+            "The database URL (`postgres://user:password@host/db`); the app connects as the\n\
+             tables' owner. Required by `SeaOrmSlice::from_env`.",
+        ),
+    FieldInfo::new(
+        DbConfig::NAME,
+        "connect_timeout",
+        crate::CONNECT_TIMEOUT_ENV,
+    )
+    .with_default("30s")
+    .with_kind(ValueKind::Time)
+    .with_doc(
+        "How long the first connection keeps retrying a dropped connection (`30`,\n\
+             `30s`, `500ms`, `2m`).",
+    ),
+];
 
 impl FromEnv for DbConfig {
     fn section_name() -> &'static str {
         Self::NAME
+    }
+
+    fn fields() -> &'static [FieldInfo] {
+        DB_FIELDS
+    }
+
+    fn field_values(&self) -> Vec<FieldValue> {
+        vec![
+            FieldValue::secret(self.url.as_ref().map(|u| u.expose().clone())),
+            FieldValue::shown(Some(sandwich::config::format_duration(
+                self.connect_timeout
+                    .map_or(crate::DEFAULT_CONNECT_TIMEOUT, PositiveDuration::get),
+            ))),
+        ]
     }
 
     fn from_env(env: &Env) -> Result<Self, SectionError> {
@@ -91,7 +156,8 @@ impl FromEnv for DbConfig {
     }
 
     fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
-        if let Some(v) = read_setting(env, Self::NAME, "DATABASE_URL")? {
+        if let Some(v) = read_setting_any(env, Self::NAME, &[DATABASE_URL_ENV, DATABASE_URL_ALIAS])?
+        {
             self.url = Some(v);
         }
         if let Some(v) = read_setting(env, Self::NAME, crate::CONNECT_TIMEOUT_ENV)? {
@@ -133,12 +199,56 @@ pub struct DdlConfig {
 }
 
 impl DdlConfig {
-    const NAME: &'static str = "ddl";
+    /// The section's name in errors and reports.
+    pub const NAME: &'static str = "ddl";
 }
+
+const DDL_FIELDS: &[FieldInfo] = &[
+    FieldInfo::new(DdlConfig::NAME, "deadline", crate::ddl::DEADLINE_ENV)
+        .with_default("30s")
+        .with_kind(ValueKind::Time)
+        .with_doc(
+            "How long a security startup DDL retries locked tables before the start fails.\n\
+             Read from the process environment only.",
+        ),
+    FieldInfo::new(DdlConfig::NAME, "allow_stale", crate::ddl::ALLOW_STALE_ENV)
+        .with_default("false")
+        .with_kind(ValueKind::Bool)
+        .with_doc(
+            "Start although a security startup DDL could not be applied (unhealthy, Temporal\n\
+             workers held, until a background retry applies it). Process environment only.",
+        ),
+    FieldInfo::new(
+        DdlConfig::NAME,
+        "allow_downgrade",
+        crate::ddl::ALLOW_DOWNGRADE_ENV,
+    )
+    .with_default("false")
+    .with_kind(ValueKind::Bool)
+    .with_doc(
+        "Install this build's startup DDL over a newer version (a deliberate rollback).\n\
+             Process environment only.",
+    ),
+];
 
 impl FromEnv for DdlConfig {
     fn section_name() -> &'static str {
         Self::NAME
+    }
+
+    fn fields() -> &'static [FieldInfo] {
+        DDL_FIELDS
+    }
+
+    fn field_values(&self) -> Vec<FieldValue> {
+        vec![
+            FieldValue::shown(Some(sandwich::config::format_duration(
+                self.deadline
+                    .map_or(crate::ddl::DDL_DEADLINE, PositiveDuration::get),
+            ))),
+            FieldValue::shown(Some(self.allow_stale.to_string())),
+            FieldValue::shown(Some(self.allow_downgrade.to_string())),
+        ]
     }
 
     fn from_env(env: &Env) -> Result<Self, SectionError> {

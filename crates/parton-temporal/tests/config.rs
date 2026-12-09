@@ -151,3 +151,129 @@ async fn initialize_uses_the_jams_connect_timeout() {
         "{e:?}"
     );
 }
+
+#[tokio::test]
+async fn the_canonical_names_win_over_the_old_ones_which_still_work() {
+    let read = |vars: &[(&str, &str)]| {
+        let mut env = sandwich::config::Env::isolated();
+        for (k, v) in vars {
+            env.set(*k, *v);
+        }
+        let c = <TemporalConfig as sandwich::config::FromEnv>::from_env(&env).unwrap();
+        (c.address, c.namespace)
+    };
+    assert_eq!(
+        read(&[
+            ("TEMPORAL_ADDRESS", "old:7233"),
+            ("TEMPORAL_NAMESPACE", "old")
+        ]),
+        (Some("old:7233".into()), Some("old".into()))
+    );
+    assert_eq!(
+        read(&[
+            ("TEMPORAL_ADDRESS", "old:7233"),
+            ("PARTON_TEMPORAL_ADDRESS", "new:7233"),
+            ("TEMPORAL_NAMESPACE", "old"),
+            ("PARTON_TEMPORAL_NAMESPACE", "new"),
+        ]),
+        (Some("new:7233".into()), Some("new".into())),
+        "in the same layer the canonical name wins"
+    );
+}
+
+#[tokio::test]
+async fn from_env_applies_the_jams_section_at_load_and_the_builder_wins() {
+    let vars = [
+        ("PARTON_TEMPORAL_ADDRESS", "temporal.example:7233"),
+        ("TEMPORAL_NAMESPACE", "billing"),
+        ("PARTON_TEMPORAL_QUEUES", "none"),
+        ("PARTON_TEMPORAL_CALL_TIMEOUT", "45s"),
+        ("PARTON_TEMPORAL_WORKER_THREADS", "3"),
+    ];
+    let jam = Jam::new("t")
+        .isolated_env()
+        .with_envs(vars)
+        .slice(TemporalSlice::from_env().unwrap());
+    let (loaf, report) = jam.load().await.unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let s = loaf.get::<TemporalSlice>().unwrap();
+    let (url, namespace) = s.endpoint();
+    assert_eq!(url.as_str(), "http://temporal.example:7233/");
+    assert_eq!(namespace, "billing");
+    assert_eq!(s.queue_set(), &QueueSet::None);
+    assert_eq!(s.call_timeout_value(), Duration::from_secs(45));
+    assert_eq!(s.worker_thread_count(), 3);
+
+    // the builder's settings win over the jam's
+    let jam = Jam::new("t").isolated_env().with_envs(vars).slice(
+        TemporalSlice::from_env()
+            .unwrap()
+            .poll(QueueSet::Listed)
+            .call_timeout(Duration::from_secs(5))
+            .worker_threads(2),
+    );
+    let (loaf, _) = jam.load().await.unwrap();
+    let s = loaf.get::<TemporalSlice>().unwrap();
+    assert_eq!(s.queue_set(), &QueueSet::Listed);
+    assert_eq!(s.call_timeout_value(), Duration::from_secs(5));
+    assert_eq!(s.worker_thread_count(), 2);
+
+    // unset: every queue
+    let jam = Jam::new("t")
+        .isolated_env()
+        .slice(TemporalSlice::from_env().unwrap());
+    let (loaf, _) = jam.load().await.unwrap();
+    assert_eq!(
+        loaf.get::<TemporalSlice>().unwrap().queue_set(),
+        &QueueSet::All
+    );
+
+    // a bad address fails the load, naming the variable
+    let failures = testing::load_fails(
+        Jam::new("t")
+            .isolated_env()
+            .with_env("TEMPORAL_ADDRESS", "http://[bad")
+            .slice(TemporalSlice::from_env().unwrap()),
+    )
+    .await;
+    let msg = failures[0].error.to_string();
+    assert!(msg.contains("PARTON_TEMPORAL_ADDRESS"), "{msg}");
+}
+
+#[tokio::test]
+async fn the_report_names_every_variable() {
+    let jam = jam().with_envs([
+        ("TEMPORAL_ADDRESS", "t:7233"),
+        ("PARTON_TEMPORAL_QUEUES", "a,b"),
+    ]);
+    let (loaf, _) = jam.load().await.unwrap();
+    let sections = loaf.sections();
+    let t = sections.iter().find(|s| s.name == "temporal").unwrap();
+    let vars: Vec<_> = t.fields.iter().map(|f| f.info.variable).collect();
+    assert_eq!(
+        vars,
+        [
+            "PARTON_TEMPORAL_ADDRESS",
+            "PARTON_TEMPORAL_NAMESPACE",
+            "PARTON_TEMPORAL_QUEUES",
+            "PARTON_TEMPORAL_CALL_TIMEOUT",
+            "PARTON_TEMPORAL_CONNECT_TIMEOUT",
+            "PARTON_TEMPORAL_WORKER_THREADS",
+        ]
+    );
+    assert_eq!(t.fields[0].value.as_deref(), Some("t:7233"));
+    assert_eq!(t.fields[0].alias_in_use(), Some("TEMPORAL_ADDRESS"));
+    assert_eq!(t.fields[2].value.as_deref(), Some("a,b"));
+}
+
+#[tokio::test]
+async fn a_blank_canonical_value_never_hides_the_old_name() {
+    let mut env = sandwich::config::Env::isolated();
+    env.set("PARTON_TEMPORAL_ADDRESS", " \t")
+        .set("TEMPORAL_ADDRESS", "old:7233")
+        .set("PARTON_TEMPORAL_NAMESPACE", " ")
+        .set("TEMPORAL_NAMESPACE", "old");
+    let c = <TemporalConfig as sandwich::config::FromEnv>::from_env(&env).unwrap();
+    assert_eq!(c.address.as_deref(), Some("old:7233"));
+    assert_eq!(c.namespace.as_deref(), Some("old"));
+}

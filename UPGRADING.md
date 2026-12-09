@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [Config round: `.env`, `PARTON_*` names, `parton-cli config` (#14)](#config-round-env-parton_-names-parton-cli-config-14)
 - [Email, files, auth-local and authz config sections](#email-files-auth-local-and-authz-config-sections-15)
 - [axum, axum-oauth and cors config sections (#13)](#axum-axum-oauth-and-cors-config-sections-13)
 - [parton-config: PARTON_ENV and startup checks](#parton-config-parton_env-and-startup-checks-12)
@@ -22,6 +23,150 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## Config round: `.env`, `PARTON_*` names, `parton-cli config` (#14)
+
+Pull request #14 (merge commit: see `main`). Together with the
+axum / OAuth / CORS sections (#13) and the email / files / auth-local /
+authz sections (#15) of the same round.
+
+**What changed.**
+
+- **sandwich `c179d64`**: `.env` files (`Jam::dotenv` / `dotenv_optional`
+  behind sandwich's `dotenv` feature; the process environment and
+  `Jam::with_env` win over them), variable aliases, field metadata
+  (`FromEnv::fields` / `field_values`) and a registry of every section with
+  each value's source (`Loaf::sections`).
+- **Canonical `PARTON_*` names.** Every parton setting now has a `PARTON_*`
+  name. The old names keep working as aliases. Precedence is by layer
+  first (`Jam::with_env` > the process > `.env` files), whatever the name:
+  an old name in the process beats a new one in `.env`. Only within one
+  layer does the canonical name win over its alias. A value that is only
+  whitespace is unset and falls through to the next name or layer.
+  Full table below.
+- **`from_env()` reads the jam at `LOAD`.** `SeaOrmSlice::from_env`,
+  `SpiceDbSlice::from_env` and the new `TemporalizeSlice::from_env`
+  (signing key from `AppConfig`'s `PARTON_SIGNING_KEY`) no longer read the
+  process environment when called: they read the slice's section from the
+  jam's environment (process, `.env`, `with_env`) at `LOAD`, and a missing
+  required value fails that slice's load naming the `PARTON_*` variable
+  (before: an error from the constructor). `new(..)` never reads the
+  environment, and a builder value still wins. `TemporalSlice::from_env`
+  still loads the Temporal SDK's own config (`TEMPORAL_API_KEY`,
+  `TEMPORAL_TLS_*`, `temporal.toml`, from the process), then at `LOAD`
+  applies the jam's `PARTON_TEMPORAL_ADDRESS` / `PARTON_TEMPORAL_NAMESPACE`
+  over it (never downgrading TLS: a bare `host:port` is `https` when the
+  SDK's config has TLS or an API key; only an explicit `http://` is
+  plaintext) and the queue settings as `poll_from_config` does (every queue
+  when `PARTON_TEMPORAL_QUEUES` is unset) unless the builder set them
+  (`poll`, `call_timeout`, `worker_threads`).
+- **`parton-cli config`**: `config show [SECTION] [--json]` (every
+  section, variable, value with secrets as `***`, and source: default, a
+  slice's default, a `.env` file, the environment, code; the deprecated
+  name when that is what set it), `config check` (every config error and
+  every startup check result for the current `PARTON_ENV`, plus warnings
+  for deprecated names in use and for `PARTON_*` variables nothing reads,
+  with the closest known name; exit 1 on an error or a refusal) and
+  `config example` (a `.env.example` from the field metadata). Answered
+  before `initialize`, like `slices` / `events`; `config` is a reserved
+  subcommand name. `CliSlice::section::<T>()` / `sections(..)` list the
+  sections of slices an app may leave off, so they are documented and
+  known; their values are rendered through the section's own
+  `field_values` (or, when it can't be built, with any URL's
+  credentials masked). `KnownSection::of::<T>().process_only()` marks a
+  section read from the process only (parton-sea-orm's `DdlConfig`): a
+  `.env` / `with_env` value is flagged as unused. `CliSlice::example_note`
+  and `CliSlice::check_warning` add the app's own words.
+- **`parton-server`** is a `parton-cli` app: no subcommand (or `serve`)
+  serves as before; `config` / `slices` / `events` answer without
+  connecting. It reads `.env` from the working directory (the process
+  wins) **only when the process itself sets `PARTON_ENV` to `local`,
+  `staging` or `testing`** (for development: `export PARTON_ENV=local`);
+  otherwise a `.env` is ignored and `config check` warns, so a `.env`
+  copied into a production image can't turn production off. It reads no
+  variable itself: every slice is built with its
+  `from_env()` (#13, #15), and whether email, files, password reset, OIDC
+  and CORS are on is decided from those slices' sections (either name of a
+  variable, layer first, blank as unset; CORS keeps credentials on). It
+  commits `examples/parton-server/.env.example`, which a test keeps equal
+  to `parton-server config example`.
+
+**Who is affected.**
+
+- Apps calling `SeaOrmSlice::from_env()` / `SpiceDbSlice::from_env()` with
+  the variable unset: the error moves from the constructor to the slice's
+  load (`LoadReport::failures`). An app whose jam is `isolated_env()` and
+  that relied on `from_env` reading the process must now set the values on
+  the jam.
+- Apps on `TemporalSlice::from_env()`: the jam's `PARTON_TEMPORAL_QUEUES`
+  etc. now apply without `poll_from_env`, and unset polls **every** queue
+  the slices contribute (before: only the listed ones). Pass
+  `.poll(QueueSet::Listed)` to keep the old set.
+- `SpiceDbSlice::from_config`'s error is now a `SectionError` naming
+  `PARTON_SPICEDB_ENDPOINT` / `PARTON_SPICEDB_PRESHARED_KEY`.
+- A slice adding a `config` subcommand now fails `CliSlice::command`.
+- `parton-server`: `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` are no longer
+  required (unset: the SDK's config, else `localhost:7233` / `default`).
+- Nothing else: every old variable name still works. The Temporal SDK may
+  still read `TEMPORAL_*` itself (`TemporalSlice::from_env`); those are
+  Temporal's names, not aliases.
+
+**What to do.**
+
+- Prefer the `PARTON_*` names in deployments and `.env` files;
+  `parton-server config check` (or your app's) lists every deprecated name
+  in use and every unknown `PARTON_*` variable.
+- Add `sandwich`'s `dotenv` feature and `Jam::dotenv_optional(".env")` (or
+  `Env::dotenv_optional`) if your app wants `.env` files.
+- Build optional slices with their `from_env()` and list their sections on
+  your `CliSlice` (`.section::<T>()`), then generate your `.env.example`
+  with `config example` and test it stays current (see
+  `examples/parton-server/tests/env_example.rs`).
+
+**What to search for:** `from_env()` in your `main`, `isolated_env()` jams
+using `from_env`, `std::env::var(` reading parton settings, `"config"`
+subcommands, `TemporalSlice::from_env` without `.poll(..)`.
+
+| Old name (still read) | Canonical name | Read by |
+|---|---|---|
+| `DATABASE_URL` | `PARTON_DATABASE_URL` | parton-sea-orm, examples |
+| `TEMPORAL_ADDRESS` | `PARTON_TEMPORAL_ADDRESS` | parton-temporal, examples |
+| `TEMPORAL_NAMESPACE` | `PARTON_TEMPORAL_NAMESPACE` | parton-temporal, examples |
+| `SPICEDB_ENDPOINT` | `PARTON_SPICEDB_ENDPOINT` | parton-spicedb |
+| `SPICEDB_PRESHARED_KEY` | `PARTON_SPICEDB_PRESHARED_KEY` | parton-spicedb |
+| `SMTP_HOST` | `PARTON_SMTP_HOST` | parton-email (`EmailConfig`) |
+| `SMTP_PORT` | `PARTON_SMTP_PORT` | parton-email (`EmailConfig`) |
+| `SMTP_SECURITY` | `PARTON_SMTP_SECURITY` | parton-email (`EmailConfig`; `none` off-machine refused in production) |
+| `SMTP_USERNAME` | `PARTON_SMTP_USERNAME` | parton-email (`EmailConfig`) |
+| `SMTP_PASSWORD` | `PARTON_SMTP_PASSWORD` | parton-email (`EmailConfig`, `Secret`) |
+| `EMAIL_FROM` | `PARTON_EMAIL_FROM` | parton-email (`EmailConfig`) |
+| `EMAIL_TEMPLATES` | `PARTON_EMAIL_TEMPLATES` | parton-email (`EmailConfig`) |
+| `OIDC_ISSUER` | `PARTON_OIDC_ISSUER` | parton-axum-oauth (`OAuthSlice::from_env`) |
+| `OIDC_CLIENT_ID` | `PARTON_OIDC_CLIENT_ID` | parton-axum-oauth (`OAuthSlice::from_env`) |
+| `OIDC_CLIENT_SECRET` | `PARTON_OIDC_CLIENT_SECRET` | parton-axum-oauth (`OAuthSlice::from_env`) |
+| `OIDC_REDIRECT` | `PARTON_OIDC_REDIRECT` | parton-axum-oauth (`OAuthSlice::from_env`) |
+| `S3_ENDPOINT` | `PARTON_S3_ENDPOINT` | parton-files (`FilesConfig`; plain http off-machine refused in production) |
+| `S3_PUBLIC_ENDPOINT` | `PARTON_S3_PUBLIC_ENDPOINT` | parton-files (`FilesConfig`; as the endpoint) |
+| `S3_BUCKET` | `PARTON_S3_BUCKET` | parton-files (`FilesConfig`) |
+| `S3_REGION` | `PARTON_S3_REGION` | parton-files (`FilesConfig`) |
+| `S3_ACCESS_KEY_ID` | `PARTON_S3_ACCESS_KEY_ID` | parton-files (`FilesConfig`) |
+| `S3_SECRET_ACCESS_KEY` | `PARTON_S3_SECRET_ACCESS_KEY` | parton-files (`FilesConfig`, `Secret`) |
+| `S3_CONNECT_TIMEOUT` | `PARTON_S3_CONNECT_TIMEOUT` | parton-files (`FilesConfig`) |
+| `S3_READ_TIMEOUT` | `PARTON_S3_READ_TIMEOUT` | parton-files (`FilesConfig`) |
+| `S3_REQUEST_TIMEOUT` | `PARTON_S3_REQUEST_TIMEOUT` | parton-files (`FilesConfig`) |
+| `REDIS_URL` | `PARTON_REDIS_URL` | parton-axum (`sessions_from_env`) |
+| `TRUSTED_PROXIES` | `PARTON_TRUSTED_PROXIES` | parton-axum |
+| `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-cors (`CorsSlice::from_env`) |
+| `AUTHZ_FILE` | `PARTON_AUTHZ_FILE` | parton-authz (`AuthzConfig`) |
+| `RESET_URL` | `PARTON_RESET_URL` | parton-auth-local (`AuthLocalConfig`; not https off-machine refused in production) |
+| `ADDR` | `PARTON_ADDR` | parton-axum (`AxumSlice::from_env`) |
+
+
+Already canonical: `PARTON_SIGNING_KEY`, `PARTON_DB_CONNECT_TIMEOUT`,
+`PARTON_DDL_*`, `PARTON_HTTP_*`, `PARTON_SPICEDB_CONNECT_TIMEOUT`,
+`PARTON_TEMPORAL_*`, `PARTON_RECORD_HISTORIES`.
 
 ---
 

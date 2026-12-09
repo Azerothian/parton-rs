@@ -27,9 +27,12 @@ async fn defaults_without_variables() {
     assert_eq!(config.connect_timeout, None);
     let slice = loaf.get::<SpiceDbSlice>().unwrap();
     assert_eq!(slice.connect_timeout_from(&config), DEFAULT_CONNECT_TIMEOUT);
-    // `from_env`'s errors, unchanged
+    // `from_config`'s errors name the canonical variable
     let e = SpiceDbSlice::from_config(&config).err().unwrap();
-    assert_eq!(e.to_string(), "SPICEDB_ENDPOINT is not set");
+    assert_eq!(
+        e.to_string(),
+        "config section `spicedb`: `PARTON_SPICEDB_ENDPOINT` is required but not set"
+    );
 }
 
 #[tokio::test]
@@ -95,4 +98,100 @@ async fn a_bad_timeout_fails_the_slice_at_load() {
             other => panic!("{value}: {other}"),
         }
     }
+}
+
+#[tokio::test]
+async fn the_canonical_names_win_over_the_old_ones_which_still_work() {
+    let read = |vars: &[(&str, &str)]| {
+        let mut env = sandwich::config::Env::isolated();
+        for (k, v) in vars {
+            env.set(*k, *v);
+        }
+        let c = <SpiceDbConfig as sandwich::config::FromEnv>::from_env(&env).unwrap();
+        (c.endpoint, c.preshared_key.map(|k| k.expose().clone()))
+    };
+    assert_eq!(
+        read(&[
+            ("SPICEDB_ENDPOINT", "http://old:50051"),
+            ("SPICEDB_PRESHARED_KEY", "old")
+        ]),
+        (Some("http://old:50051".into()), Some("old".into()))
+    );
+    assert_eq!(
+        read(&[
+            ("SPICEDB_ENDPOINT", "http://old:50051"),
+            ("PARTON_SPICEDB_ENDPOINT", "http://new:50051"),
+            ("SPICEDB_PRESHARED_KEY", "old"),
+            ("PARTON_SPICEDB_PRESHARED_KEY", "new"),
+        ]),
+        (Some("http://new:50051".into()), Some("new".into())),
+        "in the same layer the canonical name wins"
+    );
+}
+
+#[tokio::test]
+async fn from_env_reads_the_jam_at_load_and_fails_load_without_it() {
+    let failures = testing::load_fails(
+        Jam::new("t")
+            .isolated_env()
+            .with_env("SPICEDB_PRESHARED_KEY", KEY)
+            .slice(SpiceDbSlice::from_env().unwrap()),
+    )
+    .await;
+    let msg = failures[0].error.to_string();
+    assert!(msg.contains("PARTON_SPICEDB_ENDPOINT"), "{msg}");
+    assert!(!msg.contains(KEY), "{msg}");
+
+    let (_loaf, report) = Jam::new("t")
+        .isolated_env()
+        .with_envs([
+            ("SPICEDB_ENDPOINT", "http://127.0.0.1:1"),
+            ("PARTON_SPICEDB_PRESHARED_KEY", KEY),
+        ])
+        .slice(SpiceDbSlice::from_env().unwrap())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+}
+
+#[tokio::test]
+async fn the_report_names_every_variable_and_masks_the_key() {
+    let (loaf, _) = jam()
+        .with_envs([
+            ("SPICEDB_ENDPOINT", "http://s:50051"),
+            ("PARTON_SPICEDB_PRESHARED_KEY", KEY),
+        ])
+        .load()
+        .await
+        .unwrap();
+    let sections = loaf.sections();
+    let s = sections.iter().find(|s| s.name == "spicedb").unwrap();
+    let vars: Vec<_> = s.fields.iter().map(|f| f.info.variable).collect();
+    assert_eq!(
+        vars,
+        [
+            "PARTON_SPICEDB_ENDPOINT",
+            "PARTON_SPICEDB_PRESHARED_KEY",
+            "PARTON_SPICEDB_CONNECT_TIMEOUT"
+        ]
+    );
+    assert_eq!(s.fields[0].alias_in_use(), Some("SPICEDB_ENDPOINT"));
+    assert_eq!(s.fields[1].value.as_deref(), Some("***"));
+    assert!(!format!("{sections:?}").contains(KEY));
+}
+
+#[tokio::test]
+async fn a_blank_canonical_value_never_hides_the_old_name() {
+    let mut env = sandwich::config::Env::isolated();
+    env.set("PARTON_SPICEDB_ENDPOINT", "  ")
+        .set("SPICEDB_ENDPOINT", "http://old:50051")
+        .set("PARTON_SPICEDB_PRESHARED_KEY", "\t")
+        .set("SPICEDB_PRESHARED_KEY", KEY);
+    let c = <SpiceDbConfig as sandwich::config::FromEnv>::from_env(&env).unwrap();
+    assert_eq!(c.endpoint.as_deref(), Some("http://old:50051"));
+    assert_eq!(
+        c.preshared_key.map(|k| k.expose().clone()).as_deref(),
+        Some(KEY)
+    );
 }

@@ -17,15 +17,31 @@
 //! when the subcommand failed. `READY` is not emitted: a subcommand that
 //! serves (`serve`) calls `loaf.ready()` itself and waits for its signal.
 //!
-//! `CliSlice` itself adds two introspection subcommands (their names are
-//! reserved: a slice that adds `slices` or `events` makes [`CliSlice::command`]
-//! fail), answered by [`run`] after parsing and **before** `initialize`, so
-//! they work with no database or server:
+//! `CliSlice` itself adds three introspection subcommands (their names are
+//! reserved: a slice that adds `slices`, `events` or `config` makes
+//! [`CliSlice::command`] fail), answered by [`run`] after parsing and
+//! **before** `initialize`, so they work with no database or server:
 //!
 //! - `slices [--json]`: the loaded slices in dependency order and every load
 //!   failure (slice and error); exit 1 when any slice failed.
 //! - `events [EVENT] [--json]`: every event's handlers in call order, or the
 //!   one named (exit 1 when it was not built).
+//! - `config show [SECTION] [--json]`: every config section, each field's
+//!   canonical variable, value (a secret as `***`) and where it came from
+//!   (default, a slice's default, a `.env` file, the environment, code),
+//!   naming the deprecated alias when that is what set it.
+//! - `config check`: every config error (each section's, every other load
+//!   failure) and every startup check result (`parton-config`) for the
+//!   current `PARTON_ENV`, plus a warning for each deprecated name in use and
+//!   each `PARTON_*` variable that no section reads (with the closest known
+//!   name); exit 1 on an error or a refusal.
+//! - `config example`: a `.env.example` from the sections' field metadata
+//!   (doc comments, canonical names, defaults; secrets left empty).
+//!
+//! The `config` commands see every section the loaded slices declared or
+//! read, plus the sections listed with [`CliSlice::section`] (an app lists
+//! the sections of its optional slices, so they are documented and known
+//! while the slice is off). They never print a secret's value.
 //!
 //! Any other subcommand still fails with the first load failure.
 //!
@@ -54,9 +70,14 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction};
+use sandwich::config::FromEnv;
 use sandwich::{slice, Error, Event, Jam, LoadReport, Loaf};
 
 pub use clap::{self, ArgMatches, Command};
+
+pub mod config;
+
+pub use config::KnownSection;
 
 /// The slice name.
 pub const NAME: &str = "cli";
@@ -89,6 +110,9 @@ impl CliOutcome {
 #[derive(Debug, Default)]
 pub struct CliSlice {
     command: Option<Command>,
+    sections: Vec<KnownSection>,
+    example_note: String,
+    check_warnings: Vec<String>,
 }
 
 #[slice(name = NAME, allow(CLI_CONFIGURE, CLI_RUN))]
@@ -102,7 +126,43 @@ impl CliSlice {
     pub fn with_command(command: Command) -> Self {
         CliSlice {
             command: Some(command),
+            sections: Vec::new(),
+            example_note: String::new(),
+            check_warnings: Vec::new(),
         }
+    }
+
+    /// List the config section `T` for the `config` commands: `config
+    /// example` documents it and `config check` knows its variables even
+    /// when no loaded slice declared it (an optional slice that is off).
+    pub fn section<T: FromEnv>(mut self) -> Self {
+        self.sections.push(KnownSection::of::<T>());
+        self
+    }
+
+    /// [`CliSlice::section`] for several, in order.
+    pub fn sections(mut self, sections: impl IntoIterator<Item = KnownSection>) -> Self {
+        self.sections.extend(sections);
+        self
+    }
+
+    /// Text `config example` puts under its header, as comments (what the
+    /// app does with its settings that the sections can't say).
+    pub fn example_note(mut self, note: impl Into<String>) -> Self {
+        self.example_note = note.into();
+        self
+    }
+
+    /// A warning `config check` lists with the rest (something the app
+    /// decided before the jam existed, such as a `.env` file it ignored).
+    pub fn check_warning(mut self, warning: impl Into<String>) -> Self {
+        self.check_warnings.push(warning.into());
+        self
+    }
+
+    /// The sections listed with [`CliSlice::section`].
+    pub fn known_sections(&self) -> &[KnownSection] {
+        &self.sections
     }
 
     /// Build the command: the root, then the [`CLI_CONFIGURE`] waterfall.
@@ -112,7 +172,7 @@ impl CliSlice {
             .clone()
             .unwrap_or_else(|| Command::new(loaf.name().to_string()));
         let command = loaf.execute(CLI_CONFIGURE, root, ()).await?;
-        for reserved in [SLICES, EVENTS] {
+        for reserved in [SLICES, EVENTS, config::CONFIG] {
             if command.find_subcommand(reserved).is_some() {
                 return Err(Error::msg(format!(
                     "cli: the subcommand `{reserved}` is reserved for parton-cli's introspection"
@@ -130,7 +190,8 @@ impl CliSlice {
                     .about("List the handlers of every event, in order, or of one event")
                     .arg(Arg::new("event").help("Only this event (e.g. `loaf:init`)"))
                     .arg(json_arg()),
-            ))
+            )
+            .subcommand(config::command()))
     }
 }
 
@@ -138,7 +199,7 @@ impl CliSlice {
 const SLICES: &str = "slices";
 const EVENTS: &str = "events";
 
-fn json_arg() -> Arg {
+pub(crate) fn json_arg() -> Arg {
     Arg::new("json")
         .long("json")
         .action(ArgAction::SetTrue)
@@ -242,6 +303,29 @@ where
                 sub.get_one::<String>("event").map(String::as_str),
                 json,
             )
+        };
+        match code {
+            0 => println!("{out}"),
+            _ => eprintln!("{out}"),
+        }
+        return Ok(CliOutcome::Exit(code));
+    }
+    if let Some((config::CONFIG, sub)) = matches.subcommand() {
+        let known = cli.known_sections();
+        let (out, code) = match sub.subcommand() {
+            Some(("show", m)) => config::render_show(
+                &loaf,
+                known,
+                m.get_one::<String>("section").map(String::as_str),
+                m.get_flag("json"),
+            ),
+            Some(("check", _)) => {
+                config::render_check(&loaf, &report, known, &cli.check_warnings).await
+            }
+            _ => (
+                config::render_example(loaf.name(), &loaf, known, &cli.example_note),
+                0,
+            ),
         };
         match code {
             0 => println!("{out}"),
