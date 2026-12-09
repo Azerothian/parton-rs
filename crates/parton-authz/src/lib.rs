@@ -86,10 +86,16 @@
 //!
 //! Conditions (`when`, `filter`, `insert_check`) are **trusted SQL**: they
 //! come from the deployment's file, never from a request.
+//!
+//! **Configuration.** [`AuthzFileSlice::new`] applies the file it is given
+//! and never reads the environment; [`AuthzFileSlice::from_env_or`] applies
+//! the file `PARTON_AUTHZ_FILE` (alias `AUTHZ_FILE`) names, read on `LOAD`
+//! from the [`AuthzConfig`] section, else the app's built-in one. A missing
+//! or bad file fails the load.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gqlize::ormize::Registry;
 use parton_cli::{ArgMatches, CliOutcome, Command, CLI_CONFIGURE, CLI_RUN};
@@ -113,8 +119,10 @@ use sea_orm::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod config;
 pub mod format;
 
+pub use config::{AuthzConfig, AUTHZ_FILE_VAR};
 pub use format::{CheckSpec, FileSpec, FullCheck, PolicySpec};
 
 /// One problem with the file, at a place in it.
@@ -257,6 +265,20 @@ fn command_name(c: Cmd) -> &'static str {
 }
 
 impl AuthzFile {
+    /// The file `PARTON_AUTHZ_FILE` (alias `AUTHZ_FILE`) names in `env`
+    /// ([`AuthzConfig`]; `Env::process()`, a jam's `Loaf::env()`), else
+    /// `builtin_yaml`. For an app that needs the file while it builds the
+    /// jam (`AuthzFile::materialize`); pass the result to
+    /// [`AuthzFileSlice::new`]. A bad variable, a missing or bad file, or a
+    /// bad built-in file is an error naming it.
+    pub fn from_env_or(env: &sandwich::config::Env, builtin_yaml: &str) -> Result<Self, Error> {
+        use sandwich::config::FromEnv;
+        match AuthzConfig::from_env(env).map_err(Error::Section)?.file {
+            Some(path) => load_named(&path),
+            None => Self::from_yaml(builtin_yaml).map_err(Error::handler),
+        }
+    }
+
     /// Read and check `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, AuthzFileError> {
         let p = path.as_ref();
@@ -1550,26 +1572,51 @@ fn update_line(u: &Update, copy: Option<&str>) -> String {
     }
 }
 
+/// [`AuthzFile::load`] of the file `PARTON_AUTHZ_FILE` named: an error
+/// naming the variable and the path.
+fn load_named(path: &Path) -> Result<AuthzFile, Error> {
+    AuthzFile::load(path).map_err(|e| {
+        Error::msg(format!(
+            "{AUTHZ_FILE_VAR}: the authorization file `{}` could not be loaded: {e}",
+            path.display()
+        ))
+    })
+}
+
 /// The slice name.
 pub const NAME: &str = "authz-file";
 
 /// Adds a file's definitions to the SpiceDB schema, applies it on
 /// `INITIALIZE`, and adds `authz apply [--dry-run]` to `parton-cli`.
 pub struct AuthzFileSlice {
+    /// The file given in code (or, with [`AuthzFileSlice::from_env_or`],
+    /// the built-in one).
     file: AuthzFile,
+    /// Its copy follower ([`AuthzFileSlice::follow_copies`]).
+    follow: Option<CopyFollower>,
+    /// [`AuthzFileSlice::follow_every`], for a follower made on `LOAD`.
+    follow_every: Option<std::time::Duration>,
+    /// [`AuthzFileSlice::from_env_or`]: read [`AuthzConfig`] on `LOAD`.
+    from_env: bool,
+    /// The file `PARTON_AUTHZ_FILE` named, and its follower.
+    env_file: OnceLock<(AuthzFile, Option<CopyFollower>)>,
     on_start: bool,
     source: String,
     model_policies: bool,
     base: Arc<dyn Fn(RlsPolicies) -> RlsPolicies + Send + Sync>,
     last: Mutex<Option<Report>>,
-    follow: Option<CopyFollower>,
     ddl: DdlSettings,
 }
 
 #[slice(name = NAME, depends(DataSlice, SpiceDbSlice))]
 impl AuthzFileSlice {
+    /// Apply `file`. Never reads the environment;
+    /// [`AuthzFileSlice::from_env_or`] does.
     pub fn new(file: AuthzFile) -> Self {
         AuthzFileSlice {
+            follow_every: None,
+            from_env: false,
+            env_file: OnceLock::new(),
             on_start: true,
             source: "authz".into(),
             model_policies: true,
@@ -1579,6 +1626,18 @@ impl AuthzFileSlice {
             ddl: DdlSettings::default(),
             file,
         }
+    }
+
+    /// Apply the file `PARTON_AUTHZ_FILE` (alias `AUTHZ_FILE`) names, read
+    /// on `LOAD` from the jam's [`AuthzConfig`]; unset, the built-in
+    /// `builtin_yaml` (an error here when it does not parse). A set path
+    /// whose file is missing or does not parse fails the load, naming the
+    /// variable and the path.
+    pub fn from_env_or(builtin_yaml: &str) -> Result<Self, AuthzFileError> {
+        Ok(AuthzFileSlice {
+            from_env: true,
+            ..Self::new(AuthzFile::from_yaml(builtin_yaml)?)
+        })
     }
 
     /// The deadline and allow-stale of the startup DDL an apply runs (the
@@ -1595,6 +1654,7 @@ impl AuthzFileSlice {
     /// so row-level security follows at once.
     pub fn follow_copies(mut self, on: bool) -> Self {
         self.follow = on.then(|| CopyFollower::new(self.file.copies()));
+        self.follow_every = None;
         self
     }
 
@@ -1602,6 +1662,7 @@ impl AuthzFileSlice {
     /// also drains it once more at `SHUTDOWN`.
     pub fn follow_every(mut self, every: std::time::Duration) -> Self {
         self.follow = self.follow.map(|f| f.every(every));
+        self.follow_every = Some(every);
         self
     }
 
@@ -1635,9 +1696,44 @@ impl AuthzFileSlice {
         self
     }
 
-    /// The file.
+    /// The file: after `LOAD`, the one the slice applies (with
+    /// [`AuthzFileSlice::from_env_or`], `PARTON_AUTHZ_FILE`'s when set);
+    /// before, the one given in code.
     pub fn file(&self) -> &AuthzFile {
-        &self.file
+        match self.env_file.get() {
+            Some((f, _)) => f,
+            None => &self.file,
+        }
+    }
+
+    /// The copy follower of [`AuthzFileSlice::file`], if following.
+    fn follower(&self) -> Option<&CopyFollower> {
+        match self.env_file.get() {
+            Some((_, f)) => f.as_ref(),
+            None => self.follow.as_ref(),
+        }
+    }
+
+    /// With [`AuthzFileSlice::from_env_or`], load the file
+    /// `PARTON_AUTHZ_FILE` names (a missing or bad file fails the load).
+    #[on(events::LOAD)]
+    async fn load_config(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        if !self.from_env {
+            return Ok(());
+        }
+        let Some(path) = loaf.section::<AuthzConfig>()?.file.clone() else {
+            return Ok(());
+        };
+        let file = load_named(&path)?;
+        let follow = self.follow.as_ref().map(|_| {
+            let f = CopyFollower::new(file.copies());
+            match self.follow_every {
+                Some(every) => f.every(every),
+                None => f,
+            }
+        });
+        let _ = self.env_file.set((file, follow));
+        Ok(())
     }
 
     /// The report of the last apply on `INITIALIZE`.
@@ -1677,14 +1773,14 @@ impl AuthzFileSlice {
             model_policies: self.model_policies,
             source: &self.source,
         };
-        let report = parton_sea_orm::ddl::scoped(self.ddl, self.file.apply(&env, dry_run))
+        let report = parton_sea_orm::ddl::scoped(self.ddl, self.file().apply(&env, dry_run))
             .await
             .map_err(Error::handler)?;
         if !dry_run {
             if let Some(m) = &materializer {
                 // the rows own the applied copies' relations (removals held
                 // revoked); only once the file is known good
-                m.follow_rows(&self.file.copies());
+                m.follow_rows(&self.file().copies());
             }
         }
         if !dry_run && !report.is_noop() {
@@ -1697,7 +1793,7 @@ impl AuthzFileSlice {
 
     #[on(SPICEDB_SCHEMA)]
     async fn schema(self: Arc<Self>, s: AuthzSchema) -> Result<AuthzSchema, Error> {
-        Ok(self.file.schema(s))
+        Ok(self.file().schema(s))
     }
 
     #[on(events::INITIALIZE)]
@@ -1717,9 +1813,9 @@ impl AuthzFileSlice {
         // in every process: whichever holds the materializer's lease keeps
         // the copies' removals revoked until SpiceDB has them
         if let Some(m) = loaf.get::<MaterializerSlice>() {
-            m.follow_rows(&self.file.copies());
+            m.follow_rows(&self.file().copies());
         }
-        let Some(f) = &self.follow else {
+        let Some(f) = self.follower() else {
             return Ok(());
         };
         let db = SeaOrmSlice::from_loaf(&loaf)?;
@@ -1736,7 +1832,7 @@ impl AuthzFileSlice {
     /// slice depends on it, so its `SHUTDOWN` runs first).
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
-        if let Some(f) = &self.follow {
+        if let Some(f) = self.follower() {
             f.stop().await;
         }
         Ok(())

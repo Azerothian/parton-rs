@@ -4,6 +4,16 @@ Rules for `crates/parton-files/`. They add to the workspace rules in the root `A
 (sandwich, slice dependencies, authorization, queues, startup DDL, clocks,
 workflow replay, checks before handing back): read that file too.
 
+- Settings come through the `FilesConfig` section (`PARTON_S3_*`; the old
+  `S3_*` names are aliases). `FilesSlice::new(config)` never reads the
+  environment (nor do `with_store` / `memory()`; the slice does not declare
+  the section, so they never validate it either); `FilesSlice::from_env()`
+  does and fails the load naming the first required variable unset. Its startup check refuses, in production,
+  a plain `http://` endpoint or public endpoint to a host off this machine.
+  Keep `tests/config.rs` (defaults, canonical names, aliases, canonical
+  beats alias, `new()` ignores the environment, required settings and bad
+  values at load, whitespace as unset, the secret key never printed, the
+  check refusing in production and only warning in `local`).
 - Fakes for outside services (`EmailSlice::fake` / `RecordingMailer`,
   `Store::memory` / `FilesSlice::memory`) are for plain `cargo test` and
   never replace the live MailHog / RustFS tests; keep both. A fake is chosen

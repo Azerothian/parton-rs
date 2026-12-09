@@ -78,6 +78,9 @@ async fn files_follow_their_items() {
     let mut opts = ConnectOptions::new(std::env::var("DATABASE_URL").unwrap());
     opts.max_connections(4).sqlx_logging(false);
     let (loaf, report) = Jam::new("files-stack")
+        // the stack's RustFS is plain http on another container, which the
+        // files slice refuses in production
+        .with_env("PARTON_ENV", "testing")
         .slice(SeaOrmSlice::new(opts))
         .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
         .slice(SpiceDbSlice::from_env().unwrap())

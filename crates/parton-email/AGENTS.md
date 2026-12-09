@@ -4,6 +4,17 @@ Rules for `crates/parton-email/`. They add to the workspace rules in the root `A
 (sandwich, slice dependencies, authorization, queues, startup DDL, clocks,
 workflow replay, checks before handing back): read that file too.
 
+- Settings come through the `EmailConfig` section (`PARTON_SMTP_*`,
+  `PARTON_EMAIL_FROM`, `PARTON_EMAIL_TEMPLATES`; the old names without
+  `PARTON_` are aliases). `EmailSlice::new()` never reads the environment
+  (an app with `SMTP_HOST` set for something else must not start sending);
+  `EmailSlice::from_env()` does (the slice does not declare the section, so
+  `new()` never validates it either), and builder calls on top win. Its startup
+  check refuses, in production, SMTP without TLS to a host off this
+  machine. Keep `tests/config.rs` (defaults, canonical names, aliases,
+  canonical beats alias, builder wins, `new()` ignores the environment, bad
+  values at load, whitespace as unset, the password never printed, the
+  check refusing in production and only warning in `local`).
 - `parton-email` renders MJML first and HTML-escapes every value into the
   HTML (no raw form, no logic in templates); `NewEmail::secret` values are
   never exposed as fields and are cleared once the email is sent or failed.

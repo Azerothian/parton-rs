@@ -14,6 +14,7 @@ use rusty_s3::actions::{
     S3Action,
 };
 use rusty_s3::{Bucket, Credentials, UrlStyle};
+use sandwich::config::{Env, FromEnv};
 use sandwich::Error;
 
 use crate::memory::{Memory, MemoryResponse};
@@ -38,16 +39,16 @@ pub struct S3Config {
 /// that stopped answering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreTimeouts {
-    /// Connecting (TCP and TLS). Default 10 s; `S3_CONNECT_TIMEOUT`.
+    /// Connecting (TCP and TLS). Default 10 s; `PARTON_S3_CONNECT_TIMEOUT`.
     pub connect: Duration,
     /// Each read: the response's headers, then every chunk of its body,
     /// must arrive within this of the one before. An idle timeout, so a
     /// large download that keeps moving is never cut off ([`Store::get`],
-    /// [`Store::get_stream`]). Default 30 s; `S3_READ_TIMEOUT`.
+    /// [`Store::get_stream`]). Default 30 s; `PARTON_S3_READ_TIMEOUT`.
     pub read: Duration,
     /// The whole of a request whose body is not streamed back (put,
     /// delete, list, bucket checks): sending it included. Default 120 s;
-    /// `S3_REQUEST_TIMEOUT`.
+    /// `PARTON_S3_REQUEST_TIMEOUT`.
     pub request: Duration,
 }
 
@@ -62,21 +63,15 @@ impl Default for StoreTimeouts {
 }
 
 impl StoreTimeouts {
-    /// The defaults, overridden by `S3_CONNECT_TIMEOUT`, `S3_READ_TIMEOUT`
-    /// and `S3_REQUEST_TIMEOUT` ([`parse_timeout`]: `30`, `30s`, `500ms`,
-    /// `2m`). A bad value is refused.
+    /// The defaults, overridden from the process environment by
+    /// `PARTON_S3_CONNECT_TIMEOUT`, `PARTON_S3_READ_TIMEOUT` and
+    /// `PARTON_S3_REQUEST_TIMEOUT` (also read under their old names without
+    /// `PARTON_`; [`parse_timeout`]: `30`, `30s`, `500ms`, `2m`). A bad value
+    /// is refused.
     pub fn from_env() -> Result<Self, Error> {
-        let mut t = StoreTimeouts::default();
-        for (k, slot) in [
-            ("S3_CONNECT_TIMEOUT", &mut t.connect),
-            ("S3_READ_TIMEOUT", &mut t.read),
-            ("S3_REQUEST_TIMEOUT", &mut t.request),
-        ] {
-            if let Some(v) = std::env::var(k).ok().filter(|v| !v.trim().is_empty()) {
-                *slot = parse_timeout(&v).map_err(|e| Error::msg(format!("{k}: {e}")))?;
-            }
-        }
-        Ok(t)
+        Ok(crate::FilesConfig::from_env(&Env::process())
+            .map_err(Error::Section)?
+            .timeouts())
     }
 }
 
@@ -114,23 +109,17 @@ impl std::fmt::Debug for S3Config {
 }
 
 impl S3Config {
-    /// From `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
-    /// `S3_SECRET_ACCESS_KEY`, `S3_REGION` (default `us-east-1`),
-    /// `S3_PUBLIC_ENDPOINT` (optional) and the timeouts
-    /// ([`StoreTimeouts::from_env`]).
+    /// From the process environment ([`FilesConfig`](crate::FilesConfig)):
+    /// `PARTON_S3_ENDPOINT`, `PARTON_S3_BUCKET`, `PARTON_S3_ACCESS_KEY_ID`,
+    /// `PARTON_S3_SECRET_ACCESS_KEY` (required), `PARTON_S3_REGION`
+    /// (default `us-east-1`), `PARTON_S3_PUBLIC_ENDPOINT` (optional) and the
+    /// timeouts ([`StoreTimeouts::from_env`]); each also read under its old
+    /// name without `PARTON_` (`S3_ENDPOINT`, ...). Empty or only
+    /// whitespace is unset.
     pub fn from_env() -> Result<Self, Error> {
-        let get = |k: &str| std::env::var(k).map_err(|_| Error::msg(format!("{k} is not set")));
-        Ok(S3Config {
-            endpoint: get("S3_ENDPOINT")?,
-            bucket: get("S3_BUCKET")?,
-            access_key: get("S3_ACCESS_KEY_ID")?,
-            secret_key: get("S3_SECRET_ACCESS_KEY")?,
-            region: std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
-            public_endpoint: std::env::var("S3_PUBLIC_ENDPOINT")
-                .ok()
-                .filter(|v| !v.is_empty()),
-            timeouts: StoreTimeouts::from_env()?,
-        })
+        crate::FilesConfig::from_env(&Env::process())
+            .map_err(Error::Section)?
+            .s3()
     }
 }
 

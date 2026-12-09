@@ -4,6 +4,13 @@ Rules for `crates/parton-authz/`. They add to the workspace rules in the root `A
 (sandwich, slice dependencies, authorization, queues, startup DDL, clocks,
 workflow replay, checks before handing back): read that file too.
 
+- `AuthzFileSlice::new(file)` never reads the environment (an app that needs
+  the file while building the jam reads it with `AuthzFile::from_env_or(&env,
+  builtin)`);
+  `AuthzFileSlice::from_env_or(builtin)` applies the file
+  `PARTON_AUTHZ_FILE` (alias `AUTHZ_FILE`, the `AuthzConfig` section) names,
+  else the built-in one, and a missing or bad file fails the load. Keep
+  `tests/config.rs`.
 - A deployment's authorization is one YAML file applied by `parton-authz`
   (`AuthzFileSlice` on `INITIALIZE`, or `authz apply [--dry-run]`). It
   only deletes relationships recorded as its own (`authz_file_owned`) and

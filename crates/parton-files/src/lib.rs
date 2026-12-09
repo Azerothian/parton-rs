@@ -29,10 +29,17 @@
 //! answers, presigned URLs resolved with [`Store::resolve_presigned`]. It is
 //! chosen only by that explicit call and never replaces the RustFS tests.
 //!
-//! The store is configured from `S3_ENDPOINT`, `S3_BUCKET`,
-//! `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and `S3_REGION`
-//! ([`S3Config::from_env`]); the bucket is created on `INITIALIZE` if it is
-//! missing. A worker using a [`Store`] of its own calls
+//! The store is configured in code ([`FilesSlice::new`], which never reads
+//! the environment) or by [`FilesSlice::from_env`], which reads the
+//! [`FilesConfig`] section on `LOAD`: `PARTON_S3_ENDPOINT`,
+//! `PARTON_S3_BUCKET`, `PARTON_S3_ACCESS_KEY_ID`,
+//! `PARTON_S3_SECRET_ACCESS_KEY` (required), `PARTON_S3_REGION`,
+//! `PARTON_S3_PUBLIC_ENDPOINT` and the `PARTON_S3_*_TIMEOUT`s, each also
+//! under its old name without `PARTON_` ([`S3Config::from_env`] reads the
+//! same from the process environment). The bucket is created on
+//! `INITIALIZE` if it is missing. Startup check (`parton-config`): a plain
+//! `http://` endpoint or public endpoint to a host other than `localhost`,
+//! `127.0.0.0/8` or `::1` is refused in production, a warning elsewhere. A worker using a [`Store`] of its own calls
 //! [`Store::check_bucket`] at startup: a missing bucket or refused
 //! credentials fail there, clearly, and a read never answers either as a
 //! missing object ([`S3Error`]). [`Store::probe_bucket`] says which as a
@@ -92,8 +99,15 @@ pub fn policies(p: RlsPolicies) -> RlsPolicies {
     )
 }
 
+mod config;
 mod memory;
 mod store;
+
+pub use config::{
+    FilesConfig, DEFAULT_REGION, S3_ACCESS_KEY_ID_VAR, S3_BUCKET_VAR, S3_CONNECT_TIMEOUT_VAR,
+    S3_ENDPOINT_VAR, S3_PUBLIC_ENDPOINT_VAR, S3_READ_TIMEOUT_VAR, S3_REGION_VAR,
+    S3_REQUEST_TIMEOUT_VAR, S3_SECRET_ACCESS_KEY_VAR,
+};
 
 pub use memory::MemoryResponse;
 pub use store::{
@@ -103,8 +117,13 @@ pub use store::{
 
 /// The slice. See the [crate docs](crate).
 pub struct FilesSlice {
-    /// `None`: the store was given ([`FilesSlice::with_store`]).
+    /// `None`: the store was given ([`FilesSlice::with_store`]), or comes
+    /// from the environment ([`FilesSlice::from_env`]).
     config: Option<S3Config>,
+    /// [`FilesSlice::from_env`]: read [`FilesConfig`] on `LOAD`.
+    from_env: bool,
+    /// The store [`FilesConfig`] named.
+    env_config: std::sync::OnceLock<S3Config>,
     store: std::sync::Mutex<Option<Store>>,
     app_role: String,
     max_bytes: usize,
@@ -130,9 +149,13 @@ fn unique_key() -> String {
 
 #[slice(name = "files", depends(SeaOrmSlice))]
 impl FilesSlice {
+    /// Serve from the store `config` names. Never reads the environment;
+    /// [`FilesSlice::from_env`] does.
     pub fn new(config: S3Config) -> Self {
         FilesSlice {
             config: Some(config),
+            from_env: false,
+            env_config: std::sync::OnceLock::new(),
             store: std::sync::Mutex::new(None),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
@@ -145,10 +168,66 @@ impl FilesSlice {
     pub fn with_store(store: Store) -> Self {
         FilesSlice {
             config: None,
+            from_env: false,
+            env_config: std::sync::OnceLock::new(),
             store: std::sync::Mutex::new(Some(store)),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
         }
+    }
+
+    /// Serve from the store the jam's [`FilesConfig`] names, read on `LOAD`:
+    /// `PARTON_S3_ENDPOINT`, `PARTON_S3_BUCKET`, `PARTON_S3_ACCESS_KEY_ID`
+    /// and `PARTON_S3_SECRET_ACCESS_KEY` are required (the load fails
+    /// naming the first one unset), the rest as [`S3Config::from_env`].
+    pub fn from_env() -> Self {
+        FilesSlice {
+            config: None,
+            from_env: true,
+            env_config: std::sync::OnceLock::new(),
+            store: std::sync::Mutex::new(None),
+            app_role: parton_data::APP_ROLE.into(),
+            max_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// The store's settings: [`FilesSlice::new`]'s, else (after `LOAD`)
+    /// [`FilesSlice::from_env`]'s. `None` for a given store.
+    pub fn s3_config(&self) -> Option<&S3Config> {
+        self.config.as_ref().or_else(|| self.env_config.get())
+    }
+
+    /// With [`FilesSlice::from_env`], read the store's settings; then
+    /// contribute the startup check: a plain `http://` endpoint (or public
+    /// endpoint) to a host off this machine is refused in production.
+    #[on(events::LOAD)]
+    async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        if self.from_env {
+            let c = loaf.section::<FilesConfig>()?.s3()?;
+            let _ = self.env_config.set(c);
+        }
+        let mut plain = Vec::new();
+        if let Some(c) = self.s3_config() {
+            if config::is_plain_http_off_machine(&c.endpoint) {
+                plain.push((S3_ENDPOINT_VAR, c.endpoint.clone()));
+            }
+            if let Some(p) = &c.public_endpoint {
+                if config::is_plain_http_off_machine(p) {
+                    plain.push((S3_PUBLIC_ENDPOINT_VAR, p.clone()));
+                }
+            }
+        }
+        parton_config::check(&loaf, "files", move |c| {
+            for (var, url) in &plain {
+                c.refuse(
+                    *var,
+                    format!(
+                        "`{url}` is plain http to a host off this machine: the signed \
+                         requests and every file cross the network unencrypted; use https"
+                    ),
+                );
+            }
+        })
     }
 
     /// [`FilesSlice::with_store`] with a new [`Store::memory`]: for tests, no
@@ -176,7 +255,7 @@ impl FilesSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let store = match &self.config {
+        let store = match self.s3_config() {
             Some(c) => Store::new(c)?,
             None => self.store()?,
         };
