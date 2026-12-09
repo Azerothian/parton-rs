@@ -189,6 +189,15 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   templates and ones unedited since their last seed are written.
   MailHog tests (`MAILHOG_SMTP`, `MAILHOG_API`) use a MailHog of your own,
   bound to 127.0.0.1 and removed afterwards; never the foundation's.
+- Fakes for outside services (`EmailSlice::fake` / `RecordingMailer`,
+  `Store::memory` / `FilesSlice::memory`) are for plain `cargo test` and
+  never replace the live MailHog / RustFS tests; keep both. A fake is chosen
+  only by an explicit builder call, never from an environment variable or a
+  default, and goes through the same path as the real service (the recording
+  mailer still renders, escapes and clears `secret` values; the memory
+  store's presigned URLs are signed and refused when tampered, expired or
+  used with another method). Keep `parton-email`'s `tests/fakes.rs` and
+  `parton-files`' `tests/memory.rs`.
 - `packages/ui` is the client side of the wire parton promises
   (`/graphql.api`, `/auth.api/*`, `/gqljdt.api/<roleHex>`, the `getPage`
   shape, graphql-jtd 4.0): both sides are in this repo, so a change to one

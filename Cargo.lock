@@ -3520,6 +3520,8 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures",
+ "getrandom 0.3.4",
+ "hmac 0.13.0",
  "jiff",
  "parton-axum",
  "parton-core",
@@ -3528,13 +3530,16 @@ dependencies = [
  "parton-items",
  "parton-sea-orm",
  "parton-spicedb",
+ "percent-encoding",
  "reqwest",
  "rusty-s3",
  "sandwich",
  "sea-orm",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

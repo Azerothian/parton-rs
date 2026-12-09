@@ -1,6 +1,8 @@
 //! The object store: one bucket on an S3-compatible service, reached with
-//! presigned requests (rusty-s3) over reqwest.
+//! presigned requests (rusty-s3) over reqwest; or, in tests, a map in
+//! memory ([`Store::memory`]).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{header, StatusCode};
@@ -12,6 +14,8 @@ use rusty_s3::actions::{
 };
 use rusty_s3::{Bucket, Credentials, UrlStyle};
 use sandwich::Error;
+
+use crate::memory::{Memory, MemoryResponse};
 
 /// Where the objects are stored.
 #[derive(Clone)]
@@ -243,9 +247,14 @@ impl StableSigning {
     }
 }
 
-/// A bucket on an S3-compatible store (presigned requests over reqwest).
+/// A bucket on an S3-compatible store (presigned requests over reqwest),
+/// or an in-memory one for tests ([`Store::memory`]). Clones share the
+/// bucket (and a memory store's objects).
 #[derive(Clone)]
 pub struct Store {
+    /// Set for [`Store::memory`]: every operation goes to it, never to the
+    /// network (the S3 fields then point at an address that never resolves).
+    memory: Option<Arc<Memory>>,
     bucket: Bucket,
     /// The bucket as clients reach it (presigned URLs).
     public: Bucket,
@@ -260,10 +269,22 @@ const SIGNED_FOR: Duration = Duration::from_secs(60);
 /// S3 accepts presigned URLs valid for 1 s to 7 days.
 pub const MAX_EXPIRY: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// The chunks a memory store's streamed get answers in.
+const MEMORY_CHUNK: usize = 64 * 1024;
+
+/// What S3 answers for a missing key.
+fn missing_key() -> S3Error {
+    S3Error {
+        status: StatusCode::NOT_FOUND.as_u16(),
+        code: Some("NoSuchKey".into()),
+        message: Some("The specified key does not exist.".into()),
+    }
+}
+
 /// `DeleteObjects` takes at most 1000 keys.
 const DELETE_BATCH: usize = 1000;
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -418,6 +439,7 @@ impl Store {
                 .map_err(Error::handler)
         };
         Ok(Store {
+            memory: None,
             bucket: bucket_at(&c.endpoint)?,
             public: bucket_at(c.public_endpoint.as_deref().unwrap_or(&c.endpoint))?,
             credentials: Credentials::new(c.access_key.clone(), c.secret_key.clone()),
@@ -429,6 +451,57 @@ impl Store {
             stable: StableSigning::default(),
             timeouts: c.timeouts,
         })
+    }
+
+    /// An empty store in memory, for tests and local tools: no S3 service,
+    /// nothing leaves the process. It does what `/file.api` and apps use
+    /// (put, get and streamed get, list and delete by prefix, the bucket
+    /// checks, which always pass) with S3's answers (a missing key reads as
+    /// missing). Its presigned URLs (`memory://<store>/<key>?…`) are signed
+    /// with an HMAC key of its own, so the same checks apply: an expired
+    /// URL, another method, a tampered URL or signature, or a `PUT`
+    /// without its signed headers is refused; resolve them with
+    /// [`Store::resolve_presigned`] (no HTTP client can). Clones share the
+    /// objects; each call makes a new, separate store.
+    ///
+    /// Only ever chosen by calling this (never from the environment), and
+    /// it never replaces the tests against RustFS.
+    pub fn memory() -> Store {
+        let config = S3Config {
+            endpoint: "http://memory.invalid".into(),
+            bucket: "memory".into(),
+            access_key: "memory".into(),
+            secret_key: "memory".into(),
+            region: "us-east-1".into(),
+            public_endpoint: None,
+            timeouts: StoreTimeouts::default(),
+        };
+        let mut store = Store::new(&config).expect("a static, valid configuration");
+        store.memory = Some(Arc::new(Memory::new()));
+        store
+    }
+
+    /// Whether this is an in-memory store ([`Store::memory`]).
+    pub fn is_memory(&self) -> bool {
+        self.memory.is_some()
+    }
+
+    /// Answer a request to a presigned URL of this in-memory store the way
+    /// S3 would: `method` (`GET` or `PUT`), the `url` as handed out, the
+    /// request's `headers` and, for a `PUT`, its `body`. A bad, tampered or
+    /// expired URL is a `403` with S3's XML error; a missing object a
+    /// `404` (`NoSuchKey`). An error when this is not a memory store.
+    pub fn resolve_presigned(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: impl Into<Bytes>,
+    ) -> Result<MemoryResponse, Error> {
+        let m = self.memory.as_ref().ok_or_else(|| {
+            Error::msg("object store: only an in-memory store resolves presigned URLs itself")
+        })?;
+        Ok(m.resolve(method, url, headers, body.into(), now_secs()))
     }
 
     /// The timeouts its requests run with.
@@ -502,6 +575,9 @@ impl Store {
     /// and stops at once on [`BucketErrorKind::is_configuration`] (no wait
     /// fixes a missing bucket or refused credentials). Same messages.
     pub async fn probe_bucket(&self) -> Result<(), BucketError> {
+        if self.memory.is_some() {
+            return Ok(());
+        }
         let (bucket, endpoint) = (self.bucket.name(), self.bucket.base_url());
         let mut action = ListObjectsV2::new(&self.bucket, Some(&self.credentials));
         action.with_max_keys(1);
@@ -550,6 +626,9 @@ impl Store {
 
     /// Create the bucket unless it exists.
     pub async fn ensure_bucket(&self) -> Result<(), Error> {
+        if self.memory.is_some() {
+            return Ok(());
+        }
         let head = HeadBucket::new(&self.bucket, Some(&self.credentials)).sign(SIGNED_FOR);
         let r = self
             .bounded(self.http.head(head))
@@ -570,6 +649,10 @@ impl Store {
 
     /// Store `body` at `key`.
     pub async fn put(&self, key: &str, content_type: &str, body: Vec<u8>) -> Result<(), Error> {
+        if let Some(m) = &self.memory {
+            m.put(key, content_type, None, body.into());
+            return Ok(());
+        }
         let url = PutObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
         let len = body.len();
         let r = self
@@ -587,6 +670,10 @@ impl Store {
     /// Remove the object at `key` (a missing one is not an error; a
     /// missing bucket is, see [`S3Error::is_missing_object`]).
     pub async fn delete(&self, key: &str) -> Result<(), Error> {
+        if let Some(m) = &self.memory {
+            m.delete(key);
+            return Ok(());
+        }
         let url = DeleteObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
         let r = self
             .bounded(self.http.delete(url))
@@ -606,6 +693,18 @@ impl Store {
     /// error naming S3's code (a missing object included: see
     /// [`Store::get_stream`] to tell it apart).
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, Error> {
+        if let Some(m) = &self.memory {
+            let Some(o) = m.get(key) else {
+                return Err(missing_key().error("get"));
+            };
+            let r = axum::http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, o.content_type)
+                .header(header::CONTENT_LENGTH, o.body.len())
+                .body(reqwest::Body::from(o.body))
+                .map_err(Error::handler)?;
+            return Ok(reqwest::Response::from(r));
+        }
         let url = GetObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
         let r = self.http.get(url).send().await.map_err(Error::handler)?;
         self.check(r, "get").await
@@ -619,6 +718,21 @@ impl Store {
     /// error to fix (or retry), never "missing" ([`Store::check_bucket`]
     /// checks the bucket at startup).
     pub async fn get_stream(&self, key: &str) -> Result<Option<ObjectStream>, Error> {
+        if let Some(m) = &self.memory {
+            return Ok(m.get(key).map(|o| {
+                let len = o.body.len();
+                // in chunks, like a body read off the network
+                let chunks: Vec<Result<Bytes, Error>> = (0..len)
+                    .step_by(MEMORY_CHUNK)
+                    .map(|i| Ok(o.body.slice(i..(i + MEMORY_CHUNK).min(len))))
+                    .collect();
+                ObjectStream {
+                    content_type: Some(o.content_type),
+                    content_length: Some(len as u64),
+                    stream: futures::stream::iter(chunks).boxed(),
+                }
+            }));
+        }
         let url = GetObject::new(&self.bucket, Some(&self.credentials), key).sign(SIGNED_FOR);
         let r = self.http.get(url).send().await.map_err(Error::handler)?;
         if !r.status().is_success() {
@@ -681,6 +795,23 @@ impl Store {
         options: &GetOptions,
         at: u64,
     ) -> Result<Presigned, Error> {
+        if let Some(m) = &self.memory {
+            let mut query = Vec::new();
+            if let Some(v) = &options.content_disposition {
+                header_value("content disposition", v)?;
+                query.push(("response-content-disposition", v.as_str()));
+            }
+            if let Some(v) = &options.content_type {
+                header_value("content type", v)?;
+                query.push(("response-content-type", v.as_str()));
+            }
+            let expires_at = at + expires_in.as_secs();
+            return Ok(Presigned {
+                url: m.presign("GET", key, expires_at, &query, &[]),
+                headers: Vec::new(),
+                expires_at,
+            });
+        }
         let mut action = GetObject::new(&self.public, Some(&self.credentials), key);
         if let Some(v) = &options.content_disposition {
             header_value("content disposition", v)?;
@@ -714,6 +845,23 @@ impl Store {
         options: &PutOptions,
     ) -> Result<Presigned, Error> {
         let expires_in = expiry(expires_in)?;
+        if let Some(m) = &self.memory {
+            let mut headers = Vec::new();
+            if let Some(v) = &options.content_disposition {
+                header_value("content disposition", v)?;
+                headers.push(("content-disposition".to_string(), v.clone()));
+            }
+            if let Some(v) = &options.content_type {
+                header_value("content type", v)?;
+                headers.push(("content-type".to_string(), v.clone()));
+            }
+            let expires_at = now_secs() + expires_in.as_secs();
+            return Ok(Presigned {
+                url: m.presign("PUT", key, expires_at, &[], &headers),
+                headers,
+                expires_at,
+            });
+        }
         let mut action = PutObject::new(&self.public, Some(&self.credentials), key);
         let mut headers = Vec::new();
         if let Some(v) = &options.content_disposition {
@@ -737,6 +885,9 @@ impl Store {
 
     /// Every object whose key starts with `prefix`, in key order (all pages).
     pub async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, Error> {
+        if let Some(m) = &self.memory {
+            return Ok(m.list(prefix));
+        }
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
@@ -779,6 +930,9 @@ impl Store {
             return Err(Error::msg(
                 "object store: refusing to delete with an empty prefix (the whole bucket)",
             ));
+        }
+        if let Some(m) = &self.memory {
+            return Ok(m.delete_prefix(prefix));
         }
         let keys: Vec<ObjectIdentifier> = self
             .list(prefix)
