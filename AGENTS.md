@@ -68,7 +68,8 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-clock` (not a
   (415) leave the session. Every login slice logs in through
   `begin_session` / `begin_session_with` on `request_session` (the axum
   session, or `OAuthSlice::session_backend`'s) and reads it through
-  `session_user` (expiry and the idle timeout), so a custom `SessionBackend`
+  `session_user` (expiry and the idle timeout; `begin_session_in` stamps
+  the login's activity on `session_clock`), so a custom `SessionBackend`
   keeps local and OIDC sessions identical; keep
   `other_login_slices_share_the_session_whatever_its_backend`. `/me` answers
   a `PublicUser` (no `claims`); provider tokens and the ID token stay
@@ -220,7 +221,11 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-clock` (not a
   idle timeout and login-flow limit, and the files store's presigned URLs.
   A slice takes its `.clock(..)`, else the app's (`Jam::context(clock)`,
   adopted on `LOAD` / `INITIALIZE` through `SliceClock`), else the system
-  clock; a missing clock never fails a load. A `FakeClock` is made only by
+  clock; a missing clock never fails a load. Set the clock on the jam:
+  auth-local without its own follows the OAuth slice's
+  (`parton_axum_oauth::session_clock`), and login slices log in through
+  `begin_session_in` so a session's times and its checks share one clock.
+  A `FakeClock` is made only by
   an explicit `FakeClock::new` / `frozen_now` (never from the environment
   or a default). Requests to outside services stay on system time (S3
   request signing, provider tokens' `exp` checked by jsonwebtoken). Keep
@@ -231,7 +236,8 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-clock` (not a
   `a_local_session_ends_at_its_ttl_on_the_slices_clock` and
   `limit::tests::a_window_reopens_when_the_clock_travels_past_it`,
   axum-oauth's `idle_timeout_reads_the_slices_clock`,
-  `a_session_ends_at_its_ttl_on_the_app_clock` and
+  `a_session_ends_at_its_ttl_on_the_app_clock`,
+  `other_login_slices_sessions_are_timed_on_the_app_clock` and
   `a_login_flow_expires_on_the_slices_clock`, and parton-files'
   `presigned_urls_expire_on_the_stores_clock`.
 - Fakes for outside services (`EmailSlice::fake` / `RecordingMailer`,

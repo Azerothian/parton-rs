@@ -468,6 +468,7 @@ async fn callback_inner(
             expires,
             id_token: Some(id_token),
             touched_at: now,
+            active_set: true,
             tokens: session_tokens,
             issuer: Some(config.normalized_issuer().to_owned()),
             tenant: config.tenant.clone(),

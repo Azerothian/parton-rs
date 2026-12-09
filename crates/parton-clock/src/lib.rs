@@ -51,7 +51,8 @@ struct Fake {
 impl Fake {
     fn now(&self) -> SystemTime {
         match self.ticking_since {
-            Some(since) => self.at + since.elapsed(),
+            // saturates: a fake ticking past `SystemTime`'s range stays put
+            Some(since) => self.at.checked_add(since.elapsed()).unwrap_or(self.at),
             None => self.at,
         }
     }
@@ -153,8 +154,14 @@ impl SliceClock {
     /// Call it from the slice's `LOAD` handler.
     pub fn adopt(&self, loaf: &sandwich::Loaf) {
         if self.0.get().is_none() {
-            let _ = self.0.set(Clock::of(loaf));
+            self.adopt_clock(Clock::of(loaf));
         }
+    }
+
+    /// Take `clock` unless one is already set (a slice following another
+    /// slice's clock).
+    pub fn adopt_clock(&self, clock: Clock) {
+        let _ = self.0.set(clock);
     }
 
     /// The clock: set or adopted, else the system clock.
@@ -207,7 +214,11 @@ impl FakeClock {
 
     /// Move forward by `by`.
     pub fn travel(&self, by: Duration) {
-        self.with(|s| s.at += by);
+        self.with(|s| {
+            s.at =
+                s.at.checked_add(by)
+                    .expect("FakeClock::travel: past the end of SystemTime's range")
+        });
     }
 
     /// Move back by `by` (to the epoch at the earliest).
@@ -348,6 +359,23 @@ mod tests {
         let system = SliceClock::default();
         system.adopt(&bare);
         assert!(!system.get().is_fake());
+    }
+
+    #[test]
+    #[should_panic(expected = "past the end of SystemTime's range")]
+    fn travel_past_the_range_panics_clearly() {
+        let fake = FakeClock::new(at(0));
+        fake.travel(Duration::MAX);
+    }
+
+    #[test]
+    fn adopt_clock_keeps_a_clock_already_set() {
+        let a = FakeClock::new(at(1));
+        let b = FakeClock::new(at(2));
+        let c = SliceClock::default();
+        c.adopt_clock(a.clock());
+        c.adopt_clock(b.clock());
+        assert_eq!(c.get().unix_secs(), 1);
     }
 
     #[cfg(feature = "chrono")]

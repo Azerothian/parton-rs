@@ -522,8 +522,12 @@ impl AuthLocalSlice {
     }
 
     /// Read the time (session expiry, reset-link expiry, rate-limit
-    /// windows) from `clock` instead of the app's (`Jam::context(clock)`,
-    /// else the system clock).
+    /// windows) from `clock`. Without it, the slice takes the OAuth slice's
+    /// clock ([`parton_axum_oauth::session_clock`]: its own, else the app's
+    /// `Jam::context(clock)`, else the system clock), so the sessions it
+    /// writes are judged on the clock they were written on. Prefer setting
+    /// the clock on the jam; set it here only with the same clock on the
+    /// OAuth slice.
     pub fn clock(self, clock: Clock) -> Self {
         self.on_clock(SliceClock::fixed(clock))
     }
@@ -983,7 +987,8 @@ impl AuthLocalSlice {
                 SESSION_GENERATION_CLAIM: generation,
             }),
         };
-        if let Err(e) = parton_axum_oauth::begin_session_with(
+        if let Err(e) = parton_axum_oauth::begin_session_in(
+            &loaf,
             session.as_ref(),
             SessionUser::new(auth, expires).active_at(now),
         )
@@ -1346,15 +1351,12 @@ impl AuthLocalSlice {
             .is_some_and(|o| o.login_enabled() && o.prefix() == self.prefix)
     }
 
-    /// The app's clock, unless [`Self::clock`] set one.
-    #[on(events::LOAD)]
-    async fn load_clock(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        self.clock.adopt(&loaf);
-        Ok(())
-    }
-
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        // the sessions' clock, unless `clock` set one (every slice's LOAD,
+        // where the OAuth slice settles its own, has run by now)
+        self.clock
+            .adopt_clock(parton_axum_oauth::session_clock(&loaf));
         let axum = loaf
             .get::<AxumSlice>()
             .ok_or_else(|| Error::missing("axum"))?;

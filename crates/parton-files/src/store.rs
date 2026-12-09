@@ -522,7 +522,8 @@ impl Store {
 
     /// Sign presigned URLs (and check a memory store's) at `clock`'s time
     /// instead of the app's (`FilesSlice` adopts `Jam::context(clock)` on
-    /// `INITIALIZE`), else the system time. Clones made before follow it.
+    /// `INITIALIZE`, and clones share that), else the system time. Set it
+    /// before cloning: a clone made earlier keeps the clock it had.
     pub fn clock(mut self, clock: Clock) -> Self {
         self.clock = SliceClock::fixed(clock);
         self

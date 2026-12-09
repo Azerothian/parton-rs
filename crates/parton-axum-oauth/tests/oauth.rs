@@ -427,12 +427,14 @@ async fn admin(user: AuthUser) -> Result<&'static str, HttpError> {
 }
 
 /// What `parton-auth-local` does at a password login: the request's session
-/// (whichever backend keeps it), logged in through `begin_session_with`.
+/// (whichever backend keeps it), logged in through `begin_session_in`, its
+/// times on the sessions' clock.
 async fn local_login(State(loaf): State<Loaf>, parts: Parts) -> Response {
     let session = parton_axum_oauth::request_session(&loaf, &parts)
         .await
         .unwrap()
         .expect("a session");
+    let now = || parton_axum_oauth::session_clock(&loaf).unix_secs();
     let expires = now() + 3600;
     let user = AuthUser {
         subject: "local:7".into(),
@@ -446,7 +448,8 @@ async fn local_login(State(loaf): State<Loaf>, parts: Parts) -> Response {
         source: AuthSource::Session,
         claims: json!({"sub": "local:7", "parton:auth": "local"}),
     };
-    parton_axum_oauth::begin_session_with(
+    parton_axum_oauth::begin_session_in(
+        &loaf,
         session.as_ref(),
         parton_axum_oauth::SessionUser::new(user, expires),
     )
@@ -499,10 +502,31 @@ async fn app_with(
     sessions: impl FnOnce(AxumSlice) -> AxumSlice,
     configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice,
 ) -> App {
+    app_clocked(idp, sessions, configure, None).await
+}
+
+/// [`app`] on the app clock `clock` (`Jam::context`).
+async fn app_at(
+    clock: parton_clock::Clock,
+    configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice,
+) -> App {
+    app_clocked(Idp::start().await, memory_sessions, configure, Some(clock)).await
+}
+
+async fn app_clocked(
+    idp: Arc<Idp>,
+    sessions: impl FnOnce(AxumSlice) -> AxumSlice,
+    configure: impl FnOnce(OAuthSlice, SocketAddr) -> OAuthSlice,
+    clock: Option<parton_clock::Clock>,
+) -> App {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let oauth = OAuthSlice::new(&idp.issuer, "my-app").jwks_refresh_interval(Duration::ZERO);
-    let (loaf, report) = Jam::new("t")
+    let mut jam = Jam::new("t");
+    if let Some(clock) = clock {
+        jam = jam.context(clock);
+    }
+    let (loaf, report) = jam
         .slice(sessions(AxumSlice::from_listener(listener)))
         .slice(configure(oauth, addr))
         .slice(Api)
@@ -1370,34 +1394,11 @@ async fn idle_timeout_reads_the_slices_clock() {
 /// however active it is.
 #[tokio::test]
 async fn a_session_ends_at_its_ttl_on_the_app_clock() {
-    let idp = Idp::start().await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
     let fake = parton_clock::FakeClock::frozen_now();
-    let oauth = with_login(
-        OAuthSlice::new(&idp.issuer, "my-app").jwks_refresh_interval(Duration::ZERO),
-        addr,
-    )
-    .session_ttl(Duration::from_secs(3600));
-    let (loaf, report) = Jam::new("t")
-        .context(fake.clock())
-        .slice(memory_sessions(AxumSlice::from_listener(listener)))
-        .slice(oauth)
-        .slice(Api)
-        .load()
-        .await
-        .unwrap();
-    assert!(report.failures.is_empty(), "{:?}", report.failures);
-    loaf.start().await.unwrap();
-    let app = App {
-        loaf,
-        addr,
-        idp,
-        http: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap(),
-    };
+    let app = app_at(fake.clock(), |o, a| {
+        with_login(o, a).session_ttl(Duration::from_secs(3600))
+    })
+    .await;
     let (_, done) = app.login("/").await;
     let cookie = cookie_pairs(&done);
     let headers = [("cookie", cookie.as_str())];
@@ -2284,6 +2285,29 @@ async fn other_login_slices_share_the_session_whatever_its_backend() {
         .unwrap();
     assert_eq!(page.text().await.unwrap(), r#"Local Session []"#);
     loaf.shutdown().await.unwrap();
+}
+
+/// Another login slice's session (`begin_session_in`) is timed on the app's
+/// clock, even a day ahead of the system's: live inside the idle timeout,
+/// ended after it, never idle at once.
+#[tokio::test]
+async fn other_login_slices_sessions_are_timed_on_the_app_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    fake.travel(Duration::from_secs(24 * 3600));
+    let app = app_at(fake.clock(), |o, a| {
+        with_login(o, a).idle_timeout(Duration::from_secs(600))
+    })
+    .await;
+    let res = app.post_json("/local-login", &[]).await;
+    let cookie = cookie_pairs(&res);
+    let headers = [("cookie", cookie.as_str())];
+    let user = || async { app.get("/local-user", &headers).await.text().await.unwrap() };
+    assert_eq!(user().await, "local:7", "not idle at once");
+    fake.travel(Duration::from_secs(599));
+    assert_eq!(user().await, "local:7");
+    fake.travel(Duration::from_secs(600));
+    assert_eq!(user().await, "none", "idle for the whole timeout");
+    app.loaf.shutdown().await.unwrap();
 }
 
 /// The idle timeout holds for another login slice's session too, read the

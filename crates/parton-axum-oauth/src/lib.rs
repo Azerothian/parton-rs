@@ -139,13 +139,44 @@ pub use user::{
 /// useless), then the user under [`SESSION_USER_KEY`] as a [`SessionUser`],
 /// and the session's expiry at `expires`. Other login slices
 /// (`parton-auth-local`) call it so that a session looks the same whichever
-/// way the user logged in.
+/// way the user logged in. Its activity time is the system time: with an
+/// app clock, use [`begin_session_in`].
 pub async fn begin_session(session: &Session, user: AuthUser, expires: u64) -> Result<(), String> {
     begin_session_with(
         &TowerSessionHandle(session.clone()),
         SessionUser::new(user, expires),
     )
     .await
+}
+
+/// The clock sessions are judged on: the [`OAuthSlice`]'s
+/// ([`OAuthSlice::clock`], else the app's), or the app's
+/// (`Jam::context(clock)`, else the system clock) without the slice. A login
+/// slice reads its session times (`expires`, activity) from it, so they
+/// agree with the expiry and idle checks.
+pub fn session_clock(loaf: &Loaf) -> Clock {
+    match loaf.get::<OAuthSlice>() {
+        Some(slice) => slice.clock.get(),
+        None => Clock::of(loaf),
+    }
+}
+
+/// [`begin_session_with`], recording the login's activity (the idle
+/// timeout's start) on [`session_clock`] unless the caller set it
+/// ([`SessionUser::active_at`]). Prefer it to [`begin_session`] /
+/// [`begin_session_with`], which take [`SessionUser::new`]'s system time:
+/// with an app clock other than the system's, that time would make the
+/// session idle at once, or never.
+pub async fn begin_session_in(
+    loaf: &Loaf,
+    handle: &dyn SessionHandle,
+    mut stored: SessionUser,
+) -> Result<(), String> {
+    if !stored.active_set {
+        stored.touched_at = session_clock(loaf).unix_secs();
+        stored.active_set = true;
+    }
+    begin_session_with(handle, stored).await
 }
 
 /// [`begin_session`] on any [`SessionHandle`] (a custom [`SessionBackend`]'s
@@ -178,7 +209,7 @@ pub async fn session_user(
         return slice.live_session_user(handle).await;
     }
     let stored: Option<SessionUser> = session_get(handle, session::USER_KEY).await?;
-    let now = parton_clock::Clock::of(loaf).unix_secs();
+    let now = session_clock(loaf).unix_secs();
     Ok(stored.filter(|s| s.expires > now))
 }
 
