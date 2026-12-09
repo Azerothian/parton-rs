@@ -5,6 +5,7 @@
 //! those same sections, so both names of a variable count, the higher
 //! layer wins whatever the name, and a blank value is unset.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use parton_auth_local::{AuthLocalConfig, AuthLocalSlice};
@@ -42,7 +43,36 @@ parton-server turns on: email when PARTON_SMTP_HOST is set (and password reset
 when PARTON_RESET_URL is set too), /file.api when PARTON_S3_ENDPOINT is set,
 OIDC login when PARTON_OIDC_ISSUER is set, and CORS when PARTON_CORS_ORIGINS
 is set, always with credentials (PARTON_CORS_CREDENTIALS doesn't turn them
-off). PARTON_AUTHZ_FILE replaces the built-in authz.yaml.";
+off). PARTON_AUTHZ_FILE replaces the built-in authz.yaml.
+
+A .env file is read only when the process itself sets PARTON_ENV to local,
+staging or testing (for development: `export PARTON_ENV=local`); otherwise
+it is ignored, so a stray .env can never turn production off.";
+
+/// The environment the server reads: the process, and below it the `.env`
+/// file at `dotenv`, but only when the **process** sets `PARTON_ENV` to a
+/// non-production value (`local`, `staging`, `testing`). A `.env` copied
+/// into a production image can never turn production off: it is ignored,
+/// with a warning for `config check`.
+pub fn environment(process: Env, dotenv: &Path) -> Result<(Env, Option<String>), Error> {
+    let non_production = AppConfig::from_env(&process)
+        .map(|c| !c.env.is_production())
+        .unwrap_or(false);
+    let mut env = process;
+    if non_production {
+        env.dotenv_optional(dotenv)
+            .map_err(|e| Error::msg(e.to_string()))?;
+        return Ok((env, None));
+    }
+    let warning = dotenv.exists().then(|| {
+        format!(
+            "`{}` is present but ignored: the process environment doesn't set PARTON_ENV \
+             to a non-production value (local, staging, testing)",
+            dotenv.display()
+        )
+    });
+    Ok((env, warning))
+}
 
 /// Every config section the server can load, for `parton-server config`:
 /// the optional slices' too, so `config example` documents them and
@@ -52,7 +82,8 @@ pub fn sections() -> Vec<KnownSection> {
         KnownSection::of::<AppConfig>(),
         KnownSection::of::<AxumConfig>(),
         KnownSection::of::<DbConfig>(),
-        KnownSection::of::<DdlConfig>(),
+        // the startup DDL reads PARTON_DDL_* from the process only
+        KnownSection::of::<DdlConfig>().process_only(),
         KnownSection::of::<SpiceDbConfig>(),
         KnownSection::of::<TemporalConfig>(),
         KnownSection::of::<AuthzConfig>(),
@@ -195,6 +226,31 @@ mod tests {
             env.set(*k, *v);
         }
         env
+    }
+
+    #[test]
+    fn dotenv_is_read_only_when_the_process_is_not_production() {
+        let dir = std::env::temp_dir().join(format!("parton-server-dotenv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(".env");
+        std::fs::write(&file, "PARTON_ENV=local\nPARTON_DEBUG=true\n").unwrap();
+        // the process sets nothing (production): the file is ignored
+        let (e, warning) = environment(env(&[]), &file).unwrap();
+        assert_eq!(e.get("PARTON_DEBUG"), None);
+        assert!(AppConfig::from_env(&e).unwrap().env.is_production());
+        assert!(warning.unwrap().contains("present but ignored"));
+        // production set explicitly: ignored too
+        let (e, warning) = environment(env(&[("PARTON_ENV", "production")]), &file).unwrap();
+        assert_eq!(e.get("PARTON_DEBUG"), None);
+        assert!(warning.is_some());
+        // local in the process: read
+        let (e, warning) = environment(env(&[("PARTON_ENV", "local")]), &file).unwrap();
+        assert_eq!(e.get("PARTON_DEBUG").as_deref(), Some("true"));
+        assert!(warning.is_none());
+        // no file: no warning
+        let (_, warning) = environment(env(&[]), &dir.join("missing")).unwrap();
+        assert!(warning.is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -475,7 +475,7 @@ async fn config_check_lists_errors_refusals_and_warnings_together() {
         ("PARTON_NOTHING_LIKE_IT", "1"),
     ];
     let (loaf, report, known) = loaded(config_jam(&shop, &vars)).await;
-    let (out, code) = render_check(&loaf, &report, &known).await;
+    let (out, code) = render_check(&loaf, &report, &known, &[]).await;
     assert_eq!(code, 1, "{out}");
     assert!(!out.contains(SECRET), "a secret was printed: {out}");
     for want in [
@@ -501,7 +501,7 @@ async fn config_check_lists_errors_refusals_and_warnings_together() {
         ("PARTON_SHOP_NAME", "x"),
     ];
     let (loaf, report, known) = loaded(config_jam(&shop, &vars)).await;
-    let (out, code) = render_check(&loaf, &report, &known).await;
+    let (out, code) = render_check(&loaf, &report, &known, &[]).await;
     assert_eq!(code, 0, "{out}");
     assert!(
         out.contains("PARTON_ENV=local: 0 error(s), 0 refusal(s), 0 warning(s)"),
@@ -527,7 +527,7 @@ async fn config_check_lists_errors_refusals_and_warnings_together() {
     .load()
     .await
     .unwrap();
-    let (out, _) = render_check(&loaf, &report, &[]).await;
+    let (out, _) = render_check(&loaf, &report, &[], &[]).await;
     assert!(
         out.contains("error: slice `broken` failed to load"),
         "{out}"
@@ -596,4 +596,117 @@ async fn a_slice_may_not_add_the_config_subcommand() {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("reserved"), "{e}");
+}
+
+/// A hand-written section that redacts its URL's credentials itself.
+#[derive(Debug, Clone, Default)]
+struct HookConfig {
+    url: Option<String>,
+}
+
+const HOOK_FIELDS: &[sandwich::config::FieldInfo] = &[sandwich::config::FieldInfo::new(
+    "hook",
+    "url",
+    "PARTON_HOOK_URL",
+)];
+
+impl sandwich::config::FromEnv for HookConfig {
+    fn section_name() -> &'static str {
+        "hook"
+    }
+    fn from_env(env: &sandwich::config::Env) -> Result<Self, sandwich::SectionError> {
+        let mut c = HookConfig::default();
+        c.apply_env(env)?;
+        Ok(c)
+    }
+    fn apply_env(&mut self, env: &sandwich::config::Env) -> Result<(), sandwich::SectionError> {
+        if let Some(v) = env.get("PARTON_HOOK_URL") {
+            self.url = Some(v);
+        }
+        Ok(())
+    }
+    fn fields() -> &'static [sandwich::config::FieldInfo] {
+        HOOK_FIELDS
+    }
+    fn field_values(&self) -> Vec<sandwich::config::FieldValue> {
+        // the section's own redaction: the host only
+        vec![sandwich::config::FieldValue::shown(self.url.as_ref().map(
+            |u| format!("(hook at {})", u.rsplit('@').next().unwrap()),
+        ))]
+    }
+}
+
+/// Read from the process only, like parton-sea-orm's `DdlConfig`.
+#[derive(Debug, Clone, Section)]
+#[section(name = "ddl")]
+struct ProcessOnly {
+    /// How long to wait.
+    #[env("PARTON_TEST_DDL_DEADLINE", default = "30s")]
+    deadline: std::time::Duration,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_show_renders_unloaded_sections_through_the_section_and_never_a_password() {
+    let shop = Arc::new(Shop::default());
+    let jam = Jam::new("app")
+        .isolated_env()
+        .with_envs([
+            ("PARTON_SHOP_NAME", "x"),
+            (
+                "PARTON_HOOK_URL",
+                "https://hook-user:hook-pw@hooks.example/in",
+            ),
+            // the files section can't build (no bucket): the raw text, with
+            // a URL's credentials masked
+            ("PARTON_FILES_KEY", "k"),
+            ("PARTON_FILES_BUCKET", ""),
+            ("PARTON_TEST_DDL_DEADLINE", "1m"),
+        ])
+        .slice(
+            CliSlice::new()
+                .section::<FilesConfig>()
+                .section::<HookConfig>()
+                .sections([KnownSection::of::<ProcessOnly>().process_only()])
+                .check_warning("`.env` present but ignored"),
+        )
+        .slice_arc(shop.clone());
+    let (loaf, report, known) = loaded(jam).await;
+    let (out, _) = render_show(&loaf, &known, None, false);
+    assert!(
+        out.contains("PARTON_HOOK_URL = (hook at hooks.example/in)"),
+        "{out}"
+    );
+    assert!(!out.contains("hook-pw"), "{out}");
+    let (json, _) = render_show(&loaf, &known, None, true);
+    assert!(!json.contains("hook-pw"), "{json}");
+    // a with_env value of a process-only section is flagged as unused
+    assert!(
+        out.contains("PARTON_TEST_DDL_DEADLINE = 1m  # with_env `PARTON_TEST_DDL_DEADLINE`: process environment only, this value is not used"),
+        "{out}"
+    );
+    let example = render_example("app", &loaf, &known, "");
+    assert!(
+        example.contains(
+            "# (process environment only: a .env value is ignored)\n# PARTON_TEST_DDL_DEADLINE=30s"
+        ),
+        "{example}"
+    );
+    let cli = loaf.get::<CliSlice>().unwrap();
+    let warnings: Vec<String> = vec!["`.env` present but ignored".into()];
+    let (out, _) = render_check(&loaf, &report, cli.known_sections(), &warnings).await;
+    assert!(out.contains("warn: `.env` present but ignored"), "{out}");
+}
+
+#[test]
+fn redact_userinfo_masks_every_urls_credentials() {
+    use parton_cli::config::redact_userinfo;
+    assert_eq!(
+        redact_userinfo("postgres://u:pw@db/app"),
+        "postgres://***@db/app"
+    );
+    assert_eq!(
+        redact_userinfo("https://a:b@x.example,https://y.example/p?q=c@d"),
+        "https://***@x.example,https://y.example/p?q=c@d"
+    );
+    assert_eq!(redact_userinfo("no url here"), "no url here");
 }

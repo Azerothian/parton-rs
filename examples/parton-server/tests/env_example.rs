@@ -81,6 +81,7 @@ fn config_commands_answer_without_any_service() {
     let (code, out) = run(
         &["config", "check"],
         &[
+            ("PARTON_ENV", "local"),
             ("PARTON_SPICEDB_ENDPOINT", "http://s:50051"),
             ("PARTON_SPICEDB_PRESHARED_KEY", "k"),
             ("PARTON_DEBGU", "1"),
@@ -97,6 +98,15 @@ fn config_commands_answer_without_any_service() {
         "{out}"
     );
     assert_eq!(code, Some(0), "{out}");
+
+    // the process doesn't say non-production: `.env` is ignored, its
+    // PARTON_ENV=local can't turn production off, and check says so
+    let (code, out) = run(&["config", "check"], &[]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("`.env` is present but ignored"), "{out}");
+    assert!(out.contains("PARTON_ENV=production:"), "{out}");
+    let (_, out) = run(&["config", "show", "parton"], &[]);
+    assert!(out.contains("PARTON_ENV = production  # default"), "{out}");
 
     // production, nothing set: every missing setting, exit 1
     std::fs::remove_file(dir.join(".env")).unwrap();

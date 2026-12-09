@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use clap::{Arg, Command};
-use sandwich::config::{Env, FieldInfo, FromEnv, ValueSource};
+use sandwich::config::{Env, FieldInfo, FieldValue, FromEnv, ValueSource};
 use sandwich::{LoadError, LoadReport, Loaf};
 
 /// The prefix of every parton variable: `config check` warns about one that
@@ -25,6 +25,11 @@ pub struct KnownSection {
     name: fn() -> &'static str,
     type_name: fn() -> &'static str,
     fields: fn() -> &'static [FieldInfo],
+    /// [`FromEnv::field_values`] of the section built from an `Env`, when
+    /// it builds: the section's own rendering (secrets masked, URLs
+    /// redacted as the section does).
+    values: fn(&Env) -> Option<Vec<FieldValue>>,
+    process_only: bool,
 }
 
 impl KnownSection {
@@ -34,7 +39,18 @@ impl KnownSection {
             name: T::section_name,
             type_name: std::any::type_name::<T>,
             fields: T::fields,
+            values: |env| T::from_env(env).ok().map(|t| t.field_values()),
+            process_only: false,
         }
+    }
+
+    /// The section is read from the process environment only (a `.env`
+    /// file or `Jam::with_env` value is checked but never used, like
+    /// parton-sea-orm's `DdlConfig`): `config show` flags such a value and
+    /// `config example` says so.
+    pub fn process_only(mut self) -> Self {
+        self.process_only = true;
+        self
     }
 
     /// [`FromEnv::section_name`].
@@ -101,6 +117,7 @@ impl FieldView {
 #[derive(Debug, Clone)]
 struct SectionView {
     name: &'static str,
+    process_only: bool,
     declared_by: Vec<String>,
     loaded: bool,
     fields: Vec<FieldView>,
@@ -115,6 +132,9 @@ fn views(loaf: &Loaf, known: &[KnownSection]) -> Vec<SectionView> {
         .iter()
         .map(|r| SectionView {
             name: r.name,
+            process_only: known
+                .iter()
+                .any(|k| k.process_only && ((k.type_name)() == r.type_name || k.name() == r.name)),
             declared_by: r.declared_by.clone(),
             loaded: true,
             fields: r
@@ -139,7 +159,18 @@ fn views(loaf: &Loaf, known: &[KnownSection]) -> Vec<SectionView> {
             name: k.name(),
             declared_by: Vec::new(),
             loaded: false,
-            fields: k.fields().iter().map(|f| unloaded(loaf.env(), f)).collect(),
+            process_only: k.process_only,
+            fields: {
+                let fields = k.fields();
+                // the section's own rendering, when it builds and renders
+                // every field
+                let values = (k.values)(loaf.env()).filter(|v| v.len() == fields.len());
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| unloaded(loaf.env(), f, values.as_ref().map(|v| &v[i])))
+                    .collect()
+            },
         });
     }
     out
@@ -147,20 +178,49 @@ fn views(loaf: &Loaf, known: &[KnownSection]) -> Vec<SectionView> {
 
 /// A field of a section nobody read: its raw value (masked when secret) and
 /// the variable that set it, or its default.
-fn unloaded(env: &Env, info: &FieldInfo) -> FieldView {
+fn unloaded(env: &Env, info: &FieldInfo, rendered: Option<&FieldValue>) -> FieldView {
     let names: Vec<&str> = info.names().collect();
-    match env.get_any(&names) {
-        Some((_, raw)) => FieldView {
-            info: *info,
-            value: Some(if info.secret { "***".into() } else { raw }),
-            source: env.source_any(&names).unwrap_or(ValueSource::Default),
+    let source = env.source_any(&names).unwrap_or(ValueSource::Default);
+    let value = match rendered {
+        // the section's rendering: secrets masked, URLs redacted
+        Some(v) => v.text().map(str::to_string),
+        // it didn't build: the raw text, never a secret, never a URL's
+        // credentials
+        None => match env.get_any(&names) {
+            Some(_) if info.secret => Some("***".into()),
+            Some((_, raw)) => Some(redact_userinfo(&raw)),
+            None if info.secret => None,
+            None => info.default.map(str::to_string),
         },
-        None => FieldView {
-            info: *info,
-            value: info.default.map(str::to_string),
-            source: ValueSource::Default,
-        },
+    };
+    FieldView {
+        info: *info,
+        value,
+        source,
     }
+}
+
+/// `text` with any URL's `user:password@` replaced by `***@`.
+pub fn redact_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c == ',')
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                out.push_str(&tail[at..end]);
+            }
+            None => out.push_str(&tail[..end]),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The `config show` output and exit code: every section (or `section`),
@@ -201,6 +261,7 @@ pub fn render_show(
                 serde_json::json!({
                     "section": v.name,
                     "loaded": v.loaded,
+                    "process_only": v.process_only,
                     "declared_by": v.declared_by,
                     "fields": fields,
                 })
@@ -224,6 +285,10 @@ pub fn render_show(
             if let Some(alias) = f.alias_in_use() {
                 line.push_str(&format!(": `{alias}` is deprecated"));
             }
+            if v.process_only && !matches!(f.source, ValueSource::Env { .. } | ValueSource::Default)
+            {
+                line.push_str(": process environment only, this value is not used");
+            }
             out.push(line);
         }
     }
@@ -234,11 +299,14 @@ pub fn render_show(
 /// section's, then every other load failure), every startup check result
 /// for the current `PARTON_ENV`, a warning for each deprecated name in use
 /// and for each `PARTON_*` variable no section reads (with the closest
-/// known name). Exit 1 on an error or a refusal.
+/// known name), plus the app's own warnings (`app_warnings`, see
+/// [`CliSlice::check_warning`](crate::CliSlice::check_warning)). Exit 1 on
+/// an error or a refusal.
 pub async fn render_check(
     loaf: &Loaf,
     report: &LoadReport,
     known: &[KnownSection],
+    app_warnings: &[String],
 ) -> (String, u8) {
     let mut errors: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -286,6 +354,10 @@ pub async fn render_check(
     };
 
     let views = views(loaf, known);
+    for w in app_warnings {
+        lines.push(format!("warn: {w}"));
+        warnings += 1;
+    }
     let mut deprecated = BTreeSet::new();
     for f in views.iter().flat_map(|v| &v.fields) {
         if let Some(alias) = f.alias_in_use() {
@@ -361,9 +433,13 @@ fn distance(a: &str, b: &str) -> usize {
 pub fn render_example(app: &str, loaf: &Loaf, known: &[KnownSection], note: &str) -> String {
     let mut sections: Vec<(&'static str, &[FieldInfo])> = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut process_only = BTreeSet::new();
     for k in known {
         if seen.insert(k.name()) {
             sections.push((k.name(), k.fields()));
+        }
+        if k.process_only {
+            process_only.insert(k.name());
         }
     }
     let registry = loaf.sections();
@@ -417,6 +493,9 @@ pub fn render_example(app: &str, loaf: &Loaf, known: &[KnownSection], note: &str
             }
             if !f.aliases.is_empty() {
                 notes.push(format!("deprecated name: {}", f.aliases.join(", ")));
+            }
+            if process_only.contains(name) {
+                notes.push("process environment only: a .env value is ignored".to_string());
             }
             if !notes.is_empty() {
                 out.push_str(&format!("# ({})\n", notes.join("; ")));

@@ -112,6 +112,7 @@ pub struct CliSlice {
     command: Option<Command>,
     sections: Vec<KnownSection>,
     example_note: String,
+    check_warnings: Vec<String>,
 }
 
 #[slice(name = NAME, allow(CLI_CONFIGURE, CLI_RUN))]
@@ -127,6 +128,7 @@ impl CliSlice {
             command: Some(command),
             sections: Vec::new(),
             example_note: String::new(),
+            check_warnings: Vec::new(),
         }
     }
 
@@ -148,6 +150,13 @@ impl CliSlice {
     /// app does with its settings that the sections can't say).
     pub fn example_note(mut self, note: impl Into<String>) -> Self {
         self.example_note = note.into();
+        self
+    }
+
+    /// A warning `config check` lists with the rest (something the app
+    /// decided before the jam existed, such as a `.env` file it ignored).
+    pub fn check_warning(mut self, warning: impl Into<String>) -> Self {
+        self.check_warnings.push(warning.into());
         self
     }
 
@@ -310,7 +319,9 @@ where
                 m.get_one::<String>("section").map(String::as_str),
                 m.get_flag("json"),
             ),
-            Some(("check", _)) => config::render_check(&loaf, &report, known).await,
+            Some(("check", _)) => {
+                config::render_check(&loaf, &report, known, &cli.check_warnings).await
+            }
             _ => (
                 config::render_example(loaf.name(), &loaf, known, &cli.example_note),
                 0,

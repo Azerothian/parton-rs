@@ -725,6 +725,23 @@ fn parse_address(address: &str) -> Result<Url, Error> {
     .handler_err()
 }
 
+/// The jam's `address` over the Temporal SDK's `sdk` connection, never
+/// downgrading it: an explicit scheme (`http://`, `https://`) is used as
+/// given; a bare `host:port` takes `https` when the SDK's config has TLS or
+/// an API key (tonic only does TLS for `https` URLs), else the SDK
+/// target's own scheme.
+fn jam_target(sdk: &ConnectionOptions, address: &str) -> Result<Url, Error> {
+    if address.contains("://") {
+        return parse_address(address);
+    }
+    let scheme = if sdk.tls_options.is_some() || sdk.api_key.is_some() {
+        "https"
+    } else {
+        sdk.target.scheme()
+    };
+    Url::from_str(&format!("{scheme}://{address}")).handler_err()
+}
+
 /// The slice. Build it with [`TemporalSlice::connect`],
 /// [`TemporalSlice::from_env`] or [`TemporalSlice::new`], add task queues
 /// with [`TemporalSlice::worker`], and add it to the `Jam`. Without task
@@ -819,7 +836,9 @@ impl TemporalSlice {
     /// `PARTON_TEMPORAL_QUEUES` is unset), except those set with
     /// [`TemporalSlice::poll`], [`TemporalSlice::call_timeout`] or
     /// [`TemporalSlice::worker_threads`], which win. A bad address fails the
-    /// load naming the variable.
+    /// load naming the variable. The jam's address never downgrades the
+    /// SDK's TLS: a bare `host:port` is `https` when the SDK's config has
+    /// TLS or an API key; only an explicit `http://` is plaintext.
     pub fn from_env() -> Result<Self, Error> {
         // ConfigError isn't Send + Sync, so keep its message only
         let (connection, client_options) = ClientOptions::load_from_config(Default::default())
@@ -1061,7 +1080,7 @@ impl TemporalSlice {
             return Ok(());
         }
         let target = match config.address.as_deref() {
-            Some(a) => Some(parse_address(a).map_err(|_| {
+            Some(a) => Some(jam_target(&self.connection, a).map_err(|_| {
                 Error::Section(sandwich::SectionError::variable(
                     TemporalConfig::NAME,
                     ADDRESS_ENV,
@@ -1562,6 +1581,42 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_jams_address_never_downgrades_the_sdks_tls() {
+        let sdk = |url: &str| ConnectionOptions::new(Url::from_str(url).unwrap());
+        // the SDK's config has an API key (Temporal Cloud): https
+        let cloud = sdk("https://ns.acct.tmprl.cloud:7233")
+            .api_key("key".to_string())
+            .build();
+        let t = jam_target(&cloud, "ns.acct.tmprl.cloud:7233").unwrap();
+        assert_eq!(t.as_str(), "https://ns.acct.tmprl.cloud:7233/");
+        // mTLS: https
+        let mtls = sdk("https://t.example:7233")
+            .tls_options(client::TlsOptions::default())
+            .build();
+        assert_eq!(
+            jam_target(&mtls, "t.example:7233").unwrap().scheme(),
+            "https"
+        );
+        // no TLS: the SDK's own scheme
+        let plain = sdk("http://localhost:7233").build();
+        assert_eq!(
+            jam_target(&plain, "temporal:7233").unwrap().scheme(),
+            "http"
+        );
+        // an explicit scheme is used as given, and only then
+        assert_eq!(
+            jam_target(&cloud, "http://temporal:7233").unwrap().scheme(),
+            "http"
+        );
+        assert_eq!(
+            jam_target(&plain, "https://temporal:7233")
+                .unwrap()
+                .scheme(),
+            "https"
+        );
+    }
 
     #[test]
     fn transient_connect_failures_are_retried_and_others_are_not() {

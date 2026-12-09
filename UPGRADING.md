@@ -57,7 +57,9 @@ authz sections (#15) of the same round.
   still loads the Temporal SDK's own config (`TEMPORAL_API_KEY`,
   `TEMPORAL_TLS_*`, `temporal.toml`, from the process), then at `LOAD`
   applies the jam's `PARTON_TEMPORAL_ADDRESS` / `PARTON_TEMPORAL_NAMESPACE`
-  over it and the queue settings as `poll_from_config` does (every queue
+  over it (never downgrading TLS: a bare `host:port` is `https` when the
+  SDK's config has TLS or an API key; only an explicit `http://` is
+  plaintext) and the queue settings as `poll_from_config` does (every queue
   when `PARTON_TEMPORAL_QUEUES` is unset) unless the builder set them
   (`poll`, `call_timeout`, `worker_threads`).
 - **`parton-cli config`**: `config show [SECTION] [--json]` (every
@@ -71,11 +73,20 @@ authz sections (#15) of the same round.
   before `initialize`, like `slices` / `events`; `config` is a reserved
   subcommand name. `CliSlice::section::<T>()` / `sections(..)` list the
   sections of slices an app may leave off, so they are documented and
-  known.
+  known; their values are rendered through the section's own
+  `field_values` (or, when it can't be built, with any URL's
+  credentials masked). `KnownSection::of::<T>().process_only()` marks a
+  section read from the process only (parton-sea-orm's `DdlConfig`): a
+  `.env` / `with_env` value is flagged as unused. `CliSlice::example_note`
+  and `CliSlice::check_warning` add the app's own words.
 - **`parton-server`** is a `parton-cli` app: no subcommand (or `serve`)
   serves as before; `config` / `slices` / `events` answer without
   connecting. It reads `.env` from the working directory (the process
-  wins) and reads no variable itself: every slice is built with its
+  wins) **only when the process itself sets `PARTON_ENV` to `local`,
+  `staging` or `testing`** (for development: `export PARTON_ENV=local`);
+  otherwise a `.env` is ignored and `config check` warns, so a `.env`
+  copied into a production image can't turn production off. It reads no
+  variable itself: every slice is built with its
   `from_env()` (#13, #15), and whether email, files, password reset, OIDC
   and CORS are on is decided from those slices' sections (either name of a
   variable, layer first, blank as unset; CORS keeps credentials on). It
