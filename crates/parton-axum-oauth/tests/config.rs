@@ -338,3 +338,18 @@ async fn a_login_without_a_client_secret_is_only_a_warning() {
     let r = checks(&vars[..2], "production", OAuthSlice::from_env()).await;
     assert!(r.problems.is_empty(), "{r}");
 }
+
+/// The config report: every field, the client secret as `***`; and
+/// `is_configured` follows the issuer.
+#[tokio::test]
+async fn the_report_masks_the_client_secret() {
+    use sandwich::config::FromEnv;
+    let (loaf, _) = loaded(jam().with_envs(ALL), OAuthSlice::from_env()).await;
+    let c = loaf.section::<OidcConfig>().unwrap();
+    assert!(c.is_configured());
+    let values = c.field_values();
+    assert_eq!(values.len(), OidcConfig::fields().len());
+    assert_eq!(values[2].text(), Some("***"));
+    assert!(!format!("{values:?}").contains("hunter2"));
+    assert!(!OidcConfig::default().is_configured());
+}

@@ -267,3 +267,24 @@ async fn whitespace_in_the_parton_name_falls_through_to_the_alias() {
     .await;
     assert_eq!(o.origins, ["https://old.example"]);
 }
+
+/// The config report: one value per field.
+#[tokio::test]
+async fn the_report_lists_every_field() {
+    use sandwich::config::FromEnv;
+    let (loaf, _) = settled(
+        jam().with_env("CORS_ORIGINS", "https://a.example"),
+        CorsSlice::new(),
+    )
+    .await;
+    let c = loaf.section::<CorsConfig>().unwrap();
+    let shown: Vec<Option<String>> = c
+        .field_values()
+        .iter()
+        .map(|v| v.text().map(str::to_string))
+        .collect();
+    assert_eq!(
+        shown,
+        [Some("https://a.example".into()), Some("false".into())]
+    );
+}

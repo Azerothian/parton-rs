@@ -67,7 +67,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
 use parton_axum::{AxumSlice, HTTP_LAYERS};
-use sandwich::config::{Env, FieldInfo, FromEnv, SectionError, ValueKind};
+use sandwich::config::{Env, FieldInfo, FieldValue, FromEnv, SectionError, ValueKind};
 use sandwich::{events, slice, Error, Event, Loaf};
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, Any};
 
@@ -285,6 +285,14 @@ impl FromEnv for CorsConfig {
 
     fn fields() -> &'static [FieldInfo] {
         FIELDS
+    }
+
+    /// In [`FIELDS`]' order; unset credentials show the default (`false`).
+    fn field_values(&self) -> Vec<FieldValue> {
+        vec![
+            FieldValue::shown(self.origins.as_ref().map(|o| o.join(","))),
+            FieldValue::shown(Some(self.credentials.unwrap_or(false).to_string())),
+        ]
     }
 }
 

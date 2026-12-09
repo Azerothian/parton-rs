@@ -413,3 +413,28 @@ async fn whitespace_in_the_parton_name_falls_through_to_the_alias() {
         Some("redis://old:6379")
     );
 }
+
+/// The config report (`loaf.sections()`, what `parton-cli config show`
+/// prints): every field with its value, the Redis URL as `***`.
+#[tokio::test]
+async fn the_report_lists_every_field_and_masks_the_redis_url() {
+    use sandwich::config::FromEnv;
+    let c = config(jam().with_envs([
+        ("REDIS_URL", "redis://user:hunter2@cache:6379"),
+        ("PARTON_TRUSTED_PROXIES", "10.0.0.0/8"),
+    ]))
+    .await;
+    let values = c.field_values();
+    assert_eq!(values.len(), AxumConfig::fields().len());
+    let shown: Vec<Option<&str>> = values.iter().map(|v| v.text()).collect();
+    assert_eq!(
+        shown,
+        [
+            Some("0.0.0.0:3000"),
+            Some("10.0.0.0/8"),
+            Some("8192"),
+            Some("75s"),
+            Some("***"),
+        ]
+    );
+}

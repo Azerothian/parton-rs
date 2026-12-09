@@ -7,7 +7,7 @@
 //! [`client_secret`](crate::OAuthSlice::client_secret) and
 //! [`login`](crate::OAuthSlice::login) beat it.
 
-use sandwich::config::{Env, FieldInfo, FromEnv, SectionError, ValueKind};
+use sandwich::config::{Env, FieldInfo, FieldValue, FromEnv, SectionError, ValueKind};
 use sandwich::Secret;
 use url::{Host, Url};
 
@@ -43,6 +43,12 @@ pub struct OidcConfig {
 impl OidcConfig {
     /// The section's name in errors.
     pub const NAME: &'static str = "axum-oauth";
+
+    /// Whether OIDC is configured: the issuer is set (an app adds
+    /// [`OAuthSlice::from_env`](crate::OAuthSlice::from_env) only then).
+    pub fn is_configured(&self) -> bool {
+        self.issuer.is_some()
+    }
 }
 
 pub(crate) fn first_set<'a>(env: &Env, names: &[&'a str]) -> Option<(&'a str, String)> {
@@ -147,6 +153,16 @@ impl FromEnv for OidcConfig {
 
     fn fields() -> &'static [FieldInfo] {
         FIELDS
+    }
+
+    /// In [`FIELDS`]' order; the client secret as `***`.
+    fn field_values(&self) -> Vec<FieldValue> {
+        vec![
+            FieldValue::shown(self.issuer.clone()),
+            FieldValue::shown(self.client_id.clone()),
+            FieldValue::secret(self.client_secret.as_ref().map(|s| s.expose().clone())),
+            FieldValue::shown(self.redirect.as_ref().map(|u| u.to_string())),
+        ]
     }
 }
 

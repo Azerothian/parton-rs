@@ -9,10 +9,14 @@
 
 use std::time::Duration;
 
-use sandwich::config::{Env, EnvValue, FieldInfo, FromEnv, SectionError, ValueKind};
+use sandwich::config::{
+    format_duration, Env, EnvValue, FieldInfo, FieldValue, FromEnv, SectionError, ValueKind,
+};
 use sandwich::Secret;
 
-use crate::{Cidr, MAX_CONNECTIONS_LIMIT, MAX_IDLE_TIMEOUT};
+use crate::{
+    Cidr, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, MAX_CONNECTIONS_LIMIT, MAX_IDLE_TIMEOUT,
+};
 
 /// `PARTON_ADDR`: where [`AxumSlice::from_env`](crate::AxumSlice::from_env)
 /// listens (`host:port`).
@@ -173,5 +177,31 @@ impl FromEnv for AxumConfig {
 
     fn fields() -> &'static [FieldInfo] {
         FIELDS
+    }
+
+    /// In [`FIELDS`]' order; unset settings show their defaults (the Redis
+    /// URL as `***`).
+    fn field_values(&self) -> Vec<FieldValue> {
+        vec![
+            FieldValue::shown(Some(
+                self.addr
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_ADDR.to_string()),
+            )),
+            FieldValue::shown(
+                self.trusted_proxies
+                    .as_ref()
+                    .map(|t| t.iter().map(Cidr::to_string).collect::<Vec<_>>().join(",")),
+            ),
+            FieldValue::shown(Some(
+                self.max_connections
+                    .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+                    .to_string(),
+            )),
+            FieldValue::shown(Some(format_duration(
+                self.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT),
+            ))),
+            FieldValue::secret(self.redis_url.as_ref().map(|u| u.expose().clone())),
+        ]
     }
 }
