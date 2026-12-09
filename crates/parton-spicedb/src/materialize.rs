@@ -48,6 +48,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
 use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
 use sandwich::{events, slice, Error, Loaf};
 use sea_orm::sea_query::{ExprTrait, OnConflict, Query};
@@ -352,6 +353,9 @@ pub struct BatchStats {
     /// Counts the batches of this process.
     pub seq: u64,
     pub kind: &'static str,
+    /// The statements the batch sent for them (round trips: a function
+    /// call is one, whatever it runs inside; `put_back_rounds` counts the
+    /// put-back's own loop).
     pub statements: usize,
     pub spicedb_reads: usize,
     pub held: usize,
@@ -371,6 +375,10 @@ pub struct BatchStats {
     /// Of `revoke_time`, putting back the memberships the batch left out
     /// that another grant still gives (`parton_authz_put_back`).
     pub put_back_time: Duration,
+    /// The rounds of `parton_authz_put_back`'s loop (to its fixpoint: each
+    /// round one `INSERT`, and one `DELETE` before the next), inside its
+    /// one statement in `statements`; 0 when it was not called.
+    pub put_back_rounds: usize,
 }
 
 impl BatchStats {
@@ -1726,7 +1734,9 @@ impl MaterializerSlice {
             let back = put_back_supported(&txn, &plan, &left_out, &held_out).await;
             cost.put_back_time += t.elapsed();
             cost.revoke_time += t.elapsed();
-            cost.statements += back?;
+            let (sent, rounds) = back?;
+            cost.statements += sent;
+            cost.put_back_rounds += rounds;
             cost.revoked_again = keep.len();
             cost.cleared = clearable.len();
             self.hold_removals(&txn, &keep, &clearable, &mut cost)
@@ -2466,9 +2476,21 @@ impl MaterializerSlice {
         let plan = Arc::new(Plan::new(&schema, &self.targets, &self.user_type)?);
         let db = SeaOrmSlice::from_loaf(&loaf)?;
         if db.get_database_backend() == sea_orm::DbBackend::Postgres {
+            // the version triggers and functions: skipped when current (no
+            // lock on `authz_grant` / `authz_member`), else under a lock
+            // timeout (requests write those tables)
+            if let DdlOutcome::Deferred(e) = version_ddl().ensure(&db).await.map_err(db_err)? {
+                tracing::warn!(
+                    error = %e,
+                    "materializer: its triggers and functions are out of date and the tables stayed \
+                     locked; the installed ones are kept until a later start"
+                );
+            }
             // one instance at a time: concurrent `CREATE OR REPLACE` collide
             let txn = db.begin().await.map_err(db_err)?;
-            txn.execute_unprepared(VERSION_DDL).await.map_err(db_err)?;
+            txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('parton.authz.ddl'))")
+                .await
+                .map_err(db_err)?;
             // the copy functions (unless a newer version's are installed)
             // and the rules they revoke a removal by (once per rule set)
             crate::copy::ensure_queue_ddl(&txn).await.map_err(db_err)?;
@@ -2517,9 +2539,8 @@ impl Default for MaterializerSlice {
 /// on it ([`authz_version`]) in every process. The bump is a security
 /// definer: a request's transaction that wrote provisional rows
 /// ([`MaterializerSlice::provisional_in_request`]) commits as the request
-/// role, which need not have the sequence.
-const VERSION_DDL: &str = "SELECT pg_advisory_xact_lock(hashtext('parton.authz.ddl'));
-CREATE INDEX IF NOT EXISTS authz_member_user ON authz_member (user_id);
+/// role, which need not have the sequence. Run as [`version_ddl`].
+const VERSION_DDL: &str = "CREATE INDEX IF NOT EXISTS authz_member_user ON authz_member (user_id);
 CREATE INDEX IF NOT EXISTS authz_grant_set ON authz_grant (set_id);
 CREATE SEQUENCE IF NOT EXISTS authz_version;
 CREATE OR REPLACE FUNCTION authz_version_bump() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
@@ -2578,6 +2599,26 @@ BEGIN
   RETURN loops;
 END
 $f$;";
+
+/// [`VERSION_DDL`] as startup DDL: skipped when its indexes, triggers and
+/// functions carry its marker (a start where nothing changed takes no lock
+/// on `authz_grant` / `authz_member`), else run under a lock timeout.
+pub fn version_ddl() -> StartupDdl {
+    StartupDdl::new(
+        "authz.version",
+        VERSION_DDL,
+        vec![
+            DdlObject::index("authz_member_user"),
+            DdlObject::index("authz_grant_set"),
+            DdlObject::function("authz_version_bump()"),
+            DdlObject::trigger("authz_grant", "authz_grant_version"),
+            DdlObject::trigger("authz_member", "authz_member_version"),
+            DdlObject::function(
+                "parton_authz_put_back(text[], text[], text[], text[], text[], text[], text)",
+            ),
+        ],
+    )
+}
 
 /// The materialized tables' version: it moves when a transaction that
 /// changed `authz_grant` or `authz_member` commits (in any process). `None`
@@ -2678,14 +2719,15 @@ fn held_memberships(
 /// is in, other than the grants the revoke deletes; to a fixpoint, as the
 /// revoke keeps them) and that a grant references, so the revoke sees what
 /// it would have seen had they been written and decides the same; returns
-/// the statements run. Set-based: the user's memberships (by user) against
+/// the statements sent (one call, or none) and the rounds of the
+/// function's loop. Set-based: the user's memberships (by user) against
 /// the grants' keys, never every grant of a permission.
 async fn put_back_supported<C: ConnectionTrait>(
     db: &C,
     plan: &Plan,
     left_out: &[(String, String)],
     held_out: &BTreeMap<(String, String), BTreeSet<String>>,
-) -> Result<usize, Error> {
+) -> Result<(usize, usize), Error> {
     let (mut sets, mut users, mut tys, mut ids, mut perms, mut skips) =
         (vec![], vec![], vec![], vec![], vec![], vec![]);
     for m in left_out {
@@ -2701,27 +2743,30 @@ async fn put_back_supported<C: ConnectionTrait>(
         skips.push(skip.into_iter().collect::<Vec<_>>().join("\n"));
     }
     if sets.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     // one call: the function loads them into an analyzed temp table and
     // drives each branch from it (the planner has no statistics for
     // parameter arrays, and correlated subqueries over them went quadratic)
-    db.execute_raw(sea_orm::Statement::from_sql_and_values(
-        sea_orm::DbBackend::Postgres,
-        "SELECT parton_authz_put_back($1, $2, $3, $4, $5, $6, $7)",
-        [
-            sets.into(),
-            users.into(),
-            tys.into(),
-            ids.into(),
-            perms.into(),
-            skips.into(),
-            plan.user_type.clone().into(),
-        ],
-    ))
-    .await
-    .map_err(db_err)?;
-    Ok(1)
+    let rounds = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT parton_authz_put_back($1, $2, $3, $4, $5, $6, $7) AS rounds",
+            [
+                sets.into(),
+                users.into(),
+                tys.into(),
+                ids.into(),
+                perms.into(),
+                skips.into(),
+                plan.user_type.clone().into(),
+            ],
+        ))
+        .await
+        .map_err(db_err)?
+        .and_then(|r| r.try_get::<i32>("", "rounds").ok())
+        .unwrap_or_default();
+    Ok((1, usize::try_from(rounds).unwrap_or_default()))
 }
 
 async fn insert_members<C: ConnectionTrait>(

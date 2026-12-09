@@ -112,6 +112,7 @@ use parton_core::{ContextRequest, PartonContext, RoleRef, UserRef};
 use parton_data::{user, DataSlice};
 use parton_email::{EmailSlice, NewEmail};
 use parton_graphql::GRAPHQL_OPTIONS;
+use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
 use parton_sea_orm::{Db, SeaOrmSlice, DB_READY, DB_SCHEMA};
 use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_WORKER};
 use parton_temporalize::TemporalizeSlice;
@@ -295,9 +296,11 @@ fn same_address(a: &str, b: &str) -> bool {
 
 /// [`AuthLocalSlice`]'s trigger on Postgres: disabling a user deletes their
 /// unused reset links (a security definer: the request role that disables
-/// the user has no grant on `password_resets`).
-const POSTGRES_DISABLE_TRIGGER: &str = "SELECT pg_advisory_xact_lock(hashtext('parton.auth_local.ddl'));
-CREATE OR REPLACE FUNCTION auth_local_revoke_resets() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+/// the user has no grant on `password_resets`). Run as a
+/// [`StartupDdl`](parton_sea_orm::ddl::StartupDdl): skipped when the trigger
+/// and function carry this text's marker (no lock on `users`), else under a
+/// lock timeout.
+const POSTGRES_DISABLE_TRIGGER: &str = "CREATE OR REPLACE FUNCTION auth_local_revoke_resets() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
   SET search_path = pg_catalog, public AS $$
 BEGIN
   DELETE FROM public.password_resets WHERE user_id = NEW.id AND used_at IS NULL;
@@ -307,6 +310,19 @@ REVOKE ALL ON FUNCTION auth_local_revoke_resets() FROM PUBLIC;
 DROP TRIGGER IF EXISTS auth_local_disabled_resets ON users;
 CREATE TRIGGER auth_local_disabled_resets AFTER UPDATE OF disabled ON users
   FOR EACH ROW WHEN (NEW.disabled AND NOT OLD.disabled) EXECUTE FUNCTION auth_local_revoke_resets();";
+
+/// [`POSTGRES_DISABLE_TRIGGER`] as startup DDL (its function and trigger
+/// carry its marker).
+pub fn disable_trigger_ddl() -> StartupDdl {
+    StartupDdl::new(
+        "auth-local.disable",
+        POSTGRES_DISABLE_TRIGGER,
+        vec![
+            DdlObject::function("auth_local_revoke_resets()"),
+            DdlObject::trigger("users", "auth_local_disabled_resets"),
+        ],
+    )
+}
 
 /// The same on SQLite.
 const SQLITE_DISABLE_TRIGGER: &str = "CREATE TRIGGER IF NOT EXISTS auth_local_disabled_resets
@@ -1298,14 +1314,26 @@ impl AuthLocalSlice {
     /// ask again): a trigger, so every way of disabling one does it.
     #[on(DB_READY)]
     async fn revoke_on_disable(self: Arc<Self>, db: Db) -> Result<(), Error> {
-        let ddl = match db.get_database_backend() {
-            DbBackend::Postgres => POSTGRES_DISABLE_TRIGGER,
-            DbBackend::Sqlite => SQLITE_DISABLE_TRIGGER,
-            _ => return Ok(()),
-        };
-        let txn = db.begin().await.handler_err()?;
-        txn.execute_unprepared(ddl).await.handler_err()?;
-        txn.commit().await.handler_err()?;
+        match db.get_database_backend() {
+            DbBackend::Postgres => {
+                let outcome = disable_trigger_ddl().ensure(&*db).await.handler_err()?;
+                if let DdlOutcome::Deferred(e) = outcome {
+                    tracing::warn!(
+                        error = %e,
+                        "auth-local: the disable trigger is out of date and `users` stayed locked; \
+                         the installed one is kept until a later start"
+                    );
+                }
+            }
+            DbBackend::Sqlite => {
+                let txn = db.begin().await.handler_err()?;
+                txn.execute_unprepared(SQLITE_DISABLE_TRIGGER)
+                    .await
+                    .handler_err()?;
+                txn.commit().await.handler_err()?;
+            }
+            _ => {}
+        }
         Ok(())
     }
 

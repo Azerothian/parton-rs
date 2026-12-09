@@ -44,6 +44,8 @@ temporalio-workflow = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+# tests/startup_ddl.rs (Postgres)
+parton-sea-orm = { workspace = true, features = ["postgres"] }
 parton-spicedb = { workspace = true }
 tower ={ version = "0.5", features = ["util"] }
 http-body-util = "0.1"

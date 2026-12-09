@@ -3451,6 +3451,7 @@ dependencies = [
  "sandwich",
  "sea-orm",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

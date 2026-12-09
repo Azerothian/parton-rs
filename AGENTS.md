@@ -203,10 +203,18 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `--test stack --test connection`; it gives that run the Docker socket to
   pause and restart a SpiceDB of its own),
   `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
-  `-p parton-event-log`, `-p parton-authz`, `-p parton-files` (a run of its own on the
+  `-p parton-event-log`, `-p parton-authz`, `-p parton-files`,
+  `-p parton-auth-local --test startup_ddl` (a run of its own on the
   foundation with its own Postgres, SpiceDB and RustFS, torn down on exit),
   and `-p parton-server --test ui_live` when `packages/ui` or its wire
   changed; plus `packages/ui`'s checks above.
+- DDL a slice runs on every start on tables requests use (triggers,
+  indexes, `ALTER TABLE`) goes through `parton_sea_orm::ddl::StartupDdl`
+  (skipped when its objects carry its marker, else under a lock timeout,
+  retried, deferred with a warning while the old objects exist), or sets
+  `SET LOCAL lock_timeout` and retries itself; never a bare `DROP TRIGGER`
+  on every start. Keep the lock tests in `parton-spicedb`'s `copy_ddl` and
+  `parton-auth-local`'s `startup_ddl`.
   If you patch in sibling checkouts (`[patch]` to `../ormize-rs` etc.), run
   cargo with a wrapper that mounts them (`CARGO_WRAPPER=...` for the stack
   script), and remove the patches before committing.

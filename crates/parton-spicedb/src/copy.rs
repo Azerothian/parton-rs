@@ -36,6 +36,10 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 
+use parton_sea_orm::ddl::{
+    lock_timeout_sql, retry_lock_timeout, DdlObject, DdlOutcome, StartupDdl, DDL_LOCK_TIMEOUT,
+};
+
 use crate::client::{Authz, Consistency, Filter, Object, Rel, Subject, Update};
 use crate::materialize::MaterializerSlice;
 use crate::rls::{condition, object_id};
@@ -1069,10 +1073,80 @@ fn set_functions() -> String {
 /// `CREATE OR REPLACE` collide). Returns whether the functions were
 /// (re)installed. Shared with the materializer, which writes the revoke rules
 /// on `READY` (it alone knows which sets a relation feeds). Postgres only.
+///
+/// A start where nothing changed (this version recorded, its functions
+/// installed, the tables and set functions carrying [`queue_ddl_marker`])
+/// reads the catalog only: no lock on the queue tables, which the copies'
+/// triggers write in requests. Otherwise it runs under a lock timeout
+/// ([`parton_sea_orm::ddl::DDL_LOCK_TIMEOUT`]), retried, then fails.
 pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
     db: &C,
 ) -> Result<bool, sea_orm::DbErr> {
-    let txn = db.begin().await?;
+    if queue_ddl_current(db).await? {
+        return Ok(false);
+    }
+    retry_lock_timeout(|| async {
+        let txn = db.begin().await?;
+        match queue_ddl_in(&txn).await {
+            Ok(installed) => {
+                txn.commit().await?;
+                Ok(installed)
+            }
+            Err(e) => {
+                txn.rollback().await.ok();
+                Err(e)
+            }
+        }
+    })
+    .await
+}
+
+/// The comment the set functions carry once [`QUEUE_TABLES`] and
+/// [`SET_FUNCTIONS`] of this build ran.
+fn queue_ddl_marker() -> String {
+    StartupDdl::new(
+        "authz.copy",
+        format!("{QUEUE_TABLES}{}", set_functions()),
+        vec![],
+    )
+    .marker()
+}
+
+const REVOKE_SET_SIGNATURE: &str = "parton_authz_revoke_set(text[], text[], text[], text, text[])";
+
+/// Whether [`ensure_queue_ddl`] has nothing to do (catalog reads only).
+async fn queue_ddl_current<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT to_regclass('public.authz_copy_ddl') IS NOT NULL AS t, \
+             obj_description(to_regprocedure($1), 'pg_proc') AS d",
+            [REVOKE_SET_SIGNATURE.into()],
+        ))
+        .await?;
+    let table = row
+        .as_ref()
+        .and_then(|r| r.try_get::<bool>("", "t").ok())
+        .unwrap_or(false);
+    let marked = row
+        .and_then(|r| r.try_get::<Option<String>>("", "d").ok().flatten())
+        .is_some_and(|d| d == queue_ddl_marker());
+    if !(table && marked) {
+        return Ok(false);
+    }
+    let have: Option<i32> = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT version FROM authz_copy_ddl WHERE id = 1",
+        ))
+        .await?
+        .and_then(|r| r.try_get::<i32>("", "version").ok());
+    Ok(have == Some(COPY_DDL_VERSION) && functions_are_mine(db).await?)
+}
+
+async fn queue_ddl_in<T: ConnectionTrait>(txn: &T) -> Result<bool, sea_orm::DbErr> {
+    txn.execute_unprepared(&lock_timeout_sql(DDL_LOCK_TIMEOUT))
+        .await?;
     txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('parton.copy.ddl'))")
         .await?;
     txn.execute_unprepared(QUEUE_TABLES).await?;
@@ -1093,7 +1167,7 @@ pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
             [COPY_DDL_VERSION.into()],
         ))
         .await?;
-    } else if have == Some(COPY_DDL_VERSION) && !functions_are_mine(&txn).await? {
+    } else if have == Some(COPY_DDL_VERSION) && !functions_are_mine(txn).await? {
         // a process from before the version table (v1 replaced the functions
         // unconditionally) started again after the upgrade: put these back
         tracing::error!(
@@ -1109,7 +1183,11 @@ pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
         );
     }
     txn.execute_unprepared(&set_functions()).await?;
-    txn.commit().await?;
+    txn.execute_unprepared(&format!(
+        "COMMENT ON FUNCTION {REVOKE_SET_SIGNATURE} IS '{}'",
+        queue_ddl_marker()
+    ))
+    .await?;
     Ok(install)
 }
 
@@ -1286,9 +1364,26 @@ pub async fn install_triggers<C: ConnectionTrait + TransactionTrait>(
         // the copy key is the trigger's first argument
         let args: String = row.try_get("", "a").unwrap_or_default();
         let key = args.split("\\000").next().unwrap_or_default().to_string();
-        db.execute_unprepared(&format!("DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\""))
-            .await
-            .map_err(|e| failed(&e))?;
+        // a trigger no copy has any more (rare): under a lock timeout
+        retry_lock_timeout(|| async {
+            let txn = db.begin().await?;
+            let out = async {
+                txn.execute_unprepared(&lock_timeout_sql(DDL_LOCK_TIMEOUT))
+                    .await?;
+                txn.execute_unprepared(&format!("DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\""))
+                    .await
+            }
+            .await;
+            match out {
+                Ok(_) => txn.commit().await,
+                Err(e) => {
+                    txn.rollback().await.ok();
+                    Err(e)
+                }
+            }
+        })
+        .await
+        .map_err(|e| failed(&e))?;
         if !key.is_empty() {
             db.execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
@@ -1301,8 +1396,10 @@ pub async fn install_triggers<C: ConnectionTrait + TransactionTrait>(
     }
     for c in copies {
         let n = trigger_name(source, c);
-        // identifiers checked by `check`; the copy key and column are plain
-        db.execute_unprepared(&format!(
+        // identifiers checked by `check`; the copy key and column are plain.
+        // Skipped when the trigger carries this text's marker (a start
+        // where the copy did not change takes no lock on its table)
+        let ddl = format!(
             "DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\"; \
              CREATE TRIGGER \"{n}\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
              FOR EACH ROW EXECUTE FUNCTION parton_copy_enqueue('{key}', '{col}', '{rt}', '{rel}', '{st}', '{sc}', '{f}', '{ft}')",
@@ -1315,9 +1412,24 @@ pub async fn install_triggers<C: ConnectionTrait + TransactionTrait>(
             sc = c.revoke_column().unwrap_or_default(),
             f = if c.filter.is_some() { "filtered" } else { "plain" },
             ft = c.filter.as_deref().unwrap_or_default().replace('\'', "''"),
-        ))
+        );
+        let outcome = StartupDdl::new(
+            format!("copy.{n}"),
+            ddl,
+            vec![DdlObject::trigger(c.table.clone(), n.clone())],
+        )
+        .ensure(db)
         .await
         .map_err(|e| failed(&e))?;
+        if let DdlOutcome::Deferred(e) = outcome {
+            tracing::warn!(
+                table = %c.table,
+                trigger = %n,
+                error = %e,
+                "copies: the trigger is out of date and its table stayed locked; the installed one \
+                 is kept until a later start"
+            );
+        }
     }
     Ok(())
 }

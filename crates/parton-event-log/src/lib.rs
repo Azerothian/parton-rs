@@ -17,9 +17,10 @@
 
 use std::sync::Arc;
 
+use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
 use parton_sea_orm::{Db, DB_READY};
 use sandwich::{slice, Error, ResultExt};
-use sea_orm::{ConnectionTrait, DbBackend};
+use sea_orm::DbBackend;
 
 /// The slice.
 #[derive(Debug, Default)]
@@ -70,6 +71,21 @@ pub fn ddl(table: &str) -> Result<String, Error> {
     ))
 }
 
+/// [`ddl`] as startup DDL (its functions and triggers carry its marker).
+pub fn startup_ddl(table: &str) -> Result<StartupDdl, Error> {
+    let t = ident(table)?;
+    Ok(StartupDdl::new(
+        format!("event-log.{t}"),
+        ddl(t)?,
+        vec![
+            DdlObject::function(format!("\"{t}_log_write\"()")),
+            DdlObject::function(format!("\"{t}_log_append_only\"()")),
+            DdlObject::trigger(t, format!("{t}_log_write")),
+            DdlObject::trigger(format!("{t}_log"), format!("{t}_log_append_only")),
+        ],
+    ))
+}
+
 #[slice(name = "event-log", depends(parton_sea_orm::SeaOrmSlice))]
 impl EventLogSlice {
     pub fn new() -> Self {
@@ -90,7 +106,17 @@ impl EventLogSlice {
             return Ok(());
         }
         for t in &self.tables {
-            db.execute_unprepared(&ddl(t)?).await.handler_err()?;
+            // skipped when the log's triggers and functions carry this
+            // text's marker (no lock on the logged table), else under a
+            // lock timeout; an out-of-date log that cannot be had stays as
+            // it is until a later start
+            if let DdlOutcome::Deferred(e) = startup_ddl(t)?.ensure(&*db).await.handler_err()? {
+                tracing::warn!(
+                    table = %t,
+                    error = %e,
+                    "event log: the triggers are out of date and the table stayed locked"
+                );
+            }
         }
         Ok(())
     }

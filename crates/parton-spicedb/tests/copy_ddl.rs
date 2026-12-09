@@ -3,9 +3,16 @@
 //! test makes a database of its own (the functions are per database), so
 //! they run in parallel with each other and with the stack test.
 
-use parton_spicedb::copy::{ensure_queue_ddl, repair_queue_functions, COPY_DDL_VERSION};
-use parton_spicedb::materialize::{drop_stale_rule_sets, RULE_SET_TTL_HOURS};
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
+use std::time::{Duration, Instant};
+
+use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
+use parton_spicedb::copy::{
+    ensure_queue_ddl, install_triggers, repair_queue_functions, RelationCopy, COPY_DDL_VERSION,
+};
+use parton_spicedb::materialize::{drop_stale_rule_sets, version_ddl, RULE_SET_TTL_HOURS};
+use sea_orm::{
+    ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement, TransactionTrait,
+};
 
 fn url() -> Option<String> {
     match std::env::var("DATABASE_URL") {
@@ -351,5 +358,111 @@ async fn rule_sets_nobody_refreshed_for_a_day_are_swept() {
     );
     assert_eq!(digests().await, ["mine", "other"]);
 
+    s.drop().await;
+}
+
+/// A start where nothing changed takes no lock on the tables requests write:
+/// with another session's transaction open on them (it wrote a row to
+/// `authz_member`, `authz_grant`, the copies' pending table and a copy's
+/// table, as a request does, holding `ROW EXCLUSIVE`, which `DROP TRIGGER`,
+/// `CREATE TRIGGER`, `ALTER TABLE` and `CREATE INDEX` all wait for), the
+/// copy DDL, the materializer's version DDL and the copy triggers return at
+/// once. A changed DDL waits at most its lock timeout per try and is
+/// deferred (the objects exist: the old ones are kept), one whose object
+/// does not exist yet fails, and both run once the transaction ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_where_nothing_changed_takes_no_table_lock() {
+    let Some(url) = url() else { return };
+    let s = Scratch::new(&url).await;
+    let db = &s.db;
+    db.execute_unprepared(TABLES).await.unwrap();
+    db.execute_unprepared("CREATE TABLE members (id int PRIMARY KEY, client_id int, user_id int)")
+        .await
+        .unwrap();
+    let copies = [RelationCopy::new(
+        "members",
+        "client_id",
+        "client",
+        "member",
+        "user",
+        "user_id",
+    )];
+    // the first start installs everything
+    assert!(ensure_queue_ddl(db).await.unwrap());
+    assert_eq!(version_ddl().ensure(db).await.unwrap(), DdlOutcome::Applied);
+    install_triggers(db, "app", &copies).await.unwrap();
+    let probe = |sql: &str| {
+        StartupDdl::new(
+            "test.probe",
+            format!(
+                "CREATE OR REPLACE FUNCTION members_probe() RETURNS trigger LANGUAGE plpgsql AS \
+                 $f$ BEGIN {sql} RETURN NULL; END $f$; \
+                 DROP TRIGGER IF EXISTS members_probe ON members; \
+                 CREATE TRIGGER members_probe AFTER INSERT ON members \
+                 FOR EACH ROW EXECUTE FUNCTION members_probe();"
+            ),
+            vec![
+                DdlObject::function("members_probe()"),
+                DdlObject::trigger("members", "members_probe"),
+            ],
+        )
+        .lock_timeout(Duration::from_millis(300))
+        .attempts(2)
+    };
+    assert_eq!(probe("").ensure(db).await.unwrap(), DdlOutcome::Applied);
+
+    // a request's transaction, open
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared(
+        "INSERT INTO authz_member VALUES ('client:1#member', '1', NULL); \
+         INSERT INTO authz_grant VALUES ('client', '1', 'view', 'user:1', NULL); \
+         INSERT INTO authz_copy_pending (copy, resource, subject) VALUES ('c', '1', '1'); \
+         INSERT INTO members VALUES (1, 1, 1)",
+    )
+    .await
+    .unwrap();
+
+    // the second start: nothing to do, at once
+    let t = Instant::now();
+    assert!(!ensure_queue_ddl(db).await.unwrap());
+    assert_eq!(version_ddl().ensure(db).await.unwrap(), DdlOutcome::Current);
+    install_triggers(db, "app", &copies).await.unwrap();
+    assert_eq!(probe("").ensure(db).await.unwrap(), DdlOutcome::Current);
+    let took = t.elapsed();
+    assert!(
+        took < Duration::from_secs(1),
+        "a current start waited {took:?}"
+    );
+
+    // a changed DDL: two tries of 300 ms, then deferred (the old trigger
+    // stays); one whose trigger is new: the error
+    let t = Instant::now();
+    let out = probe("PERFORM 1;").ensure(db).await.unwrap();
+    let took = t.elapsed();
+    assert!(matches!(out, DdlOutcome::Deferred(_)), "{out:?}");
+    assert!(
+        took >= Duration::from_millis(600) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    let fresh = StartupDdl::new(
+        "test.fresh",
+        "CREATE TRIGGER members_fresh AFTER INSERT ON members \
+         FOR EACH ROW EXECUTE FUNCTION members_probe()",
+        vec![DdlObject::trigger("members", "members_fresh")],
+    )
+    .lock_timeout(Duration::from_millis(300))
+    .attempts(1);
+    let e = fresh.ensure(db).await.unwrap_err();
+    assert!(parton_sea_orm::ddl::is_lock_timeout(&e), "{e}");
+
+    // the request ends: both run
+    hold.rollback().await.unwrap();
+    assert_eq!(
+        probe("PERFORM 1;").ensure(db).await.unwrap(),
+        DdlOutcome::Applied
+    );
+    assert!(src(db, "members_probe").await.contains("PERFORM 1;"));
+    assert_eq!(fresh.ensure(db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(fresh.ensure(db).await.unwrap(), DdlOutcome::Current);
     s.drop().await;
 }
