@@ -8,7 +8,7 @@ use parton_auth_local::{AuthLocalConfig, AuthLocalSlice};
 use parton_axum::{AxumSlice, MemoryStore};
 use parton_data::DataSlice;
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
-use sandwich::{testing, Jam, LoadError, Loaf};
+use sandwich::{testing, Jam, Loaf};
 
 fn jam(local: AuthLocalSlice) -> Jam {
     let mut opts = ConnectOptions::new("sqlite::memory:");
@@ -83,23 +83,38 @@ async fn the_builder_beats_the_environment_and_new_never_reads_it() {
 }
 
 #[tokio::test]
-async fn a_bad_url_fails_load_without_printing_it() {
+async fn a_bad_url_fails_from_env_at_load_with_credentials_redacted() {
     for (var, value) in [
-        ("PARTON_RESET_URL", "app.example.com/reset?k=s3cret"),
-        ("RESET_URL", "mailto:s3cret@example.com"),
+        ("PARTON_RESET_URL", "ann:s3cret@app.example.com/reset"),
+        ("RESET_URL", "/reset"),
     ] {
-        // even with `new()`: the slice declares the section
-        let failures = testing::load_fails(jam(AuthLocalSlice::new()).with_env(var, value)).await;
+        let failures =
+            testing::load_fails(jam(AuthLocalSlice::from_env()).with_env(var, value)).await;
         assert_eq!(failures.len(), 1, "{var}");
-        match &failures[0].error {
-            LoadError::Section { slice, error } => {
-                assert_eq!(slice, "auth-local");
-                assert_eq!(error.variable.as_deref(), Some(var));
-            }
-            other => panic!("{var}: {other}"),
-        }
-        assert!(!failures[0].error.to_string().contains("s3cret"));
+        assert_eq!(failures[0].slice, "auth-local");
+        let msg = failures[0].error.to_string();
+        assert!(msg.contains(var), "{var}: {msg}");
+        assert!(!msg.contains("s3cret"), "{msg}");
     }
+}
+
+#[tokio::test]
+async fn new_loads_whatever_the_environment_holds() {
+    // `new()` never reads or validates the section
+    let loaf = load(jam(AuthLocalSlice::new()).with_env("RESET_URL", "/reset")).await;
+    assert_eq!(page(&loaf), None);
+}
+
+#[tokio::test]
+async fn reports_redact_credentials_in_the_reset_url() {
+    let loaf = load(jam(AuthLocalSlice::from_env()).with_env(
+        "PARTON_RESET_URL",
+        "https://ann:s3cret@app.example.com/reset",
+    ))
+    .await;
+    let c = loaf.section::<AuthLocalConfig>().unwrap();
+    let shown: Vec<_> = sandwich::config::FromEnv::field_values(&*c);
+    assert_eq!(shown[0].text(), Some("https://***@app.example.com/reset"));
 }
 
 #[tokio::test]

@@ -64,9 +64,9 @@
 //! `PARTON_SMTP_USERNAME`, `PARTON_SMTP_PASSWORD` and `PARTON_EMAIL_FROM`,
 //! templates from `PARTON_EMAIL_TEMPLATES` (each also under its old name
 //! without `PARTON_`). Builder calls on top win. [`SmtpConfig::from_env`]
-//! reads the same variables from the process environment. The slice
-//! declares the section, so a bad value fails the load with either
-//! constructor.
+//! reads the same variables from the process environment. Only
+//! `from_env` reads (and validates) the section: a bad value fails its
+//! load, while `new()` loads whatever the environment holds.
 //!
 //! Startup check (`parton-config`): SMTP without TLS
 //! (`PARTON_SMTP_SECURITY=none`) to a host other than `localhost`,
@@ -347,7 +347,7 @@ impl Default for EmailSlice {
     }
 }
 
-#[slice(name = NAME, depends(DataSlice), sections(EmailConfig))]
+#[slice(name = NAME, depends(DataSlice))]
 impl EmailSlice {
     /// Tables, models and the enqueue API. Add [`EmailSlice::smtp`] (and a
     /// worker on [`EMAIL_QUEUE`]) in the process that sends. Never reads the

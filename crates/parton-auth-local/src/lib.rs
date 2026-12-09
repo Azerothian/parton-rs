@@ -153,7 +153,7 @@ pub mod proxy {
     pub use parton_axum::{Cidr, CidrError};
 }
 
-pub use config::{AuthLocalConfig, RESET_URL_VAR};
+pub use config::{redact_url, AuthLocalConfig, RESET_URL_VAR};
 pub use entities::{password_reset, user_password};
 pub use hash::{HashParams, Hasher, Scheme, Verified};
 pub use limit::RateLimit;
@@ -499,7 +499,6 @@ struct ResetBody {
 #[slice(
     name = NAME,
     depends(DataSlice, AxumSlice),
-    sections(AuthLocalConfig),
     // outside parton-graphql's ContextSlice, so its UserRef is seen there
     depends(on(HTTP_LAYERS).optional_before(["parton-context"]))
 )]
@@ -1433,8 +1432,9 @@ impl AuthLocalSlice {
             ));
         }
         if let Some(u) = self.reset_page() {
-            url::Url::parse(u)
-                .map_err(|e| Error::msg(format!("auth-local: bad reset URL {u}: {e}")))?;
+            url::Url::parse(u).map_err(|e| {
+                Error::msg(format!("auth-local: bad reset URL {}: {e}", redact_url(u)))
+            })?;
         }
         Ok(())
     }

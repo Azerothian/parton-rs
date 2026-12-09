@@ -17,8 +17,9 @@ const RESET_URL: &[&str] = &[RESET_URL_VAR, "RESET_URL"];
 /// [`AuthLocalSlice::new`](crate::AuthLocalSlice::new) never reads them;
 /// [`AuthLocalSlice::from_env`](crate::AuthLocalSlice::from_env) does.
 ///
-/// [`AuthLocalSlice`](crate::AuthLocalSlice) declares this section, so every
-/// field is checked when the jam loads.
+/// The slice does not declare it: only `from_env` reads it, on `LOAD`, where
+/// a bad URL fails the load; `new()` never reads or validates it. The URL is
+/// shown with any user and password (`user:pass@`) redacted.
 ///
 /// | Variable | Alias | Field |
 /// |---|---|---|
@@ -39,6 +40,27 @@ fn parse_url(s: &str) -> Result<String, String> {
     match url::Url::parse(s) {
         Ok(u) if matches!(u.scheme(), "http" | "https") && u.host().is_some() => Ok(s.to_string()),
         _ => Err("expected an absolute http:// or https:// URL".into()),
+    }
+}
+
+/// `s` with any user and password (`user:pass@`) replaced by `***`, for
+/// errors and reports: a URL can carry credentials.
+pub fn redact_url(s: &str) -> String {
+    let s = s.trim();
+    match url::Url::parse(s) {
+        Ok(mut u) if u.has_authority() => {
+            if !u.username().is_empty() || u.password().is_some() {
+                let _ = u.set_password(None);
+                let _ = u.set_username("***");
+            }
+            u.to_string()
+        }
+        // not a URL with a host (`ann:pw@host/r` parses as scheme `ann`):
+        // whatever comes before an `@` may be credentials
+        _ => match s.rfind('@') {
+            Some(i) => format!("***{}", &s[i..]),
+            None => s.to_string(),
+        },
     }
 }
 
@@ -84,9 +106,13 @@ impl FromEnv for AuthLocalConfig {
         let mut rest = RESET_URL.to_vec();
         while let Some((name, raw)) = env.get_any(&rest) {
             if !raw.trim().is_empty() {
-                // the value is never printed: a URL can carry credentials
+                // shown redacted: a URL can carry credentials
                 let url = parse_url(&raw).map_err(|why| {
-                    SectionError::variable(Self::NAME, name, format!("has an invalid value: {why}"))
+                    SectionError::variable(
+                        Self::NAME,
+                        name,
+                        format!("has an invalid value {:?}: {why}", redact_url(&raw)),
+                    )
                 })?;
                 self.reset_url = Some(url);
                 break;
@@ -101,13 +127,30 @@ impl FromEnv for AuthLocalConfig {
     }
 
     fn field_values(&self) -> Vec<FieldValue> {
-        vec![FieldValue::shown(self.reset_url.clone())]
+        vec![FieldValue::shown(self.reset_url.as_deref().map(redact_url))]
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_insecure_link;
+    use super::{is_insecure_link, redact_url};
+
+    #[test]
+    fn credentials_are_redacted() {
+        assert_eq!(
+            redact_url("https://ann:s3cret@app.example.com/reset"),
+            "https://***@app.example.com/reset"
+        );
+        assert_eq!(
+            redact_url("https://app.example.com/reset"),
+            "https://app.example.com/reset"
+        );
+        assert_eq!(
+            redact_url("ann:s3cret@app.example.com/r"),
+            "***@app.example.com/r"
+        );
+        assert_eq!(redact_url("/reset"), "/reset");
+    }
 
     #[test]
     fn insecure_links() {

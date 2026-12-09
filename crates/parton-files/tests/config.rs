@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use parton_files::{FilesConfig, FilesSlice, S3Config, StoreTimeouts};
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
-use sandwich::{testing, Jam, LoadError, Loaf};
+use sandwich::{testing, Jam, Loaf};
 
 fn jam(files: FilesSlice) -> Jam {
     let mut opts = ConnectOptions::new("sqlite::memory:");
@@ -152,26 +152,34 @@ async fn from_env_fails_load_naming_the_first_unset_setting() {
 }
 
 #[tokio::test]
-async fn bad_values_fail_the_slice_at_load() {
+async fn bad_values_fail_from_env_at_load() {
     for (var, value) in [
         ("PARTON_S3_CONNECT_TIMEOUT", "soon"),
         ("PARTON_S3_READ_TIMEOUT", "0"),
         ("S3_REQUEST_TIMEOUT", "1h"),
     ] {
-        // even with `new()`: the slice declares the section
         let failures = testing::load_fails(
-            jam(FilesSlice::new(in_code("https://code.example.com"))).with_env(var, value),
+            jam(FilesSlice::from_env())
+                .with_envs(REQUIRED)
+                .with_env(var, value),
         )
         .await;
         assert_eq!(failures.len(), 1, "{var}");
-        match &failures[0].error {
-            LoadError::Section { slice, error } => {
-                assert_eq!(slice, "files");
-                assert_eq!(error.variable.as_deref(), Some(var));
-            }
-            other => panic!("{var}: {other}"),
-        }
+        assert_eq!(failures[0].slice, "files");
+        let msg = failures[0].error.to_string();
+        assert!(msg.contains(var), "{var}: {msg}");
     }
+}
+
+#[tokio::test]
+async fn new_with_store_and_memory_load_whatever_the_environment_holds() {
+    let garbage = [
+        ("S3_READ_TIMEOUT", "abc"),
+        ("PARTON_S3_CONNECT_TIMEOUT", "0"),
+    ];
+    load(jam(FilesSlice::new(in_code("https://code.example.com"))).with_envs(garbage)).await;
+    load(jam(FilesSlice::with_store(parton_files::Store::memory())).with_envs(garbage)).await;
+    load(jam(FilesSlice::memory()).with_envs(garbage)).await;
 }
 
 #[tokio::test]

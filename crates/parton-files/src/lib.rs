@@ -147,7 +147,7 @@ fn unique_key() -> String {
     format!("files/{nanos:x}-{:x}", std::process::id())
 }
 
-#[slice(name = "files", depends(SeaOrmSlice), sections(FilesConfig))]
+#[slice(name = "files", depends(SeaOrmSlice))]
 impl FilesSlice {
     /// Serve from the store `config` names. Never reads the environment;
     /// [`FilesSlice::from_env`] does.

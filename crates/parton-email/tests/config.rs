@@ -9,7 +9,7 @@ use std::path::Path;
 use parton_data::DataSlice;
 use parton_email::{EmailConfig, EmailSlice, SmtpConfig, SmtpSecurity};
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
-use sandwich::{testing, Jam, LoadError, Loaf};
+use sandwich::{testing, Jam, Loaf};
 
 fn jam(email: EmailSlice) -> Jam {
     let mut opts = ConnectOptions::new("sqlite::memory:");
@@ -138,24 +138,31 @@ async fn new_never_reads_the_environment() {
 }
 
 #[tokio::test]
-async fn bad_values_fail_the_slice_at_load() {
+async fn bad_values_fail_from_env_at_load() {
     for (var, value) in [
         ("PARTON_SMTP_PORT", "smtp"),
         ("PARTON_SMTP_PORT", "70000"),
         ("PARTON_SMTP_SECURITY", "ssl"),
         ("SMTP_SECURITY", "ssl"),
     ] {
-        // even with `new()`: the slice declares the section
-        let failures = testing::load_fails(jam(EmailSlice::new()).with_env(var, value)).await;
+        let failures = testing::load_fails(jam(EmailSlice::from_env()).with_env(var, value)).await;
         assert_eq!(failures.len(), 1, "{var}");
-        match &failures[0].error {
-            LoadError::Section { slice, error } => {
-                assert_eq!(slice, "email");
-                assert_eq!(error.variable.as_deref(), Some(var));
-            }
-            other => panic!("{var}: {other}"),
-        }
+        assert_eq!(failures[0].slice, "email");
+        let msg = failures[0].error.to_string();
+        assert!(msg.contains(var), "{var}: {msg}");
     }
+}
+
+#[tokio::test]
+async fn new_loads_whatever_the_environment_holds() {
+    // `new()` never reads or validates the section
+    load(jam(EmailSlice::new()).with_envs([
+        ("SMTP_PORT", "smtp"),
+        ("SMTP_SECURITY", "ssl"),
+        ("PARTON_SMTP_HOST", "mail.example.com"),
+    ]))
+    .await;
+    load(jam(EmailSlice::fake()).with_env("PARTON_SMTP_PORT", "70000")).await;
 }
 
 #[tokio::test]

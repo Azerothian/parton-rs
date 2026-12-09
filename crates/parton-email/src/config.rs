@@ -90,9 +90,9 @@ pub(crate) fn is_local_host(host: &str) -> bool {
 /// [`EmailSlice::from_env`](crate::EmailSlice::from_env) and
 /// [`SmtpConfig::from_env`] do.
 ///
-/// [`EmailSlice`](crate::EmailSlice) declares this section, so every field
-/// is checked when the jam loads (a bad `PARTON_SMTP_PORT` fails the slice
-/// even when the app configures SMTP in code).
+/// The slice does not declare it: only `from_env` reads it, on `LOAD`, where
+/// a bad value (say `PARTON_SMTP_PORT=smtp`) fails the load; `new()` never
+/// reads or validates it.
 ///
 /// | Variable | Alias | Field |
 /// |---|---|---|

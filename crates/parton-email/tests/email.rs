@@ -32,6 +32,9 @@ fn sqlite() -> SeaOrmSlice {
 
 async fn app(email: EmailSlice, temporal: Option<TemporalSlice>) -> Loaf {
     let mut jam = Jam::new("email-test")
+        // test infrastructure: a MailHog reached by name (CI, compose) is
+        // plain SMTP off this machine, which production refuses
+        .with_env("PARTON_ENV", "testing")
         .slice(sqlite())
         .slice(DataSlice::new())
         .slice(email);

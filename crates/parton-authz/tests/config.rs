@@ -149,3 +149,23 @@ async fn whitespace_only_is_unset() {
             .await;
     assert_eq!(roles(&loaf), 2);
 }
+
+#[test]
+fn an_app_reads_the_file_before_the_jam() {
+    use sandwich::config::Env;
+    let mut env = Env::isolated();
+    let file = parton_authz::AuthzFile::from_env_or(&env, BUILTIN).unwrap();
+    assert_eq!(file.spec().roles.len(), 1);
+
+    let other = TempFile::new("app", OTHER);
+    env.set("AUTHZ_FILE", other.path());
+    let file = parton_authz::AuthzFile::from_env_or(&env, BUILTIN).unwrap();
+    assert_eq!(file.spec().roles.len(), 2);
+
+    env.set("PARTON_AUTHZ_FILE", "/nonexistent/authz.yaml");
+    let err = parton_authz::AuthzFile::from_env_or(&env, BUILTIN)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("PARTON_AUTHZ_FILE"), "{err}");
+    assert!(parton_authz::AuthzFile::from_env_or(&Env::isolated(), "roles: [").is_err());
+}

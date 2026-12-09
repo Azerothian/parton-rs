@@ -90,8 +90,9 @@ pub(crate) fn is_plain_http_off_machine(endpoint: &str) -> bool {
 /// code and never reads them; [`FilesSlice::from_env`](crate::FilesSlice::from_env)
 /// and [`S3Config::from_env`] do (endpoint, bucket and both keys required).
 ///
-/// [`FilesSlice`](crate::FilesSlice) declares this section, so every field
-/// is checked when the jam loads.
+/// The slice does not declare it: only `from_env` reads it, on `LOAD`, where
+/// a bad value fails the load; `new(..)`, `with_store` and `memory()` never
+/// read or validate it.
 ///
 /// | Variable | Alias | Field |
 /// |---|---|---|

@@ -32,8 +32,9 @@ Pull request #15 (merge commit: see `main`).
 **What changed.** The sandwich pin moves to `c179d64` (variable aliases,
 field metadata, `.env` files). `parton-email`, `parton-files`,
 `parton-auth-local` and `parton-authz` read their settings through config
-sections their slices declare, under `PARTON_*` names; the old names stay
-accepted as aliases (the canonical name wins when both are set):
+sections, under `PARTON_*` names; the old names stay accepted as aliases
+(the canonical name wins when both are set). Only the new `from_env`
+constructors read (and validate) them:
 
 | Old (alias) | Canonical | Section |
 |---|---|---|
@@ -45,7 +46,9 @@ accepted as aliases (the canonical name wins when both are set):
 
 New constructors read their section on `LOAD` (builder calls on top win):
 `EmailSlice::from_env()`, `FilesSlice::from_env()`,
-`AuthLocalSlice::from_env()`, `AuthzFileSlice::from_env_or(builtin_yaml)`.
+`AuthLocalSlice::from_env()`, `AuthzFileSlice::from_env_or(builtin_yaml)`
+(and `AuthzFile::from_env_or(&env, builtin_yaml)` for an app that needs the
+file while it builds the jam, e.g. for `materialize`).
 `new(..)` never reads the environment. `SmtpConfig::from_env()`,
 `S3Config::from_env()` and `StoreTimeouts::from_env()` keep their
 signatures and read the same names from the process environment.
@@ -58,10 +61,11 @@ apply to settings given in code too.
 
 **Who is affected.**
 
-- A bad value of any of these variables (a non-numeric
-  `SMTP_PORT`, an unknown `SMTP_SECURITY`, an S3 timeout that doesn't
-  parse, a `RESET_URL` that is not an absolute `http(s)://` URL) now fails
-  the slice at load, even when the app configures it in code.
+- With a `from_env` constructor, a bad value (a non-numeric `SMTP_PORT`,
+  an unknown `SMTP_SECURITY`, an S3 timeout that doesn't parse, a
+  `RESET_URL` that is not an absolute `http(s)://` URL) fails the slice at
+  load. `new(..)` (and `FilesSlice::with_store` / `memory`) neither reads
+  nor validates these variables.
 - Empty or whitespace-only values are unset. `S3Config::from_env` used to
   take an empty `S3_ENDPOINT` as set.
 - A production deployment that sends SMTP in plain text, talks to S3 over
@@ -72,8 +76,12 @@ apply to settings given in code too.
 
 **What to do.**
 
-- Optionally rename the variables to their `PARTON_*` names; the old ones
-  keep working.
+- An app on the `from_env` constructors (or `SmtpConfig::from_env` /
+  `S3Config::from_env`) may rename the variables to their `PARTON_*`
+  names; the old ones keep working. `parton-server` still switches email,
+  files, the reset page and the authz file on from the old names
+  (`SMTP_HOST`, `S3_ENDPOINT`, `EMAIL_TEMPLATES`, `RESET_URL`,
+  `AUTHZ_FILE`): keep those set on its deployments until #14 lands.
 - Use TLS (`starttls` / `tls`) and `https://` across networks, or set
   `PARTON_ENV` to `staging` / `local` where plain text is intended.
 - Tests that load these slices with such settings: set

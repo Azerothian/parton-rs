@@ -17,8 +17,8 @@ const AUTHZ_FILE: &[&str] = &[AUTHZ_FILE_VAR, "AUTHZ_FILE"];
 /// code and never reads them;
 /// [`AuthzFileSlice::from_env_or`](crate::AuthzFileSlice::from_env_or) does.
 ///
-/// [`AuthzFileSlice`](crate::AuthzFileSlice) declares this section, so every
-/// field is checked when the jam loads.
+/// The slice does not declare it: only `from_env_or` reads it, on `LOAD`;
+/// `new(file)` never reads or validates it.
 ///
 /// | Variable | Alias | Field |
 /// |---|---|---|

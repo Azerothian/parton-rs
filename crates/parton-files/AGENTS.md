@@ -15,8 +15,9 @@ workflow replay, checks before handing back): read that file too.
   `parton-files`' `tests/memory.rs`.
 - Settings come through the `FilesConfig` section (`PARTON_S3_*`; the old
   `S3_*` names are aliases). `FilesSlice::new(config)` never reads the
-  environment; `FilesSlice::from_env()` does and fails the load naming the
-  first required variable unset. Its startup check refuses, in production,
+  environment (nor do `with_store` / `memory()`; the slice does not declare
+  the section, so they never validate it either); `FilesSlice::from_env()`
+  does and fails the load naming the first required variable unset. Its startup check refuses, in production,
   a plain `http://` endpoint or public endpoint to a host off this machine.
   Keep `tests/config.rs` (defaults, canonical names, aliases, canonical
   beats alias, `new()` ignores the environment, required settings and bad

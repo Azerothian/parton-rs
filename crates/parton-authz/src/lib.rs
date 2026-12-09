@@ -265,6 +265,20 @@ fn command_name(c: Cmd) -> &'static str {
 }
 
 impl AuthzFile {
+    /// The file `PARTON_AUTHZ_FILE` (alias `AUTHZ_FILE`) names in `env`
+    /// ([`AuthzConfig`]; `Env::process()`, a jam's `Loaf::env()`), else
+    /// `builtin_yaml`. For an app that needs the file while it builds the
+    /// jam (`AuthzFile::materialize`); pass the result to
+    /// [`AuthzFileSlice::new`]. A bad variable, a missing or bad file, or a
+    /// bad built-in file is an error naming it.
+    pub fn from_env_or(env: &sandwich::config::Env, builtin_yaml: &str) -> Result<Self, Error> {
+        use sandwich::config::FromEnv;
+        match AuthzConfig::from_env(env).map_err(Error::Section)?.file {
+            Some(path) => load_named(&path),
+            None => Self::from_yaml(builtin_yaml).map_err(Error::handler),
+        }
+    }
+
     /// Read and check `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, AuthzFileError> {
         let p = path.as_ref();
@@ -1558,6 +1572,17 @@ fn update_line(u: &Update, copy: Option<&str>) -> String {
     }
 }
 
+/// [`AuthzFile::load`] of the file `PARTON_AUTHZ_FILE` named: an error
+/// naming the variable and the path.
+fn load_named(path: &Path) -> Result<AuthzFile, Error> {
+    AuthzFile::load(path).map_err(|e| {
+        Error::msg(format!(
+            "{AUTHZ_FILE_VAR}: the authorization file `{}` could not be loaded: {e}",
+            path.display()
+        ))
+    })
+}
+
 /// The slice name.
 pub const NAME: &str = "authz-file";
 
@@ -1583,7 +1608,7 @@ pub struct AuthzFileSlice {
     ddl: DdlSettings,
 }
 
-#[slice(name = NAME, depends(DataSlice, SpiceDbSlice), sections(AuthzConfig))]
+#[slice(name = NAME, depends(DataSlice, SpiceDbSlice))]
 impl AuthzFileSlice {
     /// Apply `file`. Never reads the environment;
     /// [`AuthzFileSlice::from_env_or`] does.
@@ -1699,12 +1724,7 @@ impl AuthzFileSlice {
         let Some(path) = loaf.section::<AuthzConfig>()?.file.clone() else {
             return Ok(());
         };
-        let file = AuthzFile::load(&path).map_err(|e| {
-            Error::msg(format!(
-                "{AUTHZ_FILE_VAR}: the authorization file `{}` could not be loaded: {e}",
-                path.display()
-            ))
-        })?;
+        let file = load_named(&path)?;
         let follow = self.follow.as_ref().map(|_| {
             let f = CopyFollower::new(file.copies());
             match self.follow_every {

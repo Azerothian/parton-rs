@@ -40,7 +40,8 @@ workflow replay, checks before handing back): read that file too.
   disabled user's session. Keep `tests/auth_local.rs`'s cases.
 - The reset page comes through the `AuthLocalConfig` section
   (`PARTON_RESET_URL`, alias `RESET_URL`): `AuthLocalSlice::new()` never
-  reads it, `AuthLocalSlice::from_env()` does, and `reset_url(..)` wins. A
-  bad URL fails the load without printing it. The startup check refuses, in
+  reads or validates it, `AuthLocalSlice::from_env()` does, and
+  `reset_url(..)` wins. A bad URL fails `from_env`'s load; errors and
+  reports show the URL with any `user:pass@` redacted (`redact_url`). The startup check refuses, in
   production, a reset page that is not `https://` and leads off this
   machine. Keep `tests/config.rs`.
