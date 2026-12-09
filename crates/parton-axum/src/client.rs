@@ -9,6 +9,8 @@ use std::sync::Arc;
 use axum::extract::{ConnectInfo, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
+#[cfg(test)]
+use axum::http::HeaderValue;
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::Router;
@@ -123,20 +125,25 @@ pub fn client_address(trusted: &[Cidr], peer: Option<SocketAddr>, headers: &Head
     if trusted.is_empty() {
         return peer.ip().to_canonical().to_string();
     }
-    let entries: Vec<&str> = forwarded_for(headers).collect();
+    let entries = forwarded_for(headers);
+    let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
     client_from(trusted, peer.ip(), &entries)
 }
 
 /// Every `X-Forwarded-For` entry, left to right, trimmed, empty ones
-/// dropped.
-pub fn forwarded_for(headers: &HeaderMap) -> impl DoubleEndedIterator<Item = &str> {
+/// dropped. A line is read as bytes, not skipped when it is not plain text:
+/// a proxy appends the address it was reached from to the client's own
+/// line (nginx's `$proxy_add_x_forwarded_for`), so dropping a line a client
+/// spoiled would drop that address too. Bytes that are not text become
+/// `U+FFFD`, so such an entry is never an address.
+pub fn forwarded_for(headers: &HeaderMap) -> Vec<String> {
     headers
         .get_all("x-forwarded-for")
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
+        .flat_map(|v| v.as_bytes().split(|b| *b == b','))
+        .map(|e| String::from_utf8_lossy(e).trim().to_string())
         .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// The client's address, resolved once per request by the axum slice from
@@ -285,5 +292,24 @@ mod tests {
         assert_eq!(client_address(&trusted, None, &h), "unknown");
         assert_eq!(ClientIp("1.2.3.4".into()).ip(), Some(ip("1.2.3.4")));
         assert_eq!(ClientIp("unknown".into()).ip(), None);
+    }
+
+    #[test]
+    fn a_line_that_is_not_text_still_counts() {
+        let trusted = Cidr::parse_list("10.0.0.0/8").unwrap();
+        let proxy: SocketAddr = "10.0.0.2:4000".parse().unwrap();
+        // what nginx forwards for a client that sent `X-Forwarded-For: \xff`
+        let mut h = HeaderMap::new();
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 1.2.3.4").unwrap(),
+        );
+        assert_eq!(client_address(&trusted, Some(proxy), &h), "1.2.3.4");
+        // nothing readable to the right: never the proxy itself
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_bytes(b"\xff").unwrap());
+        let ip = client_address(&trusted, Some(proxy), &h);
+        assert_ne!(ip, "10.0.0.2");
+        assert!(ip.parse::<IpAddr>().is_err(), "{ip}");
     }
 }

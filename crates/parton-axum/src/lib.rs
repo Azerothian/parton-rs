@@ -19,14 +19,20 @@
 //!   Requests still running at the timeout whose response has not started
 //!   are answered `503` (`Connection: close`), given [`DRAIN_GRACE`] to be
 //!   written, and then every connection left is closed (a response body
-//!   still streaming, such as an event stream, is cut).
+//!   still streaming, such as an event stream, is cut). Upgraded
+//!   connections (websockets) never finish on their own: they are closed
+//!   once the drain ends (every request done, or the timeout), and their
+//!   handlers get [`DRAIN_GRACE`] to let go of them.
 //!
 //! **Connections.** At most [`AxumSlice::max_connections`] at once
 //! (default [`DEFAULT_MAX_CONNECTIONS`], `PARTON_HTTP_MAX_CONNECTIONS`, `0`
-//! for no limit): at the limit, new connections wait to be accepted. A
+//! for no limit, at most [`MAX_CONNECTIONS_LIMIT`]): at the limit, new
+//! connections wait to be accepted; an upgraded connection (a websocket)
+//! keeps its slot until it closes. A
 //! connection with no request in flight for [`AxumSlice::idle_timeout`]
 //! (default [`DEFAULT_IDLE_TIMEOUT`], `PARTON_HTTP_IDLE_TIMEOUT` in
-//! seconds, `0` for none) is closed; a request still running, a response
+//! seconds, `0` for none, at most [`MAX_IDLE_TIMEOUT`]) is closed; a
+//! request still running, a response
 //! still being written (an event stream) and an upgraded connection (a
 //! websocket) are never idle.
 //!
@@ -157,6 +163,12 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 8192;
 /// ([`AxumSlice::idle_timeout`]).
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// The largest connection limit ([`AxumSlice::max_connections`]).
+pub const MAX_CONNECTIONS_LIMIT: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
+/// The longest idle timeout ([`AxumSlice::idle_timeout`]).
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// The trusted proxies (CIDR blocks, comma- or space-separated).
 pub const ENV_TRUSTED_PROXIES: &str = "PARTON_TRUSTED_PROXIES";
 /// Read when [`ENV_TRUSTED_PROXIES`] is not set (the name apps used with
@@ -245,7 +257,9 @@ impl AxumSlice {
     }
 
     /// At most `n` connections at once; at the limit, new connections wait
-    /// to be accepted. `0`: no limit. Without this,
+    /// to be accepted, and an upgraded connection (a websocket) keeps its
+    /// slot until it closes. `0`: no limit; more than
+    /// [`MAX_CONNECTIONS_LIMIT`] fails `start()`. Without this,
     /// `PARTON_HTTP_MAX_CONNECTIONS` is read at `INITIALIZE`; default
     /// [`DEFAULT_MAX_CONNECTIONS`].
     pub fn max_connections(mut self, n: usize) -> Self {
@@ -254,7 +268,8 @@ impl AxumSlice {
     }
 
     /// Close a connection that has had no request in flight for `timeout`
-    /// (`Duration::ZERO`: never). A running request, a response still being
+    /// (`Duration::ZERO`: never; longer than [`MAX_IDLE_TIMEOUT`] fails
+    /// `start()`). A running request, a response still being
     /// written (an event stream) and an upgraded connection (a websocket)
     /// are never idle. Without this, `PARTON_HTTP_IDLE_TIMEOUT` (seconds) is
     /// read at `INITIALIZE`; default [`DEFAULT_IDLE_TIMEOUT`].
@@ -296,6 +311,16 @@ impl AxumSlice {
                 None => DEFAULT_IDLE_TIMEOUT,
             },
         };
+        if max_connections > MAX_CONNECTIONS_LIMIT {
+            return Err(format!(
+                "{ENV_MAX_CONNECTIONS}: {max_connections} connections is more than {MAX_CONNECTIONS_LIMIT}"
+            ));
+        }
+        if idle_timeout > MAX_IDLE_TIMEOUT {
+            return Err(format!(
+                "{ENV_IDLE_TIMEOUT}: {idle_timeout:?} is longer than {MAX_IDLE_TIMEOUT:?}"
+            ));
+        }
         Ok(Settings {
             trusted_proxies: trusted_proxies.into(),
             max_connections,
@@ -309,9 +334,10 @@ impl AxumSlice {
         if let Some(s) = lock(&self.settings).clone() {
             return s;
         }
-        // without the environment nothing is parsed, so this cannot fail
+        // a builder value out of range fails INITIALIZE; until then (a
+        // router built without starting) only the trusted proxies matter
         self.settle(|_| None).unwrap_or_else(|_| Settings {
-            trusted_proxies: Vec::new().into(),
+            trusted_proxies: self.trusted_proxies.clone().unwrap_or_default().into(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
         })
@@ -646,15 +672,33 @@ mod tests {
         assert_eq!(s.idle_timeout, None);
 
         // bad values are errors that name the variable
+        let too_many = (MAX_CONNECTIONS_LIMIT + 1).to_string();
+        let too_long = u64::MAX.to_string();
         for (k, v) in [
             (ENV_TRUSTED_PROXIES, "10.0.0.0/8,nope"),
             (ENV_MAX_CONNECTIONS, "-1"),
             (ENV_IDLE_TIMEOUT, "1.5"),
+            (ENV_MAX_CONNECTIONS, too_many.as_str()),
+            (ENV_IDLE_TIMEOUT, too_long.as_str()),
         ] {
             let err = AxumSlice::bind("127.0.0.1:0")
                 .settle(env(&[(k, v)]))
                 .unwrap_err();
             assert!(err.starts_with(k), "{err}");
         }
+        // the builder's values are checked too
+        assert!(AxumSlice::bind("127.0.0.1:0")
+            .max_connections(usize::MAX)
+            .settle(env(&[]))
+            .is_err());
+        assert!(AxumSlice::bind("127.0.0.1:0")
+            .idle_timeout(Duration::MAX)
+            .settle(env(&[]))
+            .is_err());
+        assert!(AxumSlice::bind("127.0.0.1:0")
+            .max_connections(MAX_CONNECTIONS_LIMIT)
+            .idle_timeout(MAX_IDLE_TIMEOUT)
+            .settle(env(&[]))
+            .is_ok());
     }
 }

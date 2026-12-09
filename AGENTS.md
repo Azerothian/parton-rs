@@ -30,14 +30,21 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   no request in flight (`idle_timeout`, `PARTON_HTTP_IDLE_TIMEOUT`, 75 s)
   that never cuts a running request, an event stream or an upgraded
   websocket, and `503` for requests still running at `shutdown_timeout`
-  (then `DRAIN_GRACE`, then the rest is closed). The client address is the
+  (then `DRAIN_GRACE`, then the rest is closed). An upgraded connection
+  keeps its slot until it closes and is closed when the drain ends (the
+  slot and the cut travel in the socket, `Socket`). Limits out of range
+  fail `start()`. The client address is the
   axum slice's `ClientIp`, taken from `X-Forwarded-For` only when the peer
   is in `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, else
   `TRUSTED_PROXIES`); slices read it rather than parsing the header
   (auth-local's own `trusted_proxies` / `trust_forwarded_for` still win
-  when set). Keep `tests/hardening.rs` (spoofed header from an untrusted
-  peer ignored, limit, idle timeout leaving websockets and SSE alone, 503
-  at the drain deadline with `axum:drain` first).
+  when set); an `X-Forwarded-For` line that is not text is read as bytes,
+  never dropped (that would make a trusted proxy the client). Keep
+  `tests/hardening.rs` (spoofed header from an untrusted peer ignored, a
+  non-text line, limit, a websocket holding its slot and closed at the
+  drain, idle timeout leaving running requests, SSE and websockets alone
+  with the connection still reusable, 503 at the drain deadline with
+  `axum:drain` first, limits out of range failing start).
 - Temporal workers are `!Send`: they run on `spawn_blocking` threads driven
   by `Handle::block_on`. Don't `tokio::spawn` them.
 - Temporal server tests need `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` and

@@ -100,12 +100,34 @@ async fn start(axum: AxumSlice) -> (Loaf, SocketAddr, Arc<Routes>) {
 
 /// Send a GET on `s` (kept alive unless `close`) with `extra` header lines.
 async fn send(s: &mut TcpStream, path: &str, extra: &str, close: bool) {
+    send_bytes(s, path, extra.as_bytes(), close).await
+}
+
+/// [`send`] with header lines that need not be text.
+async fn send_bytes(s: &mut TcpStream, path: &str, extra: &[u8], close: bool) {
     let conn = if close { "close" } else { "keep-alive" };
-    s.write_all(
-        format!("GET {path} HTTP/1.1\r\nHost: t\r\nConnection: {conn}\r\n{extra}\r\n").as_bytes(),
-    )
-    .await
-    .unwrap();
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: t\r\nConnection: {conn}\r\n").into_bytes();
+    req.extend_from_slice(extra);
+    req.extend_from_slice(b"\r\n");
+    s.write_all(&req).await.unwrap();
+}
+
+/// Read a chunked response to its last chunk: (head, body as received).
+async fn read_chunked(s: &mut TcpStream) -> (String, String) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !buf.ends_with(b"0\r\n\r\n") {
+        let n = s.read(&mut chunk).await.unwrap();
+        assert!(
+            n > 0,
+            "closed mid-stream: {}",
+            String::from_utf8_lossy(&buf)
+        );
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head.to_string(), body.to_string())
 }
 
 /// Read one response with a `Content-Length` body: (status, body).
@@ -173,6 +195,21 @@ async fn the_client_address_comes_only_from_trusted_proxies() {
     let two_hops = "X-Forwarded-For: 6.6.6.6, 1.2.3.4\r\nX-Forwarded-For: 10.0.0.7\r\n";
     assert_eq!(fetch(addr, "/ip", two_hops).await, (200, "1.2.3.4".into()));
     assert_eq!(fetch(addr, "/ip", "").await, (200, "127.0.0.1".into()));
+    // a line that is not text (what nginx forwards for a client that sent
+    // `\xff`) still has the proxy's entry, and never names the proxy
+    for (line, want) in [
+        (&b"X-Forwarded-For: \xff, 1.2.3.4\r\n"[..], Some("1.2.3.4")),
+        (&b"X-Forwarded-For: \xff\r\n"[..], None),
+    ] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        send_bytes(&mut s, "/ip", line, true).await;
+        let (status, ip) = read_response(&mut s).await.unwrap();
+        assert_eq!(status, 200);
+        match want {
+            Some(want) => assert_eq!(ip, want),
+            None => assert!(ip.parse::<std::net::IpAddr>().is_err(), "{ip}"),
+        }
+    }
     loaf.shutdown().await.unwrap();
 
     // trusted proxies, but the peer is not one: its header is ignored
@@ -226,7 +263,9 @@ async fn idle_connections_close_but_requests_streams_and_websockets_do_not() {
     let mut silent = TcpStream::connect(addr).await.unwrap();
     assert!(closed_within(&mut silent, Duration::from_secs(3)).await);
 
-    // a request running longer than the idle timeout is answered
+    // a request running longer than the idle timeout is not idle: it is
+    // answered, and the connection stays open for the next one (hyper would
+    // finish the first even when closing, but not take a second)
     let mut s = TcpStream::connect(addr).await.unwrap();
     send(&mut s, "/sleep/900", "", false).await;
     assert_eq!(
@@ -234,17 +273,31 @@ async fn idle_connections_close_but_requests_streams_and_websockets_do_not() {
         (200, "slept".into()),
         "an active request was cut"
     );
+    send(&mut s, "/ip", "", false).await;
+    assert_eq!(
+        read_response(&mut s).await.unwrap().0,
+        200,
+        "the connection was closing during the request"
+    );
 
-    // an event stream with gaps longer than the idle timeout runs to its end
-    let res = reqwest::get(format!("http://{addr}/sse")).await.unwrap();
-    let mut body = res.bytes_stream();
-    let mut text = String::new();
-    while let Some(chunk) = body.next().await {
-        text.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
-    }
+    // an event stream with gaps longer than the idle timeout is not idle:
+    // it runs to its end, and the connection stays open
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    send(&mut s, "/sse", "", false).await;
+    let (head, body) = read_chunked(&mut s).await;
+    assert!(
+        !head.to_ascii_lowercase().contains("connection: close"),
+        "{head}"
+    );
     for i in 0..3 {
-        assert!(text.contains(&format!("data: tick {i}")), "{text}");
+        assert!(body.contains(&format!("data: tick {i}")), "{body}");
     }
+    send(&mut s, "/ip", "", false).await;
+    assert_eq!(
+        read_response(&mut s).await.unwrap().0,
+        200,
+        "the connection was closing during the stream"
+    );
 
     // a websocket quiet for longer than the idle timeout stays open
     let (mut sock, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
@@ -291,4 +344,69 @@ async fn a_request_still_running_at_the_drain_deadline_gets_503() {
         *routes.server_stopped_at_shutdown.lock().unwrap(),
         Some(true)
     );
+}
+
+#[tokio::test]
+async fn a_websocket_keeps_its_slot_and_closes_when_the_drain_ends() {
+    let (loaf, addr, _) = start(
+        axum()
+            .max_connections(1)
+            .shutdown_timeout(Duration::from_secs(5)),
+    )
+    .await;
+
+    // an open websocket holds the only slot
+    let (mut sock, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    send(&mut second, "/ip", "", true).await;
+    let waited = tokio::time::timeout(Duration::from_millis(500), read_response(&mut second)).await;
+    assert!(waited.is_err(), "served past the limit: {waited:?}");
+
+    // it closes: the waiting connection is served
+    sock.close(None).await.unwrap();
+    while sock.next().await.is_some() {}
+    let served = tokio::time::timeout(Duration::from_secs(5), read_response(&mut second))
+        .await
+        .expect("the waiting connection was never served")
+        .unwrap();
+    assert_eq!(served.0, 200);
+
+    // a websocket still open at shutdown is closed when the drain ends (no
+    // request in flight: at once, not at the timeout)
+    let (mut sock, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    loaf.shutdown().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1) + parton_axum::DRAIN_GRACE,
+        "took {:?}",
+        started.elapsed()
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match sock.next().await {
+                None | Some(Err(_)) => return,
+                Some(Ok(m)) if m.is_close() => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the websocket outlived the server");
+}
+
+#[tokio::test]
+async fn limits_out_of_range_fail_start() {
+    for axum in [
+        axum().max_connections(usize::MAX),
+        axum().idle_timeout(Duration::MAX),
+    ] {
+        let (loaf, report) = Jam::new("t").slice(axum).load().await.unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(loaf.start().await.is_err());
+        assert!(!loaf.get::<AxumSlice>().unwrap().is_serving());
+    }
 }

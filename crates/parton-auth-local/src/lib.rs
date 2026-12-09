@@ -780,8 +780,8 @@ impl AuthLocalSlice {
             return parton_axum::client_address(&self.trusted_proxies, peer, headers);
         }
         if self.trust_forwarded_for {
-            if let Some(last) = parton_axum::forwarded_for(headers).next_back() {
-                return last.to_string();
+            if let Some(last) = parton_axum::forwarded_for(headers).pop() {
+                return last;
             }
         }
         if let Some(c) = resolved {
