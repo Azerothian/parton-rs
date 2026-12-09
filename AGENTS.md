@@ -230,6 +230,10 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   reader-wait test), `fence_ddl`, the event-log stack test,
   parton-authz's `held` policy-lock test and parton-temporal's held
   workers test.
+- `parton-cli`'s `slices` / `events` introspection answers after parsing and
+  before `initialize` (nothing connects), and a slice may not add those two
+  names. Keep the `tests/cli.rs` cases (INITIALIZE never runs; a load
+  failure is exit 1 for `slices` and an error for any other command).
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),

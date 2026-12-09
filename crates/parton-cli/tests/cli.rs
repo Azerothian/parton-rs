@@ -165,3 +165,180 @@ async fn a_slice_that_fails_to_load_is_an_error() {
         .unwrap_err();
     assert!(e.to_string().contains("greeter"), "{e}");
 }
+
+// ----- introspection: `slices` and `events` ---------------------------------
+
+use parton_cli::{render_events, render_slices};
+
+/// Its INITIALIZE fails and records the call: introspection must not run it.
+#[derive(Default)]
+struct Base {
+    inits: Mutex<u32>,
+}
+
+#[slice(name = "base", depends(CliSlice))]
+impl Base {
+    #[on(events::INITIALIZE)]
+    async fn init(self: Arc<Self>) -> Result<(), Error> {
+        *self.inits.lock().unwrap() += 1;
+        Err(Error::msg("base must not initialize"))
+    }
+}
+
+#[derive(Default)]
+struct Top;
+
+#[slice(name = "top", depends(Base))]
+impl Top {
+    #[on(events::INITIALIZE)]
+    async fn init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Never added to a jam: whatever depends on it fails to load.
+#[derive(Default)]
+struct Absent;
+
+#[slice(name = "absent")]
+impl Absent {}
+
+#[derive(Default)]
+struct Broken;
+
+#[slice(name = "broken", depends(Absent))]
+impl Broken {}
+
+/// Adds a reserved subcommand name.
+#[derive(Default)]
+struct Greedy;
+
+#[slice(name = "greedy", depends(CliSlice))]
+impl Greedy {
+    #[on(CLI_CONFIGURE)]
+    async fn configure(self: Arc<Self>, cmd: Command) -> Result<Command, Error> {
+        Ok(cmd.subcommand(Command::new("events")))
+    }
+}
+
+fn introspect_jam(base: &Arc<Base>, with_broken: bool) -> Jam {
+    let jam = Jam::new("app")
+        // `top` first: the dependency order is not the input order
+        .slice(Top)
+        .slice(CliSlice::new())
+        .slice_arc(base.clone());
+    if with_broken {
+        jam.slice(Broken)
+    } else {
+        jam
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slices_lists_loaded_slices_and_failures_without_initializing() {
+    let base = Arc::new(Base::default());
+    let (loaf, report) = introspect_jam(&base, true).load().await.unwrap();
+
+    let (text, code) = render_slices(&loaf, &report, false);
+    assert_eq!(code, 1);
+    assert!(text.contains("FAILED broken"), "{text}");
+
+    let (json, code) = render_slices(&loaf, &report, true);
+    assert_eq!(code, 1);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let names: Vec<&str> = v["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    let pos = |n| names.iter().position(|s| *s == n).unwrap();
+    assert!(
+        pos("cli") < pos("base") && pos("base") < pos("top"),
+        "{names:?}"
+    );
+    assert!(!names.contains(&"broken"));
+    assert_eq!(v["failures"][0]["slice"], "broken");
+    assert!(!v["failures"][0]["error"].as_str().unwrap().is_empty());
+
+    // through `run`: exit 1 with a failure, 0 without; never initialized
+    let base = Arc::new(Base::default());
+    for (broken, json, code) in [(true, false, 1), (true, true, 1), (false, false, 0)] {
+        let args: Vec<&str> = ["app", "slices"]
+            .into_iter()
+            .chain(json.then_some("--json"))
+            .collect();
+        let out = run(introspect_jam(&base, broken), args).await.unwrap();
+        assert_eq!(out, CliOutcome::Exit(code));
+    }
+    assert_eq!(*base.inits.lock().unwrap(), 0, "INITIALIZE never ran");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_prints_the_handler_order_of_the_loaf() {
+    let base = Arc::new(Base::default());
+    let (loaf, report) = introspect_jam(&base, true).load().await.unwrap();
+    assert!(!report.failures.is_empty());
+
+    let (json, code) = render_events(&loaf, None, true);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let all = loaf.crumbs();
+    assert_eq!(v["events"].as_object().unwrap().len(), all.len());
+    for (key, handlers) in &all {
+        let got: Vec<String> = serde_json::from_value(v["events"][*key].clone()).unwrap();
+        assert_eq!(&got, handlers, "{key}");
+    }
+    let init = loaf.crumb(events::INITIALIZE).unwrap();
+    assert_eq!(init, ["base", "top"]);
+
+    let (json, code) = render_events(&loaf, Some("loaf:init"), true);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["events"].as_object().unwrap().len(), 1);
+    let (text, _) = render_events(&loaf, Some("loaf:init"), false);
+    assert_eq!(text, "loaf:init: base -> top");
+
+    let (_, code) = render_events(&loaf, Some("nope"), false);
+    assert_eq!(code, 1);
+
+    // through `run` (the failing slice does not stop it); never initialized
+    let base = Arc::new(Base::default());
+    for args in [
+        vec!["app", "events"],
+        vec!["app", "events", "--json"],
+        vec!["app", "events", "loaf:init"],
+    ] {
+        let out = run(introspect_jam(&base, true), args).await.unwrap();
+        assert_eq!(out, CliOutcome::Exit(0));
+    }
+    let out = run(introspect_jam(&base, false), ["app", "events", "nope"])
+        .await
+        .unwrap();
+    assert_eq!(out, CliOutcome::Exit(1));
+    assert_eq!(*base.inits.lock().unwrap(), 0, "INITIALIZE never ran");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_commands_still_fail_on_a_load_failure() {
+    let (g, o) = (Arc::new(Greeter::default()), Arc::new(Other::default()));
+    let e = run(
+        jam(&g, &o).slice(Broken),
+        ["app", "greet", "--name", "Ziggy"],
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("broken"), "{e}");
+    assert!(g.log.lock().unwrap().is_empty(), "never initialized");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slice_may_not_add_a_reserved_subcommand() {
+    let e = run(
+        Jam::new("app").slice(CliSlice::new()).slice(Greedy),
+        ["app", "events"],
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("reserved"), "{e}");
+}
