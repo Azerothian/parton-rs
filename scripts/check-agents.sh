@@ -108,6 +108,7 @@ done
 for f in "${now_files[@]}"; do
   [[ $f == AGENTS.md ]] && continue
   dir=${f%/AGENTS.md}
+  if [[ ! -f $f ]]; then err "$f is tracked but missing"; continue; fi
   if ! grep -qF "\`$f\`" AGENTS.md; then
     err "root AGENTS.md does not list $f"
   fi
