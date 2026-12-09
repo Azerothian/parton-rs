@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [Config round: `.env`, `PARTON_*` names, `parton-cli config` (#14)](#config-round-env-parton_-names-parton-cli-config-14)
 - [Email, files, auth-local and authz config sections](#email-files-auth-local-and-authz-config-sections-15)
 - [axum, axum-oauth and cors config sections (#13)](#axum-axum-oauth-and-cors-config-sections-13)
 - [parton-config: PARTON_ENV and startup checks](#parton-config-parton_env-and-startup-checks-12)
@@ -22,6 +23,134 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## Config round: `.env`, `PARTON_*` names, `parton-cli config` (#14)
+
+Pull request #14 (merge commit: see `main`). Together with the
+axum / OAuth / CORS sections (#13) and the email / files / auth-local /
+authz sections (#15) of the same round.
+
+**What changed.**
+
+- **sandwich `c179d64`**: `.env` files (`Jam::dotenv` / `dotenv_optional`
+  behind sandwich's `dotenv` feature; the process environment and
+  `Jam::with_env` win over them), variable aliases, field metadata
+  (`FromEnv::fields` / `field_values`) and a registry of every section with
+  each value's source (`Loaf::sections`).
+- **Canonical `PARTON_*` names.** Every parton setting now has a `PARTON_*`
+  name. The old names keep working as aliases (read when the canonical name
+  is unset; within one layer the canonical name wins, and a higher layer
+  wins whatever the name, so an old name in the process beats a new one in
+  `.env`). Full table below.
+- **`from_env()` reads the jam at `LOAD`.** `SeaOrmSlice::from_env`,
+  `SpiceDbSlice::from_env` and the new `TemporalizeSlice::from_env`
+  (signing key from `AppConfig`'s `PARTON_SIGNING_KEY`) no longer read the
+  process environment when called: they read the slice's section from the
+  jam's environment (process, `.env`, `with_env`) at `LOAD`, and a missing
+  required value fails that slice's load naming the `PARTON_*` variable
+  (before: an error from the constructor). `new(..)` never reads the
+  environment, and a builder value still wins. `TemporalSlice::from_env`
+  still loads the Temporal SDK's own config (`TEMPORAL_API_KEY`,
+  `TEMPORAL_TLS_*`, `temporal.toml`, from the process), then at `LOAD`
+  applies the jam's `PARTON_TEMPORAL_ADDRESS` / `PARTON_TEMPORAL_NAMESPACE`
+  over it and the queue settings as `poll_from_config` does (every queue
+  when `PARTON_TEMPORAL_QUEUES` is unset) unless the builder set them
+  (`poll`, `call_timeout`, `worker_threads`).
+- **`parton-cli config`**: `config show [SECTION] [--json]` (every
+  section, variable, value with secrets as `***`, and source: default, a
+  slice's default, a `.env` file, the environment, code; the deprecated
+  name when that is what set it), `config check` (every config error and
+  every startup check result for the current `PARTON_ENV`, plus warnings
+  for deprecated names in use and for `PARTON_*` variables nothing reads,
+  with the closest known name; exit 1 on an error or a refusal) and
+  `config example` (a `.env.example` from the field metadata). Answered
+  before `initialize`, like `slices` / `events`; `config` is a reserved
+  subcommand name. `CliSlice::section::<T>()` / `sections(..)` list the
+  sections of slices an app may leave off, so they are documented and
+  known.
+- **`parton-server`** is a `parton-cli` app: no subcommand (or `serve`)
+  serves as before; `config` / `slices` / `events` answer without
+  connecting. It reads `.env` from the working directory (the process
+  wins), reads no variable itself (every setting is a slice's section;
+  `PARTON_ADDR` is its own), and commits `examples/parton-server/.env.example`,
+  which a test keeps equal to `parton-server config example`.
+
+**Who is affected.**
+
+- Apps calling `SeaOrmSlice::from_env()` / `SpiceDbSlice::from_env()` with
+  the variable unset: the error moves from the constructor to the slice's
+  load (`LoadReport::failures`). An app whose jam is `isolated_env()` and
+  that relied on `from_env` reading the process must now set the values on
+  the jam.
+- Apps on `TemporalSlice::from_env()`: the jam's `PARTON_TEMPORAL_QUEUES`
+  etc. now apply without `poll_from_env`, and unset polls **every** queue
+  the slices contribute (before: only the listed ones). Pass
+  `.poll(QueueSet::Listed)` to keep the old set.
+- `SpiceDbSlice::from_config`'s error is now a `SectionError` naming
+  `PARTON_SPICEDB_ENDPOINT` / `PARTON_SPICEDB_PRESHARED_KEY`.
+- A slice adding a `config` subcommand now fails `CliSlice::command`.
+- `parton-server`: `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` are no longer
+  required (unset: the SDK's config, else `localhost:7233` / `default`).
+- Nothing else: every old variable name still works. The Temporal SDK may
+  still read `TEMPORAL_*` itself (`TemporalSlice::from_env`); those are
+  Temporal's names, not aliases.
+
+**What to do.**
+
+- Prefer the `PARTON_*` names in deployments and `.env` files;
+  `parton-server config check` (or your app's) lists every deprecated name
+  in use and every unknown `PARTON_*` variable.
+- Add `sandwich`'s `dotenv` feature and `Jam::dotenv_optional(".env")` (or
+  `Env::dotenv_optional`) if your app wants `.env` files.
+- Build optional slices with their `from_env()` and list their sections on
+  your `CliSlice` (`.section::<T>()`), then generate your `.env.example`
+  with `config example` and test it stays current (see
+  `examples/parton-server/tests/env_example.rs`).
+
+**What to search for:** `from_env()` in your `main`, `isolated_env()` jams
+using `from_env`, `std::env::var(` reading parton settings, `"config"`
+subcommands, `TemporalSlice::from_env` without `.poll(..)`.
+
+| Old name (still read) | Canonical name | Read by |
+|---|---|---|
+| `DATABASE_URL` | `PARTON_DATABASE_URL` | parton-sea-orm, examples |
+| `TEMPORAL_ADDRESS` | `PARTON_TEMPORAL_ADDRESS` | parton-temporal, examples |
+| `TEMPORAL_NAMESPACE` | `PARTON_TEMPORAL_NAMESPACE` | parton-temporal, examples |
+| `SPICEDB_ENDPOINT` | `PARTON_SPICEDB_ENDPOINT` | parton-spicedb |
+| `SPICEDB_PRESHARED_KEY` | `PARTON_SPICEDB_PRESHARED_KEY` | parton-spicedb |
+| `SMTP_HOST` | `PARTON_SMTP_HOST` | parton-email, parton-server |
+| `SMTP_PORT` | `PARTON_SMTP_PORT` | parton-email |
+| `SMTP_SECURITY` | `PARTON_SMTP_SECURITY` | parton-email |
+| `SMTP_USERNAME` | `PARTON_SMTP_USERNAME` | parton-email |
+| `SMTP_PASSWORD` | `PARTON_SMTP_PASSWORD` | parton-email |
+| `EMAIL_FROM` | `PARTON_EMAIL_FROM` | parton-email |
+| `EMAIL_TEMPLATES` | `PARTON_EMAIL_TEMPLATES` | parton-server |
+| `OIDC_ISSUER` | `PARTON_OIDC_ISSUER` | parton-server (axum-oauth) |
+| `OIDC_CLIENT_ID` | `PARTON_OIDC_CLIENT_ID` | parton-server (axum-oauth) |
+| `OIDC_CLIENT_SECRET` | `PARTON_OIDC_CLIENT_SECRET` | parton-server (axum-oauth) |
+| `OIDC_REDIRECT` | `PARTON_OIDC_REDIRECT` | parton-server (axum-oauth) |
+| `S3_ENDPOINT` | `PARTON_S3_ENDPOINT` | parton-files, parton-server |
+| `S3_PUBLIC_ENDPOINT` | `PARTON_S3_PUBLIC_ENDPOINT` | parton-files |
+| `S3_BUCKET` | `PARTON_S3_BUCKET` | parton-files |
+| `S3_REGION` | `PARTON_S3_REGION` | parton-files |
+| `S3_ACCESS_KEY_ID` | `PARTON_S3_ACCESS_KEY_ID` | parton-files |
+| `S3_SECRET_ACCESS_KEY` | `PARTON_S3_SECRET_ACCESS_KEY` | parton-files |
+| `S3_CONNECT_TIMEOUT` | `PARTON_S3_CONNECT_TIMEOUT` | parton-files |
+| `S3_READ_TIMEOUT` | `PARTON_S3_READ_TIMEOUT` | parton-files |
+| `S3_REQUEST_TIMEOUT` | `PARTON_S3_REQUEST_TIMEOUT` | parton-files |
+| `REDIS_URL` | `PARTON_REDIS_URL` | parton-axum (`redis`) |
+| `TRUSTED_PROXIES` | `PARTON_TRUSTED_PROXIES` (already read first) | parton-axum |
+| `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-server (parton-cors) |
+| `AUTHZ_FILE` | `PARTON_AUTHZ_FILE` | parton-server (parton-authz) |
+| `RESET_URL` | `PARTON_RESET_URL` | parton-server (auth-local) |
+| `ADDR` | `PARTON_ADDR` | examples (parton-axum's bind address) |
+
+
+Already canonical: `PARTON_SIGNING_KEY`, `PARTON_DB_CONNECT_TIMEOUT`,
+`PARTON_DDL_*`, `PARTON_HTTP_*`, `PARTON_SPICEDB_CONNECT_TIMEOUT`,
+`PARTON_TEMPORAL_*`, `PARTON_RECORD_HISTORIES`.
 
 ---
 

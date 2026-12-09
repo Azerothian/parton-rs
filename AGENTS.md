@@ -35,6 +35,19 @@ use: the environment, the `PARTON_*` naming policy and the startup checks.
   purpose and re-run every test. Tests take sandwich's `testing` feature as a
   dev-dependency only, and use `sandwich::testing::run` / `start_fails` /
   `load_fails` where it saves load/start/shutdown boilerplate.
+- The pin has since moved to `c179d64` (`.env` files through the `dotenv`
+  feature, variable aliases, field metadata and the `Loaf::sections`
+  registry the `parton-cli config` commands read).
+- A slice's `from_env()` reads its section from the jam at `LOAD` (the
+  process, a `.env` file, `Jam::with_env`), and a missing required value
+  fails that slice's load naming the `PARTON_*` variable; `new(..)` never
+  reads the environment. Hand-written sections list their `fields()` and
+  `field_values()` (secrets as `***`) so `parton-cli config` sees them.
+  Keep the alias cases in `tests/config.rs` of `parton-sea-orm`,
+  `parton-spicedb` and `parton-temporal` (old name still read, canonical
+  name winning in the same layer, the report naming every variable), their
+  `from_env` cases, and parton-temporalize's
+  `from_env_reads_the_apps_signing_key_at_load`.
 - New env-driven settings are sandwich config sections (`#[derive(Section)]`,
   declared with `#[slice(sections(..))]`): the environment is read through
   the jam, credentials are `Secret<T>`, and a bad value fails the slice at
