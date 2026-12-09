@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use parton_temporal::{
     QueueSet, ScheduleSpec, TemporalClient, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED,
-    TEMPORAL_QUEUES, TEMPORAL_SCHEDULES, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
+    TEMPORAL_HOLD, TEMPORAL_QUEUES, TEMPORAL_SCHEDULES, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
 };
 use sandwich::{events, slice, Dep, Error, Jam, LoadError, Loaf, ResultExt};
 use temporalio_client::{NamespacedClient, WorkflowGetResultOptions, WorkflowStartOptions};
@@ -192,6 +192,88 @@ async fn start(address: &str, namespace: &str, queue: &str) -> (Loaf, Arc<Greete
 }
 
 // ----- tests with a server ----------------------------------------------------------
+
+/// Holds the workers while its flag is set, as `parton-sea-orm` does while
+/// a security startup DDL is deferred (`PARTON_DDL_ALLOW_STALE`).
+struct Hold(AtomicBool);
+
+#[slice(name = "hold", depends(TemporalSlice))]
+impl Hold {
+    #[on(TEMPORAL_HOLD)]
+    async fn hold(self: Arc<Self>, mut why: Vec<String>) -> Result<Vec<String>, Error> {
+        if self.0.load(Ordering::SeqCst) {
+            why.push("held by the test".into());
+        }
+        Ok(why)
+    }
+}
+
+/// A process whose start is held (a security startup DDL deferred) starts
+/// but does not poll: no worker runs until nothing holds it, then the
+/// workers start and run work.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_workers_start_only_once_nothing_holds_them() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let queue = unique("parton-held");
+    let greeter = Arc::new(Greeter::new(&queue));
+    let hold = Arc::new(Hold(AtomicBool::new(true)));
+    let (loaf, report) = Jam::new("t")
+        .slice_arc(greeter.clone())
+        .slice_arc(hold.clone())
+        .slice(
+            TemporalSlice::connect(&address, &namespace)
+                .unwrap()
+                .worker(&queue)
+                .shutdown_timeout(Duration::from_secs(20)),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(temporal.running_workers().is_empty(), "polling while held");
+    assert!(
+        !greeter
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("workers:")),
+        "{:?}",
+        greeter.events.lock().unwrap()
+    );
+
+    hold.0.store(false, Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    while temporal.running_workers().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(15), "never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(temporal.running_workers(), std::slice::from_ref(&queue));
+    let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+    let handle = client
+        .start_workflow(
+            GreetWorkflow::run,
+            "Held".to_string(),
+            WorkflowStartOptions::new(queue.as_str(), unique("wf").as_str()).build(),
+        )
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.get_result(WorkflowGetResultOptions::default()),
+    )
+    .await
+    .expect("workflow finished in time")
+    .unwrap();
+    assert_eq!(result, "Hello, Held!");
+    loaf.shutdown().await.unwrap();
+    assert!(temporal.running_workers().is_empty());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_a_workflow_whose_activity_uses_a_slice() {

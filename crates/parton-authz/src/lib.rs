@@ -95,7 +95,7 @@ use gqlize::ormize::Registry;
 use parton_cli::{ArgMatches, CliOutcome, Command, CLI_CONFIGURE, CLI_RUN};
 use parton_data::{doc_hash, role, site, site_role, DataSlice};
 use parton_sea_orm::ddl::{
-    is_lock_timeout_message, lock_timeout_sql, retry_pause, DDL_ATTEMPTS, DDL_LOCK_TIMEOUT,
+    lock_timeout_sql, run_at_start, DdlClass, DdlOutcome, DdlSettings, DDL_LOCK_TIMEOUT,
 };
 use parton_sea_orm::SeaOrmSlice;
 use parton_spicedb::copy::{CopyFollower, RelationCopy, SubjectSource};
@@ -864,38 +864,70 @@ impl AuthzFile {
                 .changes
                 .push(format!("~ row policies ({})", tables.join(", ")));
             if !dry_run {
-                // the policies' DDL locks every table they cover: under a
-                // lock timeout, retried, so a long transaction on one makes
-                // this start fail rather than queue every request behind it
-                let mut attempt = 1;
-                loop {
-                    let txn = env.db.begin().await.map_err(AuthzFileError::failed)?;
-                    let out = async {
-                        exec(&txn, &lock_timeout_sql(DDL_LOCK_TIMEOUT)).await?;
-                        exec(&txn, &sql).await?;
-                        query(
-                            &txn,
-                            "INSERT INTO authz_file_state (source, policies_sha) VALUES ($1, $2) \
-                             ON CONFLICT (source) DO UPDATE SET policies_sha = EXCLUDED.policies_sha",
-                            vec![env.source.into(), sha.clone().into()],
-                        )
-                        .await
-                    }
-                    .await;
-                    match out {
-                        Ok(_) => {
-                            txn.commit().await.map_err(AuthzFileError::failed)?;
-                            break;
-                        }
-                        Err(e) => {
-                            txn.rollback().await.ok();
-                            if attempt >= DDL_ATTEMPTS || !is_lock_timeout_message(&e.to_string()) {
-                                return Err(e);
+                // the policies' DDL locks every table they cover: security
+                // startup DDL (`parton_sea_orm::ddl::run_at_start`), each try
+                // under a short lock timeout, retried with backoff until the
+                // deadline, so a long transaction on one makes this start
+                // fail (or, with PARTON_DDL_ALLOW_STALE, start unhealthy with
+                // the old policies and retry in the background) rather than
+                // queue every request behind it
+                let (db, sql, source, sha) = (
+                    env.db.clone(),
+                    sql.clone(),
+                    env.source.to_string(),
+                    sha.clone(),
+                );
+                let once = move || {
+                    let (db, sql, source, sha) =
+                        (db.clone(), sql.clone(), source.clone(), sha.clone());
+                    async move {
+                        let txn = db.begin().await?;
+                        let out = async {
+                            txn.execute_unprepared(&lock_timeout_sql(DDL_LOCK_TIMEOUT))
+                                .await?;
+                            // another process may have applied them meanwhile
+                            let stored = txn
+                                .query_one_raw(Statement::from_sql_and_values(
+                                    DbBackend::Postgres,
+                                    "SELECT policies_sha FROM authz_file_state WHERE source = $1",
+                                    [source.clone().into()],
+                                ))
+                                .await?
+                                .and_then(|r| r.try_get::<String>("", "policies_sha").ok());
+                            if stored.as_deref() == Some(sha.as_str()) {
+                                return Ok(());
                             }
-                            attempt += 1;
-                            retry_pause(attempt).await;
+                            txn.execute_unprepared(&sql).await?;
+                            txn.execute_raw(Statement::from_sql_and_values(
+                                DbBackend::Postgres,
+                                "INSERT INTO authz_file_state (source, policies_sha) VALUES ($1, $2) \
+                                 ON CONFLICT (source) DO UPDATE SET policies_sha = EXCLUDED.policies_sha",
+                                [source.clone().into(), sha.clone().into()],
+                            ))
+                            .await?;
+                            Ok::<(), sea_orm::DbErr>(())
+                        }
+                        .await;
+                        match out {
+                            Ok(()) => txn.commit().await,
+                            Err(e) => {
+                                txn.rollback().await.ok();
+                                Err(e)
+                            }
                         }
                     }
+                };
+                let out = run_at_start(
+                    format!("authz.policies.{}", env.source),
+                    DdlClass::Security,
+                    once,
+                )
+                .await
+                .map_err(AuthzFileError::failed)?;
+                if let DdlOutcome::Deferred(why) = out {
+                    report.changes.push(format!(
+                        "! row policies deferred (tables locked; the old ones stay, unhealthy until applied): {why}"
+                    ));
                 }
             }
         }
@@ -1531,6 +1563,7 @@ pub struct AuthzFileSlice {
     base: Arc<dyn Fn(RlsPolicies) -> RlsPolicies + Send + Sync>,
     last: Mutex<Option<Report>>,
     follow: Option<CopyFollower>,
+    ddl: DdlSettings,
 }
 
 #[slice(name = NAME, depends(DataSlice, SpiceDbSlice))]
@@ -1543,8 +1576,17 @@ impl AuthzFileSlice {
             base: Arc::new(|p| p),
             last: Mutex::new(None),
             follow: Some(CopyFollower::new(file.copies())),
+            ddl: DdlSettings::default(),
             file,
         }
+    }
+
+    /// The deadline and allow-stale of the startup DDL an apply runs (the
+    /// copy triggers and functions, the row policies), before the process's
+    /// (`parton_sea_orm::ddl`).
+    pub fn ddl_settings(mut self, s: DdlSettings) -> Self {
+        self.ddl = s;
+        self
     }
 
     /// Follow the copies' tables at run time (default on): from `READY`
@@ -1635,9 +1677,7 @@ impl AuthzFileSlice {
             model_policies: self.model_policies,
             source: &self.source,
         };
-        let report = self
-            .file
-            .apply(&env, dry_run)
+        let report = parton_sea_orm::ddl::scoped(self.ddl, self.file.apply(&env, dry_run))
             .await
             .map_err(Error::handler)?;
         if !dry_run {

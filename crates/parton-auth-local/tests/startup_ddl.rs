@@ -10,15 +10,17 @@
 //!
 //! The skip checks more than the marker: a trigger disabled out of band, a
 //! function body or grant replaced out of band, are put back by the next
-//! start. And a security DDL that stays locked at a start refuses it, or
-//! (allowed) starts it unhealthy until the background retry applies it.
+//! start, and so are a grant to a named role and an owner changed. A
+//! security DDL that stays locked at a start refuses it, or (allowed)
+//! starts it unhealthy until the background retry applies it. An older
+//! build never replaces a newer version; a newer one restores itself.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parton_auth_local::disable_trigger_ddl;
 use parton_healthz::HealthzSlice;
-use parton_sea_orm::ddl::{self, DdlOutcome, StartupDdl};
+use parton_sea_orm::ddl::{self, DdlOutcome, DdlStatus, StartupDdl};
 use parton_sea_orm::{Db, SeaOrmSlice, DB_READY};
 use sandwich::{slice, Error, Jam, ResultExt};
 use sea_orm::{ConnectionTrait, Database, DbBackend, Statement, TransactionTrait};
@@ -266,6 +268,145 @@ async fn a_restart_puts_back_a_disabled_trigger_or_a_replaced_function() {
         "false"
     );
     assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Current);
+
+    // executable by a named role (the request role, say) out of band, and
+    // the function given to it: the grant is taken back and the function
+    // given back to the system
+    let role = format!("auth_local_probe_{}", std::process::id());
+    admin
+        .execute_unprepared(&format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN \
+             CREATE ROLE \"{role}\" NOLOGIN; END IF; END $$"
+        ))
+        .await
+        .unwrap();
+    let me = text(&db, "SELECT current_user::text AS v").await;
+    let can = format!(
+        "SELECT has_function_privilege('{role}', 'auth_local_revoke_resets()', 'EXECUTE')::text AS v"
+    );
+    let owner =
+        "SELECT pg_get_userbyid(proowner)::text AS v FROM pg_proc WHERE proname = 'auth_local_revoke_resets'";
+    db.execute_unprepared(&format!(
+        "GRANT EXECUTE ON FUNCTION auth_local_revoke_resets() TO \"{role}\""
+    ))
+    .await
+    .unwrap();
+    assert_eq!(text(&db, &can).await, "true");
+    assert!(
+        !ddl.state(&db).await.unwrap().0,
+        "a grant to a role is current"
+    );
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(text(&db, &can).await, "false");
+    db.execute_unprepared(&format!(
+        "ALTER FUNCTION auth_local_revoke_resets() OWNER TO \"{role}\""
+    ))
+    .await
+    .unwrap();
+    assert_eq!(text(&db, owner).await, role);
+    assert_eq!(text(&db, &can).await, "true", "the owner can run it");
+    assert!(
+        !ddl.state(&db).await.unwrap().0,
+        "a changed owner is current"
+    );
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(text(&db, owner).await, me);
+    assert_eq!(text(&db, &can).await, "false");
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Current);
+    drop_db(&admin, db, &name).await;
+    admin
+        .execute_unprepared(&format!("DROP ROLE IF EXISTS \"{role}\""))
+        .await
+        .unwrap();
+}
+
+/// Versions: an older build starting after a newer one never replaces its
+/// DDL (it starts when the newer one says it may, else its start is
+/// refused); a newer build starting after a downgrade (an old build from
+/// before versions, or a rollback that allowed it) puts its own back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_build_never_downgrades_and_a_newer_one_restores() {
+    let Some((admin, db, _, name)) = scratch("versions").await else {
+        return;
+    };
+    let old = disable_trigger_ddl();
+    let new = old
+        .clone()
+        .with_sql(format!("{}\n-- version 2", old.sql()))
+        .version(2);
+    let trigger_marker = || {
+        text(
+            &db,
+            "SELECT obj_description(t.oid, 'pg_trigger') AS v FROM pg_trigger t \
+             WHERE tgname = 'auth_local_disabled_resets'",
+        )
+    };
+    let is = |comment: String, marker: &str| comment.starts_with(&format!("{marker} "));
+    assert_eq!(new.ensure_at_start(&db).await.unwrap(), DdlOutcome::Applied);
+    let new_marker = new.markers()[1].clone();
+    assert!(new_marker.contains(" v2/2 "), "{new_marker}");
+    assert!(is(trigger_marker().await, &new_marker));
+
+    // the old build (version 1) starts: the newer version is not
+    // compatible with it (2 from 2): refused, nothing replaced
+    let e = old
+        .clone()
+        .ensure_at_start(&db)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("not compatible") && e.contains("start refused"),
+        "{e}"
+    );
+    assert!(is(trigger_marker().await, &new_marker));
+    assert_eq!(
+        old.status(&db).await.unwrap(),
+        DdlStatus::Newer {
+            installed: 2,
+            compatible_from: 2
+        }
+    );
+    // a version 2 that lets version 1 run: the old build starts, and
+    // leaves it as it is
+    let lenient = new.clone().compatible_from(1);
+    assert_eq!(lenient.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(
+        old.clone().ensure_at_start(&db).await.unwrap(),
+        DdlOutcome::Newer {
+            installed: 2,
+            compatible: true
+        }
+    );
+    assert!(is(trigger_marker().await, &lenient.markers()[1]));
+
+    // a downgrade happened anyway (a rollback that allowed it): the newer
+    // build's next start puts its own back
+    assert_eq!(
+        old.clone().allow_downgrade(true).ensure(&db).await.unwrap(),
+        DdlOutcome::Applied
+    );
+    assert!(is(trigger_marker().await, &old.markers()[1]));
+    assert_eq!(
+        new.status(&db).await.unwrap(),
+        DdlStatus::Older { installed: 1 }
+    );
+    assert_eq!(new.ensure_at_start(&db).await.unwrap(), DdlOutcome::Applied);
+    assert!(is(trigger_marker().await, &new_marker));
+    // and an old build from before versions (a marker with no version)
+    db.execute_unprepared(&format!(
+        "COMMENT ON TRIGGER auth_local_disabled_resets ON users IS 'parton-ddl {} 0123 4567'",
+        old.name()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        new.status(&db).await.unwrap(),
+        DdlStatus::Older { installed: 0 }
+    );
+    assert_eq!(new.ensure_at_start(&db).await.unwrap(), DdlOutcome::Applied);
+    assert!(is(trigger_marker().await, &new_marker));
+    assert_eq!(new.ensure_at_start(&db).await.unwrap(), DdlOutcome::Current);
     drop_db(&admin, db, &name).await;
 }
 
@@ -307,7 +448,8 @@ async fn a_deferred_security_ddl_refuses_the_start_or_starts_unhealthy() {
         disable_trigger_ddl().ensure(&db).await.unwrap(),
         DdlOutcome::Applied
     );
-    let installed = disable_trigger_ddl().marker();
+    // the trigger's marker (its part's: the second)
+    let installed = disable_trigger_ddl().markers()[1].clone();
     let changed = disable_trigger_ddl()
         .with_sql(format!("{}\n-- another build", disable_trigger_ddl().sql()))
         .lock_timeout(Duration::from_millis(300))
@@ -316,11 +458,11 @@ async fn a_deferred_security_ddl_refuses_the_start_or_starts_unhealthy() {
     let marker = || {
         text(
             &db,
-            "SELECT split_part(obj_description(t.oid, 'pg_trigger'), ' ', 3) AS v \
+            "SELECT split_part(obj_description(t.oid, 'pg_trigger'), ' ', 4) AS v \
              FROM pg_trigger t WHERE tgname = 'auth_local_disabled_resets'",
         )
     };
-    let digest = |m: &str| m.split(' ').nth(2).unwrap().to_string();
+    let digest = |m: &str| m.split(' ').nth(3).unwrap().to_string();
     assert_eq!(marker().await, digest(&installed));
 
     // a login's transaction, open on `users`
@@ -366,6 +508,19 @@ async fn a_deferred_security_ddl_refuses_the_start_or_starts_unhealthy() {
         ddl::deferred()
     );
     assert!(!parton_healthz::check(&loaf).await, "healthy while stale");
+    // and its Temporal workers held (`parton-temporal`'s hold chain)
+    let held = loaf
+        .execute(
+            sandwich::Event::<Vec<String>>::new("temporal:hold"),
+            Vec::new(),
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(
+        held.iter().any(|w| w.contains(changed.name())),
+        "workers not held: {held:?}"
+    );
     assert_eq!(marker().await, digest(&installed));
 
     // the login ends: the background retry applies it, the app turns healthy
@@ -382,7 +537,16 @@ async fn a_deferred_security_ddl_refuses_the_start_or_starts_unhealthy() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert_eq!(marker().await, digest(&changed.marker()));
+    assert_eq!(marker().await, digest(&changed.markers()[1]));
+    let held = loaf
+        .execute(
+            sandwich::Event::<Vec<String>>::new("temporal:hold"),
+            Vec::new(),
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(held.is_empty(), "still held: {held:?}");
     assert_eq!(changed.ensure(&db).await.unwrap(), DdlOutcome::Current);
     loaf.shutdown().await.unwrap();
     drop_db(&admin, db, &name).await;

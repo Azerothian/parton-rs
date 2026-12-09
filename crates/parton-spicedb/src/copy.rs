@@ -37,7 +37,8 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 
 use parton_sea_orm::ddl::{
-    lock_timeout_sql, retry_lock_timeout, DdlObject, StartupDdl, DDL_LOCK_TIMEOUT,
+    lock_timeout_sql, run_at_start, DdlClass, DdlObject, DdlOutcome, DdlStatus, StartupDdl,
+    DDL_LOCK_TIMEOUT,
 };
 
 use crate::client::{Authz, Consistency, Filter, Object, Rel, Subject, Update};
@@ -594,21 +595,42 @@ pub const QUEUE_TABLE: &str = "authz_copy_queue";
 pub const PENDING_TABLE: &str = "authz_copy_pending";
 
 /// The version of the copy DDL (the trigger function, the revoke and add
-/// functions, and the rule format they read). [`ensure_queue_ddl`]
-/// installs the functions only over an older version (recorded in
-/// `authz_copy_ddl`), never over a newer one and never again over the same
-/// one, so processes of two versions running at once (a rolling deploy)
-/// never replace each other's functions back and forth. The functions read
-/// only the revoke rules of this version (`authz_revoke_rules.version`).
-pub const COPY_DDL_VERSION: i32 = 4;
+/// functions, and the rule format they read): the [`StartupDdl`] version of
+/// [`ensure_queue_ddl`]'s functions, which never replaces a newer version's
+/// (see `parton_sea_orm::ddl`), so processes of two versions running at
+/// once (a rolling deploy) never replace each other's functions back and
+/// forth. Also recorded in `authz_copy_ddl` for processes from before the
+/// markers carried versions (they install only over an older one there).
+/// The functions read only the revoke rules of this version
+/// (`authz_revoke_rules.version`).
+pub const COPY_DDL_VERSION: i32 = 5;
 
-/// The tables (idempotent, every version).
-const QUEUE_TABLES: &str = r#"
+/// The oldest version whose processes may run with this one's functions
+/// installed: an older process's triggers call them as they are (the
+/// signatures are unchanged), and the rules they read are written by this
+/// version's materializer.
+const COPY_DDL_COMPATIBLE_FROM: u32 = 4;
+
+/// The tables, one part each (idempotent, every version; a part runs only
+/// when its objects are not current: `ALTER TABLE ... ADD COLUMN IF NOT
+/// EXISTS` takes `ACCESS EXCLUSIVE` even when there is nothing to add).
+/// Each is owned by the system and granted to nobody else.
+const QUEUE_TABLES: [(&str, &[&str], &str); 5] = [
+    (
+        "authz_copy_ddl",
+        &[],
+        r#"
 CREATE TABLE IF NOT EXISTS authz_copy_ddl (
   id int PRIMARY KEY CHECK (id = 1),
   version int NOT NULL
 );
 REVOKE ALL ON authz_copy_ddl FROM PUBLIC;
+"#,
+    ),
+    (
+        "authz_copy_queue",
+        &["authz_copy_queue_copy"],
+        r#"
 CREATE TABLE IF NOT EXISTS authz_copy_queue (
   id bigserial PRIMARY KEY,
   copy text NOT NULL,
@@ -617,6 +639,12 @@ CREATE TABLE IF NOT EXISTS authz_copy_queue (
 );
 CREATE INDEX IF NOT EXISTS authz_copy_queue_copy ON authz_copy_queue (copy, id);
 REVOKE ALL ON authz_copy_queue FROM PUBLIC;
+"#,
+    ),
+    (
+        "authz_copy_pending",
+        &["authz_copy_pending_key"],
+        r#"
 CREATE TABLE IF NOT EXISTS authz_copy_pending (
   id bigserial PRIMARY KEY,
   copy text NOT NULL,
@@ -629,12 +657,24 @@ ALTER TABLE authz_copy_pending ADD COLUMN IF NOT EXISTS applied_token text;
 ALTER TABLE authz_copy_pending ADD COLUMN IF NOT EXISTS applied_fence text;
 CREATE INDEX IF NOT EXISTS authz_copy_pending_key ON authz_copy_pending (copy, resource);
 REVOKE ALL ON authz_copy_pending FROM PUBLIC;
+"#,
+    ),
+    (
+        "authz_revoke_rule_sets",
+        &[],
+        r#"
 CREATE TABLE IF NOT EXISTS authz_revoke_rule_sets (
   digest text PRIMARY KEY,
   version int NOT NULL,
   seen_at timestamptz NOT NULL DEFAULT now()
 );
 REVOKE ALL ON authz_revoke_rule_sets FROM PUBLIC;
+"#,
+    ),
+    (
+        "authz_revoke_rules",
+        &["authz_revoke_rules_rel"],
+        r#"
 CREATE TABLE IF NOT EXISTS authz_revoke_rules (
   digest text NOT NULL REFERENCES authz_revoke_rule_sets (digest) ON DELETE CASCADE,
   version int NOT NULL,
@@ -649,7 +689,9 @@ CREATE TABLE IF NOT EXISTS authz_revoke_rules (
 );
 CREATE INDEX IF NOT EXISTS authz_revoke_rules_rel ON authz_revoke_rules (resource_type, relation, user_type);
 REVOKE ALL ON authz_revoke_rules FROM PUBLIC;
-"#;
+"#,
+    ),
+];
 
 /// The functions of [`COPY_DDL_VERSION`] (installed by [`ensure_queue_ddl`]
 /// over an older version only).
@@ -1067,56 +1109,43 @@ fn set_functions() -> String {
     SET_FUNCTIONS.replace("{V}", &COPY_DDL_VERSION.to_string())
 }
 
-/// Install the copy tables (idempotent) and, unless a version at least as
-/// new is installed already, the functions of [`COPY_DDL_VERSION`], in one
-/// transaction (a savepoint inside `db`'s) under an advisory lock (concurrent
-/// `CREATE OR REPLACE` collide). Returns whether the functions were
-/// (re)installed. Shared with the materializer, which writes the revoke rules
-/// on `READY` (it alone knows which sets a relation feeds). Postgres only.
-///
-/// A start where nothing changed (this version recorded, its functions
-/// installed and each carrying this build's marker and its own fingerprint:
-/// [`queue_ddl`]) reads the catalog only: no lock on the queue tables, which the copies'
-/// triggers write in requests. Otherwise it runs under a lock timeout
-/// ([`parton_sea_orm::ddl::DDL_LOCK_TIMEOUT`]), retried, then fails (the
-/// start fails: security DDL). A function changed out of band (body or
-/// grants) is reinstalled here and by [`repair_queue_functions`].
-pub async fn ensure_queue_ddl<C: ConnectionTrait + TransactionTrait>(
-    db: &C,
-) -> Result<bool, sea_orm::DbErr> {
-    if queue_ddl_current(db).await? {
-        return Ok(false);
+/// The copy tables as one [`StartupDdl`] (security: their grants), a part
+/// per table.
+pub fn tables_ddl() -> StartupDdl {
+    let mut ddl: Option<StartupDdl> = None;
+    for (table, indexes, sql) in QUEUE_TABLES {
+        let mut objects = vec![DdlObject::table(table)];
+        objects.extend(indexes.iter().map(|i| DdlObject::index(*i)));
+        ddl = Some(match ddl {
+            None => StartupDdl::new("authz.copy.tables", sql, objects),
+            Some(d) => d.then(sql, objects),
+        });
     }
-    retry_lock_timeout(|| async {
-        let txn = db.begin().await?;
-        match queue_ddl_in(&txn).await {
-            Ok(installed) => {
-                txn.commit().await?;
-                Ok(installed)
-            }
-            Err(e) => {
-                txn.rollback().await.ok();
-                Err(e)
-            }
-        }
-    })
-    .await
+    ddl.expect("tables").version(1).compatible_from(1)
 }
 
-/// The copy functions of this build as one [`StartupDdl`] (never run as
-/// such: [`ensure_queue_ddl`] installs them by version): its marker and the
-/// functions' fingerprints (their definitions and grants) say whether what
-/// is installed is exactly this build's, so a function replaced or granted
-/// out of band is put back.
-fn queue_ddl() -> StartupDdl {
+/// The copy functions of this build as one [`StartupDdl`] of version
+/// [`COPY_DDL_VERSION`] (security; its marker covers the functions' SQL
+/// only, not the tables'): its marker and the functions' fingerprints
+/// (their definitions, owner and grants) say whether what is installed is
+/// exactly this build's, so a function replaced, granted or given away out
+/// of band is put back, and a newer version's is left alone.
+pub fn functions_ddl() -> StartupDdl {
     StartupDdl::new(
         "authz.copy",
-        format!("{QUEUE_TABLES}{}{}", queue_functions(), set_functions()),
+        format!(
+            "{}{}\nINSERT INTO authz_copy_ddl (id, version) VALUES (1, {COPY_DDL_VERSION}) \
+             ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version;",
+            queue_functions(),
+            set_functions()
+        ),
         COPY_FUNCTIONS
             .iter()
             .map(|f| DdlObject::function(*f))
             .collect(),
     )
+    .version(COPY_DDL_VERSION.unsigned_abs())
+    .compatible_from(COPY_DDL_COMPATIBLE_FROM)
 }
 
 /// Every function of [`QUEUE_FUNCTIONS`] and [`SET_FUNCTIONS`].
@@ -1129,175 +1158,53 @@ const COPY_FUNCTIONS: [&str; 6] = [
     "parton_authz_add_set(text[], text[], text[], text, text[], bigint)",
 ];
 
-/// Whether [`ensure_queue_ddl`] has nothing to do (catalog reads only).
-async fn queue_ddl_current<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
-    let row = db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT to_regclass('public.authz_copy_ddl') IS NOT NULL AS t",
-        ))
-        .await?;
-    let table = row
-        .as_ref()
-        .and_then(|r| r.try_get::<bool>("", "t").ok())
-        .unwrap_or(false);
-    if !(table && queue_ddl().state(db).await?.0) {
-        return Ok(false);
-    }
-    let have: Option<i32> = db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT version FROM authz_copy_ddl WHERE id = 1",
-        ))
-        .await?
-        .and_then(|r| r.try_get::<i32>("", "version").ok());
-    Ok(have == Some(COPY_DDL_VERSION) && functions_are_mine(db).await?)
+/// Install the copy tables ([`tables_ddl`]) and the functions of
+/// [`COPY_DDL_VERSION`] ([`functions_ddl`]) with
+/// [`StartupDdl::ensure_at_start`], like every other security DDL: skipped
+/// when current (catalog reads only: no lock on the queue tables, which the
+/// copies' triggers write in requests); a newer version's functions are
+/// left alone (an incompatible one refuses the start); otherwise run under
+/// a lock timeout, retried with backoff until the deadline, then the start
+/// fails unless `PARTON_DDL_ALLOW_STALE` (unhealthy, retried in the
+/// background). A function changed out of band (body, owner or grants) is
+/// put back here and by [`repair_queue_functions`]. Returns whether the
+/// functions were (re)installed. Shared with the materializer, which writes
+/// the revoke rules on `READY` (it alone knows which sets a relation feeds).
+/// Postgres only.
+pub async fn ensure_queue_ddl<C>(db: &C) -> Result<bool, sea_orm::DbErr>
+where
+    C: ConnectionTrait + TransactionTrait + Clone + Send + Sync + 'static,
+{
+    tables_ddl().ensure_at_start(db).await?;
+    let out = functions_ddl().ensure_at_start(db).await?;
+    Ok(out == DdlOutcome::Applied)
 }
 
-async fn queue_ddl_in<T: ConnectionTrait>(txn: &T) -> Result<bool, sea_orm::DbErr> {
-    txn.execute_unprepared(&lock_timeout_sql(DDL_LOCK_TIMEOUT))
-        .await?;
-    txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('parton.copy.ddl'))")
-        .await?;
-    txn.execute_unprepared(QUEUE_TABLES).await?;
-    let have: Option<i32> = txn
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT version FROM authz_copy_ddl WHERE id = 1",
-        ))
-        .await?
-        .and_then(|r| r.try_get::<i32>("", "version").ok());
-    let install = have.is_none_or(|v| v < COPY_DDL_VERSION);
-    // this version's functions, changed out of band (a body or a grant)
-    let drifted = have == Some(COPY_DDL_VERSION)
-        && functions_are_mine(txn).await?
-        && !queue_ddl().state(txn).await?.0;
-    if install {
-        txn.execute_unprepared(&queue_functions()).await?;
-        txn.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "INSERT INTO authz_copy_ddl (id, version) VALUES (1, $1) \
-             ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version",
-            [COPY_DDL_VERSION.into()],
-        ))
-        .await?;
-    } else if have == Some(COPY_DDL_VERSION) && !functions_are_mine(txn).await? {
-        // a process from before the version table (v1 replaced the functions
-        // unconditionally) started again after the upgrade: put these back
-        tracing::error!(
-            mine = COPY_DDL_VERSION,
-            "copies: an older version's functions replaced these (an old process started after the upgrade); reinstalled"
-        );
-        txn.execute_unprepared(&queue_functions()).await?;
-    } else if drifted {
-        tracing::error!(
-            mine = COPY_DDL_VERSION,
-            "copies: the copy functions were changed out of band; reinstalled"
-        );
-        txn.execute_unprepared(&queue_functions()).await?;
-    } else if have.is_some_and(|v| v > COPY_DDL_VERSION) {
-        tracing::info!(
-            installed = have,
-            mine = COPY_DDL_VERSION,
-            "copies: a newer version's functions are installed; left as they are"
-        );
-    }
-    txn.execute_unprepared(&set_functions()).await?;
-    if have.is_none_or(|v| v <= COPY_DDL_VERSION) {
-        // this build's functions: marked with their fingerprints
-        queue_ddl().mark(txn).await?;
-    }
-    Ok(install)
-}
-
-/// The marker [`QUEUE_FUNCTIONS`]' trigger function carries.
-fn ddl_marker() -> String {
-    format!("-- parton-copy-ddl {COPY_DDL_VERSION}\n")
-}
-
-/// Whether the installed trigger function is this version's (it carries
-/// the version's marker; one from before the version table does not).
-async fn functions_are_mine<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
-    let src: Option<String> = db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT prosrc FROM pg_proc WHERE proname = 'parton_copy_enqueue' \
-             AND pronamespace = 'public'::regnamespace",
-        ))
-        .await?
-        .and_then(|r| r.try_get::<String>("", "prosrc").ok());
-    Ok(src.is_some_and(|s| s.contains(&ddl_marker())))
-}
-
-/// Put this version's copy functions back if a process of a version from
-/// before the version table (which replaced them on every start, with no
-/// version check) replaced them after the upgrade, or one was changed out
-/// of band (its definition or grants no longer match its fingerprint).
-/// Only while this version is the one recorded; cheap (catalog reads) when
-/// nothing changed. The materializer runs it on every sweep.
+/// Put this version's copy functions back if one was changed out of band
+/// (its definition, owner or grants no longer match what this build
+/// marked it with: an edit by hand, a process from before the version
+/// table, which replaced them on every start). Functions another build
+/// installed (an older or newer version, or the same version's other text)
+/// are not this one's to judge: left to the starts. Cheap (catalog reads)
+/// when nothing changed. The materializer runs it on every sweep.
 pub async fn repair_queue_functions<C: ConnectionTrait + TransactionTrait>(
     db: &C,
 ) -> Result<bool, sea_orm::DbErr> {
-    if db.get_database_backend() != DbBackend::Postgres
-        || (functions_are_mine(db).await? && queue_functions_intact(db).await?)
-    {
+    if db.get_database_backend() != DbBackend::Postgres {
         return Ok(false);
     }
-    let txn = db.begin().await?;
-    txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('parton.copy.ddl'))")
-        .await?;
-    let have: Option<i32> = txn
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT version FROM authz_copy_ddl WHERE id = 1",
-        ))
-        .await?
-        .and_then(|r| r.try_get::<i32>("", "version").ok());
-    let repair = have == Some(COPY_DDL_VERSION)
-        && !(functions_are_mine(&txn).await? && queue_functions_intact(&txn).await?);
-    if repair {
-        tracing::error!(
-            mine = COPY_DDL_VERSION,
-            "copies: the copy functions were replaced (an old process started after the upgrade, \
-             or a change out of band); reinstalled"
-        );
-        txn.execute_unprepared(&queue_functions()).await?;
-        txn.execute_unprepared(&set_functions()).await?;
-        queue_ddl().mark(&txn).await?;
+    let ddl = functions_ddl();
+    if ddl.status(db).await? != DdlStatus::Drifted {
+        return Ok(false);
     }
-    txn.commit().await?;
-    Ok(repair)
+    // `CREATE OR REPLACE FUNCTION` takes no table lock
+    Ok(ddl.ensure(db).await? == DdlOutcome::Applied)
 }
 
-/// Whether the copy functions match the fingerprints they were marked with
-/// (unmarked, as before the marks: taken as intact, the version check
-/// decides).
-async fn queue_functions_intact<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
-    let ddl = queue_ddl();
-    if ddl.state(db).await?.0 {
-        return Ok(true);
-    }
-    // marked by another build (another marker) or never: not ours to judge
-    let marker = ddl.marker();
-    let row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT count(*) FILTER (WHERE starts_with(coalesce(obj_description(to_regprocedure(f), 'pg_proc'), ''), $2))::bigint AS n \
-             FROM unnest($1::text[]) f",
-            [
-                COPY_FUNCTIONS
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .into(),
-                marker.into(),
-            ],
-        ))
-        .await?;
-    let marked = row
-        .and_then(|r| r.try_get::<i64>("", "n").ok())
-        .unwrap_or(0);
-    Ok(marked == 0)
+/// The marker [`QUEUE_FUNCTIONS`]' trigger function carries.
+#[cfg(test)]
+fn ddl_marker() -> String {
+    format!("-- parton-copy-ddl {COPY_DDL_VERSION}\n")
 }
 
 /// The pending removals of copy `key` (for one resource, or all) no sync
@@ -1420,47 +1327,56 @@ where
         if want.contains(&(t.clone(), n.clone())) {
             continue;
         }
+        let n0 = n.clone();
         // the copy key is the trigger's first argument
         let args: String = row.try_get("", "a").unwrap_or_default();
         let key = args.split("\\000").next().unwrap_or_default().to_string();
-        // a trigger no copy has any more (rare): under a lock timeout
-        retry_lock_timeout(|| async {
-            let txn = db.begin().await?;
-            let out = async {
-                txn.execute_unprepared(&lock_timeout_sql(DDL_LOCK_TIMEOUT))
-                    .await?;
-                txn.execute_unprepared(&format!("DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\""))
-                    .await
-            }
-            .await;
-            match out {
-                Ok(_) => txn.commit().await,
-                Err(e) => {
-                    txn.rollback().await.ok();
-                    Err(e)
+        // a trigger no copy has any more (rare): maintenance DDL (until it
+        // is dropped it queues rows nobody drains, and revokes as the old
+        // copy did: more, never less)
+        let conn = db.clone();
+        let drop = move || {
+            let (conn, t, n, key) = (conn.clone(), t.clone(), n.clone(), key.clone());
+            async move {
+                let txn = conn.begin().await?;
+                let out = async {
+                    txn.execute_unprepared(&lock_timeout_sql(DDL_LOCK_TIMEOUT))
+                        .await?;
+                    txn.execute_unprepared(&format!("DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\""))
+                        .await?;
+                    if !key.is_empty() {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DbBackend::Postgres,
+                            "DELETE FROM authz_copy_queue WHERE copy = $1",
+                            [key.into()],
+                        ))
+                        .await?;
+                    }
+                    Ok::<(), sea_orm::DbErr>(())
+                }
+                .await;
+                match out {
+                    Ok(()) => txn.commit().await,
+                    Err(e) => {
+                        txn.rollback().await.ok();
+                        Err(e)
+                    }
                 }
             }
-        })
-        .await
-        .map_err(|e| failed(&e))?;
-        if !key.is_empty() {
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "DELETE FROM authz_copy_queue WHERE copy = $1",
-                [key.into()],
-            ))
+        };
+        run_at_start(format!("copy.drop.{n0}"), DdlClass::Maintenance, drop)
             .await
             .map_err(|e| failed(&e))?;
-        }
     }
     for c in copies {
         let n = trigger_name(source, c);
         // identifiers checked by `check`; the copy key and column are plain.
         // Skipped when the trigger carries this text's marker (a start
         // where the copy did not change takes no lock on its table)
+        // `CREATE OR REPLACE TRIGGER`: `SHARE ROW EXCLUSIVE` (writers wait
+        // for it, readers never), not `DROP TRIGGER`'s `ACCESS EXCLUSIVE`
         let ddl = format!(
-            "DROP TRIGGER IF EXISTS \"{n}\" ON \"{t}\"; \
-             CREATE TRIGGER \"{n}\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
+            "CREATE OR REPLACE TRIGGER \"{n}\" AFTER INSERT OR UPDATE OR DELETE ON \"{t}\" \
              FOR EACH ROW EXECUTE FUNCTION parton_copy_enqueue('{key}', '{col}', '{rt}', '{rel}', '{st}', '{sc}', '{f}', '{ft}')",
             t = c.table,
             key = c.owns(),
@@ -1706,6 +1622,22 @@ mod tests {
             "main",
         );
         assert_ne!(n, trigger_name("authz", &f));
+    }
+
+    #[test]
+    fn the_functions_marker_covers_the_functions_only() {
+        // two builds of one version whose tables' text differs share the
+        // functions' marker: no "changed out of band" between them
+        let f = functions_ddl().sql();
+        assert!(!f.contains("CREATE TABLE"), "{f}");
+        assert!(f.contains("parton_copy_enqueue"));
+        assert!(tables_ddl()
+            .sql()
+            .contains("CREATE TABLE IF NOT EXISTS authz_copy_queue"));
+        assert_eq!(
+            functions_ddl().get_version(),
+            COPY_DDL_VERSION.unsigned_abs()
+        );
     }
 
     #[test]

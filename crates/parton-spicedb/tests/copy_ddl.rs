@@ -5,9 +5,10 @@
 
 use std::time::{Duration, Instant};
 
-use parton_sea_orm::ddl::{self, DdlObject, DdlOutcome, StartupDdl};
+use parton_sea_orm::ddl::{self, DdlObject, DdlOutcome, DdlSettings, DdlStatus, StartupDdl};
 use parton_spicedb::copy::{
-    ensure_queue_ddl, install_triggers, repair_queue_functions, RelationCopy, COPY_DDL_VERSION,
+    ensure_queue_ddl, functions_ddl, install_triggers, repair_queue_functions, tables_ddl,
+    RelationCopy, COPY_DDL_VERSION,
 };
 use parton_spicedb::materialize::{drop_stale_rule_sets, version_ddl, RULE_SET_TTL_HOURS};
 use sea_orm::{
@@ -111,6 +112,7 @@ async fn the_copy_ddl_installs_only_over_an_older_version() {
     let Some(url) = url() else { return };
     let s = Scratch::new(&url).await;
     let db = &s.db;
+    let v = COPY_DDL_VERSION.unsigned_abs();
 
     // a fresh database: installed, at this version
     assert!(ensure_queue_ddl(db).await.unwrap());
@@ -118,31 +120,33 @@ async fn the_copy_ddl_installs_only_over_an_older_version() {
     assert!(src(db, "parton_authz_add")
         .await
         .contains("authz_revoke_rules"));
+    assert_eq!(
+        functions_ddl().status(db).await.unwrap(),
+        DdlStatus::Current
+    );
 
-    // the same version installed already: not installed again (the
-    // version is not), but a function changed since (its definition no
-    // longer matches the fingerprint it was marked with) is put back
+    // the same version installed already: not installed again, but a
+    // function changed since (its definition no longer matches the
+    // fingerprint it was marked with) is put back
     let installed = src(db, "parton_authz_add").await;
     assert!(
         !ensure_queue_ddl(db).await.unwrap(),
         "reinstalled over the same version"
     );
     db.execute_unprepared(OTHER_ADD).await.unwrap();
-    assert!(
-        !ensure_queue_ddl(db).await.unwrap(),
-        "the version was installed again"
+    assert_eq!(
+        functions_ddl().status(db).await.unwrap(),
+        DdlStatus::Drifted
     );
+    assert!(ensure_queue_ddl(db).await.unwrap(), "not put back");
     assert_eq!(src(db, "parton_authz_add").await, installed);
     assert_eq!(version(db).await, i64::from(COPY_DDL_VERSION));
 
-    // a newer version's: left as they are, the version too
+    // a newer version's (a newer build marked them), compatible with this
+    // one: left as they are, the start goes on
     db.execute_unprepared(OTHER_ADD).await.unwrap();
-    db.execute_unprepared(&format!(
-        "UPDATE authz_copy_ddl SET version = {}",
-        COPY_DDL_VERSION + 1
-    ))
-    .await
-    .unwrap();
+    let newer = functions_ddl().version(v + 1).compatible_from(v);
+    newer.mark(db).await.unwrap();
     assert!(
         !ensure_queue_ddl(db).await.unwrap(),
         "reinstalled over a newer version"
@@ -150,8 +154,7 @@ async fn the_copy_ddl_installs_only_over_an_older_version() {
     assert!(src(db, "parton_authz_add")
         .await
         .contains("another process"));
-    assert_eq!(version(db).await, i64::from(COPY_DDL_VERSION + 1));
-    // nor repaired: the newer version's trigger function is not ours
+    // nor repaired: the newer version's functions are not this build's
     db.execute_unprepared(
         "CREATE OR REPLACE FUNCTION parton_copy_enqueue() RETURNS trigger LANGUAGE plpgsql AS \
          $f$ BEGIN /* newer */ RETURN NULL; END $f$",
@@ -161,13 +164,27 @@ async fn the_copy_ddl_installs_only_over_an_older_version() {
     assert!(!repair_queue_functions(db).await.unwrap());
     assert!(src(db, "parton_copy_enqueue").await.contains("newer"));
 
-    // an older version's: replaced
-    db.execute_unprepared(&format!(
-        "UPDATE authz_copy_ddl SET version = {}",
-        COPY_DDL_VERSION - 1
-    ))
-    .await
-    .unwrap();
+    // a newer version this build cannot run with: the start is refused,
+    // nothing replaced
+    functions_ddl()
+        .version(v + 1)
+        .compatible_from(v + 1)
+        .mark(db)
+        .await
+        .unwrap();
+    let e = ensure_queue_ddl(db).await.unwrap_err().to_string();
+    assert!(
+        e.contains("not compatible") && e.contains("start refused"),
+        "{e}"
+    );
+    assert!(src(db, "parton_copy_enqueue").await.contains("newer"));
+
+    // an older version's (a downgrade by an older build): replaced
+    functions_ddl().version(v - 1).mark(db).await.unwrap();
+    assert_eq!(
+        functions_ddl().status(db).await.unwrap(),
+        DdlStatus::Older { installed: v - 1 }
+    );
     assert!(ensure_queue_ddl(db).await.unwrap());
     assert_eq!(version(db).await, i64::from(COPY_DDL_VERSION));
     assert!(!src(db, "parton_authz_add")
@@ -177,8 +194,8 @@ async fn the_copy_ddl_installs_only_over_an_older_version() {
 
     // a process from before the version table (v1: it replaced the
     // functions on every start, unconditionally) starts again after the
-    // upgrade: its trigger function lacks this version's marker, and is put
-    // back (by the next start's ensure, or the materializer's sweep)
+    // upgrade: its trigger function no longer matches its fingerprint, and
+    // is put back (by the materializer's sweep, or the next start)
     let v1 =
         "CREATE OR REPLACE FUNCTION parton_copy_enqueue() RETURNS trigger LANGUAGE plpgsql AS \
               $f$ BEGIN /* v1 */ RETURN NULL; END $f$";
@@ -187,9 +204,24 @@ async fn the_copy_ddl_installs_only_over_an_older_version() {
     assert!(!src(db, "parton_copy_enqueue").await.contains("v1"));
     assert!(!repair_queue_functions(db).await.unwrap(), "repaired twice");
     db.execute_unprepared(v1).await.unwrap();
-    assert!(!ensure_queue_ddl(db).await.unwrap());
+    assert!(ensure_queue_ddl(db).await.unwrap());
     assert!(!src(db, "parton_copy_enqueue").await.contains("v1"));
     assert_eq!(version(db).await, i64::from(COPY_DDL_VERSION));
+
+    // another build of the same version (other text): its start installs
+    // its own, but the sweep leaves it (no back and forth between builds)
+    let other = functions_ddl().with_sql(format!("{};\n-- another build", functions_ddl().sql()));
+    assert_eq!(other.ensure(db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(
+        functions_ddl().status(db).await.unwrap(),
+        DdlStatus::OtherBuild
+    );
+    assert!(!repair_queue_functions(db).await.unwrap());
+    assert!(ensure_queue_ddl(db).await.unwrap());
+    assert_eq!(
+        functions_ddl().status(db).await.unwrap(),
+        DdlStatus::Current
+    );
 
     s.drop().await;
 }
@@ -504,7 +536,7 @@ async fn copy_functions_changed_out_of_band_are_put_back() {
     assert_eq!(src(db, "parton_authz_revoke").await, original);
     assert!(!repair_queue_functions(db).await.unwrap(), "repaired twice");
     db.execute_unprepared(&edited).await.unwrap();
-    assert!(!ensure_queue_ddl(db).await.unwrap(), "not a new version");
+    assert!(ensure_queue_ddl(db).await.unwrap(), "the start missed it");
     assert_eq!(
         src(db, "parton_authz_revoke").await,
         original,
@@ -520,8 +552,59 @@ async fn copy_functions_changed_out_of_band_are_put_back() {
     )
     .await
     .unwrap();
-    assert!(!ensure_queue_ddl(db).await.unwrap());
+    assert!(ensure_queue_ddl(db).await.unwrap());
     assert_eq!(one_text(db, public).await.as_deref(), Some("false"));
+
+    // grants to a named role (the request role, say), on a security
+    // definer, a copy table and one of its columns, and an owner changed:
+    // all put back by the next start
+    let role = format!("copy_ddl_probe_{}", std::process::id());
+    s.admin
+        .execute_unprepared(&format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN \
+             CREATE ROLE \"{role}\" NOLOGIN; END IF; END $$"
+        ))
+        .await
+        .unwrap();
+    let can = |what: &str| format!("SELECT {what}::text");
+    let exec = can(&format!(
+        "has_function_privilege('{role}', 'parton_authz_revoke(text, text, text, text, text)', 'EXECUTE')"
+    ));
+    let select = can(&format!(
+        "has_table_privilege('{role}', 'authz_copy_pending', 'SELECT')"
+    ));
+    let column = can(&format!(
+        "has_column_privilege('{role}', 'authz_copy_pending', 'applied_at', 'UPDATE')"
+    ));
+    let owner = "SELECT pg_get_userbyid(proowner)::text FROM pg_proc WHERE proname = 'parton_authz_add_set'";
+    let me = one_text(db, "SELECT current_user::text").await.unwrap();
+    db.execute_unprepared(&format!(
+        "GRANT EXECUTE ON FUNCTION parton_authz_revoke(text, text, text, text, text) TO \"{role}\"; \
+         GRANT SELECT ON authz_copy_pending TO \"{role}\"; \
+         GRANT UPDATE (applied_at) ON authz_copy_pending TO \"{role}\"; \
+         ALTER FUNCTION parton_authz_add_set(text[], text[], text[], text, text[], bigint) OWNER TO \"{role}\""
+    ))
+    .await
+    .unwrap();
+    for q in [&exec, &select, &column] {
+        assert_eq!(one_text(db, q).await.as_deref(), Some("true"), "{q}");
+    }
+    assert_eq!(one_text(db, owner).await.as_deref(), Some(role.as_str()));
+    assert_eq!(
+        functions_ddl().status(db).await.unwrap(),
+        DdlStatus::Drifted
+    );
+    assert_ne!(tables_ddl().status(db).await.unwrap(), DdlStatus::Current);
+    assert!(ensure_queue_ddl(db).await.unwrap());
+    for q in [&exec, &select, &column] {
+        assert_eq!(one_text(db, q).await.as_deref(), Some("false"), "{q}");
+    }
+    assert_eq!(one_text(db, owner).await, Some(me));
+    assert_eq!(
+        functions_ddl().status(db).await.unwrap(),
+        DdlStatus::Current
+    );
+    assert_eq!(tables_ddl().status(db).await.unwrap(), DdlStatus::Current);
     // and current again: a start reads the catalog only
     let hold = db.begin().await.unwrap();
     hold.execute_unprepared(
@@ -533,7 +616,21 @@ async fn copy_functions_changed_out_of_band_are_put_back() {
     assert!(!ensure_queue_ddl(db).await.unwrap());
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     hold.rollback().await.unwrap();
+    s.db.execute_unprepared(&format!("DROP OWNED BY \"{role}\""))
+        .await
+        .unwrap();
     s.drop().await;
+    s_admin_drop_role(&url, &role).await;
+}
+
+/// Drop a role a test made (after its database: nothing of it left).
+async fn s_admin_drop_role(url: &str, role: &str) {
+    let admin = Database::connect(url).await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP ROLE IF EXISTS \"{role}\""))
+        .await
+        .unwrap();
+    admin.close().await.ok();
 }
 
 /// A copy whose trigger arguments changed (a filter added) while its table
@@ -592,13 +689,16 @@ async fn a_copy_trigger_changed_while_its_table_is_locked_fails_closed() {
     hold.execute_unprepared("INSERT INTO grants_t VALUES (1, 1, 1, true)")
         .await
         .unwrap();
-    ddl::set_deadline(Some(Duration::from_millis(1500)));
-    ddl::set_allow_stale(Some(false));
+    // the settings for these calls only (other tests run in parallel)
+    let settings = DdlSettings::default().deadline(Duration::from_millis(1500));
     let t = Instant::now();
-    let e = install_triggers(db, "app", std::slice::from_ref(&filtered))
-        .await
-        .unwrap_err()
-        .to_string();
+    let e = ddl::scoped(
+        settings.allow_stale(false),
+        install_triggers(db, "app", std::slice::from_ref(&filtered)),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("start refused"), "{e}");
     assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
     assert!(
@@ -609,12 +709,12 @@ async fn a_copy_trigger_changed_while_its_table_is_locked_fails_closed() {
     assert!(!ddl::deferred().iter().any(|d| d.name == name));
 
     // allowed: deferred, listed (unhealthy), applied once the lock is gone
-    ddl::set_allow_stale(Some(true));
-    install_triggers(db, "app", std::slice::from_ref(&filtered))
-        .await
-        .unwrap();
-    ddl::set_deadline(None);
-    ddl::set_allow_stale(None);
+    ddl::scoped(
+        settings.allow_stale(true),
+        install_triggers(db, "app", std::slice::from_ref(&filtered)),
+    )
+    .await
+    .unwrap();
     assert!(
         ddl::deferred_security().contains(&name),
         "{:?}",
@@ -632,5 +732,129 @@ async fn a_copy_trigger_changed_while_its_table_is_locked_fails_closed() {
     }
     let now = args().await.unwrap();
     assert!(now.contains("filtered") && now.contains("on_list"), "{now}");
+    s.drop().await;
+}
+
+/// Reads `SELECT count(*) FROM <table>` in a loop on its own connection
+/// until stopped; returns the longest read.
+fn time_reads(
+    db: &DatabaseConnection,
+    table: &'static str,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<Duration> {
+    let db = db.clone();
+    tokio::spawn(async move {
+        let mut longest = Duration::ZERO;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let t = Instant::now();
+            db.execute_unprepared(&format!("SELECT count(*) FROM {table}"))
+                .await
+                .unwrap();
+            longest = longest.max(t.elapsed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        longest
+    })
+}
+
+/// While a start retries a changed DDL on a table a request holds (a
+/// writer's transaction open), a reader of the table waits at most one
+/// lock timeout (500 ms) at a time: `ACCESS EXCLUSIVE` (`DROP TRIGGER`)
+/// queues readers only until the try gives up, then pauses (jittered) at
+/// least as long; `CREATE OR REPLACE TRIGGER` (a copy's) never queues
+/// them. The start is refused at its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_waits_at_most_one_lock_timeout_while_a_start_retries() {
+    let Some(url) = url() else { return };
+    let s = Scratch::new(&url).await;
+    let db = &s.db;
+    db.execute_unprepared(TABLES).await.unwrap();
+    db.execute_unprepared(
+        "CREATE TABLE members (id int PRIMARY KEY, client_id int, user_id int, on_list boolean); \
+         CREATE FUNCTION members_probe() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NULL; END $f$",
+    )
+    .await
+    .unwrap();
+    let plain = RelationCopy::new(
+        "members",
+        "client_id",
+        "client",
+        "member",
+        "user",
+        "user_id",
+    );
+    install_triggers(db, "app", std::slice::from_ref(&plain))
+        .await
+        .unwrap();
+    let dropping = |tag: &str| {
+        StartupDdl::new(
+            "test.dropping",
+            format!(
+                "DROP TRIGGER IF EXISTS members_probe ON members; \
+                 CREATE TRIGGER members_probe AFTER INSERT ON members \
+                 FOR EACH ROW EXECUTE FUNCTION members_probe(); -- {tag}"
+            ),
+            vec![DdlObject::trigger("members", "members_probe")],
+        )
+        .deadline(Duration::from_secs(3))
+        .allow_stale(false)
+    };
+    dropping("a").ensure(db).await.unwrap();
+
+    // a request writing `members`, open
+    let hold = db.begin().await.unwrap();
+    hold.execute_unprepared("INSERT INTO members VALUES (1, 1, 1, true)")
+        .await
+        .unwrap();
+    let slack = Duration::from_millis(400);
+
+    // `ACCESS EXCLUSIVE`, retried for 3 s: readers queue, one try at a time
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reads = time_reads(db, "members", stop.clone());
+    let t = Instant::now();
+    let e = dropping("b")
+        .ensure_at_start(db)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("start refused"), "{e}");
+    assert!(t.elapsed() >= Duration::from_secs(2), "{:?}", t.elapsed());
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let longest = reads.await.unwrap();
+    assert!(
+        longest <= ddl::DDL_LOCK_TIMEOUT + slack,
+        "a reader waited {longest:?}"
+    );
+    assert!(
+        longest >= Duration::from_millis(150),
+        "no reader queued behind the tries ({longest:?}): the test measured nothing"
+    );
+
+    // a copy's trigger changed (`CREATE OR REPLACE TRIGGER`): readers never
+    // queue behind it, writers do; refused at the deadline all the same
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reads = time_reads(db, "members", stop.clone());
+    let filtered = plain.clone().filter("on_list");
+    let e = ddl::scoped(
+        DdlSettings::default()
+            .deadline(Duration::from_secs(3))
+            .allow_stale(false),
+        install_triggers(db, "app", std::slice::from_ref(&filtered)),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("start refused"), "{e}");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let longest = reads.await.unwrap();
+    assert!(
+        longest < Duration::from_millis(300),
+        "a reader waited {longest:?} behind CREATE OR REPLACE TRIGGER"
+    );
+
+    hold.rollback().await.unwrap();
+    install_triggers(db, "app", std::slice::from_ref(&filtered))
+        .await
+        .unwrap();
     s.drop().await;
 }

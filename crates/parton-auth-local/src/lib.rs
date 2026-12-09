@@ -297,31 +297,36 @@ fn same_address(a: &str, b: &str) -> bool {
 /// [`AuthLocalSlice`]'s trigger on Postgres: disabling a user deletes their
 /// unused reset links (a security definer: the request role that disables
 /// the user has no grant on `password_resets`). Run as a
-/// [`StartupDdl`](parton_sea_orm::ddl::StartupDdl) of the security class:
-/// skipped when the trigger and function are current (no lock on `users`),
-/// else under a lock timeout, retried, and start fails if it cannot be
-/// applied (see `parton_sea_orm::ddl`).
-const POSTGRES_DISABLE_TRIGGER: &str = "CREATE OR REPLACE FUNCTION auth_local_revoke_resets() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+/// [`StartupDdl`](parton_sea_orm::ddl::StartupDdl) of the security class
+/// ([`disable_trigger_ddl`]): skipped when the trigger and function are
+/// current (no lock on `users`), else under a lock timeout, retried, and
+/// start fails if it cannot be applied (see `parton_sea_orm::ddl`).
+const POSTGRES_DISABLE_FUNCTION: &str = "CREATE OR REPLACE FUNCTION auth_local_revoke_resets() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
   SET search_path = pg_catalog, public AS $$
 BEGIN
   DELETE FROM public.password_resets WHERE user_id = NEW.id AND used_at IS NULL;
   RETURN NULL;
 END $$;
-REVOKE ALL ON FUNCTION auth_local_revoke_resets() FROM PUBLIC;
-DROP TRIGGER IF EXISTS auth_local_disabled_resets ON users;
-CREATE TRIGGER auth_local_disabled_resets AFTER UPDATE OF disabled ON users
+REVOKE ALL ON FUNCTION auth_local_revoke_resets() FROM PUBLIC;";
+
+/// The trigger (`CREATE OR REPLACE TRIGGER`: it holds up writers of `users`
+/// while it waits, never readers).
+const POSTGRES_DISABLE_TRIGGER: &str = "CREATE OR REPLACE TRIGGER auth_local_disabled_resets AFTER UPDATE OF disabled ON users
   FOR EACH ROW WHEN (NEW.disabled AND NOT OLD.disabled) EXECUTE FUNCTION auth_local_revoke_resets();";
 
-/// [`POSTGRES_DISABLE_TRIGGER`] as startup DDL (its function and trigger
-/// carry its marker).
+/// [`POSTGRES_DISABLE_FUNCTION`] and [`POSTGRES_DISABLE_TRIGGER`] as
+/// startup DDL, a part each (a changed function takes no lock on `users`):
+/// the function owned by the system and executable by nobody else, the
+/// trigger enabled.
 pub fn disable_trigger_ddl() -> StartupDdl {
     StartupDdl::new(
         "auth-local.disable",
+        POSTGRES_DISABLE_FUNCTION,
+        vec![DdlObject::function("auth_local_revoke_resets()")],
+    )
+    .then(
         POSTGRES_DISABLE_TRIGGER,
-        vec![
-            DdlObject::function("auth_local_revoke_resets()"),
-            DdlObject::trigger("users", "auth_local_disabled_resets"),
-        ],
+        vec![DdlObject::trigger("users", "auth_local_disabled_resets")],
     )
 }
 

@@ -103,15 +103,23 @@ pub(crate) fn ddl() -> Vec<String> {
 
 /// The fence (see [`ddl`]) as startup DDL of the security class: its table
 /// (grants), index and function carry the marker and their fingerprints.
+///
+/// A part each: the table (owned by the system, granted to nobody else, no
+/// column grants), its index, and the function (executable by `PUBLIC`).
 pub fn startup_ddl() -> StartupDdl {
+    let d = ddl();
     StartupDdl::new(
         "temporalize.fence",
-        ddl().join(";\n"),
-        vec![
-            DdlObject::table("parton_write_fences"),
-            DdlObject::index("parton_write_fences_at"),
-            DdlObject::function("parton_write_committed(text, jsonb)"),
-        ],
+        format!("{};\n{}", d[0], d[2]),
+        vec![DdlObject::table("parton_write_fences")],
+    )
+    .then(
+        d[1].clone(),
+        vec![DdlObject::index("parton_write_fences_at")],
+    )
+    .then(
+        format!("{};\n{}", d[3], d[4]),
+        vec![DdlObject::function("parton_write_committed(text, jsonb)").grant("PUBLIC", "EXECUTE")],
     )
 }
 

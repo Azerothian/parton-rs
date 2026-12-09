@@ -11,13 +11,16 @@
 //!   `PARTON_TEMPORAL_CONNECT_TIMEOUT`, default [`DEFAULT_CONNECT_TIMEOUT`]);
 //!   after it, or on a permanent error (a bad address or credentials, a TLS
 //!   or certificate failure), start fails with the last error. Then it emits [`TEMPORAL_CONNECTED`].
-//! - **`READY`** builds one worker per task queue it polls (see
-//!   [Queues](#queues)). For each queue it runs the [`TEMPORAL_WORKER`]
-//!   waterfall, where slices register their workflows and activities on the
-//!   [`WorkerOptions`]. Then it starts the workers and emits
-//!   [`TEMPORAL_WORKERS_STARTED`]. Last, it runs the [`TEMPORAL_SCHEDULES`]
-//!   waterfall and creates or updates each [`ScheduleSpec`] it returns (see
-//!   [Cron](#cron)).
+//! - **`READY`** runs the [`TEMPORAL_SCHEDULES`] waterfall and creates or
+//!   updates each [`ScheduleSpec`] it returns (see [Cron](#cron)). Then, at
+//!   the end of `READY` (after every slice's own `READY`), it builds one
+//!   worker per task queue it polls (see [Queues](#queues)): for each queue
+//!   it runs the [`TEMPORAL_WORKER`] waterfall, where slices register their
+//!   workflows and activities on the [`WorkerOptions`], starts the workers
+//!   and emits [`TEMPORAL_WORKERS_STARTED`]. While the [`TEMPORAL_HOLD`]
+//!   waterfall gives reasons (a security startup DDL deferred with
+//!   `PARTON_DDL_ALLOW_STALE`), the workers are not started: `READY`
+//!   returns, and they start once nothing holds them.
 //! - **`SHUTDOWN`**: the workers stop polling and finish in-flight tasks (up
 //!   to [`TemporalSlice::shutdown_timeout`]) **before any slice's `SHUTDOWN`
 //!   handler runs**, so activities can still use the slices they depend on.
@@ -280,6 +283,14 @@ pub const TEMPORAL_AWAITED: Event<Vec<String>> = Event::new("temporal:awaited");
 /// workflow queue is added for you). A [`QueueSet`] picks which of them
 /// this process polls.
 pub const TEMPORAL_QUEUES: Event<Vec<String>> = Event::new("temporal:queues");
+
+/// Waterfall, before the workers start (at the end of `READY`): add why
+/// this process must not poll yet. While the list is not empty the workers
+/// wait (checked every second) and start once it is: `parton-sea-orm`
+/// holds them while a security startup DDL is deferred
+/// (`PARTON_DDL_ALLOW_STALE`), so a process never runs activities against
+/// an older version of it.
+pub const TEMPORAL_HOLD: Event<Vec<String>> = Event::new("temporal:hold");
 
 /// Which task queues a process polls (see [Queues](crate#queues)).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -682,6 +693,8 @@ pub struct TemporalSlice {
     workers: Mutex<Vec<RunningWorker>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     drain_registered: AtomicBool,
+    /// `SHUTDOWN` began: a held start of the workers gives up.
+    stopping: AtomicBool,
 }
 
 #[slice(
@@ -692,7 +705,8 @@ pub struct TemporalSlice {
         TEMPORAL_WORKERS_STARTED,
         TEMPORAL_SCHEDULES,
         TEMPORAL_QUEUES,
-        TEMPORAL_AWAITED
+        TEMPORAL_AWAITED,
+        TEMPORAL_HOLD
     )
 )]
 impl TemporalSlice {
@@ -713,6 +727,7 @@ impl TemporalSlice {
             workers: Mutex::new(Vec::new()),
             threads: Mutex::new(Vec::new()),
             drain_registered: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
         }
     }
 
@@ -939,6 +954,7 @@ impl TemporalSlice {
             connect_with_retry(&self.connection, self.connect_timeout_value()?).await?;
         let client = Client::new(connection, self.client_options.clone()).handler_err()?;
         *lock(&self.client) = Some(client);
+        self.stopping.store(false, Ordering::SeqCst);
 
         // Stop the workers before every other SHUTDOWN handler: slice
         // handlers run in reverse dependency order, which would shut down
@@ -949,7 +965,22 @@ impl TemporalSlice {
                 let me = me.upgrade();
                 async move {
                     match me {
-                        Some(me) => me.stop_workers().await,
+                        Some(me) => {
+                            me.stopping.store(true, Ordering::SeqCst);
+                            me.stop_workers().await
+                        }
+                        None => Ok(()),
+                    }
+                }
+            })?;
+            // the workers start last in `READY`, after every slice's own
+            // `READY` (whose startup DDL may be deferred: `TEMPORAL_HOLD`)
+            let me = Arc::downgrade(&self);
+            loaf.push_signal(events::READY, "temporal:workers", move |cx| {
+                let me = me.upgrade();
+                async move {
+                    match me {
+                        Some(me) => me.start_workers_unless_held(cx.loaf).await,
                         None => Ok(()),
                     }
                 }
@@ -958,9 +989,10 @@ impl TemporalSlice {
         loaf.emit(TEMPORAL_CONNECTED, ()).await
     }
 
+    /// The schedules (the workers start at the end of `READY`:
+    /// [`TEMPORAL_HOLD`]).
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        self.start_workers(&loaf).await?;
         let schedules = loaf.execute(TEMPORAL_SCHEDULES, Vec::new(), ()).await?;
         if schedules.is_empty() {
             return Ok(());
@@ -1033,6 +1065,39 @@ impl TemporalSlice {
         Ok(())
     }
 
+    /// Start the workers now, or, while [`TEMPORAL_HOLD`] gives reasons
+    /// (and the process polls a queue), once it gives none (checked every
+    /// second, in the background; given up at `SHUTDOWN`).
+    async fn start_workers_unless_held(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        let held = loaf.execute(TEMPORAL_HOLD, Vec::new(), ()).await?;
+        if held.is_empty() || self.queues_to_poll(&loaf).await?.is_empty() {
+            return self.start_workers(&loaf).await;
+        }
+        tracing::error!(why = ?held, "temporal: workers held: not polling until this clears");
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if self.stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                match loaf.execute(TEMPORAL_HOLD, Vec::new(), ()).await {
+                    Ok(why) if why.is_empty() => break,
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "temporal: the hold check failed"),
+                }
+            }
+            tracing::info!("temporal: no longer held; starting the workers");
+            if let Err(e) = self.start_workers(&loaf).await {
+                tracing::error!(error = %e, "temporal: starting the held workers failed");
+            }
+            // stopped while starting: stop them again
+            if self.stopping.load(Ordering::SeqCst) {
+                let _ = self.stop_workers().await;
+            }
+        });
+        Ok(())
+    }
+
     async fn start_workers(&self, loaf: &Loaf) -> Result<(), Error> {
         let (candidates, queues) = self.queue_candidates(loaf).await?;
         if queues.is_empty() {
@@ -1073,6 +1138,7 @@ impl TemporalSlice {
     /// Also stops the workers, in case the drain handler was removed.
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
+        self.stopping.store(true, Ordering::SeqCst);
         let result = self.stop_workers().await;
         lock(&self.client).take();
         result

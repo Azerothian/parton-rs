@@ -2482,14 +2482,15 @@ impl MaterializerSlice {
             // put-back): a start that cannot apply it fails (see
             // `parton_sea_orm::ddl`)
             version_ddl().ensure_at_start(&db).await.map_err(db_err)?;
-            // one instance at a time: concurrent `CREATE OR REPLACE` collide
+            // the copy tables and functions (unless a newer version's are
+            // installed), under the same policy (security DDL)
+            crate::copy::ensure_queue_ddl(&db).await.map_err(db_err)?;
+            // the rules they revoke a removal by (once per rule set), one
+            // instance at a time
             let txn = db.begin().await.map_err(db_err)?;
             txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('parton.authz.ddl'))")
                 .await
                 .map_err(db_err)?;
-            // the copy functions (unless a newer version's are installed)
-            // and the rules they revoke a removal by (once per rule set)
-            crate::copy::ensure_queue_ddl(&txn).await.map_err(db_err)?;
             let rules = Self::rules_for(&plan, &schema);
             let digest = Self::rules_digest(&self.user_type, &rules);
             self.write_rules(&txn, &digest, &rules).await?;
@@ -2528,26 +2529,35 @@ impl Default for MaterializerSlice {
     }
 }
 
-/// Postgres DDL (run on `READY`): the member index, and `authz_version`, a
+/// Postgres DDL (run on `READY`): the member indexes, and `authz_version`, a
 /// sequence moved at the commit of every transaction that writes
 /// `authz_grant` or `authz_member` (the materializer's batches and
 /// provisional rows alike), so caches of what RLS lets a caller see can key
 /// on it ([`authz_version`]) in every process. The bump is a security
 /// definer: a request's transaction that wrote provisional rows
 /// ([`MaterializerSlice::provisional_in_request`]) commits as the request
-/// role, which need not have the sequence. Run as [`version_ddl`].
-const VERSION_DDL: &str = "CREATE INDEX IF NOT EXISTS authz_member_user ON authz_member (user_id);
-CREATE INDEX IF NOT EXISTS authz_grant_set ON authz_grant (set_id);
-CREATE SEQUENCE IF NOT EXISTS authz_version;
+/// role, which need not have the sequence. Run as [`version_ddl`], a part
+/// each, so a changed function takes no table lock: the constraint
+/// triggers (which `CREATE OR REPLACE TRIGGER` cannot replace: dropped and
+/// created, `ACCESS EXCLUSIVE`) run only when they themselves changed.
+const VERSION_INDEXES: &str =
+    "CREATE INDEX IF NOT EXISTS authz_member_user ON authz_member (user_id);
+CREATE INDEX IF NOT EXISTS authz_grant_set ON authz_grant (set_id);";
+
+const VERSION_BUMP: &str = "CREATE SEQUENCE IF NOT EXISTS authz_version;
 CREATE OR REPLACE FUNCTION authz_version_bump() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
   SET search_path = pg_catalog, public AS $$ BEGIN PERFORM nextval('authz_version'); RETURN NULL; END $$;
-DROP TRIGGER IF EXISTS authz_grant_version ON authz_grant;
+REVOKE ALL ON FUNCTION authz_version_bump() FROM PUBLIC;";
+
+const VERSION_GRANT_TRIGGER: &str = "DROP TRIGGER IF EXISTS authz_grant_version ON authz_grant;
 CREATE CONSTRAINT TRIGGER authz_grant_version AFTER INSERT OR UPDATE OR DELETE ON authz_grant
-  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();
-DROP TRIGGER IF EXISTS authz_member_version ON authz_member;
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();";
+
+const VERSION_MEMBER_TRIGGER: &str = "DROP TRIGGER IF EXISTS authz_member_version ON authz_member;
 CREATE CONSTRAINT TRIGGER authz_member_version AFTER INSERT OR UPDATE OR DELETE ON authz_member
-  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();
-CREATE OR REPLACE FUNCTION parton_authz_put_back(ss text[], us text[], ts text[], os text[], ps text[],
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();";
+
+const PUT_BACK: &str = "CREATE OR REPLACE FUNCTION parton_authz_put_back(ss text[], us text[], ts text[], os text[], ps text[],
   skips text[], ut text) RETURNS int
 LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $f$
 DECLARE n int; loops int := 0;
@@ -2594,25 +2604,39 @@ BEGIN
   END LOOP;
   RETURN loops;
 END
-$f$;";
+$f$;
+REVOKE ALL ON FUNCTION parton_authz_put_back(text[], text[], text[], text[], text[], text[], text) FROM PUBLIC;";
 
-/// [`VERSION_DDL`] as startup DDL: skipped when its indexes, triggers and
-/// functions carry its marker (a start where nothing changed takes no lock
-/// on `authz_grant` / `authz_member`), else run under a lock timeout.
+/// The version DDL ([`VERSION_INDEXES`] and the rest) as startup DDL, a
+/// part each: skipped when its indexes, triggers and functions carry their
+/// markers (a start where nothing changed takes no lock on `authz_grant` /
+/// `authz_member`), else run under a lock timeout.
 pub fn version_ddl() -> StartupDdl {
     StartupDdl::new(
         "authz.version",
-        VERSION_DDL,
+        VERSION_INDEXES,
         vec![
             DdlObject::index("authz_member_user"),
             DdlObject::index("authz_grant_set"),
-            DdlObject::function("authz_version_bump()"),
-            DdlObject::trigger("authz_grant", "authz_grant_version"),
-            DdlObject::trigger("authz_member", "authz_member_version"),
-            DdlObject::function(
-                "parton_authz_put_back(text[], text[], text[], text[], text[], text[], text)",
-            ),
         ],
+    )
+    .then(
+        VERSION_BUMP,
+        vec![DdlObject::function("authz_version_bump()")],
+    )
+    .then(
+        VERSION_GRANT_TRIGGER,
+        vec![DdlObject::trigger("authz_grant", "authz_grant_version")],
+    )
+    .then(
+        VERSION_MEMBER_TRIGGER,
+        vec![DdlObject::trigger("authz_member", "authz_member_version")],
+    )
+    .then(
+        PUT_BACK,
+        vec![DdlObject::function(
+            "parton_authz_put_back(text[], text[], text[], text[], text[], text[], text)",
+        )],
     )
 }
 
