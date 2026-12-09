@@ -68,13 +68,17 @@
 //! # }
 //! ```
 
+pub mod config;
 pub mod ddl;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
+use sandwich::config::{Env, FromEnv};
+use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Section, Signal};
 use sea_orm::Database;
+
+pub use config::{DbConfig, DdlConfig, PositiveDuration};
 pub use sea_orm::{ConnectOptions, DatabaseConnection, SchemaBuilder};
 
 /// The slice name.
@@ -143,7 +147,11 @@ const TEMPORAL_HOLD: Event<Vec<String>> = Event::new("temporal:hold");
 /// gauges ([`ddl`]).
 const METRICS_REGISTRY: Signal<prometheus::Registry> = Signal::new("metrics:registry");
 
-#[slice(name = NAME, allow(DB_CONNECTED, DB_SCHEMA, DB_READY, TEMPORAL_HOLD))]
+#[slice(
+    name = NAME,
+    allow(DB_CONNECTED, DB_SCHEMA, DB_READY, TEMPORAL_HOLD),
+    sections(DbConfig, DdlConfig)
+)]
 impl SeaOrmSlice {
     /// A slice that connects with `opts` during `INITIALIZE`.
     pub fn new(opts: impl Into<ConnectOptions>) -> Self {
@@ -153,6 +161,16 @@ impl SeaOrmSlice {
             connect_timeout: None,
             db: Mutex::new(None),
         }
+    }
+
+    /// [`SeaOrmSlice::from_url`] with `DATABASE_URL` ([`DbConfig::url`],
+    /// read from the process environment); an error when it is not set.
+    pub fn from_env() -> Result<Self, Error> {
+        let config = DbConfig::from_env(&Env::process()).map_err(Error::Section)?;
+        let url = config
+            .url
+            .ok_or_else(|| Error::msg("DATABASE_URL is not set"))?;
+        Ok(Self::from_url(url.into_inner()))
     }
 
     /// A slice that connects to `url` with SeaORM's default pool options
@@ -179,26 +197,29 @@ impl SeaOrmSlice {
     }
 
     /// The connect timeout `INITIALIZE` uses (see
-    /// [`SeaOrmSlice::connect_timeout`]); an unparsable
-    /// `PARTON_DB_CONNECT_TIMEOUT` is an error.
+    /// [`SeaOrmSlice::connect_timeout`]), with `PARTON_DB_CONNECT_TIMEOUT`
+    /// read from the process environment (`INITIALIZE` reads the jam's
+    /// [`DbConfig`]); an unparsable value is an error.
     pub fn connect_timeout_value(&self) -> Result<Duration, Error> {
         if let Some(t) = self.connect_timeout {
             return Ok(t);
         }
-        match std::env::var(CONNECT_TIMEOUT_ENV) {
-            Ok(t) if !t.trim().is_empty() => parse_duration(&t).ok_or_else(|| {
-                Error::msg(format!(
-                    "{CONNECT_TIMEOUT_ENV}: not a duration (`30`, `30s`, `500ms`, `2m`): `{t}`"
-                ))
-            }),
-            _ => Ok(DEFAULT_CONNECT_TIMEOUT),
-        }
+        let config = DbConfig::from_env(&Env::process()).map_err(Error::Section)?;
+        Ok(self.connect_timeout_from(&config))
+    }
+
+    /// The connect timeout `INITIALIZE` uses with the jam's `config`: the
+    /// builder's ([`SeaOrmSlice::connect_timeout`]), else `config`'s, else
+    /// [`DEFAULT_CONNECT_TIMEOUT`].
+    pub fn connect_timeout_from(&self, config: &DbConfig) -> Duration {
+        self.connect_timeout
+            .or(config.connect_timeout.map(PositiveDuration::get))
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT)
     }
 
     /// [`Database::connect`], retrying a [`transient`] failure with
     /// backoff (100 ms doubling to 2 s) until the connect timeout.
-    async fn connect(&self) -> Result<DatabaseConnection, Error> {
-        let timeout = self.connect_timeout_value()?;
+    async fn connect(&self, timeout: Duration) -> Result<DatabaseConnection, Error> {
         let deadline = Instant::now() + timeout;
         let mut backoff = Duration::from_millis(100);
         let mut attempts = 0u32;
@@ -240,8 +261,15 @@ impl SeaOrmSlice {
     }
 
     #[on(events::INITIALIZE)]
-    async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let db = self.connect().await?;
+    async fn initialize(
+        self: Arc<Self>,
+        loaf: Loaf,
+        config: Section<DbConfig>,
+    ) -> Result<(), Error> {
+        // `DdlConfig` is declared so a bad value fails this slice at load;
+        // the startup DDL reads it from the process environment only
+        // (`ddl::env_config`), so no jam's settings reach another's DDL
+        let db = self.connect(self.connect_timeout_from(&config)).await?;
         // available to DB_CONNECTED handlers; a temporary guard, dropped at
         // the `;`: never held across `.await`
         *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
@@ -447,23 +475,6 @@ pub(crate) fn tls_failure(e: &(dyn std::error::Error + 'static)) -> bool {
         next = e.source();
     }
     false
-}
-
-/// `30` (seconds), `30s`, `500ms` or `2m`; zero is refused.
-fn parse_duration(s: &str) -> Option<Duration> {
-    let t = s.trim();
-    let (n, unit) = match t.find(|c: char| !c.is_ascii_digit()) {
-        Some(i) => (&t[..i], t[i..].trim()),
-        None => (t, "s"),
-    };
-    let n: u64 = n.parse().ok()?;
-    let d = match unit {
-        "ms" => Duration::from_millis(n),
-        "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n.checked_mul(60)?),
-        _ => return None,
-    };
-    (!d.is_zero()).then_some(d)
 }
 
 #[cfg(test)]

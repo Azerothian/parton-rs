@@ -118,6 +118,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionSession, TransactionTrait};
+
+use sandwich::config::{Env, FromEnv};
+
+use crate::config::{DdlConfig, PositiveDuration};
 use sha2::{Digest, Sha256};
 
 /// How long a startup DDL statement waits for a lock per try before it
@@ -131,7 +135,12 @@ pub const DDL_ATTEMPTS: u32 = 3;
 /// whose tables stay locked before start fails (unless [`ALLOW_STALE_ENV`]).
 pub const DDL_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Sets [`DDL_DEADLINE`] (`30`, `30s`, `500ms`, `2m`).
+/// Sets [`DDL_DEADLINE`] (`30`, `30s`, `500ms`, `2m`, `1h`). Read, with
+/// [`ALLOW_STALE_ENV`] and [`ALLOW_DOWNGRADE_ENV`], as the
+/// [`DdlConfig`] section from the **process** environment ([`env_config`];
+/// a jam's `with_env` is checked at load but never applied): a value that
+/// is not a duration above zero (or, for those two, a boolean: `1`/`0`,
+/// `true`/`false`, `yes`/`no`, `on`/`off`) is an error, never the default.
 pub const DEADLINE_ENV: &str = "PARTON_DDL_DEADLINE";
 
 /// `1` / `true`: start although a security DDL could not be applied
@@ -213,35 +222,38 @@ fn scoped_settings() -> DdlSettings {
     SCOPED.try_with(|s| *s).unwrap_or_default()
 }
 
-fn truthy(v: &str) -> bool {
-    matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+/// The environment level of the settings: [`DdlConfig`] read from the
+/// **process** environment, never a jam's (see [`DdlConfig`]: one jam's
+/// settings must never reach another jam's startup DDL). A bad value is an
+/// error, never the default.
+pub fn env_config() -> Result<DdlConfig, DbErr> {
+    DdlConfig::from_env(&Env::process())
+        .map_err(|e| DbErr::Custom(format!("startup DDL settings: {e}")))
 }
 
-fn resolve_deadline(own: Option<Duration>) -> Duration {
-    own.or(scoped_settings().deadline).unwrap_or_else(|| {
-        let ms = DEADLINE_MS.load(Ordering::SeqCst);
-        if ms > 0 {
-            return Duration::from_millis(ms);
-        }
-        std::env::var(DEADLINE_ENV)
-            .ok()
-            .and_then(|v| crate::parse_duration(&v))
-            .unwrap_or(DDL_DEADLINE)
-    })
+fn resolve_deadline(own: Option<Duration>) -> Result<Duration, DbErr> {
+    if let Some(d) = own.or(scoped_settings().deadline) {
+        return Ok(d);
+    }
+    let ms = DEADLINE_MS.load(Ordering::SeqCst);
+    if ms > 0 {
+        return Ok(Duration::from_millis(ms));
+    }
+    Ok(env_config()?
+        .deadline
+        .map_or(DDL_DEADLINE, PositiveDuration::get))
 }
 
-fn resolve_allow_stale(own: Option<bool>) -> bool {
-    own.or(scoped_settings().allow_stale).unwrap_or_else(|| {
-        match ALLOW_STALE.load(Ordering::SeqCst) {
-            1 => return false,
-            2 => return true,
-            _ => {}
-        }
-        std::env::var(ALLOW_STALE_ENV).is_ok_and(|v| truthy(&v))
-    })
+fn resolve_allow_stale(own: Option<bool>) -> Result<bool, DbErr> {
+    if let Some(a) = own.or(scoped_settings().allow_stale) {
+        return Ok(a);
+    }
+    match ALLOW_STALE.load(Ordering::SeqCst) {
+        1 => return Ok(false),
+        2 => return Ok(true),
+        _ => {}
+    }
+    Ok(env_config()?.allow_stale)
 }
 
 /// Whether running an older version of a DDL is a security problem. See the
@@ -877,9 +889,11 @@ impl StartupDdl {
         }
     }
 
-    fn downgrade_allowed(&self) -> bool {
-        self.allow_downgrade
-            .unwrap_or_else(|| std::env::var(ALLOW_DOWNGRADE_ENV).is_ok_and(|v| truthy(&v)))
+    fn downgrade_allowed(&self) -> Result<bool, DbErr> {
+        match self.allow_downgrade {
+            Some(a) => Ok(a),
+            None => Ok(env_config()?.allow_downgrade),
+        }
     }
 
     /// Each object (in part order) with whether it is current, and the
@@ -936,7 +950,7 @@ impl StartupDdl {
             }
         }
         let status = match newest {
-            Some((v, from)) if v > self.version && !self.downgrade_allowed() => DdlStatus::Newer {
+            Some((v, from)) if v > self.version && !self.downgrade_allowed()? => DdlStatus::Newer {
                 installed: v,
                 compatible_from: from,
             },
@@ -1070,10 +1084,12 @@ impl StartupDdl {
             let (ddl, conn) = (ddl.clone(), conn.clone());
             async move { ddl.try_once(&conn).await }
         };
+        let deadline = resolve_deadline(self.deadline)?;
+        let allow_stale = resolve_allow_stale(self.allow_stale)?;
         let tried = retry_until(
             &self.name,
             security,
-            resolve_deadline(self.deadline),
+            deadline,
             self.attempts,
             self.lock_timeout,
             &once,
@@ -1117,13 +1133,9 @@ impl StartupDdl {
             return Err(reason);
         }
         let reason = reason.to_string();
-        if security && !resolve_allow_stale(self.allow_stale) {
+        if security && !allow_stale {
             forget(&self.name);
-            return Err(refused(
-                &self.name,
-                resolve_deadline(self.deadline),
-                &reason,
-            ));
+            return Err(refused(&self.name, deadline, &reason));
         }
         defer(&self.name, security, &reason, once);
         Ok(DdlOutcome::Deferred(reason))
@@ -1352,7 +1364,8 @@ where
 {
     let name = name.into();
     let security = class == DdlClass::Security;
-    let deadline = resolve_deadline(None);
+    let deadline = resolve_deadline(None)?;
+    let allow_stale = resolve_allow_stale(None)?;
     match retry_until(
         &name,
         security,
@@ -1369,7 +1382,7 @@ where
         }
         Tried::Exhausted(e) => {
             let reason = e.to_string();
-            if security && !resolve_allow_stale(None) {
+            if security && !allow_stale {
                 forget(&name);
                 return Err(refused(&name, deadline, &reason));
             }
@@ -1566,22 +1579,22 @@ mod tests {
         let d = StartupDdl::new("x", "", vec![]);
         assert_eq!(d.class(), DdlClass::Security);
         assert_eq!(d.clone().maintenance().class(), DdlClass::Maintenance);
-        assert!(resolve_allow_stale(Some(true)));
+        assert!(resolve_allow_stale(Some(true)).unwrap());
         assert_eq!(
-            resolve_deadline(Some(Duration::from_secs(3))),
+            resolve_deadline(Some(Duration::from_secs(3))).unwrap(),
             Duration::from_secs(3)
         );
         let s = DdlSettings::default()
             .deadline(Duration::from_millis(1234))
             .allow_stale(true);
         scoped(s, async {
-            assert_eq!(resolve_deadline(None), Duration::from_millis(1234));
-            assert!(resolve_allow_stale(None));
-            assert!(!resolve_allow_stale(Some(false)));
+            assert_eq!(resolve_deadline(None).unwrap(), Duration::from_millis(1234));
+            assert!(resolve_allow_stale(None).unwrap());
+            assert!(!resolve_allow_stale(Some(false)).unwrap());
             // nested: unset inner settings inherit
             scoped(DdlSettings::default().allow_stale(false), async {
-                assert_eq!(resolve_deadline(None), Duration::from_millis(1234));
-                assert!(!resolve_allow_stale(None));
+                assert_eq!(resolve_deadline(None).unwrap(), Duration::from_millis(1234));
+                assert!(!resolve_allow_stale(None).unwrap());
             })
             .await;
         })

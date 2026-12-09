@@ -7,7 +7,7 @@ use axum::Router;
 use parton_axum::{AxumSlice, HTTP_ROUTES};
 use parton_cors::{CorsOptions, CorsSlice, CORS_CONFIGURE};
 use reqwest::Method;
-use sandwich::{slice, Error, Jam, Loaf};
+use sandwich::{slice, testing, Error, Jam, Loaf};
 
 /// A route, and an origin added through `CORS_CONFIGURE`.
 struct App;
@@ -147,27 +147,25 @@ async fn preflight_from_an_allowed_origin_gets_the_headers_and_others_do_not() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_origin_by_default() {
-    let (loaf, _) = Jam::new("t")
+    let jam = Jam::new("t")
         .slice(AxumSlice::bind("127.0.0.1:0"))
-        .slice(CorsSlice::new())
-        .load()
-        .await
-        .unwrap();
-    loaf.start().await.unwrap();
-    let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
-    let res = preflight(&format!("http://{addr}/"), "https://app.example").await;
-    assert!(!res
-        .headers()
-        .keys()
-        .any(|k| k.as_str().starts_with("access-control-")));
-    loaf.shutdown().await.unwrap();
+        .slice(CorsSlice::new());
+    testing::run(jam, |loaf: Loaf| async move {
+        let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
+        let res = preflight(&format!("http://{addr}/"), "https://app.example").await;
+        assert!(!res
+            .headers()
+            .keys()
+            .any(|k| k.as_str().starts_with("access-control-")));
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn credentials_with_a_wildcard_origin_fail_start() {
-    let e = start(CorsSlice::new().origin("*").credentials(true))
-        .await
-        .map(|_| ())
-        .unwrap_err();
+    let jam = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(CorsSlice::new().origin("*").credentials(true));
+    let e = testing::start_fails(jam).await;
     assert!(e.to_string().contains("wildcard"), "{e}");
 }

@@ -87,6 +87,13 @@
 //!   so a deployment can split its workers over processes. Work for a queue
 //!   no process polls waits on the server until one does.
 //!
+//! The queue settings (`PARTON_TEMPORAL_QUEUES`, `_CALL_TIMEOUT`,
+//! `_WORKER_THREADS`) are part of the [`TemporalConfig`] section: checked
+//! whenever the jam loads (a bad value fails the slice, even if the app
+//! never asks for them), but applied only by
+//! [`TemporalSlice::poll_from_env`] (the process environment) or
+//! [`TemporalSlice::poll_from_config`].
+//!
 //! `PARTON_TEMPORAL_QUEUES=none` ([`QueueSet::None`]) polls nothing: an
 //! **API-only** process, whose requests' calls are run by workers in other
 //! processes.
@@ -150,7 +157,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 
-use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
+use sandwich::config::{Env, FromEnv};
+use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Section, Signal};
 use temporalio_client::schedules::{
     CreateScheduleOptions, ScheduleAction, ScheduleError, ScheduleOverlapPolicy,
 };
@@ -163,6 +171,9 @@ pub use temporalio_client::{
     self as client, Client, ClientOptions, Connection, ConnectionOptions, Url,
 };
 pub use temporalio_sdk::{self as sdk, Runtime, Worker, WorkerOptions};
+
+mod config;
+pub use config::{PositiveDuration, TemporalConfig};
 
 #[cfg(feature = "replay")]
 pub mod replay;
@@ -240,30 +251,13 @@ pub const NO_WORKER: &str = "no worker was available to finish the call in time;
 pub const OUTCOME_UNKNOWN: &str =
     "the call took too long to confirm, so it may or may not have been saved; check before trying again";
 
-/// A duration in config: whole seconds (`30`), or a number with `ms`, `s`
-/// or `m` (`500ms`, `30s`, `2m`). Zero is refused.
+/// A duration in config: whole seconds (`30`), or a number with `ms`, `s`,
+/// `m`, `h` or `d` (`500ms`, `30s`, `2m`). Zero is refused.
 pub fn parse_duration(s: &str) -> Result<Duration, Error> {
-    let t = s.trim();
-    let bad = || {
-        Error::msg(format!(
-            "not a duration (`30`, `30s`, `500ms`, `2m`): `{s}`"
-        ))
-    };
-    let (n, unit) = match t.find(|c: char| !c.is_ascii_digit()) {
-        Some(i) => (&t[..i], t[i..].trim()),
-        None => (t, "s"),
-    };
-    let n: u64 = n.parse().map_err(|_| bad())?;
-    let d = match unit {
-        "ms" => Duration::from_millis(n),
-        "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n * 60),
-        _ => return Err(bad()),
-    };
-    if d.is_zero() {
-        return Err(bad());
-    }
-    Ok(d)
+    use sandwich::config::EnvValue;
+    PositiveDuration::parse_env(s)
+        .map(PositiveDuration::get)
+        .map_err(|e| Error::msg(format!("{e}: `{s}`")))
 }
 
 /// The call timeout of the jam's [`TemporalSlice`] ([`DEFAULT_CALL_TIMEOUT`]
@@ -352,7 +346,7 @@ impl QueueSet {
     /// [`QueueSet::None`]; else a comma-separated list of patterns
     /// ([`QueueSet::Only`]).
     pub fn from_env() -> Self {
-        Self::parse(std::env::var(QUEUES_ENV).ok().as_deref().unwrap_or(""))
+        Self::parse(&Env::process().get(QUEUES_ENV).unwrap_or_default())
     }
 
     /// See [`QueueSet::from_env`].
@@ -742,7 +736,8 @@ pub struct TemporalSlice {
         TEMPORAL_QUEUES,
         TEMPORAL_AWAITED,
         TEMPORAL_HOLD
-    )
+    ),
+    sections(TemporalConfig)
 )]
 impl TemporalSlice {
     /// A slice with explicit connection and client options.
@@ -841,18 +836,25 @@ impl TemporalSlice {
     }
 
     /// The connect timeout `INITIALIZE` uses (see
-    /// [`TemporalSlice::connect_timeout`]); an unparsable
-    /// `PARTON_TEMPORAL_CONNECT_TIMEOUT` is an error.
+    /// [`TemporalSlice::connect_timeout`]), with
+    /// `PARTON_TEMPORAL_CONNECT_TIMEOUT` read from the process environment
+    /// (`INITIALIZE` reads the jam's [`TemporalConfig`]); an unparsable value
+    /// is an error.
     pub fn connect_timeout_value(&self) -> Result<Duration, Error> {
         if let Some(t) = self.connect_timeout {
             return Ok(t);
         }
-        match std::env::var(CONNECT_TIMEOUT_ENV) {
-            Ok(t) if !t.trim().is_empty() => {
-                parse_duration(&t).map_err(|e| Error::msg(format!("{CONNECT_TIMEOUT_ENV}: {e}")))
-            }
-            _ => Ok(DEFAULT_CONNECT_TIMEOUT),
-        }
+        let config = TemporalConfig::from_env(&Env::process()).map_err(Error::Section)?;
+        Ok(self.connect_timeout_from(&config))
+    }
+
+    /// The connect timeout `INITIALIZE` uses with the jam's `config`: the
+    /// builder's ([`TemporalSlice::connect_timeout`]), else `config`'s, else
+    /// [`DEFAULT_CONNECT_TIMEOUT`].
+    pub fn connect_timeout_from(&self, config: &TemporalConfig) -> Duration {
+        self.connect_timeout
+            .or(config.connect_timeout.map(PositiveDuration::get))
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT)
     }
 
     /// The call timeout (see [`TemporalSlice::call_timeout`]).
@@ -863,24 +865,24 @@ impl TemporalSlice {
     /// [`QueueSet::from_env`], the worker thread count from
     /// [`WORKER_THREADS_ENV`] (`PARTON_TEMPORAL_WORKER_THREADS`) and the
     /// call timeout from [`CALL_TIMEOUT_ENV`] (`PARTON_TEMPORAL_CALL_TIMEOUT`)
-    /// when set.
-    pub fn poll_from_env(mut self) -> Result<Self, Error> {
-        self.poll = QueueSet::from_env();
-        if let Ok(t) = std::env::var(CALL_TIMEOUT_ENV) {
-            if !t.trim().is_empty() {
-                self.call_timeout = parse_duration(&t)
-                    .map_err(|e| Error::msg(format!("{CALL_TIMEOUT_ENV}: {e}")))?;
-            }
+    /// when set: [`TemporalSlice::poll_from_config`] with the process
+    /// environment's [`TemporalConfig`]. A bad value is an error.
+    pub fn poll_from_env(self) -> Result<Self, Error> {
+        let config = TemporalConfig::from_env(&Env::process()).map_err(Error::Section)?;
+        Ok(self.poll_from_config(&config))
+    }
+
+    /// The queues to poll from `config` ([`QueueSet::All`] when unset), and
+    /// its call timeout and worker thread count when set.
+    pub fn poll_from_config(mut self, config: &TemporalConfig) -> Self {
+        self.poll = config.queues.clone().unwrap_or(QueueSet::All);
+        if let Some(t) = config.call_timeout {
+            self.call_timeout = t.get();
         }
-        if let Ok(n) = std::env::var(WORKER_THREADS_ENV) {
-            let n: usize = n.trim().parse().map_err(|_| {
-                Error::msg(format!(
-                    "{WORKER_THREADS_ENV}: a number of threads, not `{n}`"
-                ))
-            })?;
+        if let Some(n) = config.worker_threads {
             self = self.worker_threads(n);
         }
-        Ok(self)
+        self
     }
 
     /// The queue set (see [`TemporalSlice::poll`]).
@@ -984,9 +986,13 @@ impl TemporalSlice {
     }
 
     #[on(events::INITIALIZE)]
-    async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+    async fn initialize(
+        self: Arc<Self>,
+        loaf: Loaf,
+        config: Section<TemporalConfig>,
+    ) -> Result<(), Error> {
         let connection =
-            connect_with_retry(&self.connection, self.connect_timeout_value()?).await?;
+            connect_with_retry(&self.connection, self.connect_timeout_from(&config)).await?;
         let client = Client::new(connection, self.client_options.clone()).handler_err()?;
         *lock(&self.client) = Some(client);
         self.stopping.store(false, Ordering::SeqCst);
@@ -1667,7 +1673,8 @@ mod tests {
         assert_eq!(parse_duration(" 45s ").unwrap(), Duration::from_secs(45));
         assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
-        for bad in ["", "0", "-1", "1h", "s", "1.5s"] {
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        for bad in ["", "0", "0ms", "-1", "1w", "s", "1.5s"] {
             assert!(parse_duration(bad).is_err(), "{bad}");
         }
         let o = bounded_start(

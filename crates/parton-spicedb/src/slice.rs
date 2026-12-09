@@ -3,7 +3,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sandwich::{events, slice, Error, Event, FromCall, Loaf, Signal};
+use parton_sea_orm::config::read_setting;
+use parton_sea_orm::PositiveDuration;
+use sandwich::config::{Env, FromEnv, SectionError};
+use sandwich::{events, slice, Error, Event, FromCall, Loaf, Secret, Section, Signal};
 
 use crate::client::{Authz, AuthzOptions};
 use crate::model::AuthzSchema;
@@ -33,6 +36,47 @@ pub const CONNECT_TIMEOUT_ENV: &str = "PARTON_SPICEDB_CONNECT_TIMEOUT";
 /// ([`SpiceDbSlice::connect_timeout`]).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The SpiceDB connection's settings, a sandwich config section read
+/// through the jam (`Jam::with_env`, `Jam::configure`); a bad value fails
+/// [`SpiceDbSlice`] at load. The endpoint and key are optional here: a slice
+/// built with [`SpiceDbSlice::new`] needs neither ([`SpiceDbSlice::from_env`]
+/// requires both). Unset, empty or whitespace is unset.
+#[derive(Debug, Clone, Default)]
+pub struct SpiceDbConfig {
+    /// `SPICEDB_ENDPOINT` (`http://spicedb:50051`).
+    pub endpoint: Option<String>,
+    /// `SPICEDB_PRESHARED_KEY`: never printed, nor in an error.
+    pub preshared_key: Option<Secret<String>>,
+    /// [`CONNECT_TIMEOUT_ENV`] (`PARTON_SPICEDB_CONNECT_TIMEOUT`), when
+    /// [`SpiceDbSlice::connect_timeout`] was not set.
+    pub connect_timeout: Option<PositiveDuration>,
+}
+
+impl FromEnv for SpiceDbConfig {
+    fn section_name() -> &'static str {
+        NAME
+    }
+
+    fn from_env(env: &Env) -> Result<Self, SectionError> {
+        let mut c = SpiceDbConfig::default();
+        c.apply_env(env)?;
+        Ok(c)
+    }
+
+    fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
+        if let Some(v) = read_setting(env, NAME, "SPICEDB_ENDPOINT")? {
+            self.endpoint = Some(v);
+        }
+        if let Some(v) = read_setting(env, NAME, "SPICEDB_PRESHARED_KEY")? {
+            self.preshared_key = Some(v);
+        }
+        if let Some(v) = read_setting(env, NAME, CONNECT_TIMEOUT_ENV)? {
+            self.connect_timeout = Some(v);
+        }
+        Ok(())
+    }
+}
+
 /// Owns the SpiceDB connection and writes the schema the slices declare.
 pub struct SpiceDbSlice {
     endpoint: String,
@@ -44,7 +88,11 @@ pub struct SpiceDbSlice {
     schema: Mutex<Option<AuthzSchema>>,
 }
 
-#[slice(name = NAME, allow(SPICEDB_SCHEMA, SPICEDB_READY, AUTHZ_FUNCTIONS))]
+#[slice(
+    name = NAME,
+    allow(SPICEDB_SCHEMA, SPICEDB_READY, AUTHZ_FUNCTIONS),
+    sections(SpiceDbConfig)
+)]
 impl SpiceDbSlice {
     /// `endpoint`: `http://spicedb:50051`.
     pub fn new(endpoint: impl Into<String>, preshared_key: impl Into<String>) -> Self {
@@ -59,13 +107,26 @@ impl SpiceDbSlice {
         }
     }
 
-    /// From `SPICEDB_ENDPOINT` and `SPICEDB_PRESHARED_KEY`.
+    /// From `SPICEDB_ENDPOINT` and `SPICEDB_PRESHARED_KEY` in the process
+    /// environment ([`SpiceDbConfig`]).
     pub fn from_env() -> Result<Self, Error> {
-        let get = |k: &str| std::env::var(k).map_err(|_| Error::msg(format!("{k} is not set")));
-        Ok(Self::new(
-            get("SPICEDB_ENDPOINT")?,
-            get("SPICEDB_PRESHARED_KEY")?,
-        ))
+        let config = SpiceDbConfig::from_env(&Env::process()).map_err(Error::Section)?;
+        Self::from_config(&config)
+    }
+
+    /// From `config`'s endpoint and key; an error naming the variable when
+    /// either is unset.
+    pub fn from_config(config: &SpiceDbConfig) -> Result<Self, Error> {
+        let unset = |k: &str| Error::msg(format!("{k} is not set"));
+        let endpoint = config
+            .endpoint
+            .clone()
+            .ok_or_else(|| unset("SPICEDB_ENDPOINT"))?;
+        let key = config
+            .preshared_key
+            .as_ref()
+            .ok_or_else(|| unset("SPICEDB_PRESHARED_KEY"))?;
+        Ok(Self::new(endpoint, key.expose().clone()))
     }
 
     /// Write the declared schema on `INITIALIZE` (default on). Turn it off
@@ -96,20 +157,25 @@ impl SpiceDbSlice {
     }
 
     /// The connect timeout `INITIALIZE` uses (see
-    /// [`SpiceDbSlice::connect_timeout`]); an unparsable
-    /// `PARTON_SPICEDB_CONNECT_TIMEOUT` is an error.
+    /// [`SpiceDbSlice::connect_timeout`]), with
+    /// `PARTON_SPICEDB_CONNECT_TIMEOUT` read from the process environment
+    /// (`INITIALIZE` reads the jam's [`SpiceDbConfig`]); an unparsable value
+    /// is an error.
     pub fn connect_timeout_value(&self) -> Result<Duration, Error> {
         if let Some(t) = self.connect_timeout {
             return Ok(t);
         }
-        match std::env::var(CONNECT_TIMEOUT_ENV) {
-            Ok(t) if !t.trim().is_empty() => parse_duration(&t).ok_or_else(|| {
-                Error::msg(format!(
-                    "{CONNECT_TIMEOUT_ENV}: not a duration (`30`, `30s`, `500ms`, `2m`): `{t}`"
-                ))
-            }),
-            _ => Ok(DEFAULT_CONNECT_TIMEOUT),
-        }
+        let config = SpiceDbConfig::from_env(&Env::process()).map_err(Error::Section)?;
+        Ok(self.connect_timeout_from(&config))
+    }
+
+    /// The connect timeout `INITIALIZE` uses with the jam's `config`: the
+    /// builder's ([`SpiceDbSlice::connect_timeout`]), else `config`'s, else
+    /// [`DEFAULT_CONNECT_TIMEOUT`].
+    pub fn connect_timeout_from(&self, config: &SpiceDbConfig) -> Duration {
+        self.connect_timeout
+            .or(config.connect_timeout.map(PositiveDuration::get))
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT)
     }
 
     /// The connection, once `INITIALIZE` has made it.
@@ -131,8 +197,12 @@ impl SpiceDbSlice {
     }
 
     #[on(events::INITIALIZE)]
-    async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let timeout = self.connect_timeout_value()?;
+    async fn initialize(
+        self: Arc<Self>,
+        loaf: Loaf,
+        config: Section<SpiceDbConfig>,
+    ) -> Result<(), Error> {
+        let timeout = self.connect_timeout_from(&config);
         let schema = loaf.execute(SPICEDB_SCHEMA, AuthzSchema::new(), ()).await?;
         schema.validate().map_err(Error::handler)?;
         let zed = if self.write_schema && !schema.definitions().is_empty() {
@@ -189,36 +259,5 @@ impl<A: Send + Sync + 'static> FromCall<A> for Authz {
         loaf.get::<SpiceDbSlice>()
             .ok_or_else(|| Error::missing(NAME))?
             .authz()
-    }
-}
-
-/// `30` (seconds), `30s`, `500ms` or `2m`; zero is refused.
-fn parse_duration(s: &str) -> Option<Duration> {
-    let t = s.trim();
-    let (n, unit) = match t.find(|c: char| !c.is_ascii_digit()) {
-        Some(i) => (&t[..i], t[i..].trim()),
-        None => (t, "s"),
-    };
-    let n: u64 = n.parse().ok()?;
-    let d = match unit {
-        "ms" => Duration::from_millis(n),
-        "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n.checked_mul(60)?),
-        _ => return None,
-    };
-    (!d.is_zero()).then_some(d)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn durations() {
-        assert_eq!(parse_duration("30"), Some(Duration::from_secs(30)));
-        assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
-        assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
-        assert_eq!(parse_duration("0"), None);
-        assert_eq!(parse_duration("soon"), None);
     }
 }

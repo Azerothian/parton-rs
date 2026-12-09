@@ -54,11 +54,12 @@ use parton_graphql::{graphql, ContextSlice, GraphqlOptions, ModelSchemaSlice};
 use parton_healthz::HealthzSlice;
 use parton_items::{ItemsSlice, MATERIALIZE};
 use parton_metrics::MetricsSlice;
-use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
+use parton_sea_orm::{ConnectOptions, DbConfig, SeaOrmSlice};
 use parton_spicedb::{MaterializerSlice, PartonAuthzSlice, SpiceDbRoles, SpiceDbSlice};
-use parton_temporal::TemporalSlice;
+use parton_temporal::{TemporalConfig, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice};
+use sandwich::config::{Env, FromEnv};
 use sandwich::{Error, Jam};
 
 fn env(k: &str) -> Result<String, Error> {
@@ -76,7 +77,14 @@ fn authz_file() -> Result<AuthzFile, Error> {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let mut db = ConnectOptions::new(env("DATABASE_URL")?);
+    // the connection settings, through the slices' config sections (a bad
+    // value is an error naming the variable)
+    let process = Env::process();
+    let db_config = DbConfig::from_env(&process).map_err(Error::Section)?;
+    let temporal_config = TemporalConfig::from_env(&process).map_err(Error::Section)?;
+    let unset = |k: &str| Error::msg(format!("{k} is not set"));
+    let url = db_config.url.ok_or_else(|| unset("DATABASE_URL"))?;
+    let mut db = ConnectOptions::new(url.into_inner());
     db.sqlx_logging(false);
     let addr = std::env::var("ADDR").unwrap_or_else(|_| "0.0.0.0:3000".into());
     let oidc = std::env::var("OIDC_ISSUER").ok();
@@ -102,8 +110,17 @@ async fn main() -> Result<(), Error> {
         local = local.reset_url(url);
     }
     // every queue the slices serve (PARTON_TEMPORAL_QUEUES picks a subset)
-    let temporal = TemporalSlice::connect(&env("TEMPORAL_ADDRESS")?, env("TEMPORAL_NAMESPACE")?)?
-        .poll_from_env()?;
+    let temporal = TemporalSlice::connect(
+        temporal_config
+            .address
+            .as_deref()
+            .ok_or_else(|| unset("TEMPORAL_ADDRESS"))?,
+        temporal_config
+            .namespace
+            .clone()
+            .ok_or_else(|| unset("TEMPORAL_NAMESPACE"))?,
+    )?
+    .poll_from_config(&temporal_config);
     let authz = authz_file()?;
     // `FilesSlice` is loaded (so the `files` table exists)
     let files = std::env::var("S3_ENDPOINT").is_ok();

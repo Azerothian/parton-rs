@@ -10,8 +10,29 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-clock` (not a
 `crates/parton-sea-orm`, `crates/parton-axum`,
 `crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, the `examples/todo-api`, `examples/greetings`, `examples/library-graphql` and `examples/parton-server` apps, and `packages/ui` (`@parton/ui`, the React client). See README.md for the design.
 
-- sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`.
-  Bump it on purpose and re-run every test.
+- sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`
+  (`7042a22`: typed config sections and the `testing` harness). Bump it on
+  purpose and re-run every test. Tests take sandwich's `testing` feature as a
+  dev-dependency only, and use `sandwich::testing::run` / `start_fails` /
+  `load_fails` where it saves load/start/shutdown boilerplate.
+- New env-driven settings are sandwich config sections (`#[derive(Section)]`,
+  declared with `#[slice(sections(..))]`): the environment is read through
+  the jam, credentials are `Secret<T>`, and a bad value fails the slice at
+  load (`LoadError::Section`), never a panic or a silent default. Existing
+  `from_env` / builder entry points stay as thin wrappers over the section
+  (same names, same defaults); a builder value beats the environment. Tests
+  set variables with `Jam::with_env(s)` / `isolated_env`, never
+  `std::env::set_var`. A variable that is only whitespace is unset. The
+  startup DDL policy (`PARTON_DDL_*`) is the exception: `SeaOrmSlice`
+  declares `DdlConfig` so a bad value fails load, but the DDL reads it from
+  the process environment only (`ddl::env_config`), never a jam's, so one
+  jam's settings can't loosen another's DDL in the same process. Tests set
+  it with `ddl::scoped` / `set_deadline` / `set_allow_stale`, never through
+  `with_env`. Keep the `tests/config.rs` cases of `parton-temporal`,
+  `parton-spicedb` and `parton-sea-orm` (defaults, overrides, builder wins,
+  bad values at load, whitespace as unset, secrets never printed, and one
+  jam's `PARTON_DDL_ALLOW_STALE` leaving another jam's locked security DDL
+  refused).
 - Follow sandwich's rules: handlers take `self: Arc<Self>`; never hold a
   `std::sync::Mutex` guard across `.await` (`clippy::await_holding_lock` is
   denied); a bad slice must fail into `LoadReport::failures` or a returned
