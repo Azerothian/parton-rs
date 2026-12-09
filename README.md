@@ -5,6 +5,9 @@ a SeaORM database, an axum HTTP server (with OpenID Connect authentication)
 and Temporal workers, each a sandwich slice that other slices plug into
 through events.
 
+Apps that pin parton-rs by `rev`: [UPGRADING.md](UPGRADING.md) lists every
+change to check when you move the `rev` forward.
+
 | Crate | What it does |
 | --- | --- |
 | [`parton-core`](crates/parton-core) | parton's shared types and events, no database: roles (`RoleRef`), the per-request `PartonContext` (user, role, site, site role, system override) built by the `CONTEXT_CREATE` waterfall, and `ROLES`. `CoreSlice` allows them; the `axum` feature makes `PartonContext` an extractor. |

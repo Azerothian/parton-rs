@@ -1,0 +1,15 @@
+# AGENTS.md: parton-files
+
+Rules for `crates/parton-files/`. They add to the workspace rules in the root `AGENTS.md`
+(sandwich, slice dependencies, authorization, queues, startup DDL, clocks,
+workflow replay, checks before handing back): read that file too.
+
+- Fakes for outside services (`EmailSlice::fake` / `RecordingMailer`,
+  `Store::memory` / `FilesSlice::memory`) are for plain `cargo test` and
+  never replace the live MailHog / RustFS tests; keep both. A fake is chosen
+  only by an explicit builder call, never from an environment variable or a
+  default, and goes through the same path as the real service (the recording
+  mailer still renders, escapes and clears `secret` values; the memory
+  store's presigned URLs are signed and refused when tampered, expired or
+  used with another method). Keep `parton-email`'s `tests/fakes.rs` and
+  `parton-files`' `tests/memory.rs`.
