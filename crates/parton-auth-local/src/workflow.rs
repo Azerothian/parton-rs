@@ -128,6 +128,16 @@ fn step(queue: &Option<String>) -> ActivityOptions {
     o
 }
 
+/// Register auth-local's workflow (`setPassword`): on the workflow queue's
+/// worker, and on the replayer of the replay test (`tests/replay.rs`), so
+/// both see the same set.
+pub fn register_workflows<R: parton_temporal::WorkflowRegistry>(
+    r: &mut R,
+) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
+    r.workflow::<SetPasswordWorkflow>()?;
+    Ok(())
+}
+
 /// Set a user's password (system-only).
 #[workflow]
 pub struct SetPasswordWorkflow {

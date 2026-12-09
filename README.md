@@ -229,6 +229,13 @@ dependencies (the macros expand to paths in them). See
 [`examples/greetings`](examples/greetings) for a complete app. Temporal workflows are `!Send`, so each worker runs on a
 tokio blocking thread: use a multi-thread runtime.
 
+Workflows already running must survive a deploy. Each crate that
+registers workflows replays committed histories in `tests/replay.rs`
+(`parton_temporal::replay`, feature `replay`, offline). For which changes
+are safe, patch markers, versioned workflow types and re-recording with
+`PARTON_RECORD_HISTORIES`, see
+[docs/specifications.md §6.5](docs/specifications.md#65-changing-a-workflow-with-runs-in-flight).
+
 ### Behaviour worth knowing
 
 - **Shutdown order.** sandwich runs `SHUTDOWN` in reverse dependency order,

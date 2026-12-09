@@ -555,5 +555,29 @@ async fn queued_emails_go_out_through_the_workflow() {
     assert!(r3.failed && !r3.sent);
     assert_eq!(r3.secret_data, None);
     assert!(r3.error.as_deref().unwrap_or("").contains("MJML"), "{r3:?}");
+
+    // with PARTON_RECORD_HISTORIES: one sweep, then every history for
+    // tests/replay.rs
+    if std::env::var(parton_temporal::replay::RECORD_ENV).is_ok() {
+        let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+        let swept = client
+            .start_workflow(
+                parton_email::SweepEmailsWorkflow::run,
+                parton_email::SweepInput {
+                    activity_queue: Some(queue.clone()),
+                },
+                temporalio_client::WorkflowStartOptions::new(queue.as_str(), "sweep-emails")
+                    .build(),
+            )
+            .await
+            .unwrap()
+            .get_result(temporalio_client::WorkflowGetResultOptions::default())
+            .await
+            .unwrap();
+        eprintln!("swept {swept}");
+        parton_temporal::replay::record_from_env(&client, &[&queue])
+            .await
+            .unwrap();
+    }
     loaf.shutdown().await.unwrap();
 }

@@ -1498,8 +1498,7 @@ impl AuthLocalSlice {
             opts.register_activities(AuthLocalActivities::new(loaf.clone()));
         }
         if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
-            opts.register_workflow::<SetPasswordWorkflow>()
-                .handler_err()?;
+            workflow::register_workflows(&mut opts).handler_err()?;
         }
         Ok(opts)
     }

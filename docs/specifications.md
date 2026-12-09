@@ -713,6 +713,90 @@ one off by returning it disabled, so the next start of any replica deletes
 it. There is no `parton-cron` crate: cron is Temporal
 schedules.
 
+### 6.5 Changing a workflow with runs in flight
+
+A deploy replaces the workflow code under every run still open. A worker
+that picks one up replays its history through the new code, and the code
+must issue the same commands (activities, timers, child workflows,
+markers), in the same order, with the same types, as the history
+recorded. If it doesn't, the run fails with a non-determinism error and
+stays stuck until a fixed worker replays it.
+
+**Replay tests.** Every crate that registers workflows commits one history
+per workflow and main branch (`tests/histories/<workflow>-<case>.json`)
+and replays them offline in `tests/replay.rs`
+(`parton_temporal::replay::Replay`, feature `replay`; no server, part of
+`cargo test`). A replay fails on a non-deterministic history, a workflow
+task failure, a registered workflow with no history, and a history of an
+unregistered workflow. Each crate registers through one function generic
+over `parton_temporal::WorkflowRegistry` (`register_workflows`), called by
+both its `TEMPORAL_WORKER` handler and its replay test, so the two can't
+drift. temporalize's generic workflows are listed in the test and pinned
+to temporalize's own registration (`Replay::expect_types_of`).
+
+| Crate | Workflows | Histories recorded by |
+|---|---|---|
+| parton-temporal | `steps` (the helper's own test) | `tests/replay.rs` `records_the_steps_history` |
+| parton-email | `sendEmail`, `sweepEmails` | `tests/email.rs` `queued_emails_go_out_through_the_workflow` |
+| parton-workflows | `grantWorkflow`, `assignRoleWorkflow`, `provisionUserWorkflow`, `syncStructureWorkflow` | `tests/stack.rs` |
+| parton-auth-local | `setPassword` | `tests/auth_local.rs` `set_password_is_a_system_only_workflow` |
+| parton-temporalize | temporalize's 12 generic workflows and `functionWorkflow` | `tests/temporalize.rs` `records_every_generic_workflow` |
+
+**What is safe** for runs in flight:
+
+- Changing an activity's implementation, or its options (timeouts,
+  retries, queue). The history records only that the activity was
+  scheduled and what it returned.
+- Changing code after the last command, or code paths no recorded run
+  has reached, when no open run can reach them either.
+- Adding a workflow type, or a field to an input or output that
+  deserializes with a default (`#[serde(default)]`).
+
+**What breaks them:** adding, removing or reordering an activity, timer
+or child workflow before a point a run has passed; changing an activity's
+type (name) or a timer's duration source; branching on anything other
+than workflow state, inputs and recorded results (the wall clock,
+randomness, the environment, a database read outside an activity).
+
+**Such a change** needs one of the following:
+
+1. *A patch marker.* Branch on `ctx.patched("<change-id>")`: true for new
+   runs (the marker is recorded), false for runs already past that point.
+   Keep both branches until no open run predates the patch. Then replace
+   `patched` with `ctx.deprecate_patch("<change-id>")` for a deploy. Then
+   drop the old branch.
+2. *A new workflow type.* Register `fooV2` next to `foo`, start new runs on
+   `fooV2`, and remove `foo` once its last run has closed (the workflows'
+   execution timeouts bound how long that takes). Prefer this for a large
+   rewrite.
+3. *Letting the runs finish.* Drain the workflow queue first, deploy
+   after. This only works for short workflows on a queue you can stop.
+
+**Recording.** `PARTON_RECORD_HISTORIES=<dir>` makes the recording tests
+above write the history of every closed workflow that ran on the test's
+own task queue(s) to `<dir>/<workflowType>-<workflowId>.json`
+(`parton_temporal::replay::record_from_env(client, task_queues)`).
+Recording is refused unless `TEMPORAL_NAMESPACE` explicitly names the
+client's namespace. A fallback to `default` on a shared server is never
+accepted, so other projects' histories can't land in `tests/histories`.
+Register workflows only through the crate's `register_workflows`: a
+direct `opts.register_workflow::<X>()` bypasses the replay test's drift
+check. Run the recording tests on the stack, which gives each run a
+namespace of its own, with the directory inside the checkout:
+
+```text
+PARTON_DOCKER_EXTRA="-e PARTON_RECORD_HISTORIES=$PWD/.histories-rec" \
+  test-support/spicedb-stack.sh -p parton-auth-local --test auth_local set_password_is_a_system_only_workflow
+```
+
+(parton-email's also needs `MAILHOG_SMTP` / `MAILHOG_API` for a MailHog of
+your own.) Keep a few histories per workflow that cover its branches,
+named `<workflow>-<case>.json`, and check them for secrets before you
+commit them. Regenerate a crate's histories **only** for a deliberate,
+incompatible change, made with one of the three ways above. A replay test
+that fails for any other reason means the change would break production
+runs.
+
 ---
 
 ## 7. parton-gqlize

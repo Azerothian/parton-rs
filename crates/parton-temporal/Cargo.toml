@@ -8,6 +8,11 @@ license.workspace = true
 rust-version = "1.92"
 publish.workspace = true
 
+[features]
+# `replay`: offline replay (determinism) tests of committed workflow
+# histories, and recording them from a live server
+replay = []
+
 [dependencies]
 sandwich = { workspace = true }
 temporalio-sdk = { workspace = true }
@@ -19,6 +24,8 @@ tracing = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+# the replay tests use the `replay` feature
+parton-temporal = { path = ".", features = ["replay"] }
 # `#[workflow]` / `#[activities]` expand to paths in these crates
 temporalio-macros = { workspace = true }
 temporalio-workflow = { workspace = true }

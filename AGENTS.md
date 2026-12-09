@@ -234,6 +234,20 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `PARTON_DOCKER_EXTRA="-v $(command -v node):/usr/local/bin/node:ro"`, and
   `-e PARTON_UI_FIXTURES=$PWD/packages/ui/__tests__/fixtures` in it to
   refresh the fixtures the UI's contract tests use).
+- Workflows must replay their running histories. A slice registers its
+  workflows only through its generic `register_workflows`, the same
+  function its replay test uses; a direct `opts.register_workflow::<X>()`
+  in a handler bypasses the drift check. Every crate that registers
+  workflows replays the committed
+  `tests/histories/*.json` in `tests/replay.rs`
+  (`parton_temporal::replay`, offline, in `cargo test`). Keep these tests
+  and parton-temporal's own (a reordered activity fails). Add a history
+  when you add a workflow. Regenerate histories (`PARTON_RECORD_HISTORIES`,
+  docs/specifications.md §6.5; it refuses without an explicit
+  `TEMPORAL_NAMESPACE` and records only the test's own task queues) only
+  for a deliberate, incompatible change,
+  never to make a failing replay pass. Use `ctx.patched` or a new
+  workflow type instead.
 - Startup DDL on tables requests use goes through
   `parton_sea_orm::ddl::StartupDdl::ensure_at_start` (or `ddl::run_at_start`
   for DDL that is not a set of objects: the row policies, a dropped copy

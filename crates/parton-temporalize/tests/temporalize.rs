@@ -802,3 +802,115 @@ async fn functions_are_granted_run_as_the_caller_and_audited() {
         std::panic::resume_unwind(e.into_panic());
     }
 }
+
+/// Records a history of every generic workflow temporalize registers (and
+/// `functionWorkflow`) for `tests/replay.rs`. Runs only with
+/// `TEMPORAL_ADDRESS` and `PARTON_RECORD_HISTORIES` set; outcomes don't
+/// matter (a refused call's history replays too), only that each ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn records_every_generic_workflow() {
+    use parton_temporalize::temporalize::temporal::TemporalizeClient;
+
+    // recording needs an explicit namespace of the run's own (never
+    // `default`): record_from_env refuses without one
+    let (Ok(address), Ok(namespace), Ok(_)) = (
+        std::env::var("TEMPORAL_ADDRESS"),
+        std::env::var("TEMPORAL_NAMESPACE"),
+        std::env::var(parton_temporal::replay::RECORD_ENV),
+    ) else {
+        eprintln!("skipped: set TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE and PARTON_RECORD_HISTORIES to record");
+        return;
+    };
+    let queue = unique("parton-record-test");
+    let loaf = app_on(Some((&address, &namespace, &queue))).await;
+    let root = user_id(&loaf, "root").await;
+    let outcome = tokio::spawn({
+        let loaf = loaf.clone();
+        async move {
+            let tz = loaf.get::<TemporalizeSlice>().unwrap();
+            let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+            // one attempt per activity, and an execution timeout: every
+            // call closes, whatever its outcome
+            let tc =
+                TemporalizeClient::new(client.clone(), tz.engine().unwrap().queue_map().clone())
+                    .call_timeout(std::time::Duration::from_secs(20));
+            let once = parton_temporalize::temporalize::names::ActivityConfig {
+                retry: Some(parton_temporalize::temporalize::names::RetryConfig {
+                    maximum_attempts: Some(1),
+                    ..Default::default()
+                }),
+                ..parton_temporalize::temporalize::names::ActivityConfig::start_to_close(
+                    std::time::Duration::from_secs(10),
+                )
+            };
+            let ctx = signed(&loaf, Some(root));
+            let user = |op: &str| {
+                Request::new("User", ctx.clone()).where_(json!({"userName": {"eq": op}}))
+            };
+            let calls = [
+                (
+                    "create",
+                    Op::Create,
+                    Request::new("User", ctx.clone())
+                        .input(json!({"userName": "rec", "email": "rec@example.com"})),
+                ),
+                ("find-all", Op::FindAll, user("root")),
+                ("find-one", Op::FindOne, user("root")),
+                (
+                    "find-by-pk",
+                    Op::FindByPk,
+                    Request::new("User", ctx.clone()).id(json!(root)),
+                ),
+                ("count", Op::Count, Request::new("User", ctx.clone())),
+                (
+                    "update",
+                    Op::Update,
+                    user("rec").input(json!({"userName": "rec2"})),
+                ),
+                ("destroy", Op::Destroy, user("rec2")),
+                ("select", Op::Select, user("root")),
+                (
+                    "class-method",
+                    Op::ClassMethod,
+                    Request::new("User", ctx.clone()).method("getCurrentUser", None),
+                ),
+                (
+                    "instance-method",
+                    Op::InstanceMethod,
+                    Request::new("User", ctx.clone())
+                        .id(json!(root))
+                        .method("nothing", None),
+                ),
+                ("mutate", Op::Mutate, Request::new("User", ctx.clone())),
+                ("csv", Op::Csv, Request::new("User", ctx.clone())),
+                (
+                    "function",
+                    Op::Function,
+                    Request::function("probe.whoami", ctx.clone()),
+                ),
+            ];
+            for (case, op, req) in calls {
+                let r = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    tc.run(
+                        op,
+                        req.activity_options(once.clone()),
+                        Some(format!("rec-{case}")),
+                    ),
+                )
+                .await
+                .expect("the call finished");
+                eprintln!("{case}: {r:?}");
+            }
+            let written = parton_temporal::replay::record_from_env(&client, &[&queue])
+                .await
+                .unwrap();
+            eprintln!("recorded {} histories", written.len());
+        }
+    })
+    .await;
+    loaf.shutdown().await.unwrap();
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}

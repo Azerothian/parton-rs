@@ -468,10 +468,7 @@ impl EmailSlice {
             opts.register_activities(EmailActivities { loaf: loaf.clone() });
         }
         if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
-            opts.register_workflow::<SendEmailWorkflow>()
-                .handler_err()?;
-            opts.register_workflow::<SweepEmailsWorkflow>()
-                .handler_err()?;
+            register_workflows(&mut opts).handler_err()?;
         }
         Ok(opts)
     }
@@ -887,6 +884,17 @@ fn step(queue: &Option<String>) -> ActivityOptions {
     let mut o = ActivityOptions::start_to_close_timeout(Duration::from_secs(60));
     o.task_queue = queue.clone();
     o
+}
+
+/// Register the email workflows (`sendEmail`, `sweepEmails`): on the
+/// workflow queue's worker, and on the replayer of the replay test
+/// (`tests/replay.rs`), so both see the same set.
+pub fn register_workflows<R: parton_temporal::WorkflowRegistry>(
+    r: &mut R,
+) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
+    r.workflow::<SendEmailWorkflow>()?
+        .workflow::<SweepEmailsWorkflow>()?;
+    Ok(())
 }
 
 /// Send one email: wait for its schedule, send with retries, or mark it
