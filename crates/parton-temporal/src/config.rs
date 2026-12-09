@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use sandwich::config::{Env, EnvValue, FromEnv, SectionError};
+use sandwich::config::{Env, EnvValue, FieldInfo, FieldValue, FromEnv, SectionError, ValueKind};
 
 use crate::QueueSet;
 
@@ -52,11 +52,76 @@ impl EnvValue for QueueSet {
 /// parton's settings always were), an error naming the section and the
 /// variable when it does not parse.
 fn read_setting<T: EnvValue>(env: &Env, variable: &str) -> Result<Option<T>, SectionError> {
-    match env.get(variable) {
-        Some(raw) if !raw.trim().is_empty() => {
-            sandwich::config::parse(TemporalConfig::NAME, variable, &raw).map(Some)
+    read_setting_any(env, &[variable])
+}
+
+/// [`read_setting`] for the first of `names` that is set (the canonical
+/// name, then the old one): by layer, the canonical name first within one.
+fn read_setting_any<T: EnvValue>(env: &Env, names: &[&str]) -> Result<Option<T>, SectionError> {
+    match env.get_any(names) {
+        Some((name, raw)) if !raw.trim().is_empty() => {
+            sandwich::config::parse(TemporalConfig::NAME, name, &raw).map(Some)
         }
         _ => Ok(None),
+    }
+}
+
+/// `PARTON_TEMPORAL_ADDRESS`: the Temporal server ([`TemporalConfig::address`]).
+pub const ADDRESS_ENV: &str = "PARTON_TEMPORAL_ADDRESS";
+/// `PARTON_TEMPORAL_NAMESPACE`: the namespace ([`TemporalConfig::namespace`]).
+pub const NAMESPACE_ENV: &str = "PARTON_TEMPORAL_NAMESPACE";
+/// The old name of [`ADDRESS_ENV`], still read when it is unset (the
+/// Temporal SDK also reads it itself in [`TemporalSlice::from_env`](crate::TemporalSlice::from_env)).
+pub const ADDRESS_ALIAS: &str = "TEMPORAL_ADDRESS";
+/// The old name of [`NAMESPACE_ENV`], still read when it is unset.
+pub const NAMESPACE_ALIAS: &str = "TEMPORAL_NAMESPACE";
+
+const FIELDS: &[FieldInfo] = &[
+    FieldInfo::new(TemporalConfig::NAME, "address", ADDRESS_ENV)
+        .with_aliases(&[ADDRESS_ALIAS])
+        .with_default("localhost:7233")
+        .with_kind(ValueKind::Text)
+        .with_doc(
+            "The Temporal server (`temporal:7233` or `https://temporal.example:7233`).\n\
+             Unset, `TemporalSlice::from_env` uses the Temporal SDK's own config\n\
+             (`TEMPORAL_ADDRESS`, `temporal.toml`), else `localhost:7233`.",
+        ),
+    FieldInfo::new(TemporalConfig::NAME, "namespace", NAMESPACE_ENV)
+        .with_aliases(&[NAMESPACE_ALIAS])
+        .with_default("default")
+        .with_kind(ValueKind::Text)
+        .with_doc("The Temporal namespace."),
+    FieldInfo::new(TemporalConfig::NAME, "queues", crate::QUEUES_ENV)
+        .with_default("all")
+        .with_kind(ValueKind::Custom)
+        .with_doc(
+            "Which task queues this process polls: `all`, `listed`, `none` (an API-only\n\
+             process) or a comma-separated list of names and `prefix.*` patterns.",
+        ),
+    FieldInfo::new(TemporalConfig::NAME, "call_timeout", crate::CALL_TIMEOUT_ENV)
+        .with_default("30s")
+        .with_kind(ValueKind::Time)
+        .with_doc(
+            "How long a request waits for a workflow it starts; past it the request fails\n\
+             and the workflow never runs.",
+        ),
+    FieldInfo::new(TemporalConfig::NAME, "connect_timeout", crate::CONNECT_TIMEOUT_ENV)
+        .with_default("30s")
+        .with_kind(ValueKind::Time)
+        .with_doc("How long the first connection keeps retrying a transient failure."),
+    FieldInfo::new(TemporalConfig::NAME, "worker_threads", crate::WORKER_THREADS_ENV)
+        .with_default("1")
+        .with_kind(ValueKind::Int)
+        .with_doc("How many threads the Temporal workers share."),
+];
+
+/// The text `PARTON_TEMPORAL_QUEUES` takes for `q`.
+fn queue_text(q: &QueueSet) -> String {
+    match q {
+        QueueSet::All => "all".into(),
+        QueueSet::Listed => "listed".into(),
+        QueueSet::None => "none".into(),
+        QueueSet::Only(list) => list.join(","),
     }
 }
 
@@ -81,15 +146,21 @@ fn read_setting<T: EnvValue>(env: &Env, variable: &str) -> Result<Option<T>, Sec
 ///   (a section it read, such as `loaf.section::<TemporalConfig>()` of
 ///   another jam, or [`FromEnv::from_env`] over an `Env`). A jam's
 ///   `with_env("PARTON_TEMPORAL_QUEUES", ..)` alone changes nothing.
-/// - `address` and `namespace` are for an app that connects with
-///   [`TemporalSlice::connect`](crate::TemporalSlice::connect);
-///   [`TemporalSlice::from_env`](crate::TemporalSlice::from_env) reads them
-///   (and the rest of Temporal's own variables) through the Temporal SDK.
+/// - [`TemporalSlice::from_env`](crate::TemporalSlice::from_env) applies
+///   the whole section from the jam at `LOAD`: `address` and `namespace`
+///   over the Temporal SDK's own config (which reads the rest of
+///   Temporal's variables, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, from the
+///   process), and the queue settings as `poll_from_config` does, except
+///   those the builder set. An app that connects with
+///   [`TemporalSlice::connect`](crate::TemporalSlice::connect) reads
+///   `address` and `namespace` itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TemporalConfig {
-    /// `TEMPORAL_ADDRESS` (`localhost:7233`).
+    /// [`ADDRESS_ENV`] (`PARTON_TEMPORAL_ADDRESS`, or the old
+    /// `TEMPORAL_ADDRESS`): `localhost:7233`.
     pub address: Option<String>,
-    /// `TEMPORAL_NAMESPACE`.
+    /// [`NAMESPACE_ENV`] (`PARTON_TEMPORAL_NAMESPACE`, or the old
+    /// `TEMPORAL_NAMESPACE`).
     pub namespace: Option<String>,
     /// [`QUEUES_ENV`](crate::QUEUES_ENV) (`PARTON_TEMPORAL_QUEUES`): unset
     /// is [`QueueSet::All`] for `poll_from_env`.
@@ -105,12 +176,31 @@ pub struct TemporalConfig {
 }
 
 impl TemporalConfig {
-    const NAME: &'static str = "temporal";
+    /// The section's name in errors and reports.
+    pub const NAME: &'static str = "temporal";
 }
 
 impl FromEnv for TemporalConfig {
     fn section_name() -> &'static str {
         Self::NAME
+    }
+
+    fn fields() -> &'static [FieldInfo] {
+        FIELDS
+    }
+
+    fn field_values(&self) -> Vec<FieldValue> {
+        let time = |d: Option<PositiveDuration>, default| {
+            Some(sandwich::config::format_duration(d.map_or(default, PositiveDuration::get)))
+        };
+        vec![
+            FieldValue::shown(self.address.clone()),
+            FieldValue::shown(self.namespace.clone()),
+            FieldValue::shown(self.queues.as_ref().map(queue_text)),
+            FieldValue::shown(time(self.call_timeout, crate::DEFAULT_CALL_TIMEOUT)),
+            FieldValue::shown(time(self.connect_timeout, crate::DEFAULT_CONNECT_TIMEOUT)),
+            FieldValue::shown(Some(self.worker_threads.unwrap_or(1).to_string())),
+        ]
     }
 
     fn from_env(env: &Env) -> Result<Self, SectionError> {
@@ -120,10 +210,10 @@ impl FromEnv for TemporalConfig {
     }
 
     fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
-        if let Some(v) = read_setting(env, "TEMPORAL_ADDRESS")? {
+        if let Some(v) = read_setting_any(env, &[ADDRESS_ENV, ADDRESS_ALIAS])? {
             self.address = Some(v);
         }
-        if let Some(v) = read_setting(env, "TEMPORAL_NAMESPACE")? {
+        if let Some(v) = read_setting_any(env, &[NAMESPACE_ENV, NAMESPACE_ALIAS])? {
             self.namespace = Some(v);
         }
         if let Some(v) = read_setting(env, crate::QUEUES_ENV)? {

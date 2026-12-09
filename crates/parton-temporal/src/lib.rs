@@ -173,7 +173,9 @@ pub use temporalio_client::{
 pub use temporalio_sdk::{self as sdk, Runtime, Worker, WorkerOptions};
 
 mod config;
-pub use config::{PositiveDuration, TemporalConfig};
+pub use config::{
+    PositiveDuration, TemporalConfig, ADDRESS_ALIAS, ADDRESS_ENV, NAMESPACE_ALIAS, NAMESPACE_ENV,
+};
 
 #[cfg(feature = "replay")]
 pub mod replay;
@@ -703,6 +705,26 @@ struct RunningWorker {
     done: Arc<AtomicBool>,
 }
 
+/// What [`TemporalSlice::from_env`] read from the jam at `LOAD`.
+#[derive(Debug, Clone)]
+struct Resolved {
+    target: Option<Url>,
+    namespace: Option<String>,
+    poll: QueueSet,
+    call_timeout: Duration,
+    worker_threads: usize,
+}
+
+/// `host:port` (as `http://host:port`) or a URL.
+fn parse_address(address: &str) -> Result<Url, Error> {
+    if address.contains("://") {
+        Url::from_str(address)
+    } else {
+        Url::from_str(&format!("http://{address}"))
+    }
+    .handler_err()
+}
+
 /// The slice. Build it with [`TemporalSlice::connect`],
 /// [`TemporalSlice::from_env`] or [`TemporalSlice::new`], add task queues
 /// with [`TemporalSlice::worker`], and add it to the `Jam`. Without task
@@ -717,6 +739,13 @@ pub struct TemporalSlice {
     shutdown_timeout: Duration,
     call_timeout: Duration,
     connect_timeout: Option<Duration>,
+    /// [`TemporalSlice::from_env`]: apply the jam's [`TemporalConfig`] at
+    /// `LOAD` (into `resolved`).
+    from_jam: bool,
+    /// Which of `poll`, `call_timeout`, `worker_threads` the builder set
+    /// (they win over the jam's).
+    set_by_builder: [bool; 3],
+    resolved: std::sync::OnceLock<Resolved>,
     client: Mutex<Option<Client>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     workers: Mutex<Vec<RunningWorker>>,
@@ -752,6 +781,9 @@ impl TemporalSlice {
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             call_timeout: DEFAULT_CALL_TIMEOUT,
             connect_timeout: None,
+            from_jam: false,
+            set_by_builder: [false; 3],
+            resolved: std::sync::OnceLock::new(),
             client: Mutex::new(None),
             runtime: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
@@ -765,12 +797,7 @@ impl TemporalSlice {
     /// and use `namespace`. Fails only if the address isn't a valid URL; the
     /// connection itself is made during `INITIALIZE`.
     pub fn connect(address: &str, namespace: impl Into<String>) -> Result<Self, Error> {
-        let url = if address.contains("://") {
-            Url::from_str(address)
-        } else {
-            Url::from_str(&format!("http://{address}"))
-        }
-        .handler_err()?;
+        let url = parse_address(address)?;
         Ok(Self::new(
             ConnectionOptions::new(url).build(),
             ClientOptions::new(namespace.into()).build(),
@@ -779,14 +806,27 @@ impl TemporalSlice {
 
     /// Load the connection from the standard Temporal environment variables
     /// (`TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`,
-    /// `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE`) and the default `temporal.toml`
-    /// profile, like the Temporal CLI does. Without either, it connects to
-    /// `localhost:7233` and the `default` namespace.
+    /// `TEMPORAL_TLS_*`, `TEMPORAL_PROFILE`, read from the process by the
+    /// Temporal SDK) and the default `temporal.toml` profile, like the
+    /// Temporal CLI does; without either, `localhost:7233` and the `default`
+    /// namespace.
+    ///
+    /// Then, at `LOAD`, the jam's [`TemporalConfig`] (the process, a `.env`
+    /// file, `Jam::with_env`): `PARTON_TEMPORAL_ADDRESS` /
+    /// `PARTON_TEMPORAL_NAMESPACE` (or the old `TEMPORAL_*` names) replace
+    /// the SDK's when set, and the queue settings apply as
+    /// [`TemporalSlice::poll_from_config`] (every queue when
+    /// `PARTON_TEMPORAL_QUEUES` is unset), except those set with
+    /// [`TemporalSlice::poll`], [`TemporalSlice::call_timeout`] or
+    /// [`TemporalSlice::worker_threads`], which win. A bad address fails the
+    /// load naming the variable.
     pub fn from_env() -> Result<Self, Error> {
         // ConfigError isn't Send + Sync, so keep its message only
         let (connection, client_options) = ClientOptions::load_from_config(Default::default())
             .map_err(|e| Error::msg(format!("temporal config: {e}")))?;
-        Ok(Self::new(connection, client_options))
+        let mut slice = Self::new(connection, client_options);
+        slice.from_jam = true;
+        Ok(slice)
     }
 
     /// Run a worker on `task_queue`. Call it once per queue.
@@ -813,6 +853,7 @@ impl TemporalSlice {
     /// [`QueueSet::Listed`]: only those). See [Queues](crate#queues).
     pub fn poll(mut self, set: QueueSet) -> Self {
         self.poll = set;
+        self.set_by_builder[0] = true;
         self
     }
 
@@ -822,6 +863,7 @@ impl TemporalSlice {
     /// the work never runs.
     pub fn call_timeout(mut self, timeout: Duration) -> Self {
         self.call_timeout = timeout;
+        self.set_by_builder[1] = true;
         self
     }
 
@@ -859,7 +901,9 @@ impl TemporalSlice {
 
     /// The call timeout (see [`TemporalSlice::call_timeout`]).
     pub fn call_timeout_value(&self) -> Duration {
-        self.call_timeout
+        self.resolved
+            .get()
+            .map_or(self.call_timeout, |r| r.call_timeout)
     }
 
     /// [`QueueSet::from_env`], the worker thread count from
@@ -887,13 +931,37 @@ impl TemporalSlice {
 
     /// The queue set (see [`TemporalSlice::poll`]).
     pub fn queue_set(&self) -> &QueueSet {
-        &self.poll
+        self.resolved.get().map_or(&self.poll, |r| &r.poll)
+    }
+
+    /// The server and namespace `INITIALIZE` connects to (with
+    /// [`TemporalSlice::from_env`], the jam's once loaded).
+    pub fn endpoint(&self) -> (Url, String) {
+        let r = self.resolved.get();
+        (
+            r.and_then(|r| r.target.clone())
+                .unwrap_or_else(|| self.connection.target.clone()),
+            r.and_then(|r| r.namespace.clone())
+                .unwrap_or_else(|| self.client_options.namespace.clone()),
+        )
+    }
+
+    /// The worker thread count (see [`TemporalSlice::worker_threads`]).
+    pub fn worker_thread_count(&self) -> usize {
+        self.threads()
+    }
+
+    fn threads(&self) -> usize {
+        self.resolved
+            .get()
+            .map_or(self.worker_threads, |r| r.worker_threads)
     }
 
     /// How many blocking threads the workers share (default 1, at least 1):
     /// the queues are dealt out among them in turn.
     pub fn worker_threads(mut self, n: usize) -> Self {
         self.worker_threads = n.max(1);
+        self.set_by_builder[2] = true;
         self
     }
 
@@ -985,15 +1053,65 @@ impl TemporalSlice {
         first_err.map_or(Ok(()), Err)
     }
 
+    /// [`TemporalSlice::from_env`]: the jam's address, namespace and queue
+    /// settings.
+    #[on(events::LOAD)]
+    async fn load(self: Arc<Self>, config: Section<TemporalConfig>) -> Result<(), Error> {
+        if !self.from_jam {
+            return Ok(());
+        }
+        let target = match config.address.as_deref() {
+            Some(a) => Some(parse_address(a).map_err(|_| {
+                Error::Section(sandwich::SectionError::variable(
+                    TemporalConfig::NAME,
+                    ADDRESS_ENV,
+                    "is not a valid address (`host:port` or a URL)",
+                ))
+            })?),
+            None => None,
+        };
+        let [poll, call, threads] = self.set_by_builder;
+        let resolved = Resolved {
+            target,
+            namespace: config.namespace.clone(),
+            poll: match (&config.queues, poll) {
+                (Some(q), false) => q.clone(),
+                (None, false) => QueueSet::All,
+                (_, true) => self.poll.clone(),
+            },
+            call_timeout: match config.call_timeout {
+                Some(t) if !call => t.get(),
+                _ => self.call_timeout,
+            },
+            worker_threads: match config.worker_threads {
+                Some(n) if !threads => n.max(1),
+                _ => self.worker_threads,
+            },
+        };
+        // a second LOAD of the same slice keeps the first
+        let _ = self.resolved.set(resolved);
+        Ok(())
+    }
+
     #[on(events::INITIALIZE)]
     async fn initialize(
         self: Arc<Self>,
         loaf: Loaf,
         config: Section<TemporalConfig>,
     ) -> Result<(), Error> {
+        let mut options = self.connection.clone();
+        let mut client_options = self.client_options.clone();
+        if let Some(r) = self.resolved.get() {
+            if let Some(t) = &r.target {
+                options.target = t.clone();
+            }
+            if let Some(ns) = &r.namespace {
+                client_options.namespace = ns.clone();
+            }
+        }
         let connection =
-            connect_with_retry(&self.connection, self.connect_timeout_from(&config)).await?;
-        let client = Client::new(connection, self.client_options.clone()).handler_err()?;
+            connect_with_retry(&options, self.connect_timeout_from(&config)).await?;
+        let client = Client::new(connection, client_options).handler_err()?;
         *lock(&self.client) = Some(client);
         self.stopping.store(false, Ordering::SeqCst);
 
@@ -1052,7 +1170,7 @@ impl TemporalSlice {
     /// ones to poll.
     async fn queue_candidates(&self, loaf: &Loaf) -> Result<(Vec<String>, Vec<String>), Error> {
         let mut candidates: Vec<String> = self.task_queues.clone();
-        if !matches!(self.poll, QueueSet::Listed) {
+        if !matches!(*self.queue_set(), QueueSet::Listed) {
             candidates.push(self.workflow_queue.clone());
             candidates.extend(loaf.execute(TEMPORAL_QUEUES, Vec::new(), ()).await?);
         }
@@ -1070,13 +1188,13 @@ impl TemporalSlice {
             }
         };
         for q in &self.task_queues {
-            if self.poll.matches(q) {
+            if self.queue_set().matches(q) {
                 push(q.clone(), &mut queues);
             }
         }
-        if self.poll.contributed() {
+        if self.queue_set().contributed() {
             for q in &candidates {
-                if self.poll.matches(q) {
+                if self.queue_set().matches(q) {
                     push(q.clone(), &mut queues);
                 }
             }
@@ -1093,13 +1211,13 @@ impl TemporalSlice {
     ) -> Result<(), Error> {
         let mut awaited = vec![self.workflow_queue.clone()];
         awaited.extend(loaf.execute(TEMPORAL_AWAITED, Vec::new(), ()).await?);
-        let warnings = queue_warnings(&self.poll, candidates, started, &awaited);
+        let warnings = queue_warnings(self.queue_set(), candidates, started, &awaited);
         for w in &warnings {
-            tracing::warn!(queues = ?self.poll, "temporal: {w}");
+            tracing::warn!(queues = ?self.queue_set(), "temporal: {w}");
         }
-        if matches!(self.poll, QueueSet::None) {
+        if matches!(*self.queue_set(), QueueSet::None) {
             tracing::info!(
-                call_timeout = ?self.call_timeout,
+                call_timeout = ?self.call_timeout_value(),
                 "temporal: API-only ({QUEUES_ENV}=none): polls no queue; requests wait for workers in other processes"
             );
         }
@@ -1157,7 +1275,7 @@ impl TemporalSlice {
             options.push((opts, required));
         }
         // the queues dealt out among the threads in turn
-        let n = self.worker_threads.min(options.len()).max(1);
+        let n = self.threads().min(options.len()).max(1);
         let mut groups: Vec<Vec<(WorkerOptions, bool)>> = (0..n).map(|_| Vec::new()).collect();
         for (i, o) in options.into_iter().enumerate() {
             groups[i % n].push(o);
