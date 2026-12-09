@@ -438,3 +438,44 @@ async fn the_report_lists_every_field_and_masks_the_redis_url() {
         ]
     );
 }
+
+/// The jam's config report (`loaf.sections()`, what `parton config show`
+/// prints): the Redis URL is `***` and the section's secret field has no
+/// printable default; the URL's text never appears anywhere in it.
+#[tokio::test]
+async fn the_jams_report_never_shows_the_redis_url() {
+    let (loaf, report) = jam()
+        .with_envs([
+            ("PARTON_ENV", "testing"),
+            ("REDIS_URL", "redis://user:hunter2@cache:6379"),
+        ])
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let sections = loaf.sections();
+    let axum = sections
+        .iter()
+        .find(|s| s.name == AxumConfig::NAME)
+        .expect("the axum section is in the report");
+    let redis = axum
+        .fields
+        .iter()
+        .find(|f| f.info.variable == "PARTON_REDIS_URL")
+        .unwrap();
+    assert!(redis.info.secret);
+    assert_eq!(redis.value.as_deref(), Some("***"));
+    assert_eq!(redis.alias_in_use(), Some("REDIS_URL"));
+    assert!(redis.info.default.is_none_or(|d| d == "***"));
+    assert!(!format!("{sections:?}").contains("hunter2"));
+    // every other field has a value (defaults included)
+    assert!(
+        axum.fields
+            .iter()
+            .filter(|f| f.info.variable != "PARTON_TRUSTED_PROXIES")
+            .all(|f| f.value.is_some()),
+        "{:?}",
+        axum.fields
+    );
+}

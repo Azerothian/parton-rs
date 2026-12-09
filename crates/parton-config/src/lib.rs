@@ -109,7 +109,7 @@
 //! | `S3_REQUEST_TIMEOUT` | `PARTON_S3_REQUEST_TIMEOUT` | parton-files |
 //! | `REDIS_URL` | `PARTON_REDIS_URL` | parton-axum (`sessions_from_env`) |
 //! | `TRUSTED_PROXIES` | `PARTON_TRUSTED_PROXIES` | parton-axum |
-//! | `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-cors |
+//! | `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-cors (`CorsSlice::from_env`) |
 //! | `AUTHZ_FILE` | `PARTON_AUTHZ_FILE` | parton-server (parton-authz) |
 //! | `RESET_URL` | `PARTON_RESET_URL` | parton-server (auth-local) |
 //! | `ADDR` | `PARTON_ADDR` | parton-axum (`AxumSlice::from_env`) |

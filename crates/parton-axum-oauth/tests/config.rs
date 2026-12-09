@@ -353,3 +353,33 @@ async fn the_report_masks_the_client_secret() {
     assert!(!format!("{values:?}").contains("hunter2"));
     assert!(!OidcConfig::default().is_configured());
 }
+
+/// The jam's config report (`loaf.sections()`): the client secret is `***`,
+/// has no printable default, and its text never appears.
+#[tokio::test]
+async fn the_jams_report_never_shows_the_client_secret() {
+    let (loaf, _) = loaded(jam().with_envs(ALL), OAuthSlice::from_env()).await;
+    let sections = loaf.sections();
+    let oidc = sections
+        .iter()
+        .find(|s| s.name == OidcConfig::NAME)
+        .expect("the OIDC section is in the report");
+    let secret = oidc
+        .fields
+        .iter()
+        .find(|f| f.info.variable == "PARTON_OIDC_CLIENT_SECRET")
+        .unwrap();
+    assert!(secret.info.secret);
+    assert_eq!(secret.value.as_deref(), Some("***"));
+    assert!(secret.info.default.is_none_or(|d| d == "***"));
+    assert!(!format!("{sections:?}").contains("hunter2"));
+    let issuer = oidc
+        .fields
+        .iter()
+        .find(|f| f.info.variable == "PARTON_OIDC_ISSUER")
+        .unwrap();
+    assert_eq!(
+        issuer.value.as_deref(),
+        Some("https://auth.example/realms/main")
+    );
+}

@@ -25,17 +25,19 @@
 //!
 //! ## From the environment
 //!
-//! [`CorsConfig`], a sandwich config section read through the jam (a bad
-//! value fails the load; unset, empty or only whitespace is unset):
+//! [`CorsSlice::from_env`] reads [`CorsConfig`], a sandwich config section
+//! read through the jam at `LOAD` (a bad value fails the load; unset, empty
+//! or only whitespace is unset). [`CorsSlice::new`] and
+//! [`CorsSlice::with_options`] never read the environment:
 //!
 //! | Variable | Alias | |
 //! |---|---|---|
 //! | `PARTON_CORS_ORIGINS` | `CORS_ORIGINS` | comma-separated origins, used when the builder added none |
 //! | `PARTON_CORS_CREDENTIALS` | | `true` / `false`, when the builder did not call [`CorsSlice::credentials`] |
 //!
-//! [`CorsSlice::origin`] replaces the variable's list (it is not added to
-//! it); [`CorsSlice::with_options`] sets the credentials, and the origins
-//! unless its list is empty. Credentials with a wildcard are also a
+//! On a [`CorsSlice::from_env`] slice, [`CorsSlice::origin`] replaces the
+//! variable's list (it is not added to it) and [`CorsSlice::credentials`]
+//! beats `PARTON_CORS_CREDENTIALS`. Credentials with a wildcard are also a
 //! production check ([`parton_config`]): refused in production, a warning
 //! elsewhere (and the layer still fails `start()` in every environment).
 //!
@@ -296,9 +298,9 @@ impl FromEnv for CorsConfig {
     }
 }
 
-/// The slice. Build it with [`CorsSlice::new`] (no origin allowed) or
-/// [`CorsSlice::with_options`]; the environment ([`CorsConfig`]) fills in
-/// what the builder left out.
+/// The slice. Build it with [`CorsSlice::new`] (no origin allowed),
+/// [`CorsSlice::with_options`], or [`CorsSlice::from_env`] (the environment,
+/// [`CorsConfig`], fills in what the builder left out).
 #[derive(Debug, Default)]
 pub struct CorsSlice {
     options: CorsOptions,
@@ -306,26 +308,37 @@ pub struct CorsSlice {
     /// then don't apply).
     origins_set: bool,
     credentials_set: bool,
+    /// [`CorsSlice::from_env`]: read [`CorsConfig`] at `LOAD`.
+    from_env: bool,
     /// The builder's options with the environment's, from `LOAD` on.
     settled: OnceLock<CorsOptions>,
 }
 
-#[slice(name = NAME, depends(AxumSlice), sections(CorsConfig), allow(CORS_CONFIGURE))]
+#[slice(name = NAME, depends(AxumSlice), allow(CORS_CONFIGURE))]
 impl CorsSlice {
     /// The default options: no cross-origin request is allowed until an
-    /// origin is added (here or in `PARTON_CORS_ORIGINS`).
+    /// origin is added. Reads nothing from the environment.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Start from `options`: its credentials, and its origins unless the
-    /// list is empty, beat the environment.
+    /// The default options, with the origins and credentials from the
+    /// environment ([`CorsConfig`]: `PARTON_CORS_ORIGINS`, alias
+    /// `CORS_ORIGINS`, and `PARTON_CORS_CREDENTIALS`), read through the jam
+    /// at `LOAD`. [`CorsSlice::origin`] and [`CorsSlice::credentials`] beat
+    /// the variables.
+    pub fn from_env() -> Self {
+        CorsSlice {
+            from_env: true,
+            ..Self::default()
+        }
+    }
+
+    /// Start from `options`. Reads nothing from the environment.
     pub fn with_options(options: CorsOptions) -> Self {
         CorsSlice {
-            origins_set: !options.origins.is_empty(),
-            credentials_set: true,
             options,
-            settled: OnceLock::new(),
+            ..Self::default()
         }
     }
 
@@ -389,9 +402,14 @@ impl CorsSlice {
     /// with a wildcard are refused.
     #[on(events::LOAD)]
     async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let config = loaf.section::<CorsConfig>()?;
         let mut options = self.options.clone();
         let mut origins_from = "CorsSlice::origin";
+        // only from_env reads the environment: new() and with_options never
+        // pick up a CORS_ORIGINS set for something else
+        let config = match self.from_env {
+            true => loaf.section::<CorsConfig>()?,
+            false => Arc::new(CorsConfig::default()),
+        };
         if !self.origins_set {
             if let Some(origins) = &config.origins {
                 options.origins = origins.clone();

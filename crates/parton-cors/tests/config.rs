@@ -29,7 +29,7 @@ async fn settled(jam: Jam, cors: CorsSlice) -> (Loaf, CorsOptions) {
 
 #[tokio::test]
 async fn defaults_without_variables() {
-    let (loaf, o) = settled(jam(), CorsSlice::new()).await;
+    let (loaf, o) = settled(jam(), CorsSlice::from_env()).await;
     assert_eq!(
         *loaf.section::<CorsConfig>().unwrap(),
         CorsConfig::default()
@@ -47,7 +47,7 @@ async fn the_parton_names_are_read() {
             ),
             ("PARTON_CORS_CREDENTIALS", "true"),
         ]),
-        CorsSlice::new(),
+        CorsSlice::from_env(),
     )
     .await;
     assert_eq!(o.origins, ["https://a.example", "https://b.example"]);
@@ -58,7 +58,7 @@ async fn the_parton_names_are_read() {
 async fn the_old_name_is_an_alias_and_the_parton_name_wins() {
     let (_, o) = settled(
         jam().with_env("CORS_ORIGINS", "https://old.example"),
-        CorsSlice::new(),
+        CorsSlice::from_env(),
     )
     .await;
     assert_eq!(o.origins, ["https://old.example"]);
@@ -67,7 +67,7 @@ async fn the_old_name_is_an_alias_and_the_parton_name_wins() {
             ("CORS_ORIGINS", "https://old.example"),
             ("PARTON_CORS_ORIGINS", "https://new.example"),
         ]),
-        CorsSlice::new(),
+        CorsSlice::from_env(),
     )
     .await;
     assert_eq!(o.origins, ["https://new.example"]);
@@ -82,21 +82,20 @@ async fn the_builder_beats_the_environment() {
     // the builder's origins replace the list; its credentials win
     let (_, o) = settled(
         jam().with_envs(vars),
-        CorsSlice::new()
+        CorsSlice::from_env()
             .origin("https://code.example")
             .credentials(false),
     )
     .await;
     assert_eq!(o.origins, ["https://code.example"]);
     assert!(!o.credentials);
-    // with_options: its credentials always, its origins when it has some
+    // with_options reads nothing
     let (_, o) = settled(
         jam().with_envs(vars),
         CorsSlice::with_options(CorsOptions::default()),
     )
     .await;
-    assert_eq!(o.origins, ["https://env.example"]);
-    assert!(!o.credentials);
+    assert_eq!(o, CorsOptions::default());
 }
 
 #[tokio::test]
@@ -106,7 +105,7 @@ async fn whitespace_is_unset() {
             ("PARTON_CORS_ORIGINS", "  "),
             ("PARTON_CORS_CREDENTIALS", " "),
         ]),
-        CorsSlice::new(),
+        CorsSlice::from_env(),
     )
     .await;
     assert_eq!(
@@ -121,7 +120,7 @@ async fn bad_values_fail_the_load_naming_the_variable() {
         let (_, report) = jam()
             .with_env(k, v)
             .slice(AxumSlice::bind("127.0.0.1:0"))
-            .slice(CorsSlice::new())
+            .slice(CorsSlice::from_env())
             .load()
             .await
             .unwrap();
@@ -131,7 +130,10 @@ async fn bad_values_fail_the_load_naming_the_variable() {
             .find(|f| f.slice == "cors")
             .expect("the slice fails its load");
         assert!(
-            matches!(failure.error, LoadError::Section { .. }),
+            matches!(
+                failure.error,
+                LoadError::Section { .. } | LoadError::LoadHandler(sandwich::Error::Section(_))
+            ),
             "{:?}",
             failure.error
         );
@@ -146,7 +148,7 @@ async fn origins_from_the_environment_are_served() {
     let jam = jam()
         .with_env("CORS_ORIGINS", "https://app.example")
         .slice(AxumSlice::bind("127.0.0.1:0"))
-        .slice(CorsSlice::new());
+        .slice(CorsSlice::from_env());
     testing::run(jam, |loaf: Loaf| async move {
         let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
         let res = reqwest::Client::new()
@@ -188,17 +190,17 @@ async fn credentials_with_a_wildcard_are_refused_in_production_however_set() {
     let cases: [Case; 4] = [
         (
             vec![("CORS_ORIGINS", "*"), ("PARTON_CORS_CREDENTIALS", "yes")],
-            CorsSlice::new(),
+            CorsSlice::from_env(),
             "CORS_ORIGINS",
         ),
         (
             vec![("PARTON_CORS_ORIGINS", "*")],
-            CorsSlice::new().credentials(true),
+            CorsSlice::from_env().credentials(true),
             "PARTON_CORS_ORIGINS",
         ),
         (
             vec![("PARTON_CORS_CREDENTIALS", "true")],
-            CorsSlice::new().origin("*"),
+            CorsSlice::from_env().origin("*"),
             "CorsSlice::origin",
         ),
         (
@@ -206,7 +208,7 @@ async fn credentials_with_a_wildcard_are_refused_in_production_however_set() {
                 ("PARTON_CORS_ORIGINS", "https://a.example"),
                 ("PARTON_CORS_CREDENTIALS", "1"),
             ],
-            CorsSlice::new().headers(["*"]),
+            CorsSlice::from_env().headers(["*"]),
             "PARTON_CORS_CREDENTIALS",
         ),
     ];
@@ -217,7 +219,7 @@ async fn credentials_with_a_wildcard_are_refused_in_production_however_set() {
     let r = checks(
         jam().with_envs([("CORS_ORIGINS", "*"), ("PARTON_CORS_CREDENTIALS", "true")]),
         "local",
-        CorsSlice::new(),
+        CorsSlice::from_env(),
     )
     .await;
     assert!(!r.is_refused(), "{r}");
@@ -231,7 +233,7 @@ async fn credentials_with_a_wildcard_are_refused_in_production_however_set() {
             ("PARTON_CORS_CREDENTIALS", "true"),
         ],
     ] {
-        let r = checks(jam().with_envs(vars), "production", CorsSlice::new()).await;
+        let r = checks(jam().with_envs(vars), "production", CorsSlice::from_env()).await;
         assert!(r.problems.is_empty(), "{r}");
     }
 }
@@ -248,7 +250,7 @@ async fn credentials_with_a_wildcard_from_the_environment_fail_start() {
                 ("PARTON_CORS_CREDENTIALS", "true"),
             ])
             .slice(AxumSlice::bind("127.0.0.1:0"))
-            .slice(CorsSlice::new());
+            .slice(CorsSlice::from_env());
         let e = testing::start_fails(jam).await;
         assert!(e.to_string().contains("wildcard"), "{env}: {e}");
     }
@@ -262,7 +264,7 @@ async fn whitespace_in_the_parton_name_falls_through_to_the_alias() {
             ("PARTON_CORS_ORIGINS", "  "),
             ("CORS_ORIGINS", "https://old.example"),
         ]),
-        CorsSlice::new(),
+        CorsSlice::from_env(),
     )
     .await;
     assert_eq!(o.origins, ["https://old.example"]);
@@ -274,7 +276,7 @@ async fn the_report_lists_every_field() {
     use sandwich::config::FromEnv;
     let (loaf, _) = settled(
         jam().with_env("CORS_ORIGINS", "https://a.example"),
-        CorsSlice::new(),
+        CorsSlice::from_env(),
     )
     .await;
     let c = loaf.section::<CorsConfig>().unwrap();
@@ -287,4 +289,54 @@ async fn the_report_lists_every_field() {
         shown,
         [Some("https://a.example".into()), Some("false".into())]
     );
+}
+
+/// The jam's config report (`loaf.sections()`) shows the CORS values.
+#[tokio::test]
+async fn the_jams_report_shows_the_values() {
+    let (loaf, _) = settled(
+        jam().with_env("CORS_ORIGINS", "https://a.example"),
+        CorsSlice::from_env(),
+    )
+    .await;
+    let sections = loaf.sections();
+    let cors = sections
+        .iter()
+        .find(|s| s.name == CorsConfig::NAME)
+        .unwrap();
+    let values: Vec<_> = cors.fields.iter().map(|f| f.value.as_deref()).collect();
+    assert_eq!(values, [Some("https://a.example"), Some("false")]);
+}
+
+/// `new()` and `with_options` read nothing from the environment: a
+/// `CORS_ORIGINS` set for another reason allows nothing, on a real server.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_never_reads_the_environment() {
+    let vars = [
+        ("CORS_ORIGINS", "https://evil.example"),
+        ("PARTON_CORS_CREDENTIALS", "not-a-bool"),
+    ];
+    let (_, o) = settled(jam().with_envs(vars), CorsSlice::new()).await;
+    assert_eq!(o, CorsOptions::default());
+
+    let jam = jam()
+        .with_envs(vars)
+        .with_env("PARTON_ENV", "testing")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(CorsSlice::new());
+    testing::run(jam, |loaf: Loaf| async move {
+        let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
+        let res = reqwest::Client::new()
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/"))
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert!(!res
+            .headers()
+            .keys()
+            .any(|k| k.as_str().starts_with("access-control-")));
+    })
+    .await;
 }

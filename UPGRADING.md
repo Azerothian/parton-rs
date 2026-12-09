@@ -48,8 +48,8 @@ unset and falls through to the next one:
 | `OIDC_CLIENT_ID` | `PARTON_OIDC_CLIENT_ID` | `OAuthSlice::from_env` |
 | `OIDC_CLIENT_SECRET` | `PARTON_OIDC_CLIENT_SECRET` | `OAuthSlice::from_env` |
 | `OIDC_REDIRECT` | `PARTON_OIDC_REDIRECT` | `OAuthSlice::from_env` |
-| `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | `CorsSlice` |
-| (new) | `PARTON_CORS_CREDENTIALS` | `CorsSlice` |
+| `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | `CorsSlice::from_env` (new) |
+| (new) | `PARTON_CORS_CREDENTIALS` | `CorsSlice::from_env` |
 
 - A bad `PARTON_TRUSTED_PROXIES`, `PARTON_HTTP_MAX_CONNECTIONS` or
   `PARTON_HTTP_IDLE_TIMEOUT` (including one out of range) now fails the
@@ -61,10 +61,11 @@ unset and falls through to the next one:
 - `sessions_from_env` picks Redis or memory at the first `INITIALIZE`
   (from the jam), not when it is called. A Redis URL without the `redis`
   feature fails the load.
-- `CorsSlice::new()` now takes its origins from `PARTON_CORS_ORIGINS` (or
-  `CORS_ORIGINS`) when the builder adds none, and its credentials from
-  `PARTON_CORS_CREDENTIALS` when `.credentials(..)` is not called;
-  `.origin(..)` replaces the variable's list.
+- `CorsSlice::from_env()` (new) takes its origins from
+  `PARTON_CORS_ORIGINS` (or `CORS_ORIGINS`) when the builder adds none, and
+  its credentials from `PARTON_CORS_CREDENTIALS` when `.credentials(..)` is
+  not called; `.origin(..)` replaces the variable's list.
+  `CorsSlice::new()` and `with_options` read nothing, as before.
 - `OAuthSlice::from_env()` builds a single-provider slice from the
   variables at `LOAD` (missing issuer or client id: the load fails naming
   the variable; `PARTON_OIDC_REDIRECT` enables the login).
@@ -101,7 +102,7 @@ non-production one must set `PARTON_ENV`.
 - Tests that use `SessionCookie::default().secure(false)` (or one of the
   other refused settings): `Jam::with_env("PARTON_ENV", "testing")`.
 - Replace hand-written `OIDC_*` reading with `OAuthSlice::from_env()`, and
-  `CORS_ORIGINS` splitting with `CorsSlice::new()`.
+  `CORS_ORIGINS` splitting with `CorsSlice::from_env()`.
 
 **What to search for:** `secure(false)`, `TRUSTED_PROXIES`, `0.0.0.0/0`,
 `CORS_ORIGINS`, `.origin("*")`, `OIDC_`, `http://` provider URLs,
