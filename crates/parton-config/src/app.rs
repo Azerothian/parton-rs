@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use sandwich::config::{Env, EnvValue, FieldInfo, FieldValue, FromEnv, Secret, SectionError, ValueKind};
+use sandwich::config::{
+    Env, EnvValue, FieldInfo, FieldValue, FromEnv, Secret, SectionError, ValueKind,
+};
 use sandwich::{Error, Loaf};
 
 /// `PARTON_ENV`: the environment the app runs in.

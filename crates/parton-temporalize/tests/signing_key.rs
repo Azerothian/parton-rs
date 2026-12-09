@@ -87,14 +87,21 @@ fn env_jam() -> Jam {
 async fn from_env_reads_the_apps_signing_key_at_load() {
     // unset, empty or blank: the load fails naming the variable
     for vars in [&[][..], &[("PARTON_SIGNING_KEY", "  ")][..]] {
-        let failures =
-            testing::load_fails(env_jam().with_env("PARTON_ENV", "testing").with_envs(vars.iter().copied()))
-                .await;
+        let failures = testing::load_fails(
+            env_jam()
+                .with_env("PARTON_ENV", "testing")
+                .with_envs(vars.iter().copied()),
+        )
+        .await;
         let f = failures
             .iter()
             .find(|f| f.slice == parton_temporalize::NAME)
             .unwrap_or_else(|| panic!("{vars:?}: {failures:?}"));
-        assert!(f.error.to_string().contains("PARTON_SIGNING_KEY"), "{}", f.error);
+        assert!(
+            f.error.to_string().contains("PARTON_SIGNING_KEY"),
+            "{}",
+            f.error
+        );
     }
 
     // set: it signs with it, and a signer with the same key verifies
@@ -102,8 +109,14 @@ async fn from_env_reads_the_apps_signing_key_at_load() {
     let loaf = testing::load(env_jam().with_env("PARTON_SIGNING_KEY", key)).await;
     let slice = loaf.get::<TemporalizeSlice>().unwrap();
     let signed = slice.sign(&PartonContext::system(), None);
-    assert!(ContextSigner::new(key.as_bytes().to_vec()).verify(&signed).is_ok());
-    assert!(parton_config::report(&loaf).await.unwrap().problems.is_empty());
+    assert!(ContextSigner::new(key.as_bytes().to_vec())
+        .verify(&signed)
+        .is_ok());
+    assert!(parton_config::report(&loaf)
+        .await
+        .unwrap()
+        .problems
+        .is_empty());
 
     // short: refused in production, like a key given in code
     let err = testing::start_fails(env_jam().with_env("PARTON_SIGNING_KEY", "short"))

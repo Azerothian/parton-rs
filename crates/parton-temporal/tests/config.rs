@@ -163,7 +163,10 @@ async fn the_canonical_names_win_over_the_old_ones_which_still_work() {
         (c.address, c.namespace)
     };
     assert_eq!(
-        read(&[("TEMPORAL_ADDRESS", "old:7233"), ("TEMPORAL_NAMESPACE", "old")]),
+        read(&[
+            ("TEMPORAL_ADDRESS", "old:7233"),
+            ("TEMPORAL_NAMESPACE", "old")
+        ]),
         (Some("old:7233".into()), Some("old".into()))
     );
     assert_eq!(
@@ -220,7 +223,10 @@ async fn from_env_applies_the_jams_section_at_load_and_the_builder_wins() {
         .isolated_env()
         .slice(TemporalSlice::from_env().unwrap());
     let (loaf, _) = jam.load().await.unwrap();
-    assert_eq!(loaf.get::<TemporalSlice>().unwrap().queue_set(), &QueueSet::All);
+    assert_eq!(
+        loaf.get::<TemporalSlice>().unwrap().queue_set(),
+        &QueueSet::All
+    );
 
     // a bad address fails the load, naming the variable
     let failures = testing::load_fails(
@@ -236,7 +242,10 @@ async fn from_env_applies_the_jams_section_at_load_and_the_builder_wins() {
 
 #[tokio::test]
 async fn the_report_names_every_variable() {
-    let jam = jam().with_envs([("TEMPORAL_ADDRESS", "t:7233"), ("PARTON_TEMPORAL_QUEUES", "a,b")]);
+    let jam = jam().with_envs([
+        ("TEMPORAL_ADDRESS", "t:7233"),
+        ("PARTON_TEMPORAL_QUEUES", "a,b"),
+    ]);
     let (loaf, _) = jam.load().await.unwrap();
     let sections = loaf.sections();
     let t = sections.iter().find(|s| s.name == "temporal").unwrap();

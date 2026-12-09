@@ -111,7 +111,10 @@ async fn the_canonical_names_win_over_the_old_ones_which_still_work() {
         (c.endpoint, c.preshared_key.map(|k| k.expose().clone()))
     };
     assert_eq!(
-        read(&[("SPICEDB_ENDPOINT", "http://old:50051"), ("SPICEDB_PRESHARED_KEY", "old")]),
+        read(&[
+            ("SPICEDB_ENDPOINT", "http://old:50051"),
+            ("SPICEDB_PRESHARED_KEY", "old")
+        ]),
         (Some("http://old:50051".into()), Some("old".into()))
     );
     assert_eq!(
@@ -141,7 +144,10 @@ async fn from_env_reads_the_jam_at_load_and_fails_load_without_it() {
 
     let (_loaf, report) = Jam::new("t")
         .isolated_env()
-        .with_envs([("SPICEDB_ENDPOINT", "http://127.0.0.1:1"), ("PARTON_SPICEDB_PRESHARED_KEY", KEY)])
+        .with_envs([
+            ("SPICEDB_ENDPOINT", "http://127.0.0.1:1"),
+            ("PARTON_SPICEDB_PRESHARED_KEY", KEY),
+        ])
         .slice(SpiceDbSlice::from_env().unwrap())
         .load()
         .await
@@ -152,7 +158,10 @@ async fn from_env_reads_the_jam_at_load_and_fails_load_without_it() {
 #[tokio::test]
 async fn the_report_names_every_variable_and_masks_the_key() {
     let (loaf, _) = jam()
-        .with_envs([("SPICEDB_ENDPOINT", "http://s:50051"), ("PARTON_SPICEDB_PRESHARED_KEY", KEY)])
+        .with_envs([
+            ("SPICEDB_ENDPOINT", "http://s:50051"),
+            ("PARTON_SPICEDB_PRESHARED_KEY", KEY),
+        ])
         .load()
         .await
         .unwrap();
@@ -161,7 +170,11 @@ async fn the_report_names_every_variable_and_masks_the_key() {
     let vars: Vec<_> = s.fields.iter().map(|f| f.info.variable).collect();
     assert_eq!(
         vars,
-        ["PARTON_SPICEDB_ENDPOINT", "PARTON_SPICEDB_PRESHARED_KEY", "PARTON_SPICEDB_CONNECT_TIMEOUT"]
+        [
+            "PARTON_SPICEDB_ENDPOINT",
+            "PARTON_SPICEDB_PRESHARED_KEY",
+            "PARTON_SPICEDB_CONNECT_TIMEOUT"
+        ]
     );
     assert_eq!(s.fields[0].alias_in_use(), Some("SPICEDB_ENDPOINT"));
     assert_eq!(s.fields[1].value.as_deref(), Some("***"));

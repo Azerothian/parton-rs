@@ -30,8 +30,8 @@ pub mod store;
 
 pub use materialize::{authz_version, subject_set, MaterializerSlice, EVERYONE};
 pub use slice::{
-    SpiceDbConfig, SpiceDbSlice, AUTHZ_FUNCTIONS, ENDPOINT_ALIAS, ENDPOINT_ENV, PRESHARED_KEY_ALIAS,
-    PRESHARED_KEY_ENV, SPICEDB_READY, SPICEDB_SCHEMA,
+    SpiceDbConfig, SpiceDbSlice, AUTHZ_FUNCTIONS, ENDPOINT_ALIAS, ENDPOINT_ENV,
+    PRESHARED_KEY_ALIAS, PRESHARED_KEY_ENV, SPICEDB_READY, SPICEDB_SCHEMA,
 };
 pub mod rls;
 

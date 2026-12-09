@@ -50,7 +50,9 @@ impl KnownSection {
 
 impl std::fmt::Debug for KnownSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("KnownSection").field(&(self.type_name)()).finish()
+        f.debug_tuple("KnownSection")
+            .field(&(self.type_name)())
+            .finish()
     }
 }
 
@@ -63,7 +65,9 @@ pub(crate) fn command() -> Command {
         .subcommand_required(true)
         .subcommand(
             Command::new("show")
-                .about("Every section's variables, values (secrets as ***) and where each came from")
+                .about(
+                    "Every section's variables, values (secrets as ***) and where each came from",
+                )
                 .arg(Arg::new("section").help("Only this section (e.g. `parton`)"))
                 .arg(crate::json_arg()),
         )
@@ -231,7 +235,11 @@ pub fn render_show(
 /// for the current `PARTON_ENV`, a warning for each deprecated name in use
 /// and for each `PARTON_*` variable no section reads (with the closest
 /// known name). Exit 1 on an error or a refusal.
-pub async fn render_check(loaf: &Loaf, report: &LoadReport, known: &[KnownSection]) -> (String, u8) {
+pub async fn render_check(
+    loaf: &Loaf,
+    report: &LoadReport,
+    known: &[KnownSection],
+) -> (String, u8) {
     let mut errors: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
     for e in loaf.config_errors() {
@@ -263,7 +271,10 @@ pub async fn render_check(loaf: &Loaf, report: &LoadReport, known: &[KnownSectio
             }
             for p in r.warnings() {
                 // a refusal outside production is only a warning
-                lines.push(format!("warn: {}", p.to_string().split_once(": ").map_or("", |s| s.1)));
+                lines.push(format!(
+                    "warn: {}",
+                    p.to_string().split_once(": ").map_or("", |s| s.1)
+                ));
                 warnings += 1;
             }
             r.environment.to_string()
@@ -282,7 +293,9 @@ pub async fn render_check(loaf: &Loaf, report: &LoadReport, known: &[KnownSectio
         }
     }
     for (alias, canonical) in deprecated {
-        lines.push(format!("warn: `{alias}` is a deprecated name; use `{canonical}`"));
+        lines.push(format!(
+            "warn: `{alias}` is a deprecated name; use `{canonical}`"
+        ));
         warnings += 1;
     }
     let names: BTreeSet<&str> = views
@@ -297,7 +310,9 @@ pub async fn render_check(loaf: &Loaf, report: &LoadReport, known: &[KnownSectio
         let hint = closest(&unread, &names)
             .map(|n| format!(" (did you mean `{n}`?)"))
             .unwrap_or_default();
-        lines.push(format!("warn: `{unread}` is set but no config section reads it{hint}"));
+        lines.push(format!(
+            "warn: `{unread}` is set but no config section reads it{hint}"
+        ));
         warnings += 1;
     }
 
@@ -351,10 +366,7 @@ pub fn render_example(app: &str, loaf: &Loaf, known: &[KnownSection]) -> String 
         }
     }
     let registry = loaf.sections();
-    let mut rest: Vec<_> = registry
-        .iter()
-        .filter(|r| !seen.contains(r.name))
-        .collect();
+    let mut rest: Vec<_> = registry.iter().filter(|r| !seen.contains(r.name)).collect();
     rest.sort_by_key(|r| r.name);
     let rest_fields: Vec<(&'static str, Vec<FieldInfo>)> = rest
         .iter()

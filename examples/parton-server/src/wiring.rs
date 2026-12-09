@@ -22,7 +22,9 @@ use parton_healthz::HealthzSlice;
 use parton_items::{ItemsSlice, MATERIALIZE};
 use parton_metrics::MetricsSlice;
 use parton_sea_orm::{DbConfig, DdlConfig, SeaOrmSlice};
-use parton_spicedb::{MaterializerSlice, PartonAuthzSlice, SpiceDbConfig, SpiceDbRoles, SpiceDbSlice};
+use parton_spicedb::{
+    MaterializerSlice, PartonAuthzSlice, SpiceDbConfig, SpiceDbRoles, SpiceDbSlice,
+};
 use parton_temporal::{TemporalConfig, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice};

@@ -78,9 +78,7 @@ use sandwich::config::{Env, FromEnv};
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Section, Signal};
 use sea_orm::Database;
 
-pub use config::{
-    DbConfig, DdlConfig, PositiveDuration, DATABASE_URL_ALIAS, DATABASE_URL_ENV,
-};
+pub use config::{DbConfig, DdlConfig, PositiveDuration, DATABASE_URL_ALIAS, DATABASE_URL_ENV};
 pub use sea_orm::{ConnectOptions, DatabaseConnection, SchemaBuilder};
 
 /// The slice name.

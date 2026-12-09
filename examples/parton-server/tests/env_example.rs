@@ -10,7 +10,8 @@ use std::process::Command;
 
 #[test]
 fn env_example_matches_config_example() {
-    let dir = std::env::temp_dir().join(format!("parton-server-env-example-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("parton-server-env-example-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_parton-server"))
         .args(["config", "example"])
@@ -64,26 +65,48 @@ fn config_commands_answer_without_any_service() {
     let (code, out) = run(&["config", "show"], &[("PARTON_ENV", "testing")]);
     assert_eq!(code, Some(0), "{out}");
     // the process wins over .env
-    assert!(out.contains("PARTON_ENV = testing  # env `PARTON_ENV`"), "{out}");
+    assert!(
+        out.contains("PARTON_ENV = testing  # env `PARTON_ENV`"),
+        "{out}"
+    );
     assert!(out.contains("PARTON_SIGNING_KEY = ***"), "{out}");
     assert!(out.contains("`.env` `PARTON_SIGNING_KEY`"), "{out}");
     assert!(out.contains("PARTON_DATABASE_URL = ***"), "{out}");
-    assert!(!out.contains("from-the-dotenv-file") && !out.contains("pa55word"), "{out}");
+    assert!(
+        !out.contains("from-the-dotenv-file") && !out.contains("pa55word"),
+        "{out}"
+    );
 
     // local: the old name and a typo only warn; nothing connects
     let (code, out) = run(
         &["config", "check"],
-        &[("PARTON_SPICEDB_ENDPOINT", "http://s:50051"), ("PARTON_SPICEDB_PRESHARED_KEY", "k"), ("PARTON_DEBGU", "1")],
+        &[
+            ("PARTON_SPICEDB_ENDPOINT", "http://s:50051"),
+            ("PARTON_SPICEDB_PRESHARED_KEY", "k"),
+            ("PARTON_DEBGU", "1"),
+        ],
     );
-    assert!(out.contains("`DATABASE_URL` is a deprecated name; use `PARTON_DATABASE_URL`"), "{out}");
-    assert!(out.contains("`PARTON_DEBGU` is set but no config section reads it (did you mean `PARTON_DEBUG`?)"), "{out}");
+    assert!(
+        out.contains("`DATABASE_URL` is a deprecated name; use `PARTON_DATABASE_URL`"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "`PARTON_DEBGU` is set but no config section reads it (did you mean `PARTON_DEBUG`?)"
+        ),
+        "{out}"
+    );
     assert_eq!(code, Some(0), "{out}");
 
     // production, nothing set: every missing setting, exit 1
     std::fs::remove_file(dir.join(".env")).unwrap();
     let (code, out) = run(&["config", "check"], &[]);
     assert_eq!(code, Some(1), "{out}");
-    for want in ["PARTON_DATABASE_URL", "PARTON_SPICEDB_ENDPOINT", "PARTON_SIGNING_KEY"] {
+    for want in [
+        "PARTON_DATABASE_URL",
+        "PARTON_SPICEDB_ENDPOINT",
+        "PARTON_SIGNING_KEY",
+    ] {
         assert!(out.contains(want), "missing {want} in:\n{out}");
     }
     std::fs::remove_dir_all(&dir).ok();

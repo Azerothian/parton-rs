@@ -433,7 +433,10 @@ async fn config_show_lists_values_and_sources_and_never_a_secret() {
     assert!(out.contains("PARTON_SHOP_NAME = Ziggy's"), "{out}");
     // a listed section no loaded slice declared
     assert!(out.contains("[files] (not loaded)"), "{out}");
-    assert!(out.contains("PARTON_FILES_BUCKET = bucket-1  # with_env `FILES_BUCKET`"), "{out}");
+    assert!(
+        out.contains("PARTON_FILES_BUCKET = bucket-1  # with_env `FILES_BUCKET`"),
+        "{out}"
+    );
     assert!(out.contains("PARTON_FILES_KEY = ***"), "{out}");
     assert!(!out.contains(SECRET), "a secret was printed: {out}");
 
@@ -500,22 +503,35 @@ async fn config_check_lists_errors_refusals_and_warnings_together() {
     let (loaf, report, known) = loaded(config_jam(&shop, &vars)).await;
     let (out, code) = render_check(&loaf, &report, &known).await;
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("PARTON_ENV=local: 0 error(s), 0 refusal(s), 0 warning(s)"), "{out}");
+    assert!(
+        out.contains("PARTON_ENV=local: 0 error(s), 0 refusal(s), 0 warning(s)"),
+        "{out}"
+    );
 
     // through `run`, with a slice that failed to load: exit 1, no INITIALIZE
     let out = run(
-        config_jam(&shop, &[("PARTON_ENV", "testing"), ("PARTON_SHOP_NAME", "x")]).slice(Broken),
+        config_jam(
+            &shop,
+            &[("PARTON_ENV", "testing"), ("PARTON_SHOP_NAME", "x")],
+        )
+        .slice(Broken),
         ["app", "config", "check"],
     )
     .await;
     assert_eq!(out.unwrap(), CliOutcome::Exit(1));
-    let (loaf, report) = config_jam(&shop, &[("PARTON_ENV", "testing"), ("PARTON_SHOP_NAME", "x")])
-        .slice(Broken)
-        .load()
-        .await
-        .unwrap();
+    let (loaf, report) = config_jam(
+        &shop,
+        &[("PARTON_ENV", "testing"), ("PARTON_SHOP_NAME", "x")],
+    )
+    .slice(Broken)
+    .load()
+    .await
+    .unwrap();
     let (out, _) = render_check(&loaf, &report, &[]).await;
-    assert!(out.contains("error: slice `broken` failed to load"), "{out}");
+    assert!(
+        out.contains("error: slice `broken` failed to load"),
+        "{out}"
+    );
     assert_eq!(*shop.inits.lock().unwrap(), 0, "never initialized");
 }
 
@@ -541,7 +557,10 @@ async fn config_example_documents_every_section_from_metadata_only() {
     assert!(!example.contains("dev-key"), "{example}");
 
     // values in the environment never reach it
-    let set = [("PARTON_SHOP_NAME", "Ziggy's"), ("PARTON_SHOP_TOKEN", SECRET)];
+    let set = [
+        ("PARTON_SHOP_NAME", "Ziggy's"),
+        ("PARTON_SHOP_TOKEN", SECRET),
+    ];
     let (loaf, _, known) = loaded(config_jam(&shop, &set)).await;
     assert_eq!(render_example("app", &loaf, &known), example);
 

@@ -1109,8 +1109,7 @@ impl TemporalSlice {
                 client_options.namespace = ns.clone();
             }
         }
-        let connection =
-            connect_with_retry(&options, self.connect_timeout_from(&config)).await?;
+        let connection = connect_with_retry(&options, self.connect_timeout_from(&config)).await?;
         let client = Client::new(connection, client_options).handler_err()?;
         *lock(&self.client) = Some(client);
         self.stopping.store(false, Ordering::SeqCst);

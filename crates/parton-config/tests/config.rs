@@ -327,7 +327,12 @@ async fn the_report_lists_every_field_and_masks_the_key_and_the_url() {
     let vars: Vec<_> = report.fields.iter().map(|f| f.info.variable).collect();
     assert_eq!(
         vars,
-        ["PARTON_ENV", "PARTON_DEBUG", "PARTON_URL", "PARTON_SIGNING_KEY"]
+        [
+            "PARTON_ENV",
+            "PARTON_DEBUG",
+            "PARTON_URL",
+            "PARTON_SIGNING_KEY"
+        ]
     );
     let values: Vec<_> = report.fields.iter().map(|f| f.value.as_deref()).collect();
     assert_eq!(
@@ -335,7 +340,10 @@ async fn the_report_lists_every_field_and_masks_the_key_and_the_url() {
         [Some("testing"), Some("false"), Some("***"), Some("***")]
     );
     let shown = format!("{report:?}");
-    assert!(!shown.contains(SECRET) && !shown.contains("pa55word"), "{shown}");
+    assert!(
+        !shown.contains(SECRET) && !shown.contains("pa55word"),
+        "{shown}"
+    );
     assert_eq!(
         AppConfig::fields().iter().filter(|f| f.secret).count(),
         2,

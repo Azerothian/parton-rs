@@ -49,7 +49,9 @@ const FIELDS: &[FieldInfo] = &[
     FieldInfo::new(NAME, "endpoint", ENDPOINT_ENV)
         .with_aliases(&[ENDPOINT_ALIAS])
         .with_kind(ValueKind::Text)
-        .with_doc("The SpiceDB server (`http://spicedb:50051`). Required by `SpiceDbSlice::from_env`."),
+        .with_doc(
+            "The SpiceDB server (`http://spicedb:50051`). Required by `SpiceDbSlice::from_env`.",
+        ),
     FieldInfo::new(NAME, "preshared_key", PRESHARED_KEY_ENV)
         .with_aliases(&[PRESHARED_KEY_ALIAS])
         .with_secret(true)

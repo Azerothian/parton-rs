@@ -180,7 +180,10 @@ async fn the_canonical_name_wins_over_the_old_one_which_still_works() {
             .url
             .map(|u| u.expose().clone())
     };
-    assert_eq!(read(&[("DATABASE_URL", "sqlite://old")]).as_deref(), Some("sqlite://old"));
+    assert_eq!(
+        read(&[("DATABASE_URL", "sqlite://old")]).as_deref(),
+        Some("sqlite://old")
+    );
     assert_eq!(
         read(&[("PARTON_DATABASE_URL", "sqlite://new")]).as_deref(),
         Some("sqlite://new")
@@ -199,9 +202,12 @@ async fn the_canonical_name_wins_over_the_old_one_which_still_works() {
 #[tokio::test]
 async fn from_env_reads_the_url_at_load_and_fails_load_without_it() {
     // unset: the slice fails to load, naming the canonical variable
-    let failures =
-        testing::load_fails(Jam::new("t").isolated_env().slice(SeaOrmSlice::from_env().unwrap()))
-            .await;
+    let failures = testing::load_fails(
+        Jam::new("t")
+            .isolated_env()
+            .slice(SeaOrmSlice::from_env().unwrap()),
+    )
+    .await;
     let msg = failures[0].error.to_string();
     assert!(msg.contains("PARTON_DATABASE_URL"), "{msg}");
 
@@ -237,7 +243,11 @@ async fn the_report_names_every_variable_and_masks_the_url() {
         let vars: Vec<_> = ddl.fields.iter().map(|f| f.info.variable).collect();
         assert_eq!(
             vars,
-            ["PARTON_DDL_DEADLINE", "PARTON_DDL_ALLOW_STALE", "PARTON_DDL_ALLOW_DOWNGRADE"]
+            [
+                "PARTON_DDL_DEADLINE",
+                "PARTON_DDL_ALLOW_STALE",
+                "PARTON_DDL_ALLOW_DOWNGRADE"
+            ]
         );
         assert_eq!(ddl.fields[0].value.as_deref(), Some("1m"));
         assert!(!format!("{sections:?}").contains("hunter2"));

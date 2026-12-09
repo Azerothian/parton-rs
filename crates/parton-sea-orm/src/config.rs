@@ -113,13 +113,17 @@ const DB_FIELDS: &[FieldInfo] = &[
             "The database URL (`postgres://user:password@host/db`); the app connects as the\n\
              tables' owner. Required by `SeaOrmSlice::from_env`.",
         ),
-    FieldInfo::new(DbConfig::NAME, "connect_timeout", crate::CONNECT_TIMEOUT_ENV)
-        .with_default("30s")
-        .with_kind(ValueKind::Time)
-        .with_doc(
-            "How long the first connection keeps retrying a dropped connection (`30`,\n\
+    FieldInfo::new(
+        DbConfig::NAME,
+        "connect_timeout",
+        crate::CONNECT_TIMEOUT_ENV,
+    )
+    .with_default("30s")
+    .with_kind(ValueKind::Time)
+    .with_doc(
+        "How long the first connection keeps retrying a dropped connection (`30`,\n\
              `30s`, `500ms`, `2m`).",
-        ),
+    ),
 ];
 
 impl FromEnv for DbConfig {
@@ -148,8 +152,7 @@ impl FromEnv for DbConfig {
     }
 
     fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
-        if let Some(v) =
-            read_setting_any(env, Self::NAME, &[DATABASE_URL_ENV, DATABASE_URL_ALIAS])?
+        if let Some(v) = read_setting_any(env, Self::NAME, &[DATABASE_URL_ENV, DATABASE_URL_ALIAS])?
         {
             self.url = Some(v);
         }
@@ -211,13 +214,17 @@ const DDL_FIELDS: &[FieldInfo] = &[
             "Start although a security startup DDL could not be applied (unhealthy, Temporal\n\
              workers held, until a background retry applies it). Process environment only.",
         ),
-    FieldInfo::new(DdlConfig::NAME, "allow_downgrade", crate::ddl::ALLOW_DOWNGRADE_ENV)
-        .with_default("false")
-        .with_kind(ValueKind::Bool)
-        .with_doc(
-            "Install this build's startup DDL over a newer version (a deliberate rollback).\n\
+    FieldInfo::new(
+        DdlConfig::NAME,
+        "allow_downgrade",
+        crate::ddl::ALLOW_DOWNGRADE_ENV,
+    )
+    .with_default("false")
+    .with_kind(ValueKind::Bool)
+    .with_doc(
+        "Install this build's startup DDL over a newer version (a deliberate rollback).\n\
              Process environment only.",
-        ),
+    ),
 ];
 
 impl FromEnv for DdlConfig {

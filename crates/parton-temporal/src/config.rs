@@ -98,21 +98,33 @@ const FIELDS: &[FieldInfo] = &[
             "Which task queues this process polls: `all`, `listed`, `none` (an API-only\n\
              process) or a comma-separated list of names and `prefix.*` patterns.",
         ),
-    FieldInfo::new(TemporalConfig::NAME, "call_timeout", crate::CALL_TIMEOUT_ENV)
-        .with_default("30s")
-        .with_kind(ValueKind::Time)
-        .with_doc(
-            "How long a request waits for a workflow it starts; past it the request fails\n\
+    FieldInfo::new(
+        TemporalConfig::NAME,
+        "call_timeout",
+        crate::CALL_TIMEOUT_ENV,
+    )
+    .with_default("30s")
+    .with_kind(ValueKind::Time)
+    .with_doc(
+        "How long a request waits for a workflow it starts; past it the request fails\n\
              and the workflow never runs.",
-        ),
-    FieldInfo::new(TemporalConfig::NAME, "connect_timeout", crate::CONNECT_TIMEOUT_ENV)
-        .with_default("30s")
-        .with_kind(ValueKind::Time)
-        .with_doc("How long the first connection keeps retrying a transient failure."),
-    FieldInfo::new(TemporalConfig::NAME, "worker_threads", crate::WORKER_THREADS_ENV)
-        .with_default("1")
-        .with_kind(ValueKind::Int)
-        .with_doc("How many threads the Temporal workers share."),
+    ),
+    FieldInfo::new(
+        TemporalConfig::NAME,
+        "connect_timeout",
+        crate::CONNECT_TIMEOUT_ENV,
+    )
+    .with_default("30s")
+    .with_kind(ValueKind::Time)
+    .with_doc("How long the first connection keeps retrying a transient failure."),
+    FieldInfo::new(
+        TemporalConfig::NAME,
+        "worker_threads",
+        crate::WORKER_THREADS_ENV,
+    )
+    .with_default("1")
+    .with_kind(ValueKind::Int)
+    .with_doc("How many threads the Temporal workers share."),
 ];
 
 /// The text `PARTON_TEMPORAL_QUEUES` takes for `q`.
@@ -191,7 +203,9 @@ impl FromEnv for TemporalConfig {
 
     fn field_values(&self) -> Vec<FieldValue> {
         let time = |d: Option<PositiveDuration>, default| {
-            Some(sandwich::config::format_duration(d.map_or(default, PositiveDuration::get)))
+            Some(sandwich::config::format_duration(
+                d.map_or(default, PositiveDuration::get),
+            ))
         };
         vec![
             FieldValue::shown(self.address.clone()),

@@ -111,7 +111,9 @@ async fn main() -> ExitCode {
     match jam {
         Ok(jam) => {
             let cli = CliSlice::with_command(
-                Command::new(NAME).about("parton's API server").version(env!("CARGO_PKG_VERSION")),
+                Command::new(NAME)
+                    .about("parton's API server")
+                    .version(env!("CARGO_PKG_VERSION")),
             )
             .sections(wiring::sections());
             parton_cli::main(jam.slice(cli).slice(Serve)).await
