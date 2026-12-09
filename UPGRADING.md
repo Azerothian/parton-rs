@@ -11,7 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
-- [axum, axum-oauth and cors config sections](#axum-axum-oauth-and-cors-config-sections)
+- [axum, axum-oauth and cors config sections (#13)](#axum-axum-oauth-and-cors-config-sections-13)
 - [parton-config: PARTON_ENV and startup checks](#parton-config-parton_env-and-startup-checks-12)
 - [sandwich 7042a22 and config sections (#9)](#sandwich-7042a22-and-config-sections-9)
 - [parton-clock (#10)](#parton-clock-10)
@@ -24,9 +24,9 @@ The starting point is `a194352` (snp-support merged into main).
 
 ---
 
-## axum, axum-oauth and cors config sections
+## axum, axum-oauth and cors config sections (#13)
 
-Pull request (merge commit: see `main`). The sandwich pin moves to
+Pull request #13 (merge commit: see `main`). The sandwich pin moves to
 `c179d64` (`.env` files, variable aliases, field metadata).
 
 **What changed.** `parton-axum`, `parton-axum-oauth` and `parton-cors` read
