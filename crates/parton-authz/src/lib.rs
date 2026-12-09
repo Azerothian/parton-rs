@@ -94,6 +94,9 @@ use std::sync::{Arc, Mutex};
 use gqlize::ormize::Registry;
 use parton_cli::{ArgMatches, CliOutcome, Command, CLI_CONFIGURE, CLI_RUN};
 use parton_data::{doc_hash, role, site, site_role, DataSlice};
+use parton_sea_orm::ddl::{
+    is_lock_timeout_message, lock_timeout_sql, retry_pause, DDL_ATTEMPTS, DDL_LOCK_TIMEOUT,
+};
 use parton_sea_orm::SeaOrmSlice;
 use parton_spicedb::copy::{CopyFollower, RelationCopy, SubjectSource};
 use parton_spicedb::model::{SubjectType, Term};
@@ -861,16 +864,39 @@ impl AuthzFile {
                 .changes
                 .push(format!("~ row policies ({})", tables.join(", ")));
             if !dry_run {
-                let txn = env.db.begin().await.map_err(AuthzFileError::failed)?;
-                exec(&txn, &sql).await?;
-                query(
-                    &txn,
-                    "INSERT INTO authz_file_state (source, policies_sha) VALUES ($1, $2) \
-                     ON CONFLICT (source) DO UPDATE SET policies_sha = EXCLUDED.policies_sha",
-                    vec![env.source.into(), sha.into()],
-                )
-                .await?;
-                txn.commit().await.map_err(AuthzFileError::failed)?;
+                // the policies' DDL locks every table they cover: under a
+                // lock timeout, retried, so a long transaction on one makes
+                // this start fail rather than queue every request behind it
+                let mut attempt = 1;
+                loop {
+                    let txn = env.db.begin().await.map_err(AuthzFileError::failed)?;
+                    let out = async {
+                        exec(&txn, &lock_timeout_sql(DDL_LOCK_TIMEOUT)).await?;
+                        exec(&txn, &sql).await?;
+                        query(
+                            &txn,
+                            "INSERT INTO authz_file_state (source, policies_sha) VALUES ($1, $2) \
+                             ON CONFLICT (source) DO UPDATE SET policies_sha = EXCLUDED.policies_sha",
+                            vec![env.source.into(), sha.clone().into()],
+                        )
+                        .await
+                    }
+                    .await;
+                    match out {
+                        Ok(_) => {
+                            txn.commit().await.map_err(AuthzFileError::failed)?;
+                            break;
+                        }
+                        Err(e) => {
+                            txn.rollback().await.ok();
+                            if attempt >= DDL_ATTEMPTS || !is_lock_timeout_message(&e.to_string()) {
+                                return Err(e);
+                            }
+                            attempt += 1;
+                            retry_pause(attempt).await;
+                        }
+                    }
+                }
             }
         }
         Ok(report)

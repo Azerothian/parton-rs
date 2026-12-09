@@ -1273,6 +1273,81 @@ async fn first_password_exclusions_get_no_link() {
     loaf.shutdown().await.unwrap();
 }
 
+/// An exclusion that cannot answer (its closure returns an error: a query
+/// that failed, say) excludes: no mail, no link, and a link mailed while it
+/// answered is refused at reset once it errs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_password_exclusion_that_errs_excludes() {
+    let failing = Arc::new(std::sync::Mutex::new(vec!["dave".to_string()]));
+    let f = failing.clone();
+    let (loaf, app) = app(local()
+        .reset_sets_first_password(FirstPassword::UnlessSso)
+        .first_password_excludes(move |_loaf, u: user::Model| {
+            let fails = f
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&u.user_name);
+            async move {
+                if fails {
+                    Err(Error::msg("the staff query failed"))
+                } else {
+                    Ok(false)
+                }
+            }
+        }))
+    .await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let carl = user::ActiveModel {
+        user_name: Set("carl".into()),
+        email: Set(Some("carl@example.test".into())),
+        disabled: Set(false),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    for name in ["dave", "carl"] {
+        let r = forgot_from(&app, name, "10.9.0.1").await;
+        // the same answer either way
+        assert_eq!(
+            (r.status, r.body),
+            (StatusCode::OK, json!({"ok": true})),
+            "{name}"
+        );
+    }
+    // carl (the closure answers no): a first-password link; dave (it
+    // errs): no mail, no link
+    let mail = reset_mail(&loaf, carl.id, 0).await;
+    assert_eq!(mail.data["firstPassword"], json!(true));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let all = email::Entity::find().all(&db).await.unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    let links = password_reset::Entity::find()
+        .filter(password_reset::Column::UserId.eq(4))
+        .all(&db)
+        .await
+        .unwrap();
+    assert!(links.is_empty(), "{links:?}");
+    // the closure errs for carl after the mail: the link sets nothing
+    failing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push("carl".into());
+    let r = reset(&app, &token_of(&mail), "carls-password").await;
+    assert_eq!(
+        (r.status, r.body),
+        (StatusCode::BAD_REQUEST, json!({"error": RESET_FAILED}))
+    );
+    assert!(!has_password(&loaf, carl.id).await);
+    assert!(!has_password(&loaf, 4).await);
+    // it answers again: the same link works (refused, not used up)
+    failing.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let r = reset(&app, &token_of(&mail), "carls-password").await;
+    assert_eq!((r.status, r.body), (StatusCode::OK, json!({"ok": true})));
+    assert!(has_password(&loaf, carl.id).await);
+    loaf.shutdown().await.unwrap();
+}
+
 /// By default (`FirstPassword::Never`) a user without a local password gets
 /// no mail at all, SSO or not, and the options say so.
 #[tokio::test(flavor = "multi_thread")]

@@ -13,6 +13,14 @@
 //!   1,001 and 10,000 held removals.
 //! - A batch over held users' sets leaves out the memberships the revoke
 //!   would take at once, and keeps one another grant still gives.
+//! - The ways back in the put-back weighs (`parton_authz_put_back`), each
+//!   on the stored `authz_member` rows: a grant to everyone (`user:*`)
+//!   keeps a held member's membership; a direct grant to the user keeps
+//!   it (with the user's own set row, `user:<id>`, taken out: that row
+//!   supports it through the set branch too), unless it is the grant the
+//!   revoke deletes (the held relation gives the permission directly),
+//!   which is no support (fails closed until SpiceDB takes the removal); a
+//!   member with neither loses it.
 //! - A removal marked applied without a usable fence (synced without a
 //!   materializer, its fence expired, marked before fences existed) gets a
 //!   new fence from the sweep and is cleared, never held forever.
@@ -97,7 +105,7 @@ struct App {
 
 /// The file's app on a database of its own, applied, with no copy
 /// follower.
-async fn start(url: &str, endpoint: &str, key: &str) -> App {
+async fn start(url: &str, endpoint: &str, key: &str, file: &str) -> App {
     // the materializer's warnings (a batch that failed) in the output
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -106,7 +114,8 @@ async fn start(url: &str, endpoint: &str, key: &str) -> App {
         )
         .with_test_writer()
         .try_init();
-    let file = AuthzFile::from_yaml(FILE).unwrap();
+    let text = file;
+    let file = AuthzFile::from_yaml(text).unwrap();
     let copy = file
         .copies()
         .into_iter()
@@ -129,7 +138,7 @@ async fn start(url: &str, endpoint: &str, key: &str) -> App {
                 .lease(Duration::from_secs(3)),
         )
         .slice(
-            AuthzFileSlice::new(AuthzFile::from_yaml(FILE).unwrap())
+            AuthzFileSlice::new(AuthzFile::from_yaml(text).unwrap())
                 .on_start(false)
                 .follow_copies(false),
         )
@@ -155,7 +164,7 @@ async fn start(url: &str, endpoint: &str, key: &str) -> App {
     .await;
     let main = id_of(&db, "SELECT id FROM sites WHERE name = 'main'").await;
     sql(&db, &format!("INSERT INTO items VALUES (1, {main}, '/'), (2, {main}, '/portal'), (3, {main}, '/private'), (4, {main}, '/login')")).await;
-    apply(&loaf, FILE, false).await.unwrap();
+    apply(&loaf, text, false).await.unwrap();
     loaf.ready().await.unwrap();
     let m = loaf.get::<MaterializerSlice>().unwrap();
     let admin = id_of(&db, "SELECT id FROM roles WHERE name = 'admin'").await;
@@ -267,7 +276,7 @@ fn breakdown(batches: &[BatchStats]) -> String {
         .map(|b| {
             format!(
                 "\nHELD_TIMING #{} {}: {:?} total, pending SQL {:?}, SpiceDB reads {:?} ({}), \
-                 revoke {:?} (put back {:?}), held {} revoked again {} cleared {} statements {}",
+                 revoke {:?} (put back {:?}, {} rounds), held {} revoked again {} cleared {} statements {}",
                 b.seq,
                 b.kind,
                 b.elapsed,
@@ -276,6 +285,7 @@ fn breakdown(batches: &[BatchStats]) -> String {
                 b.spicedb_reads,
                 b.revoke_time,
                 b.put_back_time,
+                b.put_back_rounds,
                 b.held,
                 b.revoked_again,
                 b.cleared,
@@ -292,7 +302,7 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
     };
     let _one = SERIAL.lock().await;
     let scratch = Scratch::new(&url, "authz_held").await;
-    let app = start(&scratch.url, &endpoint, &key).await;
+    let app = start(&scratch.url, &endpoint, &key, FILE).await;
     let mut untouched_statements = Vec::new();
     for (c, n, base) in [(9001, 1001, 100_000), (9002, 10_000, 200_000)] {
         let users = format!(
@@ -527,7 +537,7 @@ async fn a_batch_leaves_held_memberships_out_but_keeps_another_path() {
     };
     let _one = SERIAL.lock().await;
     let scratch = Scratch::new(&url, "authz_heldpath").await;
-    let app = start(&scratch.url, &endpoint, &key).await;
+    let app = start(&scratch.url, &endpoint, &key, FILE).await;
     let c = 9200;
     // 9201 a member only; 9202 a member and staff (view_published through
     // the platform's team as well)
@@ -607,7 +617,7 @@ async fn a_marked_removal_without_a_usable_fence_is_fenced_and_cleared() {
     };
     let _one = SERIAL.lock().await;
     let scratch = Scratch::new(&url, "authz_fence").await;
-    let app = start(&scratch.url, &endpoint, &key).await;
+    let app = start(&scratch.url, &endpoint, &key, FILE).await;
     let c = 9100;
     app.client(c, "fenced").await;
     // (user, the mark a sync left): synced without a materializer (no
@@ -726,6 +736,316 @@ async fn a_marked_removal_without_a_usable_fence_is_fenced_and_cleared() {
     assert_eq!(visible(&app.db, "locations", "9101").await, [c * 10]);
     sql(&app.db, "DELETE FROM user_clients WHERE user_id = 9101").await;
     app.sync(c, true).await;
+    app.drop_client(c).await;
+    app.stop().await;
+    scratch.drop().await;
+}
+
+/// [`FILE`] with more ways to a client: `guest` (a user, or everyone with
+/// `user:*`) gives `view_published` and `browse` directly, and a member's
+/// delegates `browse` through `member->delegate` (so a member's removal
+/// feeds `browse` through an arrow only: the user's own grant there is not
+/// one the revoke deletes). `browse` is materialized on clients and on
+/// locations (`client->browse`), so `client:<id>#browse` is a set a grant
+/// references.
+fn paths_file() -> String {
+    let mut s = FILE.to_string();
+    for (from, to) in [
+        (
+            "definitions:\n",
+            "definitions:\n  user:\n    relations: { delegate: [user] }\n",
+        ),
+        (
+            "relations: { platform: [platform], member: [user] }",
+            "relations: { platform: [platform], member: [user], guest: [user, \"user:*\"] }",
+        ),
+        (
+            "      view_published: [member, view]\n",
+            "      view_published: [member, view, guest]\n      browse: [guest, \"member->delegate\"]\n",
+        ),
+        (
+            "      view_published: [\"client->view_published\"]\n",
+            "      view_published: [\"client->view_published\"]\n      browse: [\"client->browse\"]\n",
+        ),
+        (
+            "materialize:\n  platform: [team]\n",
+            "materialize:\n  platform: [team]\n  client: [browse]\n  location: [browse]\n",
+        ),
+    ] {
+        assert_eq!(s.matches(from).count(), 1, "{from}");
+        s = s.replace(from, to);
+    }
+    s
+}
+
+impl App {
+    /// Whether `user` has a stored row in `set` (confirmed or not).
+    async fn in_set(&self, set: &str, user: i32) -> bool {
+        self.count(&format!(
+            "SELECT 1 FROM authz_member WHERE set_id = '{set}' AND user_id = '{user}'"
+        ))
+        .await
+            == 1
+    }
+
+    /// Whether `user` has a confirmed row in `set`.
+    async fn confirmed_in(&self, set: &str, user: i32) -> bool {
+        self.count(&format!(
+            "SELECT 1 FROM authz_member WHERE set_id = '{set}' AND user_id = '{user}' \
+             AND provisional_at IS NULL"
+        ))
+        .await
+            == 1
+    }
+
+    /// Wait until no removal of client `c` is pending.
+    async fn cleared(&self, c: i32) {
+        let q = format!("SELECT 1 FROM authz_copy_pending WHERE resource = '{c}'");
+        let deadline = Instant::now() + MATERIALIZER_WAIT;
+        while self.count(&q).await != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "client {c}'s removals never cleared: {}",
+                breakdown(&self.m.batch_log())
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wildcard_grant_keeps_a_held_member() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _one = SERIAL.lock().await;
+    let scratch = Scratch::new(&url, "authz_heldstar").await;
+    let file = paths_file();
+    let app = start(&scratch.url, &endpoint, &key, &file).await;
+    // client 9400 is open to everyone (`guest@user:*`), 9410 is not; one
+    // member of each
+    let (open, closed) = (9400, 9410);
+    let (w, o) = (9401, 9411);
+    app.client(open, "open").await;
+    app.client(closed, "closed").await;
+    sql(
+        &app.db,
+        &format!(
+            "INSERT INTO user_clients (user_id, client_id) VALUES ({w}, {open}), ({o}, {closed})"
+        ),
+    )
+    .await;
+    app.sync(open, true).await;
+    app.sync(closed, true).await;
+    app.batch(Update::Touch(
+        format!("client:{open}#guest@user:*").parse().unwrap(),
+    ))
+    .await;
+    let open_view = format!("client:{open}#view_published");
+    let closed_view = format!("client:{closed}#view_published");
+    eventually("the members' rows are confirmed", || async {
+        app.confirmed_in(&open_view, w).await
+            && app.confirmed_in(&closed_view, o).await
+            && app
+                .count(&format!(
+                    "SELECT 1 FROM authz_grant WHERE resource_type = 'client' \
+                     AND resource_id = '{open}' AND permission = 'view_published' \
+                     AND set_id = '*' AND provisional_at IS NULL"
+                ))
+                .await
+                == 1
+    })
+    .await;
+
+    // both removed while SpiceDB still has them: held
+    sql(
+        &app.db,
+        &format!("DELETE FROM user_clients WHERE client_id IN ({open}, {closed})"),
+    )
+    .await;
+    assert!(!app.in_set(&closed_view, o).await, "revoked at the commit");
+    // a batch over every client's view_published (a staff change) leaves
+    // both memberships out; the grant to everyone puts w's back, o has none
+    let other = format!("role:{}#member@user:{}", app.admin, 9499);
+    let (_, batches) = app.batch(Update::Touch(other.parse().unwrap())).await;
+    eprintln!("a batch over two held: {}", breakdown(&batches));
+    assert!(batches.iter().any(|b| b.revoked_again >= 2), "{batches:?}");
+    assert!(
+        app.confirmed_in(&open_view, w).await,
+        "a held member lost a client open to everyone"
+    );
+    assert!(
+        !app.in_set(&closed_view, o).await,
+        "a held member with no other way kept the client"
+    );
+    // the put-back wrote one row: a round that inserts, one that finds
+    // nothing more
+    assert!(
+        batches.iter().any(|b| b.put_back_rounds == 2),
+        "{batches:?}"
+    );
+    assert!(!app.in_set(&format!("client:{closed}#member"), o).await);
+    // (everyone sees the open client's location, o too)
+    assert_eq!(
+        visible(&app.db, "locations", &o.to_string()).await,
+        [open * 10]
+    );
+    assert!(visible(&app.db, "locations", &w.to_string())
+        .await
+        .contains(&(open * 10)));
+
+    // SpiceDB takes them: w keeps the open client (everyone has it)
+    app.sync(open, true).await;
+    app.sync(closed, true).await;
+    app.cleared(open).await;
+    app.cleared(closed).await;
+    assert!(visible(&app.db, "locations", &w.to_string())
+        .await
+        .contains(&(open * 10)));
+    assert!(!visible(&app.db, "locations", &o.to_string())
+        .await
+        .contains(&(closed * 10)));
+
+    app.drop_client(open).await;
+    app.drop_client(closed).await;
+    app.stop().await;
+    scratch.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_grant_keeps_a_held_member_unless_the_revoke_deletes_it() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _one = SERIAL.lock().await;
+    let scratch = Scratch::new(&url, "authz_helddirect").await;
+    let file = paths_file();
+    let app = start(&scratch.url, &endpoint, &key, &file).await;
+    let c = 9300;
+    // g: a member and a guest (`browse` and `view_published` directly as
+    // well); d: a member and its own delegate (`browse` through
+    // `member->delegate` only)
+    let (g, d) = (9301, 9302);
+    app.client(c, "direct").await;
+    sql(
+        &app.db,
+        &format!("INSERT INTO user_clients (user_id, client_id) VALUES ({g}, {c}), ({d}, {c})"),
+    )
+    .await;
+    app.sync(c, true).await;
+    app.batch(Update::Touch(
+        format!("client:{c}#guest@user:{g}").parse().unwrap(),
+    ))
+    .await;
+    app.batch(Update::Touch(
+        format!("user:{d}#delegate@user:{d}").parse().unwrap(),
+    ))
+    .await;
+    let browse = format!("client:{c}#browse");
+    let view = format!("client:{c}#view_published");
+    eventually("the members' rows are confirmed", || async {
+        app.confirmed_in(&browse, g).await
+            && app.confirmed_in(&browse, d).await
+            && app.confirmed_in(&view, g).await
+            && app.confirmed_in(&view, d).await
+    })
+    .await;
+    let grant = |p: &str, set: String| {
+        format!(
+            "SELECT 1 FROM authz_grant WHERE resource_type = 'client' AND resource_id = '{c}' \
+             AND permission = '{p}' AND set_id = '{set}'"
+        )
+    };
+
+    // both removed while SpiceDB still has them: held. The revoke deletes
+    // the grants the relationship gave: g's own on view_published (member
+    // gives it directly; guest gives the same grant, so it goes too) and
+    // d's delegates' on browse; g's own on browse (guest's alone) stays
+    sql(
+        &app.db,
+        &format!("DELETE FROM user_clients WHERE client_id = {c}"),
+    )
+    .await;
+    assert_eq!(
+        app.count(&grant("view_published", format!("user:{g}")))
+            .await,
+        0
+    );
+    assert_eq!(
+        app.count(&grant("browse", format!("user:{d}#delegate")))
+            .await,
+        0
+    );
+    assert_eq!(app.count(&grant("browse", format!("user:{g}"))).await, 1);
+    assert!(app.in_set(&browse, g).await, "the revoke took g's browse");
+    assert!(!app.in_set(&browse, d).await, "the revoke kept d's browse");
+    assert!(!app.in_set(&view, g).await, "the revoke kept g's view");
+
+    // a batch over every client's browse (a delegate change) leaves g's and
+    // d's memberships out (it rewrites the set from SpiceDB, which still
+    // has them); g's own grant there puts g's back, d's is the arrow's,
+    // which the revoke deletes: no support
+    // g's own set row (`user:<g>`, which the grant references) supports
+    // that membership through the set branch as well: take it out, so only
+    // the direct grant can put g's back (the revoke never takes it, so
+    // normally both would)
+    let own = format!("SELECT 1 FROM authz_member WHERE set_id = 'user:{g}' AND user_id = '{g}'");
+    assert_eq!(app.count(&own).await, 1);
+    sql(
+        &app.db,
+        &format!("DELETE FROM authz_member WHERE set_id = 'user:{g}' AND user_id = '{g}'"),
+    )
+    .await;
+    let other = "user:9399#delegate@user:9398";
+    let (_, batches) = app.batch(Update::Touch(other.parse().unwrap())).await;
+    eprintln!("a batch over browse: {}", breakdown(&batches));
+    assert!(batches.iter().any(|b| b.revoked_again >= 2), "{batches:?}");
+    assert!(
+        app.confirmed_in(&browse, g).await,
+        "a held member lost browse its own direct grant still gives"
+    );
+    assert!(
+        !app.in_set(&browse, d).await,
+        "d kept browse through its held membership"
+    );
+    // the put-back wrote one row (g's): a round that inserts, one that
+    // finds nothing more
+    assert!(
+        batches.iter().any(|b| b.put_back_rounds == 2),
+        "{batches:?}"
+    );
+
+    // a batch over every client's view_published (a staff change): g is
+    // left out there too, and its own grant (deleted by the revoke: member
+    // gives view_published directly) is skipped, so g stays out until
+    // SpiceDB takes the removal (fails closed), as does d
+    let staff = format!("role:{}#member@user:{}", app.admin, 9397);
+    let (_, batches) = app.batch(Update::Touch(staff.parse().unwrap())).await;
+    eprintln!("a batch over view_published: {}", breakdown(&batches));
+    assert!(batches.iter().any(|b| b.revoked_again >= 2), "{batches:?}");
+    assert!(
+        !app.in_set(&view, g).await,
+        "g kept view through the grant the revoke deletes"
+    );
+    assert!(!app.in_set(&view, d).await);
+    assert!(app.confirmed_in(&browse, g).await);
+
+    // SpiceDB takes them: g has the client again as a guest, d has nothing
+    app.sync(c, true).await;
+    app.cleared(c).await;
+    eventually("g is back as a guest", || async {
+        app.confirmed_in(&view, g).await
+            && visible(&app.db, "locations", &g.to_string())
+                .await
+                .contains(&(c * 10))
+    })
+    .await;
+    assert!(!app.in_set(&view, d).await);
+    assert!(!app.in_set(&browse, d).await);
+    assert!(visible(&app.db, "locations", &d.to_string())
+        .await
+        .is_empty());
+
     app.drop_client(c).await;
     app.stop().await;
     scratch.drop().await;
