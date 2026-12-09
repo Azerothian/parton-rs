@@ -15,7 +15,7 @@
 # rule pass.
 set -euo pipefail
 
-BASE="${1:-89f3a8a}"
+BASE="${1:-b54796c}"
 cd "$(git rev-parse --show-toplevel)"
 
 fail=0
