@@ -3283,6 +3283,7 @@ dependencies = [
  "parton-data",
  "parton-email",
  "parton-graphql",
+ "parton-healthz",
  "parton-sea-orm",
  "parton-spicedb",
  "parton-temporal",
@@ -3603,9 +3604,12 @@ dependencies = [
 name = "parton-sea-orm"
 version = "0.1.0"
 dependencies = [
+ "prometheus",
  "sandwich",
  "sea-orm",
+ "sha2 0.10.9",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

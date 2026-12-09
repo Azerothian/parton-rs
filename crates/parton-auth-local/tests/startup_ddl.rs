@@ -7,12 +7,71 @@
 //! `DROP TRIGGER` waits for), the second start returns at once. A changed trigger waits at most its lock
 //! timeout per try, is deferred (the installed one keeps working) and is
 //! installed once the transaction ends.
+//!
+//! The skip checks more than the marker: a trigger disabled out of band, a
+//! function body or grant replaced out of band, are put back by the next
+//! start. And a security DDL that stays locked at a start refuses it, or
+//! (allowed) starts it unhealthy until the background retry applies it.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parton_auth_local::disable_trigger_ddl;
-use parton_sea_orm::ddl::DdlOutcome;
+use parton_healthz::HealthzSlice;
+use parton_sea_orm::ddl::{self, DdlOutcome, StartupDdl};
+use parton_sea_orm::{Db, SeaOrmSlice, DB_READY};
+use sandwich::{slice, Error, Jam, ResultExt};
 use sea_orm::{ConnectionTrait, Database, DbBackend, Statement, TransactionTrait};
+
+/// A scratch database with the tables: `(admin, db, url, name)`.
+async fn scratch(
+    tag: &str,
+) -> Option<(
+    sea_orm::DatabaseConnection,
+    sea_orm::DatabaseConnection,
+    String,
+    String,
+)> {
+    let url = match std::env::var("DATABASE_URL") {
+        Ok(u) if u.starts_with("postgres") => u,
+        _ => {
+            eprintln!("skipped: set DATABASE_URL (Postgres) to run");
+            return None;
+        }
+    };
+    let admin = Database::connect(&url).await.unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("auth_local_{tag}_{:x}_{}", nanos, std::process::id());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let db_url = format!("{base}/{name}");
+    let db = Database::connect(&db_url).await.unwrap();
+    db.execute_unprepared(TABLES).await.unwrap();
+    Some((admin, db, db_url, name))
+}
+
+async fn drop_db(admin: &sea_orm::DatabaseConnection, db: sea_orm::DatabaseConnection, name: &str) {
+    db.close().await.ok();
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+}
+
+async fn text(db: &sea_orm::DatabaseConnection, q: &str) -> String {
+    db.query_one_raw(Statement::from_string(DbBackend::Postgres, q.to_string()))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<String>("", "v")
+        .unwrap()
+}
 
 const TABLES: &str = "
 CREATE TABLE users (id serial PRIMARY KEY, user_name text NOT NULL, disabled boolean NOT NULL DEFAULT false);
@@ -120,4 +179,211 @@ async fn a_second_start_takes_no_lock_on_users() {
         .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .await
         .unwrap();
+}
+
+/// A start puts back what was changed out of band: a disabled trigger, a
+/// replaced function body, a grant added to the function.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_puts_back_a_disabled_trigger_or_a_replaced_function() {
+    let Some((admin, db, _, name)) = scratch("drift").await else {
+        return;
+    };
+    let ddl = disable_trigger_ddl();
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Current);
+    let enabled = || {
+        text(
+            &db,
+            "SELECT tgenabled::text AS v FROM pg_trigger WHERE tgname = 'auth_local_disabled_resets'",
+        )
+    };
+
+    // disabled out of band: the restart enables it again, and it works
+    db.execute_unprepared("ALTER TABLE users DISABLE TRIGGER auth_local_disabled_resets")
+        .await
+        .unwrap();
+    assert_eq!(enabled().await, "D");
+    assert!(
+        !ddl.state(&db).await.unwrap().0,
+        "a disabled trigger is current"
+    );
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(enabled().await, "O");
+    db.execute_unprepared("UPDATE users SET disabled = true WHERE id = 2")
+        .await
+        .unwrap();
+    assert_eq!(
+        text(
+            &db,
+            "SELECT count(*)::text AS v FROM password_resets WHERE user_id = 2"
+        )
+        .await,
+        "0",
+        "the re-enabled trigger revokes"
+    );
+
+    // the function's body replaced out of band (its comment kept): put back
+    db.execute_unprepared(
+        "CREATE OR REPLACE FUNCTION auth_local_revoke_resets() RETURNS trigger LANGUAGE plpgsql \
+         SECURITY DEFINER SET search_path = pg_catalog, public AS $$ BEGIN RETURN NULL; END $$",
+    )
+    .await
+    .unwrap();
+    assert!(
+        !ddl.state(&db).await.unwrap().0,
+        "a replaced body is current"
+    );
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert!(text(
+        &db,
+        "SELECT prosrc AS v FROM pg_proc WHERE proname = 'auth_local_revoke_resets'"
+    )
+    .await
+    .contains("DELETE FROM public.password_resets"));
+    db.execute_unprepared("UPDATE users SET disabled = true WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&db, "SELECT count(*)::text AS v FROM password_resets").await,
+        "0"
+    );
+
+    // executable by everyone out of band: the grant is taken back
+    db.execute_unprepared("GRANT EXECUTE ON FUNCTION auth_local_revoke_resets() TO PUBLIC")
+        .await
+        .unwrap();
+    assert!(
+        !ddl.state(&db).await.unwrap().0,
+        "a changed grant is current"
+    );
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(
+        text(
+            &db,
+            "SELECT has_function_privilege('public', 'auth_local_revoke_resets()', 'EXECUTE')::text AS v"
+        )
+        .await,
+        "false"
+    );
+    assert_eq!(ddl.ensure(&db).await.unwrap(), DdlOutcome::Current);
+    drop_db(&admin, db, &name).await;
+}
+
+/// Runs a startup DDL on `DB_READY`, as `AuthLocalSlice` does.
+struct Installs(StartupDdl);
+
+#[slice(name = "installs", depends(SeaOrmSlice))]
+impl Installs {
+    #[on(DB_READY)]
+    async fn ready(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        self.0.ensure_at_start(&*db).await.handler_err()?;
+        Ok(())
+    }
+}
+
+async fn app(url: &str, ddl: StartupDdl) -> Result<sandwich::Loaf, Error> {
+    let (loaf, report) = Jam::new("startup-ddl")
+        .slice(SeaOrmSlice::from_url(url))
+        .slice(HealthzSlice::bind("127.0.0.1:0"))
+        .slice(Installs(ddl))
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await?;
+    Ok(loaf)
+}
+
+/// A changed security DDL whose table stays locked: the start fails after
+/// the deadline (the old trigger kept); allowed to start stale, the app
+/// starts unhealthy, lists it, and the background retry applies it once the
+/// lock is gone, when the app turns healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_security_ddl_refuses_the_start_or_starts_unhealthy() {
+    let Some((admin, db, url, name)) = scratch("deferred").await else {
+        return;
+    };
+    assert_eq!(
+        disable_trigger_ddl().ensure(&db).await.unwrap(),
+        DdlOutcome::Applied
+    );
+    let installed = disable_trigger_ddl().marker();
+    let changed = disable_trigger_ddl()
+        .with_sql(format!("{}\n-- another build", disable_trigger_ddl().sql()))
+        .lock_timeout(Duration::from_millis(300))
+        .attempts(1)
+        .deadline(Duration::from_millis(1500));
+    let marker = || {
+        text(
+            &db,
+            "SELECT split_part(obj_description(t.oid, 'pg_trigger'), ' ', 3) AS v \
+             FROM pg_trigger t WHERE tgname = 'auth_local_disabled_resets'",
+        )
+    };
+    let digest = |m: &str| m.split(' ').nth(2).unwrap().to_string();
+    assert_eq!(marker().await, digest(&installed));
+
+    // a login's transaction, open on `users`
+    let login = db.begin().await.unwrap();
+    login
+        .execute_unprepared("UPDATE users SET user_name = user_name WHERE id = 1")
+        .await
+        .unwrap();
+
+    // the default: the start fails once the deadline passes
+    let t = Instant::now();
+    let e = changed
+        .clone()
+        .allow_stale(false)
+        .ensure_at_start(&db)
+        .await
+        .unwrap_err()
+        .to_string();
+    let took = t.elapsed();
+    assert!(e.contains("start refused"), "{e}");
+    assert!(
+        took >= Duration::from_millis(1000) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert!(!ddl::deferred().iter().any(|d| d.name == changed.name()));
+    let refused = app(&url, changed.clone().allow_stale(false)).await;
+    let e = match refused {
+        Ok(_) => panic!("the start is not refused"),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("start refused"), "{e}");
+    assert_eq!(
+        marker().await,
+        digest(&installed),
+        "the old trigger is kept"
+    );
+
+    // allowed: the app starts, unhealthy, the DDL listed as deferred
+    let loaf = app(&url, changed.clone().allow_stale(true)).await.unwrap();
+    assert!(
+        ddl::deferred_security().contains(&changed.name().to_string()),
+        "{:?}",
+        ddl::deferred()
+    );
+    assert!(!parton_healthz::check(&loaf).await, "healthy while stale");
+    assert_eq!(marker().await, digest(&installed));
+
+    // the login ends: the background retry applies it, the app turns healthy
+    login.rollback().await.unwrap();
+    let t = Instant::now();
+    loop {
+        if parton_healthz::check(&loaf).await && ddl::deferred_security().is_empty() {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "not applied in the background: {:?}",
+            ddl::deferred()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(marker().await, digest(&changed.marker()));
+    assert_eq!(changed.ensure(&db).await.unwrap(), DdlOutcome::Current);
+    loaf.shutdown().await.unwrap();
+    drop_db(&admin, db, &name).await;
 }

@@ -112,7 +112,7 @@ use parton_core::{ContextRequest, PartonContext, RoleRef, UserRef};
 use parton_data::{user, DataSlice};
 use parton_email::{EmailSlice, NewEmail};
 use parton_graphql::GRAPHQL_OPTIONS;
-use parton_sea_orm::ddl::{DdlObject, DdlOutcome, StartupDdl};
+use parton_sea_orm::ddl::{DdlObject, StartupDdl};
 use parton_sea_orm::{Db, SeaOrmSlice, DB_READY, DB_SCHEMA};
 use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_WORKER};
 use parton_temporalize::TemporalizeSlice;
@@ -297,9 +297,10 @@ fn same_address(a: &str, b: &str) -> bool {
 /// [`AuthLocalSlice`]'s trigger on Postgres: disabling a user deletes their
 /// unused reset links (a security definer: the request role that disables
 /// the user has no grant on `password_resets`). Run as a
-/// [`StartupDdl`](parton_sea_orm::ddl::StartupDdl): skipped when the trigger
-/// and function carry this text's marker (no lock on `users`), else under a
-/// lock timeout.
+/// [`StartupDdl`](parton_sea_orm::ddl::StartupDdl) of the security class:
+/// skipped when the trigger and function are current (no lock on `users`),
+/// else under a lock timeout, retried, and start fails if it cannot be
+/// applied (see `parton_sea_orm::ddl`).
 const POSTGRES_DISABLE_TRIGGER: &str = "CREATE OR REPLACE FUNCTION auth_local_revoke_resets() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
   SET search_path = pg_catalog, public AS $$
 BEGIN
@@ -1316,14 +1317,13 @@ impl AuthLocalSlice {
     async fn revoke_on_disable(self: Arc<Self>, db: Db) -> Result<(), Error> {
         match db.get_database_backend() {
             DbBackend::Postgres => {
-                let outcome = disable_trigger_ddl().ensure(&*db).await.handler_err()?;
-                if let DdlOutcome::Deferred(e) = outcome {
-                    tracing::warn!(
-                        error = %e,
-                        "auth-local: the disable trigger is out of date and `users` stayed locked; \
-                         the installed one is kept until a later start"
-                    );
-                }
+                // security DDL: a stale trigger would leave a disabled
+                // user's reset links usable, so a start that cannot have
+                // `users` fails (or, allowed, is unhealthy) until it is in
+                disable_trigger_ddl()
+                    .ensure_at_start(&*db)
+                    .await
+                    .handler_err()?;
             }
             DbBackend::Sqlite => {
                 let txn = db.begin().await.handler_err()?;

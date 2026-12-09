@@ -31,7 +31,9 @@
 //!   `grant` only touches the relations [`GraphqlOptions::grantable`] lists
 //!   (model, field and item grants by default), plus role membership
 //!   (`site_role:<id>#member`) and site admins (`site:<id>#admin`) of sites
-//!   the caller can `manage` in SpiceDB; `assignRole` only on such a site.
+//!   the caller can `manage` ([`manages`]: the committed rows when role
+//!   membership is row-owned, else SpiceDB); `assignRole` only on such a
+//!   site.
 //!   `mutate` on a system model (`Role`, `Site`, `SiteRole`:
 //!   [`parton_data::SYSTEM_MODELS`]) is never granted: no role's schema
 //!   writes them (the permission ignores such a grant anyway).
@@ -301,9 +303,21 @@ pub const DEFAULT_GRANTABLE: [(&str, &str); 7] = [
     ("item", "private_viewer"),
 ];
 
-/// Whether the caller (a request context) can `manage` site `site_id` in
-/// SpiceDB (`site:<id>#manage`, which `parton-items` defines): what
-/// `assignRole` (and `grant` of a site's role membership) checks.
+/// Whether the caller (a request context) can `manage` site `site_id`
+/// (`site:<id>#manage`, which `parton-items` defines): what `assignRole`
+/// (and `grant` of a site's role membership or admins) checks.
+///
+/// With row-owned role membership (a
+/// [`RoleMembershipSlice`](parton_spicedb::membership::RoleMembershipSlice)
+/// in the jam) and `site#manage` materialized, the answer is the committed
+/// rows', as row-level security's (`parton_can`) and the role resolver's
+/// (`RowRoles`): the materialized grants and memberships over the owner
+/// connection, which a role change updates in its own transaction (the
+/// copy trigger's provisional rows and revocation). So an admin promoted a
+/// moment ago manages the site from the promotion's commit on, and one
+/// demoted no longer does, whatever SpiceDB (behind the copy) says. Without
+/// row-owned membership (SpiceDB owns it) the answer is SpiceDB's, at full
+/// consistency. A failure to read either answers `false`.
 pub async fn manages(loaf: &Loaf, ctx: &Value, site_id: &str) -> bool {
     let Some(user) = ctx
         .get("user")
@@ -312,6 +326,9 @@ pub async fn manages(loaf: &Loaf, ctx: &Value, site_id: &str) -> bool {
     else {
         return false;
     };
+    if let Some(answer) = manages_by_rows(loaf, user, site_id).await {
+        return answer;
+    }
     let Some(authz) = loaf.get::<SpiceDbSlice>().and_then(|s| s.authz().ok()) else {
         return false;
     };
@@ -328,6 +345,46 @@ pub async fn manages(loaf: &Loaf, ctx: &Value, site_id: &str) -> bool {
         Err(e) => {
             tracing::warn!(error = %e, "parton-graphql: checking site manage failed");
             false
+        }
+    }
+}
+
+/// [`manages`] from the materialized rows, when role membership is
+/// row-owned and the running materializer materializes `site#manage`;
+/// `None` otherwise (SpiceDB answers).
+async fn manages_by_rows(loaf: &Loaf, user: i64, site_id: &str) -> Option<bool> {
+    parton_spicedb::membership::row_membership(loaf)?;
+    let m = loaf.get::<parton_spicedb::MaterializerSlice>()?;
+    let materialized = m
+        .targets()
+        .iter()
+        .any(|(t, ps)| t == "site" && ps.iter().any(|p| p == "manage"));
+    if !materialized {
+        return None;
+    }
+    let Ok(db) = SeaOrmSlice::from_loaf(loaf) else {
+        return Some(false);
+    };
+    // `parton_can('site', ARRAY[site], 'manage')` for `user`
+    let row = sea_orm::ConnectionTrait::query_one_raw(
+        &db,
+        sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT EXISTS (SELECT 1 FROM authz_grant g JOIN authz_member m ON m.set_id = g.set_id \
+             WHERE g.resource_type = 'site' AND g.resource_id = $1 AND g.permission = 'manage' \
+             AND m.user_id IN ($2, '*')) AS ok",
+            [site_id.to_string().into(), user.to_string().into()],
+        ),
+    )
+    .await;
+    match row {
+        Ok(r) => Some(
+            r.and_then(|r| r.try_get::<bool>("", "ok").ok())
+                .unwrap_or(false),
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "parton-graphql: reading site manage from the rows failed");
+            Some(false)
         }
     }
 }

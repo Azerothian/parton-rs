@@ -195,6 +195,18 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `PARTON_DOCKER_EXTRA="-v $(command -v node):/usr/local/bin/node:ro"`, and
   `-e PARTON_UI_FIXTURES=$PWD/packages/ui/__tests__/fixtures` in it to
   refresh the fixtures the UI's contract tests use).
+- Startup DDL on tables requests use goes through
+  `parton_sea_orm::ddl::StartupDdl::ensure_at_start`: skipped when every
+  object is current (marker plus a fingerprint of its definition, enabled
+  state and grants, so a change out of band is put back), else under a
+  lock timeout. Security DDL (the default class: the auth-local disable
+  trigger, copy triggers and functions, the materializer's triggers and
+  put-back, the temporalize fence) never runs stale: start fails after
+  `PARTON_DDL_DEADLINE` unless `PARTON_DDL_ALLOW_STALE` (then `/healthz`
+  is unhealthy until a background retry applies it); maintenance DDL (the
+  event log) is deferred and retried in the background. Keep the
+  deferred / drift cases in `startup_ddl`, `copy_ddl`, `fence_ddl`, the
+  event-log stack test and parton-authz's `held` policy-lock test.
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),
@@ -204,7 +216,8 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   pause and restart a SpiceDB of its own),
   `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,
   `-p parton-event-log`, `-p parton-authz`, `-p parton-files`,
-  `-p parton-auth-local --test startup_ddl` (a run of its own on the
+  `-p parton-auth-local --test startup_ddl`,
+  `-p parton-temporalize --test fence_ddl` (a run of its own on the
   foundation with its own Postgres, SpiceDB and RustFS, torn down on exit),
   and `-p parton-server --test ui_live` when `packages/ui` or its wire
   changed; plus `packages/ui`'s checks above.

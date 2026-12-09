@@ -130,6 +130,15 @@ pub struct SeaOrmSlice {
     db: Mutex<Option<DatabaseConnection>>,
 }
 
+/// `parton-healthz`'s check chain, by name (this crate does not depend on
+/// it): unhealthy while a security startup DDL is deferred
+/// ([`ddl::deferred_security`]).
+const HEALTHZ_CHECK: Event<bool> = Event::new("healthz:check");
+
+/// `parton-metrics`' registry signal, by name: the deferred startup DDL
+/// gauges ([`ddl`]).
+const METRICS_REGISTRY: Signal<prometheus::Registry> = Signal::new("metrics:registry");
+
 #[slice(name = NAME, allow(DB_CONNECTED, DB_SCHEMA, DB_READY))]
 impl SeaOrmSlice {
     /// A slice that connects with `opts` during `INITIALIZE`.
@@ -245,6 +254,26 @@ impl SeaOrmSlice {
         loaf.emit(DB_READY, ()).await
     }
 
+    /// Unhealthy while a security startup DDL is deferred (the process
+    /// started with `PARTON_DDL_ALLOW_STALE`; see [`ddl`]).
+    #[on(HEALTHZ_CHECK)]
+    async fn healthz(self: Arc<Self>, ok: bool) -> Result<bool, Error> {
+        let stale = ddl::deferred_security();
+        if !stale.is_empty() {
+            tracing::warn!(ddl = ?stale, "healthz: security startup DDL deferred");
+        }
+        Ok(ok && stale.is_empty())
+    }
+
+    /// `parton_ddl_deferred{name,security}` (1 per deferred startup DDL)
+    /// and `parton_ddl_deferred_security` (how many are security DDL).
+    #[on(METRICS_REGISTRY)]
+    async fn metrics(self: Arc<Self>, registry: Arc<prometheus::Registry>) -> Result<(), Error> {
+        registry
+            .register(Box::new(DeferredDdlCollector::new()))
+            .handler_err()
+    }
+
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -252,6 +281,55 @@ impl SeaOrmSlice {
             db.close().await.handler_err()?;
         }
         Ok(())
+    }
+}
+
+/// The deferred startup DDL, read at each scrape.
+struct DeferredDdlCollector {
+    each: prometheus::IntGaugeVec,
+    security: prometheus::IntGauge,
+}
+
+impl DeferredDdlCollector {
+    fn new() -> Self {
+        DeferredDdlCollector {
+            each: prometheus::IntGaugeVec::new(
+                prometheus::Opts::new(
+                    "parton_ddl_deferred",
+                    "Startup DDL left out of date (its tables stayed locked), retried in the background",
+                ),
+                &["name", "security"],
+            )
+            .expect("valid metric"),
+            security: prometheus::IntGauge::new(
+                "parton_ddl_deferred_security",
+                "Security startup DDL deferred (the process reports unhealthy)",
+            )
+            .expect("valid metric"),
+        }
+    }
+}
+
+impl prometheus::core::Collector for DeferredDdlCollector {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        let mut d = self.each.desc();
+        d.extend(self.security.desc());
+        d
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        self.each.reset();
+        let all = ddl::deferred();
+        for d in &all {
+            self.each
+                .with_label_values(&[d.name.as_str(), if d.security { "true" } else { "false" }])
+                .set(1);
+        }
+        self.security
+            .set(all.iter().filter(|d| d.security).count() as i64);
+        let mut out = self.each.collect();
+        out.extend(self.security.collect());
+        out
     }
 }
 
@@ -374,6 +452,38 @@ fn parse_duration(s: &str) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_deferred_ddl_gauges_list_each_one() {
+        use prometheus::core::Collector;
+        crate::ddl::remember("test.gauge", true, "locked");
+        let c = super::DeferredDdlCollector::new();
+        let families = c.collect();
+        let each = families
+            .iter()
+            .find(|f| f.name() == "parton_ddl_deferred")
+            .expect("the per-DDL gauge");
+        assert!(each.get_metric().iter().any(|m| {
+            m.get_label()
+                .iter()
+                .any(|l| l.name() == "name" && l.value() == "test.gauge")
+                && m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "security" && l.value() == "true")
+                && m.get_gauge().get_value() == 1.0
+        }));
+        let security = families
+            .iter()
+            .find(|f| f.name() == "parton_ddl_deferred_security")
+            .expect("the security count");
+        assert!(security.get_metric()[0].get_gauge().get_value() >= 1.0);
+        crate::ddl::forget("test.gauge");
+        let again = c.collect();
+        assert!(!again
+            .iter()
+            .flat_map(|f| f.get_metric())
+            .any(|m| m.get_label().iter().any(|l| l.value() == "test.gauge")));
+    }
+
     use super::*;
 
     /// An error with a message and a source, as layered transports build.
