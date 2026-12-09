@@ -1391,7 +1391,10 @@ where
         // security DDL: an old trigger (other arguments, a filter added
         // or dropped, disabled out of band) can leave a removal unrevoked,
         // so a start that cannot apply it fails (or, allowed, is unhealthy
-        // until a background retry applies it: `parton_sea_orm::ddl`)
+        // until a background retry applies it: `parton_sea_orm::ddl`).
+        // Its text comes from the copies (configuration), not the build:
+        // no version, the last start to apply it wins (a rollout must not
+        // mix processes whose copies differ)
         StartupDdl::new(
             format!("copy.{n}"),
             ddl,

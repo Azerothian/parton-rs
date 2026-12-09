@@ -31,31 +31,49 @@
 //! - otherwise **runs** it in a transaction with `SET LOCAL lock_timeout`
 //!   ([`DDL_LOCK_TIMEOUT`], 500 ms) under an advisory lock of its name
 //!   (re-checking once it has it: another process may have just done it).
-//!   A DDL comes in **parts** ([`StartupDdl::then`]): only the parts whose
-//!   objects are not current run, so a changed function (`CREATE OR
-//!   REPLACE FUNCTION`: no table lock) does not touch the trigger that
-//!   calls it. Triggers are made with `CREATE OR REPLACE TRIGGER`, which
-//!   takes `SHARE ROW EXCLUSIVE` (it waits for writers and holds them up,
-//!   never readers) rather than `DROP TRIGGER`'s `ACCESS EXCLUSIVE`
-//!   (constraint triggers cannot be replaced: they still drop and create).
+//!   A DDL comes in **parts** ([`StartupDdl::then`]), each current or not
+//!   by **its own SQL's digest** (whatever version wrote it): only the
+//!   parts whose objects are not current run, so a function changed alone
+//!   (`CREATE OR REPLACE FUNCTION`: no table lock) is replaced while its
+//!   table is locked, and the trigger that calls it is not touched, even
+//!   when the version is bumped with it. Triggers are made with `CREATE OR
+//!   REPLACE TRIGGER` (Postgres 14 or later), which takes `SHARE ROW
+//!   EXCLUSIVE` (it waits for writers and holds them up, never readers)
+//!   rather than `DROP TRIGGER`'s `ACCESS EXCLUSIVE` (constraint triggers
+//!   cannot be replaced: they still drop and create).
 //!
 //! # Versions: never a downgrade
 //!
 //! Each [`StartupDdl`] has a monotonic version ([`StartupDdl::version`],
 //! 1 by default; bump it with every change of its SQL) and the oldest
 //! version whose code may still run against it
-//! ([`StartupDdl::compatible_from`], by default the version itself), both
-//! in its marker. A start that finds a **newer** version installed never
-//! replaces it: when its own version is at least the installed one's
-//! `compatible from` it starts and leaves it ([`DdlOutcome::Newer`]);
-//! otherwise a security DDL **refuses the start** (fail closed: an old
-//! build's code must not run against DDL it does not know) and a
+//! ([`StartupDdl::compatible_from`], by default the version itself). Both
+//! are written in the marker of each part a start runs (the parts it does
+//! not run keep theirs), and the installed version is the newest marker's;
+//! so a version (or `compatible from`) changed without any SQL changes
+//! nothing installed: change them with the SQL they describe. A start that
+//! finds a **newer** version installed never replaces it: when its own
+//! version is at least the installed one's `compatible from` it starts and
+//! leaves it ([`DdlOutcome::Newer`]); otherwise a security DDL **refuses
+//! the start** (fail closed: an old build's code must not run against DDL
+//! it does not know), and a process already started with it deferred
+//! (below) that finds it at a background retry stays deferred (unhealthy,
+//! workers held, logged at `error`: replace it with a newer build); a
 //! maintenance one is left as it is (logged). A deliberate rollback sets
-//! [`ALLOW_DOWNGRADE_ENV`] (`PARTON_DDL_ALLOW_DOWNGRADE=1`) to install the
-//! older version. Whatever installed an older version (a downgrade, an old
-//! build from before versions), the newer build puts its own back at its
+//! [`ALLOW_DOWNGRADE_ENV`] (`PARTON_DDL_ALLOW_DOWNGRADE=1`, for every
+//! startup DDL of the process) to install the older version: newer
+//! processes still running keep serving against it until they are
+//! replaced or restarted (a restart puts their version back). Whatever
+//! installed an older version, the newer build puts its own back at its
 //! next start. Two builds with the same version but other SQL reinstall
 //! their own at their starts (logged: bump the version).
+//!
+//! DDL whose text comes from **configuration** rather than the build (the
+//! row policies of `parton-authz`'s file, `parton-spicedb`'s copy
+//! triggers, whose arguments come from the copies) has no version: the
+//! last start to apply it wins. A rollout must not mix processes whose
+//! configuration differs (each start would put its own back); finish one
+//! before changing the file.
 //!
 //! # Deferral: security DDL fails closed
 //!
@@ -67,8 +85,8 @@
 //! policies):
 //!
 //! - retries a security DDL that cannot have its locks with jittered
-//!   backoff (0.5 s doubling to 5 s, each pause between half and all of
-//!   that) for [`StartupDdl::deadline`] (default [`DDL_DEADLINE`], 30 s;
+//!   backoff (0.5 s doubling to 5 s, each pause up to half as long again)
+//!   for [`StartupDdl::deadline`] (default [`DDL_DEADLINE`], 30 s;
 //!   [`DEADLINE_ENV`] `PARTON_DDL_DEADLINE` sets it), then **fails** (start
 //!   is refused: the orchestrator restarts the process, which tries again;
 //!   the old processes, whose code matches the installed version, keep
@@ -81,8 +99,9 @@
 //!   sends it no requests), **holds its Temporal workers** (it answers
 //!   `parton-temporal`'s `temporal:hold` chain with the deferred names: the
 //!   workers start polling only once nothing is deferred) and retries in
-//!   the background (1 s doubling to 60 s, jittered) until it is applied,
-//!   when it turns healthy;
+//!   the background (1 s doubling to 60 s, jittered; each failure updates
+//!   [`DeferredDdl::error`] and is logged) until it is applied, when it
+//!   turns healthy;
 //! - [`set_deadline`] / [`set_allow_stale`] set both for the whole process
 //!   (before the environment), [`scoped`] for one call (a slice's start or
 //!   a test; before the process's);
@@ -104,10 +123,12 @@
 //! table for at most its lock timeout (500 ms): `ACCESS EXCLUSIVE` (a
 //! constraint trigger's drop, `ALTER TABLE`) readers and writers,
 //! `SHARE ROW EXCLUSIVE` (`CREATE OR REPLACE TRIGGER`) writers only. Then
-//! it gives up, everyone queued behind it goes on, and it pauses (at least
-//! as long, jittered so replicas restarting together do not line up)
-//! before the next try. So while a start retries, a request waits at most
-//! one lock timeout at a time, about half the time at worst; a restart
+//! it gives up, everyone queued behind it goes on, and it pauses (never
+//! shorter than the lock timeout: each pause is at least 500 ms and at
+//! least the lock timeout, jittered upwards so replicas restarting
+//! together do not line up) before the next try. So while a start
+//! retries, a request waits at most one lock timeout at a time, and the
+//! table is held up at most half the time; a restart
 //! loop repeats that, which is why the deadline is bounded and the logs and
 //! the error name the table to look at.
 
@@ -889,6 +910,20 @@ impl StartupDdl {
         }
     }
 
+    /// What follows the version in a comment of this DDL's: `<sha256 of
+    /// the part's SQL> <fingerprint>` (the version is for compatibility
+    /// only: a part is current whatever version wrote it).
+    fn marker_body<'a>(&self, comment: &'a str) -> Option<&'a str> {
+        let rest = comment
+            .strip_prefix("parton-ddl ")?
+            .strip_prefix(self.name.as_str())?
+            .strip_prefix(' ')?;
+        Some(match rest.split_once(' ') {
+            Some((v, body)) if v.starts_with('v') && v.contains('/') => body,
+            _ => rest,
+        })
+    }
+
     fn downgrade_allowed(&self) -> Result<bool, DbErr> {
         match self.allow_downgrade {
             Some(a) => Ok(a),
@@ -904,7 +939,9 @@ impl StartupDdl {
         let (mut missing, mut older, mut other, mut drifted) = (false, None::<u32>, false, false);
         let mut newest: Option<(u32, u32)> = None;
         for p in &self.parts {
-            let marker = self.part_marker(&p.sql);
+            // a part is current by its own SQL's digest, whatever version
+            // wrote it: a version bump reruns only the parts it changed
+            let digest = sha256_hex(&p.sql, 32);
             for o in &p.objects {
                 let seen = o.observe(db).await?;
                 let parsed = seen.comment.as_deref().and_then(|c| self.parse_marker(c));
@@ -913,38 +950,32 @@ impl StartupDdl {
                         newest = Some(v);
                     }
                 }
+                let body = seen.comment.as_deref().and_then(|c| self.marker_body(c));
                 let want = seen
                     .def
                     .as_deref()
-                    .map(|d| format!("{marker} {}", fingerprint(d, &o.expected_state(&owner))));
+                    .map(|d| format!("{digest} {}", fingerprint(d, &o.expected_state(&owner))));
                 let is = seen
                     .def
                     .as_deref()
-                    .map(|d| format!("{marker} {}", fingerprint(d, &o.observed_state(&seen))));
-                let ok = seen.exists && want.is_some() && want == is && seen.comment == want;
+                    .map(|d| format!("{digest} {}", fingerprint(d, &o.observed_state(&seen))));
+                let ok = seen.exists && want.is_some() && want == is && body == want.as_deref();
                 current.push(ok);
                 if ok {
                     continue;
                 }
                 if !seen.exists {
                     missing = true;
+                } else if body.is_some_and(|b| b.starts_with(&format!("{digest} "))) {
+                    // this part's SQL, changed out of band since
+                    drifted = true;
                 } else {
                     match parsed {
                         Some((v, _)) if v < self.version => {
                             older = Some(older.map_or(v, |o| o.min(v)));
                         }
                         None => older = Some(0),
-                        Some(_) => {
-                            let mine = seen
-                                .comment
-                                .as_deref()
-                                .is_some_and(|c| c.starts_with(&format!("{marker} ")));
-                            if mine {
-                                drifted = true;
-                            } else {
-                                other = true;
-                            }
-                        }
+                        Some(_) => other = true,
                     }
                 }
             }
@@ -1068,6 +1099,17 @@ impl StartupDdl {
         }
     }
 
+    /// A newer version this build cannot run with is installed.
+    fn incompatible(&self, installed: u32) -> DbErr {
+        DbErr::Custom(format!(
+            "startup DDL `{}` (security): version {installed} is installed, newer than this \
+             build's {} and not compatible with it: an older build must not run against it \
+             (replace this process with a build of version {installed} or newer; \
+             {ALLOW_DOWNGRADE_ENV}=1 installs this build's version for a rollback)",
+            self.name, self.version
+        ))
+    }
+
     /// [`StartupDdl::ensure`] with the deferral policy of its class (see the
     /// [module docs](self)): a security DDL is retried until its deadline,
     /// then fails unless stale is allowed; whatever stays deferred is listed
@@ -1080,9 +1122,20 @@ impl StartupDdl {
         let security = self.class == DdlClass::Security;
         let ddl = self.clone();
         let conn = db.clone();
+        // a newer version this build cannot run with is a failure, at the
+        // start and in a background retry alike (a held process stays
+        // held: it must be replaced by a newer build)
         let once = move || {
             let (ddl, conn) = (ddl.clone(), conn.clone());
-            async move { ddl.try_once(&conn).await }
+            async move {
+                match ddl.try_once(&conn).await? {
+                    DdlOutcome::Newer {
+                        installed,
+                        compatible: false,
+                    } if security => Err(ddl.incompatible(installed)),
+                    out => Ok(out),
+                }
+            }
         };
         let deadline = resolve_deadline(self.deadline)?;
         let allow_stale = resolve_allow_stale(self.allow_stale)?;
@@ -1094,7 +1147,11 @@ impl StartupDdl {
             self.lock_timeout,
             &once,
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            forget(&self.name);
+            tracing::error!(ddl = %self.name, error = %e, "startup DDL: start refused");
+        })?;
         let reason = match tried {
             Tried::Done(DdlOutcome::Newer {
                 installed,
@@ -1103,15 +1160,6 @@ impl StartupDdl {
                 forget(&self.name);
                 if compatible {
                     tracing::info!(ddl = %self.name, installed, mine = self.version, "startup DDL: a newer compatible version is installed; left as it is");
-                } else if security {
-                    tracing::error!(ddl = %self.name, installed, mine = self.version, "startup DDL: a newer version this build cannot run with is installed; start refused");
-                    return Err(DbErr::Custom(format!(
-                        "startup DDL `{}` (security): version {installed} is installed, newer than this \
-                         build's {} and not compatible with it: start refused (an older build must not \
-                         run against it; {ALLOW_DOWNGRADE_ENV}=1 installs this build's version for a \
-                         rollback)",
-                        self.name, self.version
-                    )));
                 } else {
                     tracing::warn!(ddl = %self.name, installed, mine = self.version, "startup DDL: a newer version is installed; left as it is");
                 }
@@ -1163,7 +1211,7 @@ impl StartupDdl {
                 tracing::error!(ddl = %self.name, "startup DDL: changed out of band (a definition, a disabled trigger, an owner or a grant); put back")
             }
             DdlStatus::OtherBuild => {
-                tracing::warn!(ddl = %self.name, version = self.version, "startup DDL: another build's text of the same version is installed; installing this build's (a build that changes the SQL should bump the version)")
+                tracing::warn!(ddl = %self.name, version = self.version, "startup DDL: another text of the same version is installed (another build's, or another configuration's); installing this one (a build that changes the SQL should bump the version)")
             }
             DdlStatus::Older { installed } => {
                 tracing::info!(ddl = %self.name, installed, mine = self.version, "startup DDL: installing")
@@ -1268,8 +1316,9 @@ where
 }
 
 /// The pause after try `attempt` (1, 2, ...): `lock_timeout` (at least
-/// 500 ms) doubling to 5 s, each between half and all of that (jitter, so
-/// replicas starting together do not line up).
+/// 500 ms) doubling to 5 s, each up to half as long again (jitter, so
+/// replicas starting together do not line up). Never shorter than the lock
+/// timeout: a table is held up at most half the time.
 fn backoff(attempt: u32, lock_timeout: Duration) -> Duration {
     let base = lock_timeout.max(Duration::from_millis(500));
     let full = base
@@ -1278,7 +1327,7 @@ fn backoff(attempt: u32, lock_timeout: Duration) -> Duration {
     jittered(full)
 }
 
-/// Between half and all of `d`.
+/// Between all of `d` and half as long again.
 fn jittered(d: Duration) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1289,7 +1338,7 @@ fn jittered(d: Duration) -> Duration {
     h.update(std::process::id().to_le_bytes());
     let b = h.finalize();
     let frac = f64::from(u16::from_le_bytes([b[0], b[1]])) / f64::from(u16::MAX);
-    d.mul_f64(0.5 + frac / 2.0)
+    d.mul_f64(1.0 + frac / 2.0)
 }
 
 fn refused(name: &str, deadline: Duration, reason: &str) -> DbErr {
@@ -1335,7 +1384,14 @@ where
                     return;
                 }
                 Err(e) => {
-                    tracing::warn!(ddl = %name, error = %e, "startup DDL: a background retry failed")
+                    // still deferred (a security DDL: unhealthy, workers
+                    // held), with the latest reason
+                    remember(&name, security, &e.to_string());
+                    if security {
+                        tracing::error!(ddl = %name, error = %e, "startup DDL: a background retry failed; still unhealthy with its Temporal workers held")
+                    } else {
+                        tracing::warn!(ddl = %name, error = %e, "startup DDL: a background retry failed")
+                    }
                 }
             }
             pause = (pause * 2).min(Duration::from_secs(60));
@@ -1463,6 +1519,12 @@ pub fn is_lock_timeout_message(s: &str) -> bool {
 
 /// The pool was closed (the process is stopping).
 fn is_closed(e: &DbErr) -> bool {
+    if matches!(
+        e,
+        DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::ConnectionClosed)
+    ) {
+        return true;
+    }
     let s = e.to_string();
     s.contains("closed pool") || s.contains("PoolClosed") || s.contains("pool closed")
 }
@@ -1555,6 +1617,16 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_pool_ends_the_background_retry() {
+        assert!(is_closed(&DbErr::ConnectionAcquire(
+            sea_orm::ConnAcquireErr::ConnectionClosed
+        )));
+        assert!(!is_closed(&DbErr::ConnectionAcquire(
+            sea_orm::ConnAcquireErr::Timeout
+        )));
+    }
+
+    #[test]
     fn lock_timeouts_are_recognised() {
         let e = DbErr::Custom(
             "error returned from database: canceling statement due to lock timeout".into(),
@@ -1570,8 +1642,22 @@ mod tests {
             let full = Duration::from_millis(500)
                 .saturating_mul(1 << (attempt - 1).min(8))
                 .min(Duration::from_secs(5));
-            assert!(b >= full / 2 && b <= full, "{attempt}: {b:?}");
+            assert!(b >= full && b <= full * 3 / 2, "{attempt}: {b:?}");
+            // never shorter than the lock timeout: a table that a try
+            // holds up is free at least as long as it was held
+            assert!(b >= DDL_LOCK_TIMEOUT);
+            assert!(backoff(attempt, Duration::from_secs(2)) >= Duration::from_secs(2));
         }
+    }
+
+    #[test]
+    fn a_part_is_current_by_its_own_digest_whatever_version_wrote_it() {
+        let d = StartupDdl::new("x", "", vec![]).version(3);
+        assert_eq!(d.marker_body("parton-ddl x v1/1 abc fp"), Some("abc fp"));
+        assert_eq!(d.marker_body("parton-ddl x v3/2 abc fp"), Some("abc fp"));
+        // from before versions
+        assert_eq!(d.marker_body("parton-ddl x abc fp"), Some("abc fp"));
+        assert_eq!(d.marker_body("parton-ddl y v3/2 abc fp"), None);
     }
 
     #[tokio::test]

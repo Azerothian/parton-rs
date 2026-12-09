@@ -3785,6 +3785,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "parton-temporal",
+ "prometheus",
  "sandwich",
  "serde",
  "serde_json",

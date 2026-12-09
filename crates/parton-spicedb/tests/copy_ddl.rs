@@ -174,13 +174,18 @@ async fn the_copy_ddl_installs_only_over_an_older_version() {
         .unwrap();
     let e = ensure_queue_ddl(db).await.unwrap_err().to_string();
     assert!(
-        e.contains("not compatible") && e.contains("start refused"),
+        e.contains("not compatible") && e.contains("replace this process"),
         "{e}"
     );
     assert!(src(db, "parton_copy_enqueue").await.contains("newer"));
 
     // an older version's (a downgrade by an older build): replaced
-    functions_ddl().version(v - 1).mark(db).await.unwrap();
+    functions_ddl()
+        .with_sql(format!("{};\n-- an older build", functions_ddl().sql()))
+        .version(v - 1)
+        .mark(db)
+        .await
+        .unwrap();
     assert_eq!(
         functions_ddl().status(db).await.unwrap(),
         DdlStatus::Older { installed: v - 1 }
@@ -735,6 +740,43 @@ async fn a_copy_trigger_changed_while_its_table_is_locked_fails_closed() {
     s.drop().await;
 }
 
+/// Copy triggers are configuration-driven DDL (their arguments come from
+/// the copies): no version, the last start to apply them wins. A start
+/// with other copies installs its own, and one with the first copies again
+/// puts those back (nothing refused, nothing left as a newer version).
+#[tokio::test(flavor = "multi_thread")]
+async fn configuration_driven_copy_triggers_follow_the_last_writer() {
+    let Some(url) = url() else { return };
+    let s = Scratch::new(&url).await;
+    let db = &s.db;
+    db.execute_unprepared(TABLES).await.unwrap();
+    db.execute_unprepared(
+        "CREATE TABLE writers_t (id int PRIMARY KEY, client_id int, user_id int, on_list boolean)",
+    )
+    .await
+    .unwrap();
+    let plain = RelationCopy::new(
+        "writers_t",
+        "client_id",
+        "client",
+        "member",
+        "user",
+        "user_id",
+    );
+    let filtered = plain.clone().filter("on_list");
+    let n = parton_spicedb::copy::trigger_name("app", &plain);
+    let args_sql = format!("SELECT encode(tgargs, 'escape') FROM pg_trigger WHERE tgname = '{n}'");
+    for (copy, filter) in [(&plain, false), (&filtered, true), (&plain, false)] {
+        install_triggers(db, "app", std::slice::from_ref(copy))
+            .await
+            .unwrap();
+        let args = one_text(db, &args_sql).await.unwrap();
+        assert_eq!(args.contains("filtered"), filter, "{args}");
+        assert_eq!(args.contains("on_list"), filter, "{args}");
+    }
+    s.drop().await;
+}
+
 /// Reads `SELECT count(*) FROM <table>` in a loop on its own connection
 /// until stopped; returns the longest read.
 fn time_reads(
@@ -818,7 +860,12 @@ async fn a_reader_waits_at_most_one_lock_timeout_while_a_start_retries() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("start refused"), "{e}");
-    assert!(t.elapsed() >= Duration::from_secs(2), "{:?}", t.elapsed());
+    // two tries at least (500 ms each, a pause of at least 500 ms between)
+    assert!(
+        t.elapsed() >= Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let longest = reads.await.unwrap();
     assert!(

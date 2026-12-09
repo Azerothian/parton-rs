@@ -275,6 +275,73 @@ async fn held_workers_start_only_once_nothing_holds_them() {
     assert!(temporal.running_workers().is_empty());
 }
 
+/// Fails every worker registration (a slice whose worker cannot be built).
+struct Broken;
+
+#[slice(name = "broken", depends(TemporalSlice))]
+impl Broken {
+    #[on(TEMPORAL_WORKER)]
+    async fn worker(self: Arc<Self>, _opts: WorkerOptions) -> Result<WorkerOptions, Error> {
+        Err(Error::msg("the test's worker cannot be built"))
+    }
+}
+
+/// Set in the child process of
+/// `held_workers_that_fail_to_start_exit_the_process`.
+const CHILD_ENV: &str = "PARTON_TEMPORAL_TEST_EXIT_CHILD";
+
+/// Held workers that then fail to start stop the process with exit code 1,
+/// as a start that failed to start them would have (a process that polls
+/// nothing must not stay up looking healthy). The process is a child: this
+/// test binary run again for this test alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_workers_that_fail_to_start_exit_the_process() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    if std::env::var(CHILD_ENV).is_ok() {
+        let queue = unique("parton-held-broken");
+        let hold = Arc::new(Hold(AtomicBool::new(true)));
+        let (loaf, report) = Jam::new("t")
+            .slice_arc(hold.clone())
+            .slice(Broken)
+            .slice(
+                TemporalSlice::connect(&address, &namespace)
+                    .unwrap()
+                    .worker(&queue)
+                    .shutdown_timeout(Duration::from_secs(5)),
+            )
+            .load()
+            .await
+            .unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        // held: the start succeeds, the workers wait
+        loaf.start().await.unwrap();
+        println!("child: started, workers held");
+        hold.0.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        panic!("the process did not exit");
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "held_workers_that_fail_to_start_exit_the_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("child: started, workers held"), "{out:?}");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_a_workflow_whose_activity_uses_a_slice() {
     let Some((address, namespace)) = server() else {

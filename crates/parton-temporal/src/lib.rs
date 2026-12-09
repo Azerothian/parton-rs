@@ -20,7 +20,11 @@
 //!   and emits [`TEMPORAL_WORKERS_STARTED`]. While the [`TEMPORAL_HOLD`]
 //!   waterfall gives reasons (a security startup DDL deferred with
 //!   `PARTON_DDL_ALLOW_STALE`), the workers are not started: `READY`
-//!   returns, and they start once nothing holds them.
+//!   returns, and they start once nothing holds them; if they then fail to
+//!   start, the process shuts down and **exits with code 1** (a start
+//!   failure fails the start; a process that polls nothing must not stay
+//!   up). The metrics endpoint (with `parton-metrics`) has
+//!   `parton_temporal_workers_running`: the task queues polled now.
 //! - **`SHUTDOWN`**: the workers stop polling and finish in-flight tasks (up
 //!   to [`TemporalSlice::shutdown_timeout`]) **before any slice's `SHUTDOWN`
 //!   handler runs**, so activities can still use the slices they depend on.
@@ -322,6 +326,10 @@ pub const TEMPORAL_QUEUES: Event<Vec<String>> = Event::new("temporal:queues");
 /// (`PARTON_DDL_ALLOW_STALE`), so a process never runs activities against
 /// an older version of it.
 pub const TEMPORAL_HOLD: Event<Vec<String>> = Event::new("temporal:hold");
+
+/// `parton-metrics`' registry signal, by name (this crate does not depend
+/// on it): `parton_temporal_workers_running`.
+const METRICS_REGISTRY: Signal<prometheus::Registry> = Signal::new("metrics:registry");
 
 /// Which task queues a process polls (see [Queues](crate#queues)).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1112,6 +1120,23 @@ impl TemporalSlice {
         Ok(())
     }
 
+    /// `parton_temporal_workers_running`: the task queues whose workers
+    /// poll now (0 while held).
+    #[on(METRICS_REGISTRY)]
+    async fn metrics(self: Arc<Self>, registry: Arc<prometheus::Registry>) -> Result<(), Error> {
+        let gauge = prometheus::IntGauge::new(
+            "parton_temporal_workers_running",
+            "Temporal task queues this process polls now (0 while its workers are held)",
+        )
+        .handler_err()?;
+        registry
+            .register(Box::new(WorkersCollector {
+                slice: Arc::downgrade(&self),
+                gauge,
+            }))
+            .handler_err()
+    }
+
     #[on(events::INITIALIZE)]
     async fn initialize(
         self: Arc<Self>,
@@ -1244,7 +1269,9 @@ impl TemporalSlice {
 
     /// Start the workers now, or, while [`TEMPORAL_HOLD`] gives reasons
     /// (and the process polls a queue), once it gives none (checked every
-    /// second, in the background; given up at `SHUTDOWN`).
+    /// second, in the background; given up at `SHUTDOWN`). Held workers
+    /// that then fail to start stop the process (exit code 1, after
+    /// `SHUTDOWN`), as a start failure would have.
     async fn start_workers_unless_held(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         let held = loaf.execute(TEMPORAL_HOLD, Vec::new(), ()).await?;
         if held.is_empty() || self.queues_to_poll(&loaf).await?.is_empty() {
@@ -1265,7 +1292,17 @@ impl TemporalSlice {
             }
             tracing::info!("temporal: no longer held; starting the workers");
             if let Err(e) = self.start_workers(&loaf).await {
-                tracing::error!(error = %e, "temporal: starting the held workers failed");
+                // as when they fail at the start (which fails it): a process
+                // that polls nothing must not look healthy, so it stops
+                // (exit code 1) and the orchestrator replaces it
+                tracing::error!(error = %e, "temporal: starting the held workers failed; stopping the process (exit code 1)");
+                if !self.stopping.load(Ordering::SeqCst) {
+                    let wait = self.shutdown_timeout + Duration::from_secs(5);
+                    if tokio::time::timeout(wait, loaf.shutdown()).await.is_err() {
+                        tracing::error!("temporal: the shutdown took longer than {wait:?}");
+                    }
+                    std::process::exit(1);
+                }
             }
             // stopped while starting: stop them again
             if self.stopping.load(Ordering::SeqCst) {
@@ -1544,6 +1581,27 @@ async fn spawn_workers(
         return Ok((None, workers));
     }
     Ok((Some(thread), workers))
+}
+
+/// `parton_temporal_workers_running`, read at each scrape.
+struct WorkersCollector {
+    slice: std::sync::Weak<TemporalSlice>,
+    gauge: prometheus::IntGauge,
+}
+
+impl prometheus::core::Collector for WorkersCollector {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        self.gauge.desc()
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let n = self
+            .slice
+            .upgrade()
+            .map_or(0, |s| s.running_workers().len());
+        self.gauge.set(i64::try_from(n).unwrap_or(i64::MAX));
+        self.gauge.collect()
+    }
 }
 
 /// A handler parameter holding the client:

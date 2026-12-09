@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [Startup DDL: parts by their own SQL, held workers, backoff (snp-support)](#startup-ddl-parts-by-their-own-sql-held-workers-backoff-snp-support)
 - [Config round: `.env`, `PARTON_*` names, `parton-cli config` (#14)](#config-round-env-parton_-names-parton-cli-config-14)
 - [Email, files, auth-local and authz config sections](#email-files-auth-local-and-authz-config-sections-15)
 - [axum, axum-oauth and cors config sections (#13)](#axum-axum-oauth-and-cors-config-sections-13)
@@ -23,6 +24,44 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## Startup DDL: parts by their own SQL, held workers, backoff (snp-support)
+
+snp-support `0f56a6c`, merged into `main` (merge commit: see `main`).
+
+**What changed.**
+- A part of a `StartupDdl` is current by its own SQL's digest, whatever
+  version wrote it: a version bump reruns only the parts whose SQL changed
+  (a function changed alone applies while its table is locked). A version
+  or `compatible_from` changed without any SQL change installs nothing.
+- A process started with a security DDL deferred (`PARTON_DDL_ALLOW_STALE`)
+  whose background retry finds a newer version it cannot run with stays
+  deferred: unhealthy, Temporal workers held, logging that it must be
+  replaced (it used to turn healthy). The error text no longer says
+  `start refused` for this case: it says `not compatible` and `replace
+  this process`.
+- Held Temporal workers that then fail to start shut the process down and
+  exit with code 1 (they used to log only). New gauge
+  `parton_temporal_workers_running` on the metrics endpoint.
+- Retry pauses are never shorter than the lock timeout (jitter upwards:
+  each pause is up to half as long again).
+- Row policies and copy triggers (configuration-driven) have no version:
+  the last start to apply them wins; don't mix `authz.yaml` in a rollout.
+- Postgres 14 or later (`CREATE OR REPLACE TRIGGER`).
+
+**Who is affected.** Apps that run held starts (`PARTON_DDL_ALLOW_STALE`),
+match on the incompatible-version error text, or bump a DDL's version
+without changing its SQL.
+
+**What to do.** Match `not compatible` rather than `start refused` for the
+incompatible-version error. Change a version (or `compatible_from`) only
+with the SQL it describes. Expect a held process whose workers cannot
+start to exit 1, and let the orchestrator replace it.
+
+**What to search for:** `start refused`, `.compatible_from(`,
+`PARTON_DDL_ALLOW_STALE`.
 
 ---
 
