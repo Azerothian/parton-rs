@@ -3750,6 +3750,7 @@ name = "parton-temporal"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "parton-temporal",
  "sandwich",
  "serde",
  "serde_json",

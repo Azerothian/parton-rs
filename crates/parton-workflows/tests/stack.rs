@@ -696,4 +696,35 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         .unwrap()
         .is_err());
     assert_eq!(subject_of(mig10).await, None);
+
+    // with PARTON_RECORD_HISTORIES: one syncStructure (no other step runs
+    // it), then every history for tests/replay.rs
+    if std::env::var(parton_temporal::replay::RECORD_ENV).is_ok() {
+        sql(
+            &db,
+            "ALTER TABLE items ADD COLUMN IF NOT EXISTS parent_id int",
+        )
+        .await;
+        sql(&db, "UPDATE items SET parent_id = 1 WHERE id = 2").await;
+        let wid = wf
+            .start_sync_structure(
+                system.clone(),
+                parton_spicedb::StructureSpec::item_parent(),
+                2,
+            )
+            .await
+            .unwrap();
+        let client = TemporalSlice::client_from_loaf(&loaf).unwrap();
+        within(
+            client
+                .get_workflow_handle::<temporalio_client::UntypedWorkflow>(wid)
+                .get_result(temporalio_client::WorkflowGetResultOptions::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        parton_temporal::replay::record_from_env(&client)
+            .await
+            .unwrap();
+    }
 }

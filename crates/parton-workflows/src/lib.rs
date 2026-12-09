@@ -867,6 +867,19 @@ fn step(queue: &Option<String>) -> ActivityOptions {
     o
 }
 
+/// Register the core workflows (grant, assignRole, provisioning,
+/// syncStructure): on the workflow queue's worker, and on the replayer of
+/// the replay test (`tests/replay.rs`), so both see the same set.
+pub fn register_workflows<R: parton_temporal::WorkflowRegistry>(
+    r: &mut R,
+) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
+    r.workflow::<GrantWorkflow>()?
+        .workflow::<AssignRoleWorkflow>()?
+        .workflow::<ProvisionUserWorkflow>()?
+        .workflow::<SyncStructureWorkflow>()?;
+    Ok(())
+}
+
 /// Touch / delete relationships: provisional rows, then SpiceDB.
 #[workflow]
 pub struct GrantWorkflow {
@@ -1209,13 +1222,7 @@ impl WorkflowsSlice {
             opts.register_activities(CoreActivities::new(loaf.clone()));
         }
         if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
-            opts.register_workflow::<GrantWorkflow>().handler_err()?;
-            opts.register_workflow::<AssignRoleWorkflow>()
-                .handler_err()?;
-            opts.register_workflow::<ProvisionUserWorkflow>()
-                .handler_err()?;
-            opts.register_workflow::<SyncStructureWorkflow>()
-                .handler_err()?;
+            register_workflows(&mut opts).handler_err()?;
         }
         Ok(opts)
     }

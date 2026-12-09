@@ -32,6 +32,7 @@ temporalio-macros = { workspace = true }
 temporalio-workflow = { workspace = true }
 
 [dev-dependencies]
+parton-temporal = { workspace = true, features = ["replay"] }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 

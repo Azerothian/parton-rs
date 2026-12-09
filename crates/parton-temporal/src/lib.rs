@@ -164,6 +164,41 @@ pub use temporalio_client::{
 };
 pub use temporalio_sdk::{self as sdk, Runtime, Worker, WorkerOptions};
 
+#[cfg(feature = "replay")]
+pub mod replay;
+
+/// Where workflows are registered: a worker's [`WorkerOptions`] or a
+/// replayer's options. A slice registers its workflows through one function
+/// generic over this, called by its [`TEMPORAL_WORKER`] handler and by its
+/// replay test (`replay` feature), so the two can't drift apart.
+pub trait WorkflowRegistry {
+    /// Register the workflow `W`.
+    fn workflow<W>(&mut self) -> Result<&mut Self, sdk::WorkflowRegistrationError>
+    where
+        W: sdk::workflows::WorkflowImplementation,
+        <W::Run as WorkflowDefinition>::Input: Send;
+}
+
+impl WorkflowRegistry for WorkerOptions {
+    fn workflow<W>(&mut self) -> Result<&mut Self, sdk::WorkflowRegistrationError>
+    where
+        W: sdk::workflows::WorkflowImplementation,
+        <W::Run as WorkflowDefinition>::Input: Send,
+    {
+        self.register_workflow::<W>()
+    }
+}
+
+impl WorkflowRegistry for sdk::workflow_replayer::WorkflowReplayerOptions {
+    fn workflow<W>(&mut self) -> Result<&mut Self, sdk::WorkflowRegistrationError>
+    where
+        W: sdk::workflows::WorkflowImplementation,
+        <W::Run as WorkflowDefinition>::Input: Send,
+    {
+        self.register_workflow::<W>()
+    }
+}
+
 /// The slice name.
 pub const NAME: &str = "temporal";
 
