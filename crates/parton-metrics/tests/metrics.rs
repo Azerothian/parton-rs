@@ -5,7 +5,7 @@ use std::sync::Arc;
 use parton_axum::AxumSlice;
 use parton_metrics::prometheus::{IntCounter, Opts};
 use parton_metrics::{Metrics, MetricsSlice, Registry, METRICS_REGISTRY};
-use sandwich::{events, slice, Error, Jam, LoadError, ResultExt};
+use sandwich::{events, slice, testing, Error, Jam, LoadError, Loaf, ResultExt};
 
 /// Registers a counter through the signal, and a gauge from its own
 /// INITIALIZE with the `Metrics` parameter.
@@ -93,38 +93,31 @@ async fn a_registered_counter_shows_up_at_metrics() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn custom_path_without_process_metrics() {
-    let (loaf, _) = Jam::new("t")
+    let jam = Jam::new("t")
         .slice(AxumSlice::bind("127.0.0.1:0"))
-        .slice(MetricsSlice::new().path("/m").process_metrics(false))
-        .load()
-        .await
-        .unwrap();
-    loaf.start().await.unwrap();
-    let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
-    let (status, _, body) = scrape(addr, "/m").await;
-    assert_eq!(status, 200);
-    assert!(!body.contains("process_"), "{body}");
-    assert_eq!(scrape(addr, "/metrics").await.0, 404);
-    loaf.shutdown().await.unwrap();
+        .slice(MetricsSlice::new().path("/m").process_metrics(false));
+    testing::run(jam, |loaf: Loaf| async move {
+        let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
+        let (status, _, body) = scrape(addr, "/m").await;
+        assert_eq!(status, 200);
+        assert!(!body.contains("process_"), "{body}");
+        assert_eq!(scrape(addr, "/metrics").await.0, 404);
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_label_fails_start_and_needs_axum() {
-    let (loaf, _) = Jam::new("t")
-        .slice(AxumSlice::bind("127.0.0.1:0"))
-        .slice(MetricsSlice::new().label("bad label", "x"))
-        .load()
-        .await
-        .unwrap();
-    assert!(loaf.start().await.is_err());
+    testing::start_fails(
+        Jam::new("t")
+            .slice(AxumSlice::bind("127.0.0.1:0"))
+            .slice(MetricsSlice::new().label("bad label", "x")),
+    )
+    .await;
 
-    let (_, report) = Jam::new("t")
-        .slice(MetricsSlice::new())
-        .load()
-        .await
-        .unwrap();
+    let failures = testing::load_fails(Jam::new("t").slice(MetricsSlice::new())).await;
     assert!(matches!(
-        report.failure("metrics"),
-        Some(LoadError::MissingDependency { .. })
+        &failures[0].error,
+        LoadError::MissingDependency { slice, .. } if slice == "metrics"
     ));
 }

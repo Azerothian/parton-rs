@@ -29,7 +29,7 @@ pub mod slice;
 pub mod store;
 
 pub use materialize::{authz_version, subject_set, MaterializerSlice, EVERYONE};
-pub use slice::{SpiceDbSlice, AUTHZ_FUNCTIONS, SPICEDB_READY, SPICEDB_SCHEMA};
+pub use slice::{SpiceDbConfig, SpiceDbSlice, AUTHZ_FUNCTIONS, SPICEDB_READY, SPICEDB_SCHEMA};
 pub mod rls;
 
 pub use rls::{Check, Command, Ids, RlsError, RlsPolicies, TablePolicy, MODEL_PERMISSIONS};

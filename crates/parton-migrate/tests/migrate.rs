@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use gqlize::ormize::{describe, Models};
 use parton_migrate::{run, MigrateSlice, Sql, Tables};
 use parton_sea_orm::{ConnectOptions, Db, SchemaMode, SeaOrmSlice, DB_READY};
-use sandwich::{slice, Error, Jam, Loaf};
+use sandwich::{slice, testing, Error, Jam, Loaf};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
 mod tag {
@@ -142,12 +142,10 @@ async fn a_failing_migration_fails_start_before_other_handlers() {
 
 #[tokio::test]
 async fn needs_sea_orm() {
-    let (_, report) = Jam::new("t")
-        .slice(MigrateSlice::new().migration(notes_migration()))
-        .load()
-        .await
-        .unwrap();
-    assert!(report.failure("migrate").is_some());
+    let failures =
+        testing::load_fails(Jam::new("t").slice(MigrateSlice::new().migration(notes_migration())))
+            .await;
+    assert_eq!(failures[0].slice, "migrate");
 }
 
 /// What the schema step finds: `DB_SCHEMA` runs after the `before_schema`
@@ -223,16 +221,15 @@ async fn before_schema_migrations_run_before_the_schema_step() {
 
 #[tokio::test]
 async fn a_name_may_appear_once_across_both_lists() {
-    let (_, report) = Jam::new("t")
-        .slice(sqlite())
-        .slice(
+    let failures = testing::load_fails(
+        Jam::new("t").slice(sqlite()).slice(
             MigrateSlice::new()
                 .before_schema(notes_migration())
                 .migration(notes_migration()),
-        )
-        .load()
-        .await
-        .unwrap();
-    let f = report.failure("migrate").expect("refused at load");
-    assert!(f.to_string().contains("listed twice"), "{f}");
+        ),
+    )
+    .await;
+    let f = &failures[0];
+    assert_eq!(f.slice, "migrate", "refused at load");
+    assert!(f.error.to_string().contains("listed twice"), "{}", f.error);
 }

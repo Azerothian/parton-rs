@@ -24,6 +24,7 @@ tracing = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+sandwich = { workspace = true, features = ["testing"] }
 # the replay tests use the `replay` feature
 parton-temporal = { path = ".", features = ["replay"] }
 # `#[workflow]` / `#[activities]` expand to paths in these crates

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use parton_sea_orm::{Db, SchemaMode, SeaOrmSlice, DB_CONNECTED, DB_READY, DB_SCHEMA};
-use sandwich::{events, slice, Ctx, Error, Jam, LoadError, Registrar, Slice};
+use sandwich::{events, slice, testing, Ctx, Error, Jam, LoadError, Loaf, Registrar, Slice};
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, DbErr, EntityTrait, SchemaBuilder, Set,
 };
@@ -143,29 +143,26 @@ async fn schema_is_collected_applied_and_seeded() {
 #[tokio::test(flavor = "current_thread")]
 async fn contribution_order_does_not_matter_for_foreign_keys() {
     // `tags` is listed first, so `tag` is registered before `note`
-    let (loaf, _) = Jam::new("t")
+    let jam = Jam::new("t")
         .slice(Tags)
         .slice(memory())
-        .slice(Notes::default())
-        .load()
-        .await
-        .unwrap();
-    loaf.start().await.unwrap();
-    assert_eq!(loaf.crumb(DB_SCHEMA).unwrap(), ["tags", "notes"]);
-
-    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
-    db.execute_unprepared("PRAGMA foreign_keys = ON")
-        .await
-        .unwrap();
-    let orphan = tag::ActiveModel {
-        note_id: Set(99),
-        label: Set("orphan".into()),
-        ..Default::default()
-    }
-    .insert(&db)
+        .slice(Notes::default());
+    testing::run(jam, |loaf: Loaf| async move {
+        assert_eq!(loaf.crumb(DB_SCHEMA).unwrap(), ["tags", "notes"]);
+        let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+        db.execute_unprepared("PRAGMA foreign_keys = ON")
+            .await
+            .unwrap();
+        let orphan = tag::ActiveModel {
+            note_id: Set(99),
+            label: Set("orphan".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await;
+        assert!(orphan.is_err(), "the foreign key exists");
+    })
     .await;
-    assert!(orphan.is_err(), "the foreign key exists");
-    loaf.shutdown().await.unwrap();
 }
 
 /// On `DB_CONNECTED`, a table the schema step does not know about (as an
@@ -206,34 +203,27 @@ impl Bootstrap {
 #[tokio::test]
 async fn db_connected_runs_before_the_schema_with_the_connection() {
     let boot = Arc::new(Bootstrap::default());
-    let (loaf, report) = Jam::new("t")
+    let jam = Jam::new("t")
         .slice(memory())
         .slice(Notes::default())
-        .slice_arc(boot.clone())
-        .load()
-        .await
-        .unwrap();
-    assert!(report.failures.is_empty(), "{:?}", report.failures);
-    loaf.start().await.unwrap();
+        .slice_arc(boot.clone());
+    testing::run(jam, |_| async {}).await;
     assert_eq!(
         *boot.0.lock().unwrap(),
         ["connected note=false", "schema", "ready ext=true"]
     );
-    loaf.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn schema_mode_none_creates_nothing() {
-    let (loaf, _) = Jam::new("t")
+    let jam = Jam::new("t")
         .slice(memory().schema_mode(SchemaMode::None))
-        .slice(Tags)
-        .load()
-        .await
-        .unwrap();
-    loaf.start().await.unwrap();
-    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
-    assert!(tag::Entity::find().all(&db).await.is_err());
-    loaf.shutdown().await.unwrap();
+        .slice(Tags);
+    testing::run(jam, |loaf: Loaf| async move {
+        let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+        assert!(tag::Entity::find().all(&db).await.is_err());
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -269,15 +259,12 @@ async fn missing_sea_orm_fails_dependents_without_panicking() {
 #[tokio::test]
 async fn connect_failure_fails_start_with_the_db_error() {
     let errors = Arc::new(Errors::default());
-    let (loaf, _) = Jam::new("t")
+    let jam = Jam::new("t")
         .slice(SeaOrmSlice::from_url(
             "sqlite:///definitely/not/a/dir/db.sqlite?mode=rw",
         ))
-        .slice_arc(errors.clone())
-        .load()
-        .await
-        .unwrap();
-    let e = loaf.start().await.unwrap_err();
+        .slice_arc(errors.clone());
+    let e = testing::start_fails(jam).await;
     assert!(matches!(&e, Error::Handler { slice, .. } if slice == "sea-orm"));
     assert!(e.source_error().unwrap().downcast_ref::<DbErr>().is_some());
     assert_eq!(*errors.0.lock().unwrap(), [e.to_string()]);

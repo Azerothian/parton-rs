@@ -472,18 +472,14 @@ async fn start_retries_a_server_that_refuses_then_drops_connections() {
 async fn unreachable_server_fails_start() {
     // nothing listens on port 1: refused on every attempt, retried for the
     // connect timeout, then a clear error
-    let (loaf, _) = Jam::new("t")
-        .slice(
-            TemporalSlice::connect("127.0.0.1:1", "default")
-                .unwrap()
-                .connect_timeout(Duration::from_millis(1500))
-                .worker("q"),
-        )
-        .load()
-        .await
-        .unwrap();
+    let temporal = Arc::new(
+        TemporalSlice::connect("127.0.0.1:1", "default")
+            .unwrap()
+            .connect_timeout(Duration::from_millis(1500))
+            .worker("q"),
+    );
     let t0 = std::time::Instant::now();
-    let e = loaf.start().await.unwrap_err();
+    let e = sandwich::testing::start_fails(Jam::new("t").slice_arc(temporal.clone())).await;
     let took = t0.elapsed();
     assert!(
         matches!(&e, Error::Handler { slice, event, .. } if slice == "temporal" && *event == "loaf:init"),
@@ -500,7 +496,6 @@ async fn unreachable_server_fails_start() {
             && msg.contains("PARTON_TEMPORAL_CONNECT_TIMEOUT"),
         "{msg}"
     );
-    let temporal = loaf.get::<TemporalSlice>().unwrap();
     assert!(matches!(temporal.client(), Err(Error::NotReady(_))));
     assert!(temporal.running_workers().is_empty());
 }

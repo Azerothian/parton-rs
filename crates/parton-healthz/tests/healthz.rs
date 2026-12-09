@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parton_healthz::{HealthzSlice, HEALTHZ_CHECK};
-use sandwich::{events, slice, Dep, Error, Jam, Loaf};
+use sandwich::{events, slice, testing, Dep, Error, Jam, Loaf};
 
 /// A check whose answer the test controls.
 struct Check {
@@ -107,31 +107,23 @@ async fn answers_ok_then_not_ok_and_stops_on_shutdown() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ok_without_checks() {
-    let (loaf, _) = Jam::new("t")
-        .slice(HealthzSlice::bind("127.0.0.1:0"))
-        .load()
-        .await
-        .unwrap();
-    loaf.start().await.unwrap();
-    let addr = loaf.get::<HealthzSlice>().unwrap().local_addr().unwrap();
-    assert_eq!(
-        get(&format!("http://{addr}/healthz")).await,
-        (200, "OK".into())
-    );
-    assert_eq!(get(&format!("http://{addr}/other")).await.0, 404);
-    loaf.shutdown().await.unwrap();
+    let jam = Jam::new("t").slice(HealthzSlice::bind("127.0.0.1:0"));
+    testing::run(jam, |loaf: Loaf| async move {
+        let addr = loaf.get::<HealthzSlice>().unwrap().local_addr().unwrap();
+        assert_eq!(
+            get(&format!("http://{addr}/healthz")).await,
+            (200, "OK".into())
+        );
+        assert_eq!(get(&format!("http://{addr}/other")).await.0, 404);
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_port_fails_start() {
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = busy.local_addr().unwrap();
-    let (loaf, _) = Jam::new("t")
-        .slice(HealthzSlice::bind(addr.to_string()))
-        .load()
-        .await
-        .unwrap();
-    let e = loaf.start().await.unwrap_err();
+    let e = testing::start_fails(Jam::new("t").slice(HealthzSlice::bind(addr.to_string()))).await;
     assert!(
         matches!(&e, Error::Handler { slice, event, .. } if slice == "healthz" && *event == "loaf:init"),
         "{e}"

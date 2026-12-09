@@ -25,6 +25,7 @@ sha2 = "0.10"
 prometheus = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+sandwich = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "net", "io-util"] }
 
 [lints]

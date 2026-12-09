@@ -10,8 +10,22 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-clock` (not a
 `crates/parton-sea-orm`, `crates/parton-axum`,
 `crates/parton-axum-oauth`, `crates/parton-temporal`, `crates/parton-gqlize`, the `examples/todo-api`, `examples/greetings`, `examples/library-graphql` and `examples/parton-server` apps, and `packages/ui` (`@parton/ui`, the React client). See README.md for the design.
 
-- sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`.
-  Bump it on purpose and re-run every test.
+- sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`
+  (`7042a22`: typed config sections and the `testing` harness). Bump it on
+  purpose and re-run every test. Tests take sandwich's `testing` feature as a
+  dev-dependency only, and use `sandwich::testing::run` / `start_fails` /
+  `load_fails` where it saves load/start/shutdown boilerplate.
+- New env-driven settings are sandwich config sections (`#[derive(Section)]`,
+  declared with `#[slice(sections(..))]`): the environment is read through
+  the jam, credentials are `Secret<T>`, and a bad value fails the slice at
+  load (`LoadError::Section`), never a panic or a silent default. Existing
+  `from_env` / builder entry points stay as thin wrappers over the section
+  (same names, same defaults); a builder value beats the environment. Tests
+  set variables with `Jam::with_env(s)` / `isolated_env`, never
+  `std::env::set_var`. Keep the `tests/config.rs` cases of `parton-temporal`,
+  `parton-spicedb` and `parton-sea-orm` (defaults, overrides, builder wins,
+  bad values at load, secrets never printed, the DDL policy read from the
+  jam).
 - Follow sandwich's rules: handlers take `self: Arc<Self>`; never hold a
   `std::sync::Mutex` guard across `.await` (`clippy::await_holding_lock` is
   denied); a bad slice must fail into `LoadReport::failures` or a returned
