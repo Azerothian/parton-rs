@@ -11,7 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
-- [Email, files, auth-local and authz config sections](#email-files-auth-local-and-authz-config-sections-pr)
+- [Email, files, auth-local and authz config sections](#email-files-auth-local-and-authz-config-sections-15)
 - [axum, axum-oauth and cors config sections (#13)](#axum-axum-oauth-and-cors-config-sections-13)
 - [parton-config: PARTON_ENV and startup checks](#parton-config-parton_env-and-startup-checks-12)
 - [sandwich 7042a22 and config sections (#9)](#sandwich-7042a22-and-config-sections-9)
@@ -25,9 +25,9 @@ The starting point is `a194352` (snp-support merged into main).
 
 ---
 
-## Email, files, auth-local and authz config sections (#PR)
+## Email, files, auth-local and authz config sections (#15)
 
-Pull request #PR (merge commit: see `main`).
+Pull request #15 (merge commit: see `main`).
 
 **What changed.** The sandwich pin moves to `c179d64` (variable aliases,
 field metadata, `.env` files). `parton-email`, `parton-files`,
