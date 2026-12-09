@@ -167,3 +167,80 @@ fn the_url_is_never_printed() {
     let shown = format!("{config:?}");
     assert!(!shown.contains("hunter2"), "{shown}");
 }
+
+#[tokio::test]
+async fn the_canonical_name_wins_over_the_old_one_which_still_works() {
+    let read = |vars: &[(&str, &str)]| {
+        let mut env = Env::isolated();
+        for (k, v) in vars {
+            env.set(*k, *v);
+        }
+        DbConfig::from_env(&env)
+            .unwrap()
+            .url
+            .map(|u| u.expose().clone())
+    };
+    assert_eq!(read(&[("DATABASE_URL", "sqlite://old")]).as_deref(), Some("sqlite://old"));
+    assert_eq!(
+        read(&[("PARTON_DATABASE_URL", "sqlite://new")]).as_deref(),
+        Some("sqlite://new")
+    );
+    assert_eq!(
+        read(&[
+            ("DATABASE_URL", "sqlite://old"),
+            ("PARTON_DATABASE_URL", "sqlite://new"),
+        ])
+        .as_deref(),
+        Some("sqlite://new"),
+        "in the same layer the canonical name wins"
+    );
+}
+
+#[tokio::test]
+async fn from_env_reads_the_url_at_load_and_fails_load_without_it() {
+    // unset: the slice fails to load, naming the canonical variable
+    let failures =
+        testing::load_fails(Jam::new("t").isolated_env().slice(SeaOrmSlice::from_env().unwrap()))
+            .await;
+    let msg = failures[0].error.to_string();
+    assert!(msg.contains("PARTON_DATABASE_URL"), "{msg}");
+
+    // the old name, through the jam: connects
+    let jam = Jam::new("t")
+        .isolated_env()
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .slice(SeaOrmSlice::from_env().unwrap());
+    testing::run(jam, |loaf: Loaf| async move {
+        assert!(SeaOrmSlice::from_loaf(&loaf).is_ok());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_report_names_every_variable_and_masks_the_url() {
+    let jam = jam().with_envs([
+        ("DATABASE_URL", "postgres://u:hunter2@db/app"),
+        ("PARTON_DDL_DEADLINE", "1m"),
+    ]);
+    testing::run(jam, |loaf: Loaf| async move {
+        let sections = loaf.sections();
+        let db = sections.iter().find(|s| s.name == "sea-orm").unwrap();
+        let url = &db.fields[0];
+        assert_eq!(url.info.variable, "PARTON_DATABASE_URL");
+        assert_eq!(url.info.aliases, ["DATABASE_URL"]);
+        assert!(url.info.secret);
+        assert_eq!(url.value.as_deref(), Some("***"));
+        assert_eq!(url.alias_in_use(), Some("DATABASE_URL"));
+        assert_eq!(db.fields[1].info.variable, "PARTON_DB_CONNECT_TIMEOUT");
+        assert_eq!(db.fields[1].value.as_deref(), Some("30s"));
+        let ddl = sections.iter().find(|s| s.name == "ddl").unwrap();
+        let vars: Vec<_> = ddl.fields.iter().map(|f| f.info.variable).collect();
+        assert_eq!(
+            vars,
+            ["PARTON_DDL_DEADLINE", "PARTON_DDL_ALLOW_STALE", "PARTON_DDL_ALLOW_DOWNGRADE"]
+        );
+        assert_eq!(ddl.fields[0].value.as_deref(), Some("1m"));
+        assert!(!format!("{sections:?}").contains("hunter2"));
+    })
+    .await;
+}
