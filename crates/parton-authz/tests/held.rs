@@ -56,6 +56,16 @@ impl Scratch {
             .as_nanos();
         let name = format!("{prefix}_{:x}_{}", nanos, std::process::id());
         sql(&admin, &format!("CREATE DATABASE {name}")).await;
+        // a statement over 5 s logs its plan (nested ones too: the
+        // materializer's functions) to the server log, which
+        // test-support/spicedb-stack.sh prints when the run fails
+        for set in [
+            "session_preload_libraries = 'auto_explain'",
+            "auto_explain.log_min_duration = '5s'",
+            "auto_explain.log_nested_statements = on",
+        ] {
+            sql(&admin, &format!("ALTER DATABASE {name} SET {set}")).await;
+        }
         let (base, _) = url.rsplit_once('/').unwrap();
         Scratch {
             admin,
@@ -257,7 +267,7 @@ fn breakdown(batches: &[BatchStats]) -> String {
         .map(|b| {
             format!(
                 "\nHELD_TIMING #{} {}: {:?} total, pending SQL {:?}, SpiceDB reads {:?} ({}), \
-                 revoke {:?}, held {} revoked again {} cleared {} statements {}",
+                 revoke {:?} (put back {:?}), held {} revoked again {} cleared {} statements {}",
                 b.seq,
                 b.kind,
                 b.elapsed,
@@ -265,6 +275,7 @@ fn breakdown(batches: &[BatchStats]) -> String {
                 b.spicedb_read_time,
                 b.spicedb_reads,
                 b.revoke_time,
+                b.put_back_time,
                 b.held,
                 b.revoked_again,
                 b.cleared,
@@ -468,6 +479,20 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
         eprintln!(
             "{n} held: the delete took {delete:?}, the sync {sync:?}, cleared after {:?}",
             t.elapsed()
+        );
+        // the put-backs of the sync's batches (each one call)
+        let backs: Vec<Duration> = app
+            .m
+            .batch_log()
+            .into_iter()
+            .filter(|b| b.seq > since && b.revoked_again > 0)
+            .map(|b| b.put_back_time)
+            .collect();
+        eprintln!(
+            "PUT_BACK {n} held: {} batches, max {:?}, total {:?}",
+            backs.len(),
+            backs.iter().max().copied().unwrap_or_default(),
+            backs.iter().sum::<Duration>()
         );
         assert_eq!(app.count(&in_view).await, 0);
         assert!(visible(&app.db, "locations", &base.to_string())

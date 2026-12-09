@@ -31,7 +31,9 @@
 //! A `ChangeWatcher` whose stream reconnects while its probe still fails
 //! (`a_change_watcher_reprobes_until_answered`): the probe is retried on
 //! its own short timer and the one refresh for the gap runs soon after the
-//! probe is answered, not at the period.
+//! probe is answered, not at the period. A poke during that outage whose
+//! refresh fails (`a_failed_refresh_leaves_the_gap_to_the_probe`) leaves
+//! the gap: the refresh still runs once the probe is answered.
 //!
 //! And, straight to SpiceDB (`merged_batches_overflows_and_old_fences`):
 //! changes arriving while a batch runs are applied as one merged batch,
@@ -1148,6 +1150,148 @@ async fn a_change_watcher_reprobes_until_answered() {
     assert_eq!(
         runs.load(Ordering::SeqCst),
         before + 1,
+        "one refresh for the gap"
+    );
+
+    w.stop().await;
+    let undo: Vec<Update> = written.iter().map(|r| unrel(r)).collect();
+    direct.write(&undo).await.unwrap();
+    loaf.shutdown().await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+}
+
+/// A [`ChangeWatcher`] poked during an outage (the stream dropped and
+/// reopened, the probe refused) whose refresh fails: the gap stays, and the
+/// refresh for it runs once the probe is answered again (before, the poke
+/// cleared the gap whether or not its refresh worked, and the changes the
+/// gap missed waited for the period).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_refresh_leaves_the_gap_to_the_probe() {
+    let Some((url, endpoint, key)) = env() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let admin = Database::connect(&url).await.unwrap();
+    let name = format!("authz_failed_refresh_{}", std::process::id());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let mut opts = ConnectOptions::new(format!("{base}/{name}"));
+    opts.max_connections(4).sqlx_logging(false);
+    let (loaf, report) = Jam::new("spicedb-failed-refresh")
+        .slice(SeaOrmSlice::new(opts).schema_mode(SchemaMode::Apply))
+        .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
+        .slice(SpiceDbSlice::new(endpoint.clone(), key.clone()))
+        .slice(PartonAuthzSlice)
+        .slice(Schema)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.initialize().await.unwrap();
+    loaf.ready().await.unwrap();
+    let direct = Authz::connect(&endpoint, &key).await.unwrap();
+    let upstream = endpoint
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let watched = Proxy::start(upstream.clone()).await;
+    let probed = Proxy::start(upstream).await;
+    let client = |p: &Proxy| {
+        let e = p.endpoint();
+        let key = key.clone();
+        async move {
+            Authz::connect_with(
+                &e,
+                &key,
+                AuthzOptions::default().request_timeout(Some(Duration::from_secs(2))),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let through = client(&watched).await;
+    let probe = client(&probed).await;
+    // refreshes run, and those that succeeded
+    let runs = Arc::new(AtomicU64::new(0));
+    let ok = Arc::new(AtomicU64::new(0));
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (r, o, f) = (runs.clone(), ok.clone(), failing.clone());
+    let w = ChangeWatcher::spawn_probed(
+        through,
+        probe,
+        &["reprobe"],
+        Duration::from_secs(3600),
+        move || {
+            let (r, o, f) = (r.clone(), o.clone(), f.clone());
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                if f.load(Ordering::SeqCst) {
+                    return Err("SpiceDB is down".to_string());
+                }
+                o.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        },
+    );
+    let mut written = Vec::new();
+    for n in 0..20u32 {
+        let r = format!("reprobe:1#viewer@user:{}", 9840 + n);
+        direct.write(&[rel(&r)]).await.unwrap();
+        written.push(r);
+        let t = Instant::now();
+        while runs.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if runs.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert!(runs.load(Ordering::SeqCst) > 0, "no change was followed");
+    // past SpiceDB's revision quantization (see the test above)
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    // the outage: the probe refused, the stream dropped (and reopened
+    // through its proxy), refreshes failing
+    failing.store(true, Ordering::SeqCst);
+    probed.set(Mode::Refuse);
+    probed.kill();
+    let accepted = watched.accepted.load(Ordering::SeqCst);
+    watched.kill();
+    within(
+        "the stream reconnected",
+        Duration::from_secs(10),
+        || async { watched.accepted.load(Ordering::SeqCst) > accepted },
+    )
+    .await;
+    // a poke meanwhile: its refresh runs and fails
+    let before = runs.load(Ordering::SeqCst);
+    w.poke();
+    within("the poke's refresh", Duration::from_secs(5), || async {
+        runs.load(Ordering::SeqCst) > before
+    })
+    .await;
+    let succeeded = ok.load(Ordering::SeqCst);
+
+    // SpiceDB is back: the gap's refresh still runs, once
+    failing.store(false, Ordering::SeqCst);
+    probed.set(Mode::Forward);
+    let took = within(
+        "the gap's refresh after a failed poke",
+        Duration::from_secs(20),
+        || async { ok.load(Ordering::SeqCst) > succeeded },
+    )
+    .await;
+    eprintln!("failed refresh: the gap refreshed {took:?} after the probe recovered");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        ok.load(Ordering::SeqCst),
+        succeeded + 1,
         "one refresh for the gap"
     );
 
