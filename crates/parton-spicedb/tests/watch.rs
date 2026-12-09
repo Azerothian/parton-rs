@@ -843,12 +843,11 @@ async fn a_change_watcher_on_a_quiet_system() {
     // a first change, at several moments after a quiet start (no period
     // to fall back on): each is followed at once. A watch from now starts
     // at SpiceDB's quantized revision (up to 5 s old), so each trial waits
-    // that out after the last one's write: a quiet start again
+    // that out after the last write, the first trial too (the test before
+    // this one may have written to `site` just now): a quiet start again
     let mut written = Vec::new();
     for i in 0..5u64 {
-        if i > 0 {
-            tokio::time::sleep(Duration::from_secs(6)).await;
-        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
         let (changes, refresh) = counter();
         let w = ChangeWatcher::spawn(
             quick().await.unwrap(),
@@ -956,12 +955,13 @@ async fn a_change_watcher_through_an_outage() {
     );
     // following: a change is refreshed for (written again until one is:
     // the stream opens in the background, from now, so a write before it
-    // is open is not followed)
-    for _ in 0..20 {
-        direct
-            .write(&[rel("site:9801#viewer@user:9801")])
-            .await
-            .unwrap();
+    // is open is not followed; a new relationship each time: touching one
+    // that is there already announces nothing)
+    let mut followed = Vec::new();
+    for n in 0..20u32 {
+        let r = format!("site:9801#viewer@user:{}", 9801 + n);
+        direct.write(&[rel(&r)]).await.unwrap();
+        followed.push(r);
         let t = Instant::now();
         while runs.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(1) {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1014,13 +1014,9 @@ async fn a_change_watcher_through_an_outage() {
     assert_eq!(after, at_recovery, "no refreshes after the recovery's");
 
     w.stop().await;
-    direct
-        .write(&[
-            unrel("site:9800#viewer@user:9800"),
-            unrel("site:9801#viewer@user:9801"),
-        ])
-        .await
-        .unwrap();
+    let mut undo: Vec<Update> = followed.iter().map(|r| unrel(r)).collect();
+    undo.push(unrel("site:9800#viewer@user:9800"));
+    direct.write(&undo).await.unwrap();
     loaf.shutdown().await.unwrap();
     admin
         .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
