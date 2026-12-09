@@ -24,6 +24,20 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
 - `parton-axum` and `parton-temporal` must stop taking work before any other
   slice's `SHUTDOWN` runs (the unshifted `axum:drain` / `temporal:drain`
   handlers). Keep the tests that prove it.
+- `parton-axum` serves through its own accept loop (`src/server.rs`): a
+  connection limit (`max_connections`, `PARTON_HTTP_MAX_CONNECTIONS`, 8192;
+  at the limit new connections wait), an idle timeout for connections with
+  no request in flight (`idle_timeout`, `PARTON_HTTP_IDLE_TIMEOUT`, 75 s)
+  that never cuts a running request, an event stream or an upgraded
+  websocket, and `503` for requests still running at `shutdown_timeout`
+  (then `DRAIN_GRACE`, then the rest is closed). The client address is the
+  axum slice's `ClientIp`, taken from `X-Forwarded-For` only when the peer
+  is in `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, else
+  `TRUSTED_PROXIES`); slices read it rather than parsing the header
+  (auth-local's own `trusted_proxies` / `trust_forwarded_for` still win
+  when set). Keep `tests/hardening.rs` (spoofed header from an untrusted
+  peer ignored, limit, idle timeout leaving websockets and SSE alone, 503
+  at the drain deadline with `axum:drain` first).
 - Temporal workers are `!Send`: they run on `spawn_blocking` threads driven
   by `Handle::block_on`. Don't `tokio::spawn` them.
 - Temporal server tests need `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` and

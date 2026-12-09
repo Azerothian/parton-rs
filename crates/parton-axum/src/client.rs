@@ -1,8 +1,17 @@
-//! Trusted proxies: which peers may say who the client is
+//! The client address: the peer's, or what a trusted proxy says it is
 //! (`X-Forwarded-For`).
 
-use std::net::IpAddr;
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, FromRequestParts, Request};
+use axum::http::request::Parts;
+use axum::http::HeaderMap;
+use axum::middleware::Next;
+use axum::response::Response;
+use axum::Router;
 
 /// An address block (`10.0.0.0/8`, `fd00::/8`, or one address).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +57,8 @@ impl FromStr for Cidr {
 }
 
 impl Cidr {
-    /// A comma- or space-separated list (`TRUSTED_PROXIES`); empty: none.
+    /// A comma- or space-separated list (`PARTON_TRUSTED_PROXIES`); empty:
+    /// none.
     pub fn parse_list(s: &str) -> Result<Vec<Cidr>, CidrError> {
         s.split(|c: char| c == ',' || c.is_whitespace())
             .filter(|p| !p.is_empty())
@@ -82,7 +92,10 @@ impl Cidr {
 /// appends the address it was reached from), skipping trusted proxies, and
 /// the first other one is the client (all trusted: the leftmost). Entries a
 /// client wrote itself (further left) are never reached.
-pub(crate) fn client_from(trusted: &[Cidr], peer: IpAddr, forwarded: &[&str]) -> String {
+///
+/// An entry that is not an address (`unknown`, an obfuscated name) is
+/// returned as it is.
+pub fn client_from(trusted: &[Cidr], peer: IpAddr, forwarded: &[&str]) -> String {
     let is_trusted = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
     if !is_trusted(peer) {
         return peer.to_canonical().to_string();
@@ -98,6 +111,102 @@ pub(crate) fn client_from(trusted: &[Cidr], peer: IpAddr, forwarded: &[&str]) ->
         }
     }
     leftmost.unwrap_or_else(|| peer.to_canonical().to_string())
+}
+
+/// [`client_from`] for a request: `peer` is the connection's
+/// (`ConnectInfo`), `headers` its headers (every `X-Forwarded-For` line, in
+/// order). No peer (a router driven without a server): `"unknown"`.
+pub fn client_address(trusted: &[Cidr], peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    let Some(peer) = peer else {
+        return "unknown".into();
+    };
+    if trusted.is_empty() {
+        return peer.ip().to_canonical().to_string();
+    }
+    let entries: Vec<&str> = forwarded_for(headers).collect();
+    client_from(trusted, peer.ip(), &entries)
+}
+
+/// Every `X-Forwarded-For` entry, left to right, trimmed, empty ones
+/// dropped.
+pub fn forwarded_for(headers: &HeaderMap) -> impl DoubleEndedIterator<Item = &str> {
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// The client's address, resolved once per request by the axum slice from
+/// the peer and [`AxumSlice::trusted_proxies`](crate::AxumSlice::trusted_proxies):
+/// the peer's own, unless the peer is a trusted proxy (then the rightmost
+/// `X-Forwarded-For` entry that is not one). A header from any other peer
+/// is ignored.
+///
+/// As an extractor it never fails: outside the slice's router (no
+/// resolved address) it is the peer's address, or `"unknown"` without one.
+/// Usually an IP address ([`ClientIp::ip`]); a trusted proxy may name the
+/// client otherwise (`unknown`), and that name is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClientIp(pub String);
+
+impl ClientIp {
+    /// The address as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The address, when it is one.
+    pub fn ip(&self) -> Option<IpAddr> {
+        self.0.parse().ok()
+    }
+
+    /// What the slice resolved for this request, if its layer ran.
+    pub fn from_extensions(ext: &axum::http::Extensions) -> Option<&ClientIp> {
+        ext.get::<ClientIp>()
+    }
+}
+
+impl std::fmt::Display for ClientIp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        if let Some(c) = parts.extensions.get::<ClientIp>() {
+            return Ok(c.clone());
+        }
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        Ok(ClientIp(client_address(&[], peer, &parts.headers)))
+    }
+}
+
+/// Wrap `app` so every request carries its [`ClientIp`].
+pub(crate) fn layer(app: Router, trusted: Arc<[Cidr]>) -> Router {
+    app.layer(axum::middleware::from_fn(
+        move |mut req: Request, next: Next| {
+            let trusted = trusted.clone();
+            async move {
+                let peer = req
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|c| c.0);
+                let ip = client_address(&trusted, peer, req.headers());
+                req.extensions_mut().insert(ClientIp(ip));
+                let res: Response = next.run(req).await;
+                res
+            }
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -160,5 +269,21 @@ mod tests {
         );
         // nobody trusted: always the peer
         assert_eq!(client_from(&[], ip("10.0.0.2"), &["1.2.3.4"]), "10.0.0.2");
+    }
+
+    #[test]
+    fn a_request_resolves_from_its_peer_and_headers() {
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", "6.6.6.6, 1.2.3.4".parse().unwrap());
+        h.append("x-forwarded-for", "10.0.0.9".parse().unwrap());
+        let trusted = Cidr::parse_list("10.0.0.0/8").unwrap();
+        let proxy: SocketAddr = "10.0.0.2:4000".parse().unwrap();
+        let direct: SocketAddr = "[::ffff:8.8.8.8]:4000".parse().unwrap();
+        assert_eq!(client_address(&trusted, Some(proxy), &h), "1.2.3.4");
+        assert_eq!(client_address(&trusted, Some(direct), &h), "8.8.8.8");
+        assert_eq!(client_address(&[], Some(proxy), &h), "10.0.0.2");
+        assert_eq!(client_address(&trusted, None, &h), "unknown");
+        assert_eq!(ClientIp("1.2.3.4".into()).ip(), Some(ip("1.2.3.4")));
+        assert_eq!(ClientIp("unknown".into()).ip(), None);
     }
 }

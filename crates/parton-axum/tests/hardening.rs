@@ -1,0 +1,294 @@
+//! Server hardening, against a real server on 127.0.0.1:0: the client
+//! address (only from trusted proxies), the connection limit, the idle
+//! timeout (never an active request, an event stream or a websocket), and
+//! `503` for requests still running when the drain times out (after which
+//! the other slices' `SHUTDOWN` handlers run).
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::Path;
+use axum::response::sse::{Event, Sse};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use futures::{SinkExt, StreamExt};
+use parton_axum::{AxumSlice, Cidr, ClientIp, HTTP_ROUTES};
+use sandwich::{events, slice, Dep, Error, Jam, Loaf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Default)]
+struct Routes {
+    /// At this slice's `SHUTDOWN`: whether the server had stopped.
+    server_stopped_at_shutdown: Mutex<Option<bool>>,
+}
+
+#[slice(name = "routes", depends(AxumSlice))]
+impl Routes {
+    #[on(HTTP_ROUTES)]
+    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
+        Ok(r.route("/ip", get(ip))
+            .route("/sleep/{ms}", get(sleep))
+            .route("/sse", get(sse))
+            .route("/ws", get(ws)))
+    }
+
+    #[on(events::SHUTDOWN)]
+    async fn shutdown(self: Arc<Self>, axum: Dep<AxumSlice>) -> Result<(), Error> {
+        *self.server_stopped_at_shutdown.lock().unwrap() = Some(!axum.is_serving());
+        Ok(())
+    }
+}
+
+async fn ip(c: ClientIp) -> String {
+    c.0
+}
+
+async fn sleep(Path(ms): Path<u64>) -> &'static str {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    "slept"
+}
+
+/// Three events, 500 ms apart.
+async fn sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    Sse::new(futures::stream::iter(0..3).then(|i| async move {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(Event::default().data(format!("tick {i}")))
+    }))
+}
+
+async fn ws(up: WebSocketUpgrade) -> Response {
+    up.on_upgrade(|mut s: WebSocket| async move {
+        while let Some(Ok(m)) = s.recv().await {
+            if let Message::Text(t) = m {
+                if s.send(Message::Text(t)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+/// Settings the environment cannot change: no trusted proxies, no limit,
+/// no idle timeout.
+fn axum() -> AxumSlice {
+    AxumSlice::bind("127.0.0.1:0")
+        .trusted_proxies(Vec::new())
+        .max_connections(0)
+        .idle_timeout(Duration::ZERO)
+}
+
+async fn start(axum: AxumSlice) -> (Loaf, SocketAddr, Arc<Routes>) {
+    let routes = Arc::new(Routes::default());
+    let (loaf, report) = Jam::new("t")
+        .slice(axum)
+        .slice_arc(routes.clone())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
+    (loaf, addr, routes)
+}
+
+/// Send a GET on `s` (kept alive unless `close`) with `extra` header lines.
+async fn send(s: &mut TcpStream, path: &str, extra: &str, close: bool) {
+    let conn = if close { "close" } else { "keep-alive" };
+    s.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: t\r\nConnection: {conn}\r\n{extra}\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+}
+
+/// Read one response with a `Content-Length` body: (status, body).
+async fn read_response(s: &mut TcpStream) -> std::io::Result<(u16, String)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+            let len: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                let status = head
+                    .split(' ')
+                    .nth(1)
+                    .and_then(|c| c.parse().ok())
+                    .unwrap_or(0);
+                let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).to_string();
+                return Ok((status, body));
+            }
+        }
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn fetch(addr: SocketAddr, path: &str, extra: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    send(&mut s, path, extra, true).await;
+    read_response(&mut s).await.unwrap()
+}
+
+/// Whether the server closes `s` within `within` (reads nothing more).
+async fn closed_within(s: &mut TcpStream, within: Duration) -> bool {
+    let mut b = [0u8; 64];
+    matches!(
+        tokio::time::timeout(within, s.read(&mut b)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
+#[tokio::test]
+async fn the_client_address_comes_only_from_trusted_proxies() {
+    let spoof = "X-Forwarded-For: 6.6.6.6, 1.2.3.4\r\n";
+
+    // no trusted proxies: the peer, whatever the header says
+    let (loaf, addr, _) = start(axum()).await;
+    assert_eq!(fetch(addr, "/ip", spoof).await, (200, "127.0.0.1".into()));
+    assert_eq!(fetch(addr, "/ip", "").await, (200, "127.0.0.1".into()));
+    loaf.shutdown().await.unwrap();
+
+    // the peer is a trusted proxy: the rightmost entry that is not one
+    let trusted = Cidr::parse_list("127.0.0.1, 10.0.0.0/8").unwrap();
+    let (loaf, addr, _) = start(axum().trusted_proxies(trusted)).await;
+    assert_eq!(fetch(addr, "/ip", spoof).await, (200, "1.2.3.4".into()));
+    let two_hops = "X-Forwarded-For: 6.6.6.6, 1.2.3.4\r\nX-Forwarded-For: 10.0.0.7\r\n";
+    assert_eq!(fetch(addr, "/ip", two_hops).await, (200, "1.2.3.4".into()));
+    assert_eq!(fetch(addr, "/ip", "").await, (200, "127.0.0.1".into()));
+    loaf.shutdown().await.unwrap();
+
+    // trusted proxies, but the peer is not one: its header is ignored
+    let others = Cidr::parse_list("10.0.0.0/8").unwrap();
+    let (loaf, addr, _) = start(axum().trusted_proxies(others)).await;
+    assert_eq!(fetch(addr, "/ip", spoof).await, (200, "127.0.0.1".into()));
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn at_the_connection_limit_new_connections_wait() {
+    let (loaf, addr, _) = start(axum().max_connections(1)).await;
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    send(&mut first, "/ip", "", false).await;
+    assert_eq!(read_response(&mut first).await.unwrap().0, 200);
+
+    // the second connection is not served while the first is open
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    send(&mut second, "/ip", "", true).await;
+    let waited = tokio::time::timeout(Duration::from_millis(500), read_response(&mut second)).await;
+    assert!(waited.is_err(), "served past the limit: {waited:?}");
+
+    // the first closes: the second is served
+    drop(first);
+    let served = tokio::time::timeout(Duration::from_secs(5), read_response(&mut second))
+        .await
+        .expect("the waiting connection was never served")
+        .unwrap();
+    assert_eq!(served, (200, "127.0.0.1".into()));
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_connections_close_but_requests_streams_and_websockets_do_not() {
+    let idle = Duration::from_millis(300);
+    let (loaf, addr, _) = start(axum().idle_timeout(idle)).await;
+
+    // a kept-alive connection with nothing in flight is closed
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    send(&mut s, "/ip", "", false).await;
+    assert_eq!(read_response(&mut s).await.unwrap().0, 200);
+    let started = Instant::now();
+    assert!(
+        closed_within(&mut s, Duration::from_secs(3)).await,
+        "the idle connection stayed open"
+    );
+    assert!(started.elapsed() >= idle / 2, "closed too soon");
+
+    // so is one that never sends a request
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    assert!(closed_within(&mut silent, Duration::from_secs(3)).await);
+
+    // a request running longer than the idle timeout is answered
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    send(&mut s, "/sleep/900", "", false).await;
+    assert_eq!(
+        read_response(&mut s).await.unwrap(),
+        (200, "slept".into()),
+        "an active request was cut"
+    );
+
+    // an event stream with gaps longer than the idle timeout runs to its end
+    let res = reqwest::get(format!("http://{addr}/sse")).await.unwrap();
+    let mut body = res.bytes_stream();
+    let mut text = String::new();
+    while let Some(chunk) = body.next().await {
+        text.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+    }
+    for i in 0..3 {
+        assert!(text.contains(&format!("data: tick {i}")), "{text}");
+    }
+
+    // a websocket quiet for longer than the idle timeout stays open
+    let (mut sock, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    tokio::time::sleep(idle * 3).await;
+    sock.send(tokio_tungstenite::tungstenite::Message::text("still here"))
+        .await
+        .expect("the websocket was closed");
+    let echo = tokio::time::timeout(Duration::from_secs(3), sock.next())
+        .await
+        .expect("no echo")
+        .expect("the websocket ended")
+        .unwrap();
+    assert_eq!(echo.to_text().unwrap(), "still here");
+    sock.close(None).await.ok();
+
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_request_still_running_at_the_drain_deadline_gets_503() {
+    let timeout = Duration::from_millis(300);
+    let (loaf, addr, routes) = start(axum().shutdown_timeout(timeout)).await;
+
+    let slow = tokio::spawn(async move { fetch(addr, "/sleep/10000", "").await });
+    let quick = tokio::spawn(async move { fetch(addr, "/sleep/100", "").await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = Instant::now();
+    loaf.shutdown().await.unwrap();
+    let took = started.elapsed();
+
+    assert_eq!(quick.await.unwrap(), (200, "slept".into()));
+    let (status, body) = slow.await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert!(took >= timeout, "stopped before the timeout: {took:?}");
+    assert!(
+        took < timeout + parton_axum::DRAIN_GRACE + Duration::from_secs(1),
+        "took {took:?}"
+    );
+    // axum:drain ran (and stopped the server) before this slice's SHUTDOWN
+    assert_eq!(
+        *routes.server_stopped_at_shutdown.lock().unwrap(),
+        Some(true)
+    );
+}

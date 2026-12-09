@@ -77,14 +77,19 @@
 //! 15 min), counted for unknown names too, so a `429` says nothing about
 //! the account; forgot-password requests per address (10 per hour) and
 //! mails per account (3 per hour, silently). The client address is the
-//! peer's (`ConnectInfo`); behind a proxy, give its addresses to
-//! [`AuthLocalSlice::trusted_proxies`] (`TRUSTED_PROXIES`, CIDR blocks):
-//! only a peer in them is believed, and the client is the rightmost
-//! `X-Forwarded-For` entry that is not a trusted proxy, so every client
-//! gets its own limit and a client's own header changes nothing. The
-//! blocks must contain **only the proxies**: a client whose own address is
-//! in a trusted block is skipped like a proxy, so the entry to its left (one
-//! it wrote itself) becomes its address, and it can pick its limit.
+//! axum slice's [`ClientIp`]: the peer's (`ConnectInfo`), or, behind a
+//! proxy given to `AxumSlice::trusted_proxies` (`PARTON_TRUSTED_PROXIES`,
+//! or `TRUSTED_PROXIES`, CIDR blocks), the rightmost `X-Forwarded-For`
+//! entry that is not a trusted proxy, so every client gets its own limit
+//! and a client's own header changes nothing. The blocks must contain
+//! **only the proxies**: a client whose own address is in a trusted block
+//! is skipped like a proxy, so the entry to its left (one it wrote itself)
+//! becomes its address, and it can pick its limit.
+//!
+//! Precedence, so apps configured before the axum slice took this over
+//! keep their answer: [`AuthLocalSlice::trusted_proxies`] when not empty
+//! (this slice only), then [`AuthLocalSlice::trust_forwarded_for`], then
+//! the axum slice's [`ClientIp`], then the peer.
 //!
 //! **CSRF.** Every `POST` must be `application/json` (anything else is
 //! `415`): a cross-site form cannot send that without a CORS preflight.
@@ -130,14 +135,19 @@ use sha2::{Digest, Sha256};
 pub mod entities;
 pub mod hash;
 mod limit;
-pub mod proxy;
 pub mod workflow;
+
+/// The trusted proxies' types, which now live in `parton-axum` (kept here
+/// so `parton_auth_local::proxy::Cidr` still names them).
+pub mod proxy {
+    pub use parton_axum::{Cidr, CidrError};
+}
 
 pub use entities::{password_reset, user_password};
 pub use hash::{HashParams, Hasher, Scheme, Verified};
 pub use limit::RateLimit;
 
-pub use proxy::{Cidr, CidrError};
+pub use parton_axum::{Cidr, CidrError, ClientIp};
 pub use workflow::{AuthLocalActivities, SetPasswordInput, SetPasswordWorkflow};
 
 /// The slice name.
@@ -222,7 +232,7 @@ pub struct AuthLocalSlice {
     forgot_ip_limit: RateLimit,
     forgot_account_limit: RateLimit,
     trust_forwarded_for: bool,
-    trusted_proxies: Vec<proxy::Cidr>,
+    trusted_proxies: Vec<Cidr>,
     queue: String,
     hasher: Hasher,
     limiter: limit::Limiter,
@@ -653,18 +663,27 @@ impl AuthLocalSlice {
     /// Take the client address from the last `X-Forwarded-For` entry,
     /// whoever the peer is. Only when every connection comes through a
     /// proxy that sets it; otherwise clients choose their address. Prefer
-    /// [`AuthLocalSlice::trusted_proxies`].
+    /// `parton_axum::AxumSlice::trusted_proxies` (`PARTON_TRUSTED_PROXIES`),
+    /// which every slice shares. Ignored when
+    /// [`AuthLocalSlice::trusted_proxies`] is set; when on, it wins over
+    /// the axum slice's address.
     pub fn trust_forwarded_for(mut self, on: bool) -> Self {
         self.trust_forwarded_for = on;
         self
     }
 
     /// The proxies (address blocks, only the proxies' own: a client inside
-    /// one can choose its address) whose `X-Forwarded-For` is believed:
-    /// for a peer in them the client is the rightmost entry that is not a
-    /// trusted proxy; any other peer is the client itself (its header is
-    /// ignored). Empty (the default): the peer always.
-    pub fn trusted_proxies(mut self, blocks: Vec<proxy::Cidr>) -> Self {
+    /// one can choose its address) whose `X-Forwarded-For` is believed for
+    /// this slice's rate limits: for a peer in them the client is the
+    /// rightmost entry that is not a trusted proxy; any other peer is the
+    /// client itself (its header is ignored).
+    ///
+    /// Prefer `parton_axum::AxumSlice::trusted_proxies` (or
+    /// `PARTON_TRUSTED_PROXIES` / `TRUSTED_PROXIES`), which gives every
+    /// slice the same address. When this list is not empty it wins over
+    /// the axum slice's for this slice; empty (the default): the axum
+    /// slice's [`parton_axum::ClientIp`], else the peer.
+    pub fn trusted_proxies(mut self, blocks: Vec<Cidr>) -> Self {
         self.trusted_proxies = blocks;
         self
     }
@@ -736,29 +755,37 @@ impl AuthLocalSlice {
         Ok(())
     }
 
-    fn client_ip(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-        if let (false, Some(p)) = (self.trusted_proxies.is_empty(), peer) {
-            let entries: Vec<&str> = headers
-                .get_all("x-forwarded-for")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(','))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            return proxy::client_from(&self.trusted_proxies, p.ip(), &entries);
+    fn request_ip(&self, req: &Request) -> String {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        self.client_ip(
+            req.headers(),
+            peer,
+            ClientIp::from_extensions(req.extensions()),
+        )
+    }
+
+    /// The address the rate limits count: this slice's own trusted proxies
+    /// when set, then `trust_forwarded_for`, then the axum slice's
+    /// [`ClientIp`], then the peer.
+    fn client_ip(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+        resolved: Option<&ClientIp>,
+    ) -> String {
+        if !self.trusted_proxies.is_empty() && peer.is_some() {
+            return parton_axum::client_address(&self.trusted_proxies, peer, headers);
         }
         if self.trust_forwarded_for {
-            if let Some(last) = headers
-                .get_all("x-forwarded-for")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(','))
-                .map(str::trim)
-                .rfind(|s| !s.is_empty())
-            {
+            if let Some(last) = parton_axum::forwarded_for(headers).next_back() {
                 return last.to_string();
             }
+        }
+        if let Some(c) = resolved {
+            return c.0.clone();
         }
         peer.map(|p| p.ip().to_string())
             .unwrap_or_else(|| "unknown".into())
@@ -834,11 +861,7 @@ impl AuthLocalSlice {
     }
 
     async fn login(self: Arc<Self>, loaf: Loaf, req: Request) -> Response {
-        let peer = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0);
-        let ip = self.client_ip(req.headers(), peer);
+        let ip = self.request_ip(&req);
         let host = {
             let (parts, body) = req.into_parts();
             let host = parton_core::hostname(&parts);
@@ -979,11 +1002,7 @@ impl AuthLocalSlice {
     }
 
     async fn forgot(self: Arc<Self>, loaf: Loaf, req: Request) -> Response {
-        let peer = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0);
-        let ip = self.client_ip(req.headers(), peer);
+        let ip = self.request_ip(&req);
         let body: ForgotBody = match json_body(req).await {
             Ok(b) => b,
             Err(res) => return res,
@@ -1126,11 +1145,7 @@ impl AuthLocalSlice {
     }
 
     async fn reset(self: Arc<Self>, loaf: Loaf, req: Request) -> Response {
-        let peer = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0);
-        let ip = self.client_ip(req.headers(), peer);
+        let ip = self.request_ip(&req);
         let body: ResetBody = match json_body(req).await {
             Ok(b) => b,
             Err(res) => return res,
@@ -1623,15 +1638,35 @@ mod tests {
         );
         let peer: SocketAddr = "10.0.0.1:5000".parse().unwrap();
         let s = AuthLocalSlice::new();
-        assert_eq!(s.client_ip(&h, Some(peer)), "10.0.0.1");
+        assert_eq!(s.client_ip(&h, Some(peer), None), "10.0.0.1");
         let s = AuthLocalSlice::new().trust_forwarded_for(true);
-        assert_eq!(s.client_ip(&h, Some(peer)), "2.2.2.2");
-        assert_eq!(s.client_ip(&HeaderMap::new(), None), "unknown");
+        assert_eq!(s.client_ip(&h, Some(peer), None), "2.2.2.2");
+        assert_eq!(s.client_ip(&HeaderMap::new(), None, None), "unknown");
         // trusted proxies: only their header counts
         let s =
             AuthLocalSlice::new().trusted_proxies(crate::Cidr::parse_list("10.0.0.0/8").unwrap());
-        assert_eq!(s.client_ip(&h, Some(peer)), "2.2.2.2");
+        assert_eq!(s.client_ip(&h, Some(peer), None), "2.2.2.2");
         let outside: SocketAddr = "8.8.8.8:5000".parse().unwrap();
-        assert_eq!(s.client_ip(&h, Some(outside)), "8.8.8.8");
+        assert_eq!(s.client_ip(&h, Some(outside), None), "8.8.8.8");
+    }
+
+    #[test]
+    fn the_axum_slices_address_is_used_unless_this_slice_has_its_own() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("2.2.2.2"));
+        let peer: SocketAddr = "10.0.0.1:5000".parse().unwrap();
+        let axum = ClientIp("3.3.3.3".into());
+        // nothing of its own: the axum slice's answer
+        let s = AuthLocalSlice::new();
+        assert_eq!(s.client_ip(&h, Some(peer), Some(&axum)), "3.3.3.3");
+        // its own trusted proxies win (apps that set them keep their answer)
+        let s =
+            AuthLocalSlice::new().trusted_proxies(crate::Cidr::parse_list("10.0.0.0/8").unwrap());
+        assert_eq!(s.client_ip(&h, Some(peer), Some(&axum)), "2.2.2.2");
+        // and so does trust_forwarded_for
+        let s = AuthLocalSlice::new().trust_forwarded_for(true);
+        assert_eq!(s.client_ip(&h, Some(peer), Some(&axum)), "2.2.2.2");
+        // the old path still names the type
+        let _: Vec<crate::proxy::Cidr> = Vec::new();
     }
 }
