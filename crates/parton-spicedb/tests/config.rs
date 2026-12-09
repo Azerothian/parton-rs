@@ -180,3 +180,18 @@ async fn the_report_names_every_variable_and_masks_the_key() {
     assert_eq!(s.fields[1].value.as_deref(), Some("***"));
     assert!(!format!("{sections:?}").contains(KEY));
 }
+
+#[tokio::test]
+async fn a_blank_canonical_value_never_hides_the_old_name() {
+    let mut env = sandwich::config::Env::isolated();
+    env.set("PARTON_SPICEDB_ENDPOINT", "  ")
+        .set("SPICEDB_ENDPOINT", "http://old:50051")
+        .set("PARTON_SPICEDB_PRESHARED_KEY", "\t")
+        .set("SPICEDB_PRESHARED_KEY", KEY);
+    let c = <SpiceDbConfig as sandwich::config::FromEnv>::from_env(&env).unwrap();
+    assert_eq!(c.endpoint.as_deref(), Some("http://old:50051"));
+    assert_eq!(
+        c.preshared_key.map(|k| k.expose().clone()).as_deref(),
+        Some(KEY)
+    );
+}

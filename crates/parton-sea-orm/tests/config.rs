@@ -254,3 +254,15 @@ async fn the_report_names_every_variable_and_masks_the_url() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_blank_canonical_value_never_hides_the_old_name() {
+    let mut env = Env::isolated();
+    env.set("PARTON_DATABASE_URL", "   ")
+        .set("DATABASE_URL", "sqlite://old");
+    let url = DbConfig::from_env(&env)
+        .unwrap()
+        .url
+        .map(|u| u.expose().clone());
+    assert_eq!(url.as_deref(), Some("sqlite://old"));
+}

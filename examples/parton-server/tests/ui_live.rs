@@ -127,6 +127,8 @@ async fn ui_data_layer_against_parton_rs() {
     let mut opts = ConnectOptions::new(url);
     opts.max_connections(4).sqlx_logging(false);
     let (loaf, report) = Jam::new("ui-live")
+        // the startup checks judge a test run, not a production deployment
+        .with_env("PARTON_ENV", "testing")
         .slice(SeaOrmSlice::new(opts))
         .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new().fully_consistent())))
         .slice(SpiceDbSlice::new(endpoint, key))

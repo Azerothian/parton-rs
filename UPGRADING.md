@@ -40,10 +40,12 @@ authz sections (#15) of the same round.
   (`FromEnv::fields` / `field_values`) and a registry of every section with
   each value's source (`Loaf::sections`).
 - **Canonical `PARTON_*` names.** Every parton setting now has a `PARTON_*`
-  name. The old names keep working as aliases (read when the canonical name
-  is unset; within one layer the canonical name wins, and a higher layer
-  wins whatever the name, so an old name in the process beats a new one in
-  `.env`). Full table below.
+  name. The old names keep working as aliases. Precedence is by layer
+  first (`Jam::with_env` > the process > `.env` files), whatever the name:
+  an old name in the process beats a new one in `.env`. Only within one
+  layer does the canonical name win over its alias. A value that is only
+  whitespace is unset and falls through to the next name or layer.
+  Full table below.
 - **`from_env()` reads the jam at `LOAD`.** `SeaOrmSlice::from_env`,
   `SpiceDbSlice::from_env` and the new `TemporalizeSlice::from_env`
   (signing key from `AppConfig`'s `PARTON_SIGNING_KEY`) no longer read the

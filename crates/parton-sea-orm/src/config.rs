@@ -65,18 +65,22 @@ pub fn read_setting<T: EnvValue>(
 /// [`read_setting`] for the first of `names` that is set (the canonical
 /// name, then its aliases): by layer, so `Jam::with_env` beats the process
 /// and the process beats a `.env` file whatever the name; within a layer
-/// the canonical name wins.
+/// the canonical name wins. A value that is only whitespace is unset: the
+/// next name (or layer) is read.
 pub fn read_setting_any<T: EnvValue>(
     env: &Env,
     section: &'static str,
     names: &[&str],
 ) -> Result<Option<T>, SectionError> {
-    match env.get_any(names) {
-        Some((name, raw)) if !raw.trim().is_empty() => {
-            sandwich::config::parse(section, name, &raw).map(Some)
+    // a blank value counts as unset and never hides a lower name or layer
+    let mut names: Vec<&str> = names.to_vec();
+    while let Some((name, raw)) = env.get_any(&names) {
+        if !raw.trim().is_empty() {
+            return sandwich::config::parse(section, name, &raw).map(Some);
         }
-        _ => Ok(None),
+        names.retain(|n| *n != name);
     }
+    Ok(None)
 }
 
 /// `PARTON_DATABASE_URL`: the database URL ([`DbConfig::url`]).

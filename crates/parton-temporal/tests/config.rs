@@ -265,3 +265,15 @@ async fn the_report_names_every_variable() {
     assert_eq!(t.fields[0].alias_in_use(), Some("TEMPORAL_ADDRESS"));
     assert_eq!(t.fields[2].value.as_deref(), Some("a,b"));
 }
+
+#[tokio::test]
+async fn a_blank_canonical_value_never_hides_the_old_name() {
+    let mut env = sandwich::config::Env::isolated();
+    env.set("PARTON_TEMPORAL_ADDRESS", " \t")
+        .set("TEMPORAL_ADDRESS", "old:7233")
+        .set("PARTON_TEMPORAL_NAMESPACE", " ")
+        .set("TEMPORAL_NAMESPACE", "old");
+    let c = <TemporalConfig as sandwich::config::FromEnv>::from_env(&env).unwrap();
+    assert_eq!(c.address.as_deref(), Some("old:7233"));
+    assert_eq!(c.namespace.as_deref(), Some("old"));
+}

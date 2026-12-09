@@ -58,12 +58,15 @@ fn read_setting<T: EnvValue>(env: &Env, variable: &str) -> Result<Option<T>, Sec
 /// [`read_setting`] for the first of `names` that is set (the canonical
 /// name, then the old one): by layer, the canonical name first within one.
 fn read_setting_any<T: EnvValue>(env: &Env, names: &[&str]) -> Result<Option<T>, SectionError> {
-    match env.get_any(names) {
-        Some((name, raw)) if !raw.trim().is_empty() => {
-            sandwich::config::parse(TemporalConfig::NAME, name, &raw).map(Some)
+    // a blank value counts as unset and never hides a lower name or layer
+    let mut names: Vec<&str> = names.to_vec();
+    while let Some((name, raw)) = env.get_any(&names) {
+        if !raw.trim().is_empty() {
+            return sandwich::config::parse(TemporalConfig::NAME, name, &raw).map(Some);
         }
-        _ => Ok(None),
+        names.retain(|n| *n != name);
     }
+    Ok(None)
 }
 
 /// `PARTON_TEMPORAL_ADDRESS`: the Temporal server ([`TemporalConfig::address`]).
