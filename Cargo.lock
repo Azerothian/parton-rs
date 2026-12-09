@@ -3429,6 +3429,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "sandwich",
+ "serde_json",
  "tokio",
 ]
 

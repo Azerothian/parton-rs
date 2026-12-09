@@ -16,6 +16,19 @@
 //! fast), `initialize` the loaf, dispatch [`CLI_RUN`], and `shutdown`, even
 //! when the subcommand failed. `READY` is not emitted: a subcommand that
 //! serves (`serve`) calls `loaf.ready()` itself and waits for its signal.
+//!
+//! `CliSlice` itself adds two introspection subcommands (their names are
+//! reserved: a slice that adds `slices` or `events` makes [`CliSlice::command`]
+//! fail), answered by [`run`] after parsing and **before** `initialize`, so
+//! they work with no database or server:
+//!
+//! - `slices [--json]`: the loaded slices in dependency order and every load
+//!   failure (slice and error); exit 1 when any slice failed.
+//! - `events [EVENT] [--json]`: every event's handlers in call order, or the
+//!   one named (exit 1 when it was not built).
+//!
+//! Any other subcommand still fails with the first load failure.
+//!
 //! [`main`] wraps [`run`] for `fn main`: it reads `std::env::args_os`,
 //! prints clap's help and errors the way clap does, and returns the exit
 //! code.
@@ -36,10 +49,12 @@
 //! }
 //! ```
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use sandwich::{slice, Error, Event, Jam, Loaf};
+use clap::{Arg, ArgAction};
+use sandwich::{slice, Error, Event, Jam, LoadReport, Loaf};
 
 pub use clap::{self, ArgMatches, Command};
 
@@ -96,8 +111,87 @@ impl CliSlice {
             .command
             .clone()
             .unwrap_or_else(|| Command::new(loaf.name().to_string()));
-        loaf.execute(CLI_CONFIGURE, root, ()).await
+        let command = loaf.execute(CLI_CONFIGURE, root, ()).await?;
+        for reserved in [SLICES, EVENTS] {
+            if command.find_subcommand(reserved).is_some() {
+                return Err(Error::msg(format!(
+                    "cli: the subcommand `{reserved}` is reserved for parton-cli's introspection"
+                )));
+            }
+        }
+        Ok(command
+            .subcommand(
+                Command::new(SLICES)
+                    .about("List the loaded slices and every slice that failed to load")
+                    .arg(json_arg()),
+            )
+            .subcommand(
+                Command::new(EVENTS)
+                    .about("List the handlers of every event, in order, or of one event")
+                    .arg(Arg::new("event").help("Only this event (e.g. `loaf:init`)"))
+                    .arg(json_arg()),
+            ))
     }
+}
+
+/// The introspection subcommands, answered by [`run`] before `initialize`.
+const SLICES: &str = "slices";
+const EVENTS: &str = "events";
+
+fn json_arg() -> Arg {
+    Arg::new("json")
+        .long("json")
+        .action(ArgAction::SetTrue)
+        .help("Print JSON")
+}
+
+/// The `slices` output and exit code: the loaded slices in dependency order,
+/// then each failure (exit 1 when there is one).
+pub fn render_slices(loaf: &Loaf, report: &LoadReport, json: bool) -> (String, u8) {
+    let slices = loaf.sorted_slice_names();
+    let code = u8::from(!report.failures.is_empty());
+    if json {
+        let failures: Vec<_> = report
+            .failures
+            .iter()
+            .map(|f| serde_json::json!({ "slice": f.slice, "error": f.error.to_string() }))
+            .collect();
+        let out = serde_json::json!({ "slices": slices, "failures": failures });
+        return (out.to_string(), code);
+    }
+    let mut out = slices.join("\n");
+    for f in &report.failures {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("FAILED {}: {}", f.slice, f.error));
+    }
+    (out, code)
+}
+
+/// The `events` output and exit code: every built event's handlers in call
+/// order, or `event`'s (exit 1 when it was not built).
+pub fn render_events(loaf: &Loaf, event: Option<&str>, json: bool) -> (String, u8) {
+    let crumbs = match event {
+        Some(name) => match loaf.crumb_by_name(name) {
+            Some(handlers) => BTreeMap::from([(name.to_string(), handlers)]),
+            None => return (format!("no such event: {name}"), 1),
+        },
+        None => loaf
+            .crumbs()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    };
+    if json {
+        return (serde_json::json!({ "events": crumbs }).to_string(), 0);
+    }
+    let out = crumbs
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", v.join(" -> ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (out, 0)
 }
 
 /// Run the [`CLI_RUN`] chain on parsed arguments.
@@ -125,15 +219,39 @@ where
     T: Into<OsString> + Clone,
 {
     let (loaf, report) = jam.load().await.map_err(Error::handler)?;
-    if let Some(f) = report.failures.first() {
-        return Err(Error::msg(format!(
+    let load_error = report.failures.first().map(|f| {
+        Error::msg(format!(
             "cli: slice `{}` failed to load: {}",
             f.slice, f.error
-        )));
-    }
-    let cli = loaf.get::<CliSlice>().ok_or_else(|| Error::missing(NAME))?;
+        ))
+    });
+    let Some(cli) = loaf.get::<CliSlice>() else {
+        return Err(load_error.unwrap_or_else(|| Error::missing(NAME)));
+    };
     let command = cli.command(&loaf).await?;
     let matches = command.try_get_matches_from(args).map_err(Error::handler)?;
+
+    // Introspection answers before `initialize`: nothing connects.
+    if let Some((name @ (SLICES | EVENTS), sub)) = matches.subcommand() {
+        let json = sub.get_flag("json");
+        let (out, code) = if name == SLICES {
+            render_slices(&loaf, &report, json)
+        } else {
+            render_events(
+                &loaf,
+                sub.get_one::<String>("event").map(String::as_str),
+                json,
+            )
+        };
+        match code {
+            0 => println!("{out}"),
+            _ => eprintln!("{out}"),
+        }
+        return Ok(CliOutcome::Exit(code));
+    }
+    if let Some(e) = load_error {
+        return Err(e);
+    }
 
     loaf.initialize().await?;
     let outcome = dispatch(&loaf, matches).await;
