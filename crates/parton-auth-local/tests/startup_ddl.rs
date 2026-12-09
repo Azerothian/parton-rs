@@ -16,7 +16,9 @@
 //! build never replaces a newer version; a newer one restores itself, and
 //! a process held on a deferred DDL that finds a newer version it cannot
 //! run with stays held. A function changed alone applies while its table
-//! is locked (each part is current by its own SQL).
+//! is locked (each part is current by its own SQL); the parts it keeps take
+//! its version, so an older build is refused when a newer one only added a
+//! part; and a part that drops a later part's object reruns that part.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -725,7 +727,13 @@ async fn a_function_changed_alone_applies_while_its_table_is_locked() {
     )
     .await
     .contains("PERFORM 2"));
-    assert_eq!(trigger().await, before, "the trigger's part ran");
+    // the trigger's part did not run: its comment only took version 2
+    // (its digest and fingerprint kept)
+    assert_eq!(
+        trigger().await,
+        before.replacen(" v1/1 ", " v2/2 ", 1),
+        "the trigger's part ran"
+    );
     assert_eq!(v2.ensure(&db).await.unwrap(), DdlOutcome::Current);
     assert_eq!(v2.status(&db).await.unwrap(), DdlStatus::Current);
     // an older build (version 1) is not compatible with it: left as it is
@@ -737,5 +745,114 @@ async fn a_function_changed_alone_applies_while_its_table_is_locked() {
         }
     );
     login.rollback().await.unwrap();
+    drop_db(&admin, db, &name).await;
+}
+
+/// A newer version that only adds a part (raising `compatible from`)
+/// re-marks the parts it kept with its version, so the older build, which
+/// knows only those parts (all current by their digests), finds the newer
+/// version and is refused rather than starting against DDL it does not
+/// know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_version_that_only_adds_a_part_refuses_the_older_build() {
+    let _one = SERIAL.lock().await;
+    let Some((admin, db, _, name)) = scratch("addedpart").await else {
+        return;
+    };
+    let v1 = StartupDdl::new(
+        "test.added-part",
+        "CREATE OR REPLACE FUNCTION c2_added_a() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$; \
+         REVOKE ALL ON FUNCTION c2_added_a() FROM PUBLIC",
+        vec![DdlObject::function("c2_added_a()")],
+    )
+    .lock_timeout(Duration::from_millis(300))
+    .attempts(1)
+    .deadline(Duration::from_millis(1000));
+    assert_eq!(v1.ensure_at_start(&db).await.unwrap(), DdlOutcome::Applied);
+    let v2 = v1
+        .clone()
+        .then(
+            "CREATE OR REPLACE FUNCTION c2_added_b() RETURNS int LANGUAGE sql AS $$ SELECT 2 $$; \
+             REVOKE ALL ON FUNCTION c2_added_b() FROM PUBLIC",
+            vec![DdlObject::function("c2_added_b()")],
+        )
+        .version(2)
+        .compatible_from(2);
+    let comment = |f: &'static str| {
+        let db = db.clone();
+        async move {
+            text(
+                &db,
+                &format!("SELECT obj_description('{f}'::regprocedure, 'pg_proc') AS v"),
+            )
+            .await
+        }
+    };
+    let before = comment("c2_added_a()").await;
+    assert!(before.contains(" v1/1 "), "{before}");
+    assert_eq!(v2.ensure_at_start(&db).await.unwrap(), DdlOutcome::Applied);
+    // the kept part was not run again: only its marker's version changed
+    assert_eq!(
+        comment("c2_added_a()").await,
+        before.replacen(" v1/1 ", " v2/2 ", 1)
+    );
+    assert!(comment("c2_added_b()").await.contains(" v2/2 "));
+    assert_eq!(v2.status(&db).await.unwrap(), DdlStatus::Current);
+    // the older build: refused, nothing replaced
+    assert_eq!(
+        v1.status(&db).await.unwrap(),
+        DdlStatus::Newer {
+            installed: 2,
+            compatible_from: 2
+        }
+    );
+    let e = v1.ensure_at_start(&db).await.unwrap_err().to_string();
+    assert!(
+        e.contains("not compatible") && e.contains("replace this process"),
+        "{e}"
+    );
+    assert_eq!(v2.ensure(&db).await.unwrap(), DdlOutcome::Current);
+    drop_db(&admin, db, &name).await;
+}
+
+/// A part that drops an object of a later part (`DROP FUNCTION ...
+/// CASCADE` takes its trigger with it) makes that part run too: the
+/// catalog is read again after each part that runs, so the start applies
+/// rather than failing on a missing trigger at every try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_that_drops_a_later_ones_object_reruns_it() {
+    let Some((admin, db, _, name)) = scratch("cascade").await else {
+        return;
+    };
+    let build = |body: &str, version: u32| {
+        StartupDdl::new(
+            "test.cascade",
+            format!(
+                "DROP FUNCTION IF EXISTS c2_cascade() CASCADE; \
+                 CREATE FUNCTION c2_cascade() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN {body} RETURN NULL; END $$"
+            ),
+            vec![DdlObject::function("c2_cascade()")],
+        )
+        .then(
+            "CREATE OR REPLACE TRIGGER c2_cascade AFTER UPDATE ON users \
+             FOR EACH ROW EXECUTE FUNCTION c2_cascade()",
+            vec![DdlObject::trigger("users", "c2_cascade")],
+        )
+        .version(version)
+        .attempts(1)
+    };
+    assert_eq!(build("", 1).ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    let v2 = build("PERFORM 2;", 2);
+    assert_eq!(v2.ensure(&db).await.unwrap(), DdlOutcome::Applied);
+    assert_eq!(v2.status(&db).await.unwrap(), DdlStatus::Current);
+    assert_eq!(
+        text(
+            &db,
+            "SELECT count(*)::text AS v FROM pg_trigger WHERE tgname = 'c2_cascade'"
+        )
+        .await,
+        "1"
+    );
     drop_db(&admin, db, &name).await;
 }

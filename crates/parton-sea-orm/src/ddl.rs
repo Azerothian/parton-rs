@@ -35,8 +35,10 @@
 //!   by **its own SQL's digest** (whatever version wrote it): only the
 //!   parts whose objects are not current run, so a function changed alone
 //!   (`CREATE OR REPLACE FUNCTION`: no table lock) is replaced while its
-//!   table is locked, and the trigger that calls it is not touched, even
-//!   when the version is bumped with it. Triggers are made with `CREATE OR
+//!   table is locked, and the trigger that calls it is not replaced, even
+//!   when the version is bumped with it (only its comment takes the new
+//!   version: below). After each part that runs, the catalog is read again,
+//!   so a later part whose object an earlier one dropped runs too. Triggers are made with `CREATE OR
 //!   REPLACE TRIGGER` (Postgres 14 or later), which takes `SHARE ROW
 //!   EXCLUSIVE` (it waits for writers and holds them up, never readers)
 //!   rather than `DROP TRIGGER`'s `ACCESS EXCLUSIVE` (constraint triggers
@@ -48,11 +50,16 @@
 //! 1 by default; bump it with every change of its SQL) and the oldest
 //! version whose code may still run against it
 //! ([`StartupDdl::compatible_from`], by default the version itself). Both
-//! are written in the marker of each part a start runs (the parts it does
-//! not run keep theirs), and the installed version is the newest marker's;
-//! so a version (or `compatible from`) changed without any SQL changes
-//! nothing installed: change them with the SQL they describe. A start that
-//! finds a **newer** version installed never replaces it: when its own
+//! are written in the marker of each part a start runs, and a start that
+//! runs any part re-marks every other part with them too (keeping each
+//! part's digest and fingerprint: only the comment changes, `COMMENT`
+//! taking `SHARE UPDATE EXCLUSIVE`, which waits for no reader or writer),
+//! so the installed version is the same on every object: a newer version
+//! that only adds a part (raising `compatible from`) is seen by an older
+//! build on the parts it knows. The installed version is the newest
+//! marker's; a version (or `compatible from`) changed without any SQL
+//! changes nothing installed: change them with the SQL they describe. A
+//! start that finds a **newer** version installed never replaces it: when its own
 //! version is at least the installed one's `compatible from` it starts and
 //! leaves it ([`DdlOutcome::Newer`]); otherwise a security DDL **refuses
 //! the start** (fail closed: an old build's code must not run against DDL
@@ -1024,6 +1031,37 @@ impl StartupDdl {
         Ok(())
     }
 
+    /// Re-comment the objects of `parts` (current: they did not run) whose
+    /// marker is another version's, with this version's marker and the
+    /// body (digest and fingerprint) they have.
+    async fn remark_version<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        parts: &[usize],
+    ) -> Result<(), DbErr> {
+        for &i in parts {
+            let p = &self.parts[i];
+            let marker = self.part_marker(&p.sql);
+            for o in &p.objects {
+                let seen = o.observe(db).await?;
+                let Some(comment) = seen.comment.as_deref() else {
+                    continue;
+                };
+                if comment.starts_with(&format!("{marker} ")) {
+                    continue;
+                }
+                // `<digest> <fingerprint>`: the marker carries the digest
+                let Some((_, fp)) = self.marker_body(comment).and_then(|b| b.split_once(' '))
+                else {
+                    continue;
+                };
+                db.execute_unprepared(&o.comment(&format!("{marker} {fp}")))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run the DDL unless it is current or newer, trying
     /// [`StartupDdl::attempts`] times (see the [module docs](self)). The
     /// building block of [`StartupDdl::ensure_at_start`], which a start
@@ -1206,6 +1244,7 @@ impl StartupDdl {
             }
             DdlStatus::Missing => tracing::info!(ddl = %self.name, "startup DDL: installing"),
         }
+        let mut current = current;
         let mut i = 0;
         let mut run = Vec::new();
         for (n, p) in self.parts.iter().enumerate() {
@@ -1214,6 +1253,11 @@ impl StartupDdl {
             if stale {
                 txn.execute_unprepared(&p.sql).await?;
                 run.push(n);
+                if n + 1 < self.parts.len() {
+                    // look again: this part may have dropped an object of a
+                    // later one (a `DROP ... CASCADE`), which then runs too
+                    current = self.inspect(txn).await?.0;
+                }
             }
         }
         let owner = current_user(txn).await?;
@@ -1223,6 +1267,14 @@ impl StartupDdl {
             }
         }
         self.mark_parts(txn, &run).await?;
+        // the parts that did not run carry this version too (their digests
+        // and fingerprints kept: they are current), so the installed
+        // version is this one everywhere: an older build that knows only
+        // those parts must not find them current under its own version
+        // when this one added a part it does not know (`COMMENT` takes
+        // only `SHARE UPDATE EXCLUSIVE`: it waits for no reader or writer)
+        let kept: Vec<usize> = (0..self.parts.len()).filter(|n| !run.contains(n)).collect();
+        self.remark_version(txn, &kept).await?;
         // whatever could not be put back fails the run
         let (now, _) = self.inspect(txn).await?;
         let objects = self.objects();
