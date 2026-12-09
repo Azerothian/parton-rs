@@ -137,16 +137,14 @@ async fn new_never_reads_the_environment() {
 
 #[tokio::test]
 async fn from_env_fails_load_naming_the_first_unset_setting() {
-    for missing in 0..REQUIRED.len() {
+    for (missing, _) in REQUIRED {
         let set: Vec<_> = REQUIRED
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != missing)
-            .map(|(_, kv)| *kv)
+            .into_iter()
+            .filter(|(k, _)| *k != missing)
             .collect();
         let failures = testing::load_fails(jam(FilesSlice::from_env()).with_envs(set)).await;
         let msg = failures[0].error.to_string();
-        let want = format!("{} is not set", REQUIRED[missing].0);
+        let want = format!("{missing} is not set");
         assert!(msg.contains(&want), "{msg}");
     }
     // `new()` needs none of them
