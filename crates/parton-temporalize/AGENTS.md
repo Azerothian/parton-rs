@@ -18,3 +18,8 @@ workflow replay, checks before handing back): read that file too.
   `roles.<role>.functions`), and a refusal looks like an unknown function;
   `TEMPORALIZE_AFTER` names a caller only from what parton verified (keep
   the live function test).
+- The context signing key is never empty: an empty or whitespace-only key
+  fails `TemporalizeSlice`'s load in every environment and makes
+  `ContextSigner::verify` refuse every context, and the slice contributes a
+  `parton_config::check` refusing (in production) a key shorter than 32
+  bytes or with whitespace at either end. Keep `tests/signing_key.rs`.

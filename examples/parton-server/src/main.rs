@@ -35,6 +35,11 @@
 //!   `parton.<Model>`, `parton.functions`, `parton.email` with SMTP), or the
 //!   subset `PARTON_TEMPORAL_QUEUES` names (`PARTON_TEMPORAL_WORKER_THREADS`:
 //!   their threads, default 1).
+//! - `PARTON_ENV` (`local`, `staging`, `production` (the default),
+//!   `testing`): the startup config checks (`parton-config`) run before
+//!   anything connects, and production refuses unsafe settings
+//!   (`PARTON_DEBUG` on, a `PARTON_SIGNING_KEY` under 32 bytes, and what
+//!   the slices check), listing every problem.
 //! - The database connects as the tables' owner (it bypasses RLS for the
 //!   system); requests run as `parton_app` under RLS.
 
@@ -44,6 +49,7 @@ use parton_auth_local::AuthLocalSlice;
 use parton_authz::{AuthzFile, AuthzFileSlice};
 use parton_axum::{AxumSlice, MemoryStore};
 use parton_axum_oauth::OAuthSlice;
+use parton_config::AppConfig;
 use parton_cors::CorsSlice;
 use parton_data::{DataSlice, FieldHashSlice};
 use parton_email::{EmailSlice, SmtpConfig};
@@ -83,6 +89,13 @@ async fn main() -> Result<(), Error> {
     let db_config = DbConfig::from_env(&process).map_err(Error::Section)?;
     let temporal_config = TemporalConfig::from_env(&process).map_err(Error::Section)?;
     let unset = |k: &str| Error::msg(format!("{k} is not set"));
+    // PARTON_ENV, PARTON_SIGNING_KEY, ... (parton-config): the signing key
+    // is required; empty or only whitespace is unset
+    let app = AppConfig::from_env(&process).map_err(Error::Section)?;
+    let signing_key = app
+        .signing_key
+        .clone()
+        .ok_or_else(|| unset("PARTON_SIGNING_KEY"))?;
     let url = db_config.url.ok_or_else(|| unset("DATABASE_URL"))?;
     let mut db = ConnectOptions::new(url.into_inner());
     db.sqlx_logging(false);
@@ -148,9 +161,7 @@ async fn main() -> Result<(), Error> {
         }))
         .slice(temporal)
         // every call under RLS as parton_app (the default)
-        .slice(TemporalizeSlice::new(
-            env("PARTON_SIGNING_KEY")?.into_bytes(),
-        ))
+        .slice(TemporalizeSlice::new(signing_key.into_inner().into_bytes()))
         .slice(WorkflowsSlice::new())
         // core models' writes run as workflows (an ormize plugin)
         .slice(WorkflowMutationsSlice::new([
@@ -198,13 +209,20 @@ async fn main() -> Result<(), Error> {
     for f in &report.failures {
         eprintln!("slice `{}` failed to load: {}", f.slice, f.error);
     }
+    // PARTON_ENV (production unless set) and the startup config checks,
+    // built in and the slices': production refuses unsafe settings
+    if let Err(e) = parton_config::enforce(&loaf).await {
+        eprintln!("config checks failed: {e}");
+        loaf.shutdown().await?;
+        return Err(e);
+    }
     if let Err(e) = loaf.start().await {
         eprintln!("start failed: {e}");
         loaf.shutdown().await?;
         return Err(e);
     }
     if let Some(addr) = loaf.get::<AxumSlice>().and_then(|a| a.local_addr()) {
-        println!("parton on http://{addr}/graphql.api");
+        println!("parton ({}) on http://{addr}/graphql.api", app.env);
     }
     tokio::signal::ctrl_c().await.ok();
     loaf.shutdown().await

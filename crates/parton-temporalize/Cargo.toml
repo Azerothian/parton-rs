@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 parton-clock = { workspace = true }
+parton-config = { workspace = true }
 parton-core = { workspace = true }
 parton-data = { workspace = true }
 parton-spicedb = { workspace = true }
@@ -25,6 +26,7 @@ sha2 = "0.10"
 tracing = { workspace = true }
 
 [dev-dependencies]
+sandwich = { workspace = true, features = ["testing"] }
 parton-clock = { workspace = true }
 parton-temporal = { workspace = true, features = ["replay"] }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/parton-core",
     "crates/parton-clock",
+    "crates/parton-config",
     "crates/parton-data",
     "crates/parton-temporalize",
     "crates/parton-spicedb",
@@ -44,6 +45,7 @@ publish = false
 sandwich = { git = "https://github.com/Azerothian/sandwich-rs", rev = "7042a22c6aafa09654b74b7869fc83d7af61e394", features = ["macros"] }
 parton-core = { path = "crates/parton-core" }
 parton-clock = { path = "crates/parton-clock" }
+parton-config = { path = "crates/parton-config" }
 parton-data = { path = "crates/parton-data" }
 parton-sea-orm = { path = "crates/parton-sea-orm" }
 parton-axum = { path = "crates/parton-axum" }

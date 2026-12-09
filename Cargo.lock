@@ -3449,6 +3449,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "parton-config"
+version = "0.1.0"
+dependencies = [
+ "sandwich",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "parton-core"
 version = "0.1.0"
 dependencies = [
@@ -3701,6 +3710,7 @@ dependencies = [
  "parton-authz",
  "parton-axum",
  "parton-axum-oauth",
+ "parton-config",
  "parton-core",
  "parton-cors",
  "parton-data",
@@ -3786,6 +3796,7 @@ dependencies = [
  "gqlize",
  "hmac 0.12.1",
  "parton-clock",
+ "parton-config",
  "parton-core",
  "parton-data",
  "parton-sea-orm",

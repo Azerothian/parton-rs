@@ -1,0 +1,19 @@
+[package]
+name = "parton-config"
+description = "parton's app-level config: the environment (PARTON_ENV), debug flag, app URL and signing key, the PARTON_* naming policy, and startup checks any slice or app can add, which make production refuse unsafe settings."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sandwich = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+sandwich = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
