@@ -108,6 +108,14 @@ impl SessionUser {
             tenant: None,
         }
     }
+
+    /// Record its last activity (for the idle timeout) as `at` (unix
+    /// seconds) instead of the system time: a login slice reading its own
+    /// clock passes that clock's now.
+    pub fn active_at(mut self, at: u64) -> Self {
+        self.touched_at = at;
+        self
+    }
 }
 
 /// Compares two strings without short-circuiting on the first differing byte.

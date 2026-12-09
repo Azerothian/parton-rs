@@ -1337,6 +1337,101 @@ async fn idle_timeout_expires_inactive_sessions() {
     app.loaf.shutdown().await.unwrap();
 }
 
+/// The idle timeout on the slice's clock: activity keeps the session, a
+/// whole timeout without any logs it out, with no sleeping.
+#[tokio::test]
+async fn idle_timeout_reads_the_slices_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let clock = fake.clock();
+    let app = app(move |o, a| {
+        with_login(o, a)
+            .idle_timeout(Duration::from_secs(600))
+            .clock(clock)
+    })
+    .await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    let headers = [("cookie", cookie.as_str())];
+    let private = || app.get("/private", &headers);
+    fake.travel(Duration::from_secs(599));
+    assert_eq!(private().await.status(), 200);
+    // that request was activity: another 599 s is still inside the timeout
+    fake.travel(Duration::from_secs(599));
+    assert_eq!(private().await.status(), 200);
+    fake.travel(Duration::from_secs(600));
+    assert_eq!(private().await.status(), 401, "idle for the whole timeout");
+    // and it stays logged out
+    fake.travel_back(Duration::from_secs(600));
+    assert_eq!(private().await.status(), 401);
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// A session ends at `session_ttl` on the app's clock (`Jam::context`)
+/// however active it is.
+#[tokio::test]
+async fn a_session_ends_at_its_ttl_on_the_app_clock() {
+    let idp = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = parton_clock::FakeClock::frozen_now();
+    let oauth = with_login(
+        OAuthSlice::new(&idp.issuer, "my-app").jwks_refresh_interval(Duration::ZERO),
+        addr,
+    )
+    .session_ttl(Duration::from_secs(3600));
+    let (loaf, report) = Jam::new("t")
+        .context(fake.clock())
+        .slice(memory_sessions(AxumSlice::from_listener(listener)))
+        .slice(oauth)
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let app = App {
+        loaf,
+        addr,
+        idp,
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+    };
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    let headers = [("cookie", cookie.as_str())];
+    let private = || app.get("/private", &headers);
+    fake.travel(Duration::from_secs(3599));
+    assert_eq!(private().await.status(), 200);
+    fake.travel(Duration::from_secs(1));
+    assert_eq!(private().await.status(), 401, "past the session's end");
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// A login must come back within its flow's limit (10 minutes) on the
+/// slice's clock.
+#[tokio::test]
+async fn a_login_flow_expires_on_the_slices_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let clock = fake.clock();
+    let app = app(move |o, a| with_login(o, a).clock(clock)).await;
+
+    let (cookie, callback) = app.start_login("/").await;
+    fake.travel(Duration::from_secs(600));
+    let done = app.callback(&callback, Some(&cookie)).await;
+    assert_eq!(done.status(), 303, "back at the limit: still good");
+
+    let (cookie, callback) = app.start_login("/").await;
+    fake.travel(Duration::from_secs(601));
+    assert_eq!(
+        app.callback(&callback, Some(&cookie)).await.status(),
+        400,
+        "back after the limit"
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn lazy_discovery_recovers_when_provider_appears_and_refreshes_metadata() {
     // Pick an unbound port, then drop the listener so initial discovery fails.

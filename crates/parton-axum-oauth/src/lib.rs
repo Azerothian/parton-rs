@@ -115,6 +115,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use parton_axum::{AxumSlice, HttpError, Session, HTTP_ROUTES};
+use parton_clock::{Clock, SliceClock};
 use sandwich::{events, slice, Dep, Error, Event, Loaf, ResultExt};
 use serde_json::Value;
 use url::Url;
@@ -177,7 +178,8 @@ pub async fn session_user(
         return slice.live_session_user(handle).await;
     }
     let stored: Option<SessionUser> = session_get(handle, session::USER_KEY).await?;
-    Ok(stored.filter(|s| s.expires > session::now()))
+    let now = parton_clock::Clock::of(loaf).unix_secs();
+    Ok(stored.filter(|s| s.expires > now))
 }
 
 /// This request's session: the [`OAuthSlice`]'s [`SessionBackend`] when it
@@ -272,6 +274,7 @@ pub struct OAuthSlice {
     error_formatter: Option<ErrorFormatter>,
     allow_get_logout: bool,
     serve_me: bool,
+    clock: SliceClock,
 
     http_client: RwLock<Option<reqwest::Client>>,
     registry: ProviderRegistry,
@@ -325,6 +328,7 @@ impl OAuthSlice {
             error_formatter: None,
             allow_get_logout: false,
             serve_me: true,
+            clock: SliceClock::default(),
             http_client: RwLock::new(None),
             registry: ProviderRegistry::new(256),
             refresh_locks: Mutex::new(HashMap::new()),
@@ -487,6 +491,14 @@ impl OAuthSlice {
     /// whatever the axum slice's session expiry is.
     pub fn session_ttl(mut self, ttl: Duration) -> Self {
         self.session_ttl = ttl;
+        self
+    }
+
+    /// Read the time (session expiry, the idle timeout, a login flow's
+    /// limit) from `clock` instead of the app's (`Jam::context(clock)`,
+    /// else the system clock).
+    pub fn clock(mut self, clock: Clock) -> Self {
+        self.clock = SliceClock::fixed(clock);
         self
     }
 
@@ -804,7 +816,7 @@ impl OAuthSlice {
             return Ok(None);
         }
 
-        let now = session::now();
+        let now = self.now();
         if !self.is_live(&s, now) {
             let _ = handle.remove_value(session::USER_KEY).await;
             return Ok(None);
@@ -838,7 +850,7 @@ impl OAuthSlice {
                 else {
                     return Ok(None);
                 };
-                let now = session::now();
+                let now = self.now();
                 let still_needs = latest.tokens.as_ref().is_some_and(|t| {
                     t.access_expires_at <= now.saturating_add(cfg.margin.as_secs())
                 });
@@ -916,6 +928,11 @@ impl OAuthSlice {
     }
 
     /// Whether `s` is neither past its end nor idle too long.
+    /// Now in Unix seconds, on [`Self::clock`] (else the app's clock).
+    fn now(&self) -> u64 {
+        self.clock.get().unix_secs()
+    }
+
     fn is_live(&self, s: &session::SessionUser, now: u64) -> bool {
         let idle_expired = self.idle_timeout.is_some_and(|idle| {
             s.touched_at > 0 && now.saturating_sub(s.touched_at) >= idle.as_secs()
@@ -950,13 +967,20 @@ impl OAuthSlice {
         let Some(mut s) = session_get::<SessionUser>(handle, session::USER_KEY).await? else {
             return Ok(None);
         };
-        let now = session::now();
+        let now = self.now();
         if !self.is_live(&s, now) {
             handle.remove_value(session::USER_KEY).await?;
             return Ok(None);
         }
         self.touch(handle, &mut s, now).await;
         Ok(Some(s))
+    }
+
+    /// The app's clock, unless [`Self::clock`] set one.
+    #[on(events::LOAD)]
+    async fn load_clock(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        self.clock.adopt(&loaf);
+        Ok(())
     }
 
     #[on(events::INITIALIZE)]

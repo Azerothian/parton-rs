@@ -1448,3 +1448,125 @@ async fn forgot_password_is_rate_limited_per_address_and_per_account() {
         .is_none_or(|r| r.count == 0));
     loaf.shutdown().await.unwrap();
 }
+
+// ----- time on the slice's clock (parton-clock) ----------------------------------
+
+/// A reset link works until one second before its expiry and is refused at
+/// it, timed on the slice's clock rather than by editing the stored row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_token_expires_on_the_slices_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let (loaf, app) = app(local().clock(fake.clock())).await;
+    let forgot = || {
+        call(
+            &app,
+            "POST",
+            "/auth.api/forgot-password",
+            Some(json!({"username": "alice"})),
+            None,
+            "10.6.0.1",
+        )
+    };
+
+    assert_eq!(forgot().await.status, StatusCode::OK);
+    let first = reset_mail(&loaf, 1, 0).await;
+    fake.travel(Duration::from_secs(3600));
+    let r = reset(&app, &token_of(&first), "too-late-password").await;
+    assert_eq!(
+        (r.status, r.body),
+        (StatusCode::BAD_REQUEST, json!({"error": RESET_FAILED})),
+        "refused at its expiry"
+    );
+    assert_eq!(
+        login(&app, "alice", "too-late-password", "10.6.1.1")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    assert_eq!(forgot().await.status, StatusCode::OK);
+    let second = reset_mail(&loaf, 1, first.id).await;
+    fake.travel(Duration::from_secs(3599));
+    let r = reset(&app, &token_of(&second), "in-time-password").await;
+    assert_eq!(
+        (r.status, r.body),
+        (StatusCode::OK, json!({"ok": true})),
+        "good one second before its expiry"
+    );
+    assert_eq!(
+        login(&app, "alice", "in-time-password", "10.6.1.2")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+/// A login rate-limit window closes on the app's clock (`Jam::context`):
+/// blocked until it ends, the right password works once it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_rate_limit_window_reopens_after_travel() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let (loaf, report) = Jam::new("auth-local-clock")
+        .context(fake.clock())
+        .slice(sqlite())
+        .slice(DataSlice::new())
+        .slice(Seed)
+        .slice(EmailSlice::new().seed_dir(fixtures()))
+        .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))
+        .slice(local().account_limit(RateLimit::new(3, Duration::from_secs(15 * 60))))
+        .slice(parton_graphql::ContextSlice::new())
+        .slice(Probe)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let app = parton_axum::build_router(&loaf).await.unwrap();
+
+    for i in 0..3 {
+        let r = login(&app, "alice", "wrong", &format!("10.7.0.{i}")).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        login(&app, "alice", "alice-password", "10.7.1.1")
+            .await
+            .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    fake.travel(Duration::from_secs(15 * 60 - 1));
+    assert_eq!(
+        login(&app, "alice", "alice-password", "10.7.1.2")
+            .await
+            .status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "still inside the window"
+    );
+    fake.travel(Duration::from_secs(1));
+    assert_eq!(
+        login(&app, "alice", "alice-password", "10.7.1.3")
+            .await
+            .status,
+        StatusCode::OK,
+        "the window has ended"
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+/// A local login ends at `session_ttl` on the slice's clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_session_ends_at_its_ttl_on_the_slices_clock() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let (loaf, app) = app(local()
+        .session_ttl(Duration::from_secs(3600))
+        .clock(fake.clock()))
+    .await;
+    let r = login(&app, "alice", "alice-password", "10.8.0.1").await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let cookie = r.cookie.unwrap();
+    fake.travel(Duration::from_secs(3599));
+    assert_eq!(whoami(&app, &cookie).await, json!(1));
+    fake.travel(Duration::from_secs(1));
+    assert_eq!(whoami(&app, &cookie).await, Value::Null, "past its end");
+    loaf.shutdown().await.unwrap();
+}
