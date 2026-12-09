@@ -224,8 +224,28 @@ struct Socket {
     io: TcpStream,
     _slot: Option<OwnedSemaphorePermit>,
     _alive: mpsc::Sender<()>,
-    cut: Pin<Box<dyn Future<Output = ()> + Send>>,
+    // One wait per direction: a future keeps only the waker of its last
+    // poll, and an upgraded socket may be read and written from two tasks
+    // (`tokio::io::split`); each direction must be woken by the cut.
+    read_cut: CutWait,
+    write_cut: CutWait,
     is_cut: bool,
+}
+
+type CutWait = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Resolves once the drain is over, or the server is gone without saying so
+/// (its task aborted): either way nothing will serve this socket.
+fn cut_wait(mut cut: watch::Receiver<bool>) -> CutWait {
+    Box::pin(async move {
+        let _ = cut.wait_for(|c| *c).await;
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Read,
+    Write,
 }
 
 impl Socket {
@@ -233,20 +253,27 @@ impl Socket {
         io: TcpStream,
         slot: Option<OwnedSemaphorePermit>,
         alive: mpsc::Sender<()>,
-        mut cut: watch::Receiver<bool>,
+        cut: watch::Receiver<bool>,
     ) -> Self {
         Socket {
             io,
             _slot: slot,
             _alive: alive,
-            cut: Box::pin(async move { reached(&mut cut).await }),
+            read_cut: cut_wait(cut.clone()),
+            write_cut: cut_wait(cut),
             is_cut: false,
         }
     }
 
-    fn poll_cut(&mut self, cx: &mut Context<'_>) -> bool {
-        if !self.is_cut && self.cut.as_mut().poll(cx).is_ready() {
-            self.is_cut = true;
+    fn poll_cut(&mut self, cx: &mut Context<'_>, dir: Direction) -> bool {
+        if !self.is_cut {
+            let wait = match dir {
+                Direction::Read => &mut self.read_cut,
+                Direction::Write => &mut self.write_cut,
+            };
+            if wait.as_mut().poll(cx).is_ready() {
+                self.is_cut = true;
+            }
         }
         self.is_cut
     }
@@ -262,7 +289,7 @@ impl AsyncRead for Socket {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.poll_cut(cx) {
+        if self.poll_cut(cx, Direction::Read) {
             // end of stream
             return Poll::Ready(Ok(()));
         }
@@ -276,7 +303,7 @@ impl AsyncWrite for Socket {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.poll_cut(cx) {
+        if self.poll_cut(cx, Direction::Write) {
             return Poll::Ready(Err(closed()));
         }
         Pin::new(&mut self.io).poll_write(cx, buf)
@@ -287,7 +314,7 @@ impl AsyncWrite for Socket {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if self.poll_cut(cx) {
+        if self.poll_cut(cx, Direction::Write) {
             return Poll::Ready(Err(closed()));
         }
         Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
@@ -298,7 +325,7 @@ impl AsyncWrite for Socket {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.poll_cut(cx) {
+        if self.poll_cut(cx, Direction::Write) {
             return Poll::Ready(Err(closed()));
         }
         Pin::new(&mut self.io).poll_flush(cx)
@@ -378,5 +405,41 @@ impl Drop for Busy {
                 *since = Instant::now();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn socket(cut: watch::Receiver<bool>) -> (Socket, TcpStream, mpsc::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (alive, alive_rx) = mpsc::channel(1);
+        (Socket::new(server, None, alive, cut), client, alive_rx)
+    }
+
+    #[tokio::test]
+    async fn a_server_gone_without_a_cut_still_closes_its_sockets() {
+        let (cut_tx, cut_rx) = watch::channel(false);
+        let (mut s, _client, _alive) = socket(cut_rx).await;
+        let read = tokio::spawn(async move {
+            let mut b = [0u8; 8];
+            let n = s.read(&mut b).await;
+            (n.ok(), s.write_all(b"x").await.is_err())
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // the serve task aborted: the sender is dropped, never sent
+        drop(cut_tx);
+        let (n, write_failed) = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .expect("the read was never woken")
+            .unwrap();
+        assert_eq!(n, Some(0), "the read did not end");
+        assert!(write_failed, "a write still went through");
     }
 }
