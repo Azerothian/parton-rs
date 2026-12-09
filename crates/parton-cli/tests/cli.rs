@@ -342,3 +342,233 @@ async fn a_slice_may_not_add_a_reserved_subcommand() {
     .unwrap_err();
     assert!(e.to_string().contains("reserved"), "{e}");
 }
+
+// ----- introspection: `config` ----------------------------------------------
+
+use parton_cli::config::{render_check, render_example, render_show};
+use parton_cli::KnownSection;
+use sandwich::{Secret, Section};
+
+/// A loaded slice's section: a default, an alias, a secret, a required one.
+#[derive(Debug, Clone, Section)]
+#[section(name = "shop")]
+struct ShopConfig {
+    /// The port the shop listens on.
+    #[env("PARTON_SHOP_PORT", default = 8080, alias = "SHOP_PORT")]
+    port: u16,
+    /// The payment provider's token.
+    #[env("PARTON_SHOP_TOKEN")]
+    token: Option<Secret<String>>,
+    /// The shop's name.
+    #[env("PARTON_SHOP_NAME")]
+    name: String,
+}
+
+/// An optional slice's section, only listed on the CLI slice.
+#[derive(Debug, Clone, Section)]
+#[section(name = "files")]
+struct FilesConfig {
+    /// Where files go.
+    #[env("PARTON_FILES_BUCKET", alias = "FILES_BUCKET")]
+    bucket: String,
+    /// The store's key.
+    #[env("PARTON_FILES_KEY", default = "dev-key")]
+    key: Secret<String>,
+}
+
+/// Declares `ShopConfig`; its INITIALIZE must never run for `config`.
+#[derive(Default)]
+struct Shop {
+    inits: Mutex<u32>,
+}
+
+#[slice(name = "shop", depends(CliSlice), sections(ShopConfig))]
+impl Shop {
+    #[on(events::INITIALIZE)]
+    async fn init(self: Arc<Self>) -> Result<(), Error> {
+        *self.inits.lock().unwrap() += 1;
+        Ok(())
+    }
+}
+
+/// An isolated jam (the process environment never leaks in) with the shop
+/// loaded and the files section listed.
+fn config_jam(shop: &Arc<Shop>, vars: &[(&str, &str)]) -> Jam {
+    Jam::new("app")
+        .isolated_env()
+        .with_envs(vars.iter().copied())
+        .slice(CliSlice::new().section::<FilesConfig>())
+        .slice_arc(shop.clone())
+}
+
+async fn loaded(jam: Jam) -> (sandwich::Loaf, sandwich::LoadReport, Vec<KnownSection>) {
+    let (loaf, report) = jam.load().await.unwrap();
+    let known = loaf.get::<CliSlice>().unwrap().known_sections().to_vec();
+    (loaf, report, known)
+}
+
+const SECRET: &str = "hunter2-hunter2";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_show_lists_values_and_sources_and_never_a_secret() {
+    let shop = Arc::new(Shop::default());
+    let vars = [
+        ("PARTON_ENV", "testing"),
+        ("SHOP_PORT", "9000"),
+        ("PARTON_SHOP_TOKEN", SECRET),
+        ("PARTON_SHOP_NAME", "Ziggy's"),
+        ("PARTON_FILES_KEY", SECRET),
+        ("FILES_BUCKET", "bucket-1"),
+    ];
+    let (loaf, _report, known) = loaded(config_jam(&shop, &vars)).await;
+
+    let (out, code) = render_show(&loaf, &known, None, false);
+    assert_eq!(code, 0);
+    assert!(out.contains("[shop] (declared by shop)"), "{out}");
+    assert!(
+        out.contains("PARTON_SHOP_PORT = 9000  # with_env `SHOP_PORT`: `SHOP_PORT` is deprecated"),
+        "{out}"
+    );
+    assert!(out.contains("PARTON_SHOP_TOKEN = ***"), "{out}");
+    assert!(out.contains("PARTON_SHOP_NAME = Ziggy's"), "{out}");
+    // a listed section no loaded slice declared
+    assert!(out.contains("[files] (not loaded)"), "{out}");
+    assert!(out.contains("PARTON_FILES_BUCKET = bucket-1  # with_env `FILES_BUCKET`"), "{out}");
+    assert!(out.contains("PARTON_FILES_KEY = ***"), "{out}");
+    assert!(!out.contains(SECRET), "a secret was printed: {out}");
+
+    let (json, code) = render_show(&loaf, &known, Some("SHOP"), true);
+    assert_eq!(code, 0);
+    assert!(!json.contains(SECRET));
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let sections = v["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 1, "{json}");
+    let port = &sections[0]["fields"][0];
+    assert_eq!(port["variable"], "PARTON_SHOP_PORT");
+    assert_eq!(port["value"], "9000");
+    assert_eq!(port["alias_in_use"], "SHOP_PORT");
+    assert_eq!(sections[0]["fields"][1]["value"], "***");
+
+    let (out, code) = render_show(&loaf, &known, Some("nope"), false);
+    assert_eq!((out.as_str(), code), ("no such config section: nope", 1));
+
+    // through `run`: answered before INITIALIZE
+    let out = run(config_jam(&shop, &vars), ["app", "config", "show"]).await;
+    assert_eq!(out.unwrap(), CliOutcome::Exit(0));
+    assert_eq!(*shop.inits.lock().unwrap(), 0, "never initialized");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_check_lists_errors_refusals_and_warnings_together() {
+    let shop = Arc::new(Shop::default());
+    // production (PARTON_ENV unset), debug on, a short signing key, the shop
+    // name missing, an old name and a typo
+    let vars = [
+        ("PARTON_DEBUG", "true"),
+        ("PARTON_SIGNING_KEY", SECRET),
+        ("SHOP_PORT", "9000"),
+        ("PARTON_SHOP_PROT", "1"),
+        ("PARTON_FILES_BUCKET", "b"),
+        ("PARTON_NOTHING_LIKE_IT", "1"),
+    ];
+    let (loaf, report, known) = loaded(config_jam(&shop, &vars)).await;
+    let (out, code) = render_check(&loaf, &report, &known).await;
+    assert_eq!(code, 1, "{out}");
+    assert!(!out.contains(SECRET), "a secret was printed: {out}");
+    for want in [
+        "error: config section `shop`: `PARTON_SHOP_NAME` is required but not set",
+        "refuse: [parton-config] PARTON_DEBUG:",
+        "refuse: [parton-config] PARTON_SIGNING_KEY: is shorter than 32 bytes",
+        "warn: `SHOP_PORT` is a deprecated name; use `PARTON_SHOP_PORT`",
+        "warn: `PARTON_SHOP_PROT` is set but no config section reads it (did you mean `PARTON_SHOP_PORT`?)",
+        "warn: `PARTON_NOTHING_LIKE_IT` is set but no config section reads it\n",
+        "PARTON_ENV=production: 1 error(s), 2 refusal(s), 3 warning(s)",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in:\n{out}");
+    }
+    // a listed section's variable and the app config's are known
+    assert!(!out.contains("`PARTON_FILES_BUCKET` is set"), "{out}");
+    assert!(!out.contains("`PARTON_DEBUG` is set"), "{out}");
+    assert!(!out.contains("`PARTON_SIGNING_KEY` is set"), "{out}");
+
+    // elsewhere a refusal is only a warning; no error: exit 0
+    let vars = [
+        ("PARTON_ENV", "local"),
+        ("PARTON_DEBUG", "true"),
+        ("PARTON_SHOP_NAME", "x"),
+    ];
+    let (loaf, report, known) = loaded(config_jam(&shop, &vars)).await;
+    let (out, code) = render_check(&loaf, &report, &known).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("PARTON_ENV=local: 0 error(s), 0 refusal(s), 0 warning(s)"), "{out}");
+
+    // through `run`, with a slice that failed to load: exit 1, no INITIALIZE
+    let out = run(
+        config_jam(&shop, &[("PARTON_ENV", "testing"), ("PARTON_SHOP_NAME", "x")]).slice(Broken),
+        ["app", "config", "check"],
+    )
+    .await;
+    assert_eq!(out.unwrap(), CliOutcome::Exit(1));
+    let (loaf, report) = config_jam(&shop, &[("PARTON_ENV", "testing"), ("PARTON_SHOP_NAME", "x")])
+        .slice(Broken)
+        .load()
+        .await
+        .unwrap();
+    let (out, _) = render_check(&loaf, &report, &[]).await;
+    assert!(out.contains("error: slice `broken` failed to load"), "{out}");
+    assert_eq!(*shop.inits.lock().unwrap(), 0, "never initialized");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_example_documents_every_section_from_metadata_only() {
+    let shop = Arc::new(Shop::default());
+    let (loaf, _, known) = loaded(config_jam(&shop, &[])).await;
+    let example = render_example("app", &loaf, &known);
+    // the listed sections first, then the registry's
+    let files = example.find("# ---- files ----").expect(&example);
+    let shop_at = example.find("# ---- shop ----").expect(&example);
+    assert!(files < shop_at, "{example}");
+    for want in [
+        "# Where files go.\n# (required; deprecated name: FILES_BUCKET)\nPARTON_FILES_BUCKET=\n",
+        // a secret's default is never written
+        "# The store's key.\n# (secret)\n# PARTON_FILES_KEY=\n",
+        "# The port the shop listens on.\n# (deprecated name: SHOP_PORT)\n# PARTON_SHOP_PORT=8080\n",
+        "# The payment provider's token.\n# (secret)\n# PARTON_SHOP_TOKEN=\n",
+        "# The shop's name.\n# (required)\nPARTON_SHOP_NAME=\n",
+    ] {
+        assert!(example.contains(want), "missing {want:?} in:\n{example}");
+    }
+    assert!(!example.contains("dev-key"), "{example}");
+
+    // values in the environment never reach it
+    let set = [("PARTON_SHOP_NAME", "Ziggy's"), ("PARTON_SHOP_TOKEN", SECRET)];
+    let (loaf, _, known) = loaded(config_jam(&shop, &set)).await;
+    assert_eq!(render_example("app", &loaf, &known), example);
+
+    let out = run(config_jam(&shop, &[]), ["app", "config", "example"]).await;
+    assert_eq!(out.unwrap(), CliOutcome::Exit(0));
+    assert_eq!(*shop.inits.lock().unwrap(), 0, "never initialized");
+}
+
+/// Adds `config`, which is reserved.
+#[derive(Default)]
+struct Configurer;
+
+#[slice(name = "configurer", depends(CliSlice))]
+impl Configurer {
+    #[on(CLI_CONFIGURE)]
+    async fn configure(self: Arc<Self>, cmd: Command) -> Result<Command, Error> {
+        Ok(cmd.subcommand(Command::new("config")))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slice_may_not_add_the_config_subcommand() {
+    let e = run(
+        Jam::new("app").slice(CliSlice::new()).slice(Configurer),
+        ["app", "config", "show"],
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("reserved"), "{e}");
+}

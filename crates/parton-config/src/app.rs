@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use sandwich::config::{Env, EnvValue, FromEnv, Secret, SectionError};
+use sandwich::config::{Env, EnvValue, FieldInfo, FieldValue, FromEnv, Secret, SectionError, ValueKind};
 use sandwich::{Error, Loaf};
 
 /// `PARTON_ENV`: the environment the app runs in.
@@ -151,9 +151,49 @@ fn read<T: EnvValue>(env: &Env, variable: &str) -> Result<Option<T>, SectionErro
     }
 }
 
+/// [`AppConfig`]'s fields, for `config show` / `config example`.
+const FIELDS: &[FieldInfo] = &[
+    FieldInfo::new(AppConfig::NAME, "env", ENV_VAR)
+        .with_default("production")
+        .with_kind(ValueKind::Custom)
+        .with_doc(
+            "The environment: `local`, `staging`, `production` or `testing`. Unset is\n\
+             production, where the startup checks refuse unsafe settings.",
+        ),
+    FieldInfo::new(AppConfig::NAME, "debug", DEBUG_VAR)
+        .with_default("false")
+        .with_kind(ValueKind::Bool)
+        .with_doc("Debug mode. Refused in production."),
+    FieldInfo::new(AppConfig::NAME, "url", URL_VAR)
+        // shown as `***`: a URL can carry credentials
+        .with_secret(true)
+        .with_kind(ValueKind::Text)
+        .with_doc(
+            "The app's public base URL (`https://app.example`). Reports show it as `***`:\n\
+             a URL can carry credentials.",
+        ),
+    FieldInfo::new(AppConfig::NAME, "signing_key", SIGNING_KEY_VAR)
+        .with_secret(true)
+        .with_kind(ValueKind::Text)
+        .with_doc("The app's signing key: 32 bytes or more of random text."),
+];
+
 impl FromEnv for AppConfig {
     fn section_name() -> &'static str {
         Self::NAME
+    }
+
+    fn fields() -> &'static [FieldInfo] {
+        FIELDS
+    }
+
+    fn field_values(&self) -> Vec<FieldValue> {
+        vec![
+            FieldValue::shown(Some(self.env.to_string())),
+            FieldValue::shown(Some(self.debug.to_string())),
+            FieldValue::secret(self.url.clone()),
+            FieldValue::secret(self.signing_key.as_ref().map(|k| k.expose().clone())),
+        ]
     }
 
     fn from_env(env: &Env) -> Result<Self, SectionError> {

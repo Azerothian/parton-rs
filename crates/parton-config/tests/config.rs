@@ -307,3 +307,38 @@ async fn a_bad_url_is_never_printed() {
     assert!(!msg.contains("pa55word"), "{msg}");
     assert!(!format!("{:?}", failures[0].error).contains("pa55word"));
 }
+
+#[tokio::test]
+async fn the_report_lists_every_field_and_masks_the_key_and_the_url() {
+    use sandwich::config::FromEnv;
+    let url = "https://user:pa55word@app.example";
+    let loaf = testing::load(jam().slice(Plain).with_envs([
+        ("PARTON_ENV", "testing"),
+        ("PARTON_SIGNING_KEY", SECRET),
+        ("PARTON_URL", url),
+    ]))
+    .await;
+    AppConfig::of(&loaf).unwrap();
+    let report = loaf
+        .sections()
+        .into_iter()
+        .find(|s| s.name == "parton")
+        .expect("the app config is in the registry");
+    let vars: Vec<_> = report.fields.iter().map(|f| f.info.variable).collect();
+    assert_eq!(
+        vars,
+        ["PARTON_ENV", "PARTON_DEBUG", "PARTON_URL", "PARTON_SIGNING_KEY"]
+    );
+    let values: Vec<_> = report.fields.iter().map(|f| f.value.as_deref()).collect();
+    assert_eq!(
+        values,
+        [Some("testing"), Some("false"), Some("***"), Some("***")]
+    );
+    let shown = format!("{report:?}");
+    assert!(!shown.contains(SECRET) && !shown.contains("pa55word"), "{shown}");
+    assert_eq!(
+        AppConfig::fields().iter().filter(|f| f.secret).count(),
+        2,
+        "the key and the URL"
+    );
+}
