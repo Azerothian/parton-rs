@@ -71,7 +71,10 @@ impl std::fmt::Display for Untrusted {
 /// Signs and verifies caller contexts with a shared secret.
 #[derive(Clone)]
 pub struct ContextSigner {
-    key: Arc<Vec<u8>>,
+    /// Shared by every clone; set once (by [`ContextSigner::new`], or at
+    /// `LOAD` for [`TemporalizeSlice::from_env`](crate::TemporalizeSlice::from_env)).
+    /// Unset reads as empty: verifies nothing.
+    key: Arc<std::sync::OnceLock<Vec<u8>>>,
     max_age: Duration,
     clock: SliceClock,
 }
@@ -137,11 +140,34 @@ impl ContextSigner {
     /// that starts workflows or runs workers. An empty (or whitespace-only)
     /// key verifies nothing.
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
+        let signer = Self::unkeyed();
+        let _ = signer.key.set(key.into());
+        signer
+    }
+
+    /// A signer whose key is set later ([`ContextSigner::set_key`]); until
+    /// then it verifies nothing.
+    pub(crate) fn unkeyed() -> Self {
         ContextSigner {
-            key: Arc::new(key.into()),
+            key: Arc::new(std::sync::OnceLock::new()),
             max_age: DEFAULT_MAX_AGE,
             clock: SliceClock::default(),
         }
+    }
+
+    /// Set the key of an [`unkeyed`](Self::unkeyed) signer (and of every
+    /// clone); `false` when it already had one, which stays.
+    pub(crate) fn set_key(&self, key: Vec<u8>) -> bool {
+        self.key.set(key).is_ok()
+    }
+
+    /// Whether the key was set (even to an empty one).
+    pub(crate) fn has_key(&self) -> bool {
+        self.key.get().is_some()
+    }
+
+    fn key(&self) -> &[u8] {
+        self.key.get().map_or(&[], Vec::as_slice)
     }
 
     /// Read the time from `clock` (default: the system clock, or the app's
@@ -170,7 +196,7 @@ impl ContextSigner {
         let mut s = String::new();
         canonical(&Value::Object(body.clone()), &mut s);
         // HMAC takes keys of any length
-        let mut mac = HmacSha256::new_from_slice(&self.key).expect("hmac accepts any key length");
+        let mut mac = HmacSha256::new_from_slice(self.key()).expect("hmac accepts any key length");
         mac.update(s.as_bytes());
         mac
     }
@@ -217,19 +243,19 @@ impl ContextSigner {
     /// trusts nothing ([`Self::verify`] refuses every context), and
     /// [`TemporalizeSlice`](crate::TemporalizeSlice) refuses to load with it.
     pub fn key_is_empty(&self) -> bool {
-        self.key.iter().all(u8::is_ascii_whitespace)
+        self.key().iter().all(u8::is_ascii_whitespace)
     }
 
     /// The key's length in bytes (never the key).
     pub fn key_len(&self) -> usize {
-        self.key.len()
+        self.key().len()
     }
 
     /// Whether the key has whitespace at either end (a trailing newline
     /// from a key file, say), which another process may not have.
     pub fn key_has_surrounding_whitespace(&self) -> bool {
-        self.key.first().is_some_and(u8::is_ascii_whitespace)
-            || self.key.last().is_some_and(u8::is_ascii_whitespace)
+        self.key().first().is_some_and(u8::is_ascii_whitespace)
+            || self.key().last().is_some_and(u8::is_ascii_whitespace)
     }
 
     /// The caller a signed context names. With an empty key

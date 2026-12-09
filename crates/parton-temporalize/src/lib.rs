@@ -343,9 +343,21 @@ impl TemporalizeSlice {
     /// Signing with `key` (at least 32 random bytes, the same in every
     /// process that starts workflows or runs workers).
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
+        let slice = Self::from_env();
+        slice.signer.set_key(key.into());
+        slice
+    }
+
+    /// Signing with the app's `PARTON_SIGNING_KEY` ([`parton_config::AppConfig`]),
+    /// read from the jam's environment (the process, a `.env` file,
+    /// `Jam::with_env`) at `LOAD`. Unset, empty or whitespace-only, the
+    /// slice fails to load naming `PARTON_SIGNING_KEY`; the same startup
+    /// checks as [`TemporalizeSlice::new`] apply (a short or padded key is
+    /// refused in production).
+    pub fn from_env() -> Self {
         let clock = SliceClock::default();
         TemporalizeSlice {
-            signer: ContextSigner::new(key).slice_clock(clock.clone()),
+            signer: ContextSigner::unkeyed().slice_clock(clock.clone()),
             clock,
             queue: None,
             configure: None,
@@ -556,6 +568,17 @@ impl TemporalizeSlice {
     /// elsewhere).
     #[on(events::LOAD)]
     async fn load_clock(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        // `from_env`: the app's key, from the jam
+        if !self.signer.has_key() {
+            let app = parton_config::AppConfig::of(&loaf)?;
+            let key = app.signing_key.as_ref().ok_or_else(|| {
+                Error::Section(sandwich::SectionError::missing(
+                    parton_config::AppConfig::NAME,
+                    parton_config::SIGNING_KEY_VAR,
+                ))
+            })?;
+            self.signer.set_key(key.expose().clone().into_bytes());
+        }
         if self.signer.key_is_empty() {
             return Err(Error::msg(
                 "temporalize: the signing key (PARTON_SIGNING_KEY) is empty",
