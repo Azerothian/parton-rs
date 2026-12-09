@@ -954,15 +954,26 @@ async fn a_change_watcher_through_an_outage() {
             }
         },
     );
-    // following: a change is refreshed for
-    direct
-        .write(&[rel("site:9801#viewer@user:9801")])
-        .await
-        .unwrap();
-    within("the first change", Duration::from_secs(10), || async {
-        runs.load(Ordering::SeqCst) >= 1
-    })
-    .await;
+    // following: a change is refreshed for (written again until one is:
+    // the stream opens in the background, from now, so a write before it
+    // is open is not followed)
+    for _ in 0..20 {
+        direct
+            .write(&[rel("site:9801#viewer@user:9801")])
+            .await
+            .unwrap();
+        let t = Instant::now();
+        while runs.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if runs.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert!(
+        runs.load(Ordering::SeqCst) >= 1,
+        "the first change: not followed"
+    );
     tokio::time::sleep(Duration::from_secs(1)).await;
     let before = runs.load(Ordering::SeqCst);
 
@@ -1103,7 +1114,10 @@ async fn a_change_watcher_reprobes_until_answered() {
         }
     }
     assert!(runs.load(Ordering::SeqCst) > 0, "no change was followed");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // past SpiceDB's revision quantization (5 s by default): a watch
+    // reopened from now starts at the quantized revision and would replay
+    // these writes (a change, refreshed for: not what this test is about)
+    tokio::time::sleep(Duration::from_secs(10)).await;
     let before = runs.load(Ordering::SeqCst);
 
     // the probe fails; the stream drops and reconnects (its proxy forwards)
