@@ -151,12 +151,17 @@ impl ChangeWatcher {
             Some(m) => m.poke.clone(),
             None => return,
         };
+        // whether it succeeded (a gap is covered only by a refresh that
+        // did: one failed during an outage leaves it to the probe)
         let refresh = |me: &std::sync::Weak<Self>| {
             let me = me.clone();
             async move {
-                if let Some(m) = me.upgrade() {
-                    if let Err(e) = m.refresh().await {
+                let Some(m) = me.upgrade() else { return true };
+                match m.refresh().await {
+                    Ok(()) => true,
+                    Err(e) => {
                         tracing::warn!(error = %e, "spicedb: refreshing after a change failed");
+                        false
                     }
                 }
             }
@@ -232,24 +237,26 @@ impl ChangeWatcher {
                     if !gap {
                         // a change or the period refreshed meanwhile
                         reprobe = None;
-                    } else if up {
+                    } else if up && refresh(&me).await {
                         // (the stream's backoff stays until the stream
                         // itself delivers: a stream dropped again and
                         // again while SpiceDB answers refreshes less and
                         // less often)
                         reprobe = None;
                         gap = false;
-                        refresh(&me).await;
                     } else {
+                        // not answered, or the refresh failed: again later
                         reprobe = Some(Box::pin(tokio::time::sleep(reprobe_backoff)));
                         reprobe_backoff = (reprobe_backoff * 2).min(REPROBE_CAP);
                     }
                 }
                 Event::Refresh => {
-                    // covers the gap too
-                    gap = false;
-                    reprobe = None;
-                    refresh(&me).await
+                    // covers the gap too, if it succeeds (a tick or poke
+                    // during an outage fails: the probe still waits)
+                    if refresh(&me).await {
+                        gap = false;
+                        reprobe = None;
+                    }
                 }
                 Event::Lost => {
                     stream = None;
@@ -285,10 +292,11 @@ impl ChangeWatcher {
                         reprobe = None;
                     } else {
                         // what came before the change is refreshed for too
-                        // (a gap included)
-                        gap = false;
-                        reprobe = None;
-                        refresh(&me).await;
+                        // (a gap included, if it succeeds)
+                        if refresh(&me).await {
+                            gap = false;
+                            reprobe = None;
+                        }
                     }
                 }
             }

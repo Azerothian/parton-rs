@@ -3177,7 +3177,7 @@ into the same session as the OIDC login. Wire-compatible with `@parton/ui`'s
 | Table | Columns |
 | --- | --- |
 | `user_passwords` | `user_id` (pk; the user), `hash` (text: `$argon2id$…` PHC, or a legacy bcrypt `$2a$` / `$2b$` / `$2y$` until the next login), `updated_at` |
-| `password_resets` | `id`, `user_id`, `token_hash` (unique, hex SHA-256 of the mailed token), `created_at`, `expires_at`, `used_at` |
+| `password_resets` | `id`, `user_id`, `token_hash` (unique, hex SHA-256 of the mailed token), `created_at`, `expires_at`, `used_at`, `sent_to` (the address the link was mailed to) |
 | `auth_rate_limits` | `rate_key` (pk: `login:a:<name>`, `login:i:<ip>`, `forgot:i:<ip>`, `forgot:a:<user>`, `reset:i:<ip>`), `count`, `window_start` and `window_ms` (unix ms), `max_count` |
 
 None is a gqlize model; no policy or grant gives the request role
@@ -3261,8 +3261,12 @@ greet: the first name, else the user name), `firstName`,
 (`{reset_url}?token=…`) and `token`). Reset: password rules, then in one
 transaction: find the row by token hash; `UPDATE … SET used_at = now WHERE
 id = … AND used_at IS NULL AND expires_at > now` must change one row; the
-user must exist and be enabled; store the hash; delete the user's other
-unused tokens.
+user must exist and be enabled, and their email must still be `sent_to`
+(trimmed, case-insensitive; a row without one is refused); store the hash;
+delete the user's other unused tokens. Disabling a user deletes their
+unused tokens (on `DB_READY`, a trigger `auth_local_disabled_resets` on
+`users`: a security definer on Postgres, so a request role disabling a
+user needs no grant on `password_resets`).
 
 ### 29.4 Layer
 

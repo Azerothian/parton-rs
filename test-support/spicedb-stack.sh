@@ -62,4 +62,20 @@ PARTON_DOCKER_ARGS="--network $FOUNDATION_NET --label $RUN_LABEL -e DATABASE_URL
 -e TEMPORAL_ADDRESS=$TEMPORAL_ADDRESS -e TEMPORAL_NAMESPACE=$TEMPORAL_NAMESPACE \
 -e S3_ENDPOINT=http://$RUN_ID-rustfs:9000 -e S3_BUCKET=parton-files -e S3_REGION=us-east-1 \
 -e S3_ACCESS_KEY_ID=$S3_KEY -e S3_SECRET_ACCESS_KEY=$S3_SECRET $RESTART_ARGS ${PARTON_DOCKER_EXTRA:-}" \
-  "${CARGO_WRAPPER:-/var/tmp/parton-cargo.sh}" cargo test "${ARGS[@]}" -- --nocapture
+  "${CARGO_WRAPPER:-/var/tmp/parton-cargo.sh}" cargo test "${ARGS[@]}" -- --nocapture || {
+  status=$?
+  # tests that turn on auto_explain for their databases (parton-authz's held
+  # test): a slow statement's plan is logged when it ends, so give the ones
+  # still running (the failed test's) up to 5 min, then print the plans
+  pg() { docker exec "$RUN_ID-pg" psql -U postgres -qAtX -c "$1" 2>/dev/null; }
+  if [ "$(pg "SELECT count(*) FROM pg_db_role_setting WHERE array_to_string(setconfig, ',') LIKE '%auto_explain%'")" != 0 ]; then
+    for _ in $(seq 1 60); do
+      [ "$(pg "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' \
+        AND pid <> pg_backend_pid() AND now() - query_start > interval '5 s'")" = 0 ] && break
+      sleep 5
+    done
+    echo "--- slow statements' plans ($RUN_ID-pg, auto_explain) ---" >&2
+    docker logs "$RUN_ID-pg" 2>&1 | grep -A120 'plan:' | head -3000 >&2 || true
+  fi
+  exit "$status"
+}

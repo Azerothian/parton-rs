@@ -46,6 +46,11 @@ pub mod password_reset {
         pub created_at: DateTimeUtc,
         pub expires_at: DateTimeUtc,
         pub used_at: Option<DateTimeUtc>,
+        /// The address the link was mailed to: the reset is refused unless
+        /// it is still the user's (trimmed, case-insensitive). `None` only
+        /// for rows written before the column existed: refused.
+        #[sea_orm(column_type = "Text", nullable)]
+        pub sent_to: Option<String>,
     }
 
     impl ActiveModelBehavior for ActiveModel {}

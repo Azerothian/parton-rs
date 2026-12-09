@@ -28,16 +28,21 @@
 //!   without a usable hash) gets one only as
 //!   [`AuthLocalSlice::reset_sets_first_password`] allows ([`FirstPassword`]:
 //!   never, by default; the link then sets their first password, the mail
-//!   to their address being the proof they own it); one it leaves out
+//!   to their address being the proof they own it), and
+//!   [`AuthLocalSlice::first_password_excludes`] does not exclude (staff,
+//!   say: they get a password only from an admin); one it leaves out
 //!   because they sign in with SSO is mailed
 //!   [`AuthLocalSlice::sso_reset_template`] instead (if set: "sign in with
 //!   SSO"). The work runs after the answer, so neither the answer nor its
 //!   timing says whether the account exists, or which mail it got.
 //! - `POST {prefix}/reset-password` `{"token", "password"}`: sets the
 //!   password and uses the token up (`200 {"ok": true}`); an unknown, used or
-//!   expired token, a disabled user, or a first password the policy no
-//!   longer allows (the user signs in with SSO since), is `400` with one
-//!   message.
+//!   expired token, a disabled user, a user whose email address is no longer
+//!   the one the link was mailed to (the row keeps it: `sent_to`; trimmed,
+//!   case-insensitive), or a first password the policy no longer allows (the
+//!   user signs in with SSO since), is `400` with one message. Disabling a
+//!   user deletes their unused links (a trigger on `users`, so every way of
+//!   disabling one does it): re-enabled, they ask again.
 //! - `GET {prefix}/password`: for the signed-in user (local or OIDC login;
 //!   `401` otherwise), which password options apply to their own account:
 //!   `{"local"` (they have a local password), `"sso"` (they are linked to an
@@ -107,15 +112,15 @@ use parton_core::{ContextRequest, PartonContext, RoleRef, UserRef};
 use parton_data::{user, DataSlice};
 use parton_email::{EmailSlice, NewEmail};
 use parton_graphql::GRAPHQL_OPTIONS;
-use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
+use parton_sea_orm::{Db, SeaOrmSlice, DB_READY, DB_SCHEMA};
 use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_WORKER};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{CORE_QUEUE, PARTON_USER_ID_CLAIM};
 use sandwich::{events, slice, Error, Loaf, ResultExt};
 use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect,
-    SchemaBuilder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter,
+    QuerySelect, SchemaBuilder, Set, TransactionTrait,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -166,6 +171,14 @@ pub enum FirstPassword {
     Always,
 }
 
+/// Who [`AuthLocalSlice::first_password_excludes`] keeps from a first
+/// password by mail: `Ok(true)` excludes the user (an error does too).
+pub type FirstPasswordExclude = Arc<
+    dyn Fn(Loaf, user::Model) -> futures::future::BoxFuture<'static, Result<bool, Error>>
+        + Send
+        + Sync,
+>;
+
 /// What a forgot-password request does for a user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResetFor {
@@ -199,6 +212,7 @@ pub struct AuthLocalSlice {
     reset_template: String,
     reset_ttl: Duration,
     first_password: FirstPassword,
+    first_password_exclude: Option<FirstPasswordExclude>,
     sso_template: Option<String>,
     admin_roles: Vec<String>,
     min_password: usize,
@@ -273,6 +287,33 @@ async fn json_body<T: for<'de> Deserialize<'de>>(req: Request) -> Result<T, Resp
 fn normalize(name: &str) -> String {
     name.trim().to_lowercase()
 }
+
+/// Two email addresses are the same: trimmed, case-insensitive.
+fn same_address(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// [`AuthLocalSlice`]'s trigger on Postgres: disabling a user deletes their
+/// unused reset links (a security definer: the request role that disables
+/// the user has no grant on `password_resets`).
+const POSTGRES_DISABLE_TRIGGER: &str = "SELECT pg_advisory_xact_lock(hashtext('parton.auth_local.ddl'));
+CREATE OR REPLACE FUNCTION auth_local_revoke_resets() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+  SET search_path = pg_catalog, public AS $$
+BEGIN
+  DELETE FROM public.password_resets WHERE user_id = NEW.id AND used_at IS NULL;
+  RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION auth_local_revoke_resets() FROM PUBLIC;
+DROP TRIGGER IF EXISTS auth_local_disabled_resets ON users;
+CREATE TRIGGER auth_local_disabled_resets AFTER UPDATE OF disabled ON users
+  FOR EACH ROW WHEN (NEW.disabled AND NOT OLD.disabled) EXECUTE FUNCTION auth_local_revoke_resets();";
+
+/// The same on SQLite.
+const SQLITE_DISABLE_TRIGGER: &str = "CREATE TRIGGER IF NOT EXISTS auth_local_disabled_resets
+AFTER UPDATE OF disabled ON users WHEN NEW.disabled AND NOT OLD.disabled
+BEGIN
+  DELETE FROM password_resets WHERE user_id = NEW.id AND used_at IS NULL;
+END;";
 
 fn sha256_hex(s: &str) -> String {
     Sha256::digest(s.as_bytes())
@@ -429,6 +470,7 @@ impl AuthLocalSlice {
             reset_template: "forgot-password".into(),
             reset_ttl: Duration::from_secs(3600),
             first_password: FirstPassword::Never,
+            first_password_exclude: None,
             sso_template: None,
             admin_roles: Vec::new(),
             min_password: 8,
@@ -493,16 +535,49 @@ impl AuthLocalSlice {
         self
     }
 
+    /// Users [`AuthLocalSlice::reset_sets_first_password`] would allow a
+    /// first password by mail that `exclude` keeps from it (`Ok(true)`; an
+    /// error excludes too): staff, say, who should get a password only from
+    /// an admin. Checked when the link is sent and again when it is used.
+    /// They get no mail (a user it excludes who signs in with SSO still gets
+    /// [`AuthLocalSlice::sso_reset_template`]'s).
+    pub fn first_password_excludes<F, Fut>(mut self, exclude: F) -> Self
+    where
+        F: Fn(Loaf, user::Model) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<bool, Error>> + Send + 'static,
+    {
+        self.first_password_exclude = Some(Arc::new(move |loaf, u| Box::pin(exclude(loaf, u))));
+        self
+    }
+
+    /// Whether `u` (without a local password) may be mailed a link that
+    /// sets their first: the policy, then the exclusion.
+    async fn first_allowed(&self, loaf: &Loaf, u: &user::Model) -> bool {
+        if !self.first_password.allows(u) {
+            return false;
+        }
+        let Some(exclude) = &self.first_password_exclude else {
+            return true;
+        };
+        match exclude(loaf.clone(), u.clone()).await {
+            Ok(excluded) => !excluded,
+            Err(e) => {
+                tracing::warn!(user = u.id, error = %e, "auth-local: deciding a first password");
+                false
+            }
+        }
+    }
+
     /// What a forgot-password request does for `u` (`has_password`: they
     /// have a local password).
-    fn reset_for(&self, u: &user::Model, has_password: bool) -> ResetFor {
+    async fn reset_for(&self, loaf: &Loaf, u: &user::Model, has_password: bool) -> ResetFor {
         if u.disabled || !u.email.as_deref().is_some_and(|e| !e.trim().is_empty()) {
             return ResetFor::Nothing;
         }
         if has_password {
             return ResetFor::Link { first: false };
         }
-        if self.first_password.allows(u) {
+        if self.first_allowed(loaf, u).await {
             return ResetFor::Link { first: true };
         }
         if self.first_password == FirstPassword::UnlessSso
@@ -918,7 +993,7 @@ impl AuthLocalSlice {
                 .await
                 .handler_err()?
                 .is_some();
-            match self.reset_for(&u, has_password) {
+            match self.reset_for(loaf, &u, has_password).await {
                 ResetFor::Nothing => {}
                 what => {
                     target = Some((u, what));
@@ -988,6 +1063,7 @@ impl AuthLocalSlice {
             created_at: Set(now),
             expires_at: Set(now + ttl),
             used_at: Set(None),
+            sent_to: Set(u.email.clone()),
             ..Default::default()
         }
         .insert(&db)
@@ -1094,6 +1170,19 @@ impl AuthLocalSlice {
         let Some(u) = user.filter(|u| !u.disabled) else {
             return Ok(false);
         };
+        // the link proves the user owns the address it went to, not the one
+        // they have now
+        if !row
+            .sent_to
+            .as_deref()
+            .is_some_and(|to| u.email.as_deref().is_some_and(|e| same_address(to, e)))
+        {
+            tracing::info!(
+                user = row.user_id,
+                "auth-local: a reset link mailed to another address than the user's"
+            );
+            return Ok(false);
+        }
         // a first password only while the policy still allows it (the
         // user may sign in with SSO since the link was sent)
         let has_password = user_password::Entity::find_by_id(row.user_id)
@@ -1101,7 +1190,7 @@ impl AuthLocalSlice {
             .await
             .handler_err()?
             .is_some();
-        if !has_password && !self.first_password.allows(&u) {
+        if !has_password && !self.first_allowed(loaf, &u).await {
             tracing::info!(
                 user = row.user_id,
                 "auth-local: a reset link would set a first password the policy refuses"
@@ -1166,7 +1255,10 @@ impl AuthLocalSlice {
         match found {
             Ok(Some((u, local))) if !u.disabled => {
                 let reset = self.reset_url.is_some()
-                    && matches!(self.reset_for(&u, local), ResetFor::Link { .. });
+                    && matches!(
+                        self.reset_for(&loaf, &u, local).await,
+                        ResetFor::Link { .. }
+                    );
                 Json(json!({ "local": local, "sso": has_subject(&u), "reset": reset }))
                     .into_response()
             }
@@ -1199,6 +1291,21 @@ impl AuthLocalSlice {
             url::Url::parse(u)
                 .map_err(|e| Error::msg(format!("auth-local: bad reset URL {u}: {e}")))?;
         }
+        Ok(())
+    }
+
+    /// A user disabled loses their unused reset links (re-enabled, they
+    /// ask again): a trigger, so every way of disabling one does it.
+    #[on(DB_READY)]
+    async fn revoke_on_disable(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        let ddl = match db.get_database_backend() {
+            DbBackend::Postgres => POSTGRES_DISABLE_TRIGGER,
+            DbBackend::Sqlite => SQLITE_DISABLE_TRIGGER,
+            _ => return Ok(()),
+        };
+        let txn = db.begin().await.handler_err()?;
+        txn.execute_unprepared(ddl).await.handler_err()?;
+        txn.commit().await.handler_err()?;
         Ok(())
     }
 

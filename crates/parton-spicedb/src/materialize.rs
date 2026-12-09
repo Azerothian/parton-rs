@@ -368,6 +368,9 @@ pub struct BatchStats {
     /// revoke-set, what the rows still give put back, clearing pending
     /// rows).
     pub revoke_time: Duration,
+    /// Of `revoke_time`, putting back the memberships the batch left out
+    /// that another grant still gives (`parton_authz_put_back`).
+    pub put_back_time: Duration,
 }
 
 impl BatchStats {
@@ -1721,6 +1724,7 @@ impl MaterializerSlice {
         if following {
             let t = tokio::time::Instant::now();
             let back = put_back_supported(&txn, &plan, &left_out, &held_out).await;
+            cost.put_back_time += t.elapsed();
             cost.revoke_time += t.elapsed();
             cost.statements += back?;
             cost.revoked_again = keep.len();
@@ -2525,7 +2529,55 @@ CREATE CONSTRAINT TRIGGER authz_grant_version AFTER INSERT OR UPDATE OR DELETE O
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();
 DROP TRIGGER IF EXISTS authz_member_version ON authz_member;
 CREATE CONSTRAINT TRIGGER authz_member_version AFTER INSERT OR UPDATE OR DELETE ON authz_member
-  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();";
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION authz_version_bump();
+CREATE OR REPLACE FUNCTION parton_authz_put_back(ss text[], us text[], ts text[], os text[], ps text[],
+  skips text[], ut text) RETURNS int
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $f$
+DECLARE n int; loops int := 0;
+BEGIN
+  DROP TABLE IF EXISTS pg_temp.parton_pb_in;
+  -- the memberships left out that a grant references and that are not
+  -- written yet (neither changes below: grants are only read, and a row
+  -- once written stays)
+  CREATE TEMP TABLE parton_pb_in ON COMMIT DROP AS
+    SELECT DISTINCT x.s, x.u, x.t, x.o, x.p, ut || ':' || x.u AS uset,
+      string_to_array(x.skip, E'\n') AS skip
+    FROM unnest(ss, us, ts, os, ps, skips) AS x(s, u, t, o, p, skip)
+    WHERE EXISTS (SELECT 1 FROM public.authz_grant r WHERE r.set_id = x.s)
+      AND NOT EXISTS (SELECT 1 FROM public.authz_member m WHERE m.set_id = x.s AND m.user_id = x.u);
+  CREATE INDEX ON pg_temp.parton_pb_in (u);
+  CREATE INDEX ON pg_temp.parton_pb_in (t, o, p);
+  ANALYZE pg_temp.parton_pb_in;
+  -- to a fixpoint: a membership written can support another
+  LOOP
+    loops := loops + 1;
+    INSERT INTO public.authz_member (set_id, user_id, provisional_at)
+      SELECT k.s, k.u, NULL FROM (
+        -- granted to everyone
+        SELECT x.s, x.u FROM pg_temp.parton_pb_in x
+          JOIN public.authz_grant g ON g.resource_type = x.t AND g.resource_id = x.o
+            AND g.permission = x.p AND g.set_id = '*'
+        -- to the user directly, unless the revoke deletes that grant
+        UNION SELECT x.s, x.u FROM pg_temp.parton_pb_in x
+          JOIN public.authz_grant g ON g.resource_type = x.t AND g.resource_id = x.o
+            AND g.permission = x.p AND g.set_id = x.uset
+          WHERE NOT (x.uset = ANY (x.skip))
+        -- through a set the user is in, other than those the revoke deletes
+        UNION SELECT x.s, x.u FROM pg_temp.parton_pb_in x
+          JOIN public.authz_member m ON m.user_id = x.u
+          JOIN public.authz_grant g ON g.resource_type = x.t AND g.resource_id = x.o
+            AND g.permission = x.p AND g.set_id = m.set_id
+          WHERE NOT (m.set_id = ANY (x.skip))
+      ) k
+      ON CONFLICT (set_id, user_id) DO NOTHING;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    EXIT WHEN n = 0;
+    DELETE FROM pg_temp.parton_pb_in x USING public.authz_member m
+      WHERE m.set_id = x.s AND m.user_id = x.u;
+  END LOOP;
+  RETURN loops;
+END
+$f$;";
 
 /// The materialized tables' version: it moves when a transaction that
 /// changed `authz_grant` or `authz_member` commits (in any process). `None`
@@ -2651,46 +2703,25 @@ async fn put_back_supported<C: ConnectionTrait>(
     if sets.is_empty() {
         return Ok(0);
     }
-    let mut n = 0;
-    loop {
-        n += 1;
-        let done = db
-            .execute_raw(sea_orm::Statement::from_sql_and_values(
-                sea_orm::DbBackend::Postgres,
-                "INSERT INTO authz_member (set_id, user_id, provisional_at) \
-                 SELECT x.s, x.u, NULL \
-                 FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) \
-                   AS x(s, u, t, o, p, skip) \
-                 WHERE EXISTS (SELECT 1 FROM authz_grant r WHERE r.set_id = x.s) \
-                   AND (EXISTS (SELECT 1 FROM authz_grant g \
-                         WHERE g.resource_type = x.t AND g.resource_id = x.o AND g.permission = x.p \
-                           AND g.set_id = '*') \
-                     OR (NOT ($7 || ':' || x.u = ANY (string_to_array(x.skip, E'\\n'))) \
-                       AND EXISTS (SELECT 1 FROM authz_grant g \
-                         WHERE g.resource_type = x.t AND g.resource_id = x.o AND g.permission = x.p \
-                           AND g.set_id = $7 || ':' || x.u)) \
-                     OR EXISTS (SELECT 1 FROM authz_member m JOIN authz_grant g \
-                         ON g.resource_type = x.t AND g.resource_id = x.o AND g.permission = x.p \
-                           AND g.set_id = m.set_id \
-                         WHERE m.user_id = x.u \
-                           AND NOT (m.set_id = ANY (string_to_array(x.skip, E'\\n'))))) \
-                 ON CONFLICT (set_id, user_id) DO NOTHING",
-                [
-                    sets.clone().into(),
-                    users.clone().into(),
-                    tys.clone().into(),
-                    ids.clone().into(),
-                    perms.clone().into(),
-                    skips.clone().into(),
-                    plan.user_type.clone().into(),
-                ],
-            ))
-            .await
-            .map_err(db_err)?;
-        if done.rows_affected() == 0 {
-            return Ok(n);
-        }
-    }
+    // one call: the function loads them into an analyzed temp table and
+    // drives each branch from it (the planner has no statistics for
+    // parameter arrays, and correlated subqueries over them went quadratic)
+    db.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "SELECT parton_authz_put_back($1, $2, $3, $4, $5, $6, $7)",
+        [
+            sets.into(),
+            users.into(),
+            tys.into(),
+            ids.into(),
+            perms.into(),
+            skips.into(),
+            plan.user_type.clone().into(),
+        ],
+    ))
+    .await
+    .map_err(db_err)?;
+    Ok(1)
 }
 
 async fn insert_members<C: ConnectionTrait>(

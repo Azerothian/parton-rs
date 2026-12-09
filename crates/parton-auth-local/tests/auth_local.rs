@@ -763,6 +763,85 @@ async fn reset_tokens_are_single_use_and_expire() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reset_link_needs_the_address_it_went_to_and_a_user_never_disabled_since() {
+    let (loaf, app) = app(local()).await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let forgot = || {
+        call(
+            &app,
+            "POST",
+            "/auth.api/forgot-password",
+            Some(json!({"username": "alice"})),
+            None,
+            "10.4.2.1",
+        )
+    };
+    let set_user = |email: Option<&'static str>, disabled: Option<bool>| {
+        let db = db.clone();
+        async move {
+            let u = user::Entity::find_by_id(1).one(&db).await.unwrap().unwrap();
+            let mut am: user::ActiveModel = u.into();
+            if let Some(e) = email {
+                am.email = Set(Some(e.to_string()));
+            }
+            if let Some(d) = disabled {
+                am.disabled = Set(d);
+            }
+            am.update(&db).await.unwrap();
+        }
+    };
+    let refused = json!({"error": RESET_FAILED});
+
+    // the address changed after the link was mailed: refused
+    forgot().await;
+    let mail = reset_mail(&loaf, 1, 0).await;
+    let stored = password_reset::Entity::find().all(&db).await.unwrap();
+    assert_eq!(stored[0].sent_to.as_deref(), Some("alice@example.test"));
+    set_user(Some("mallory@example.test"), None).await;
+    let r = reset(&app, &token_of(&mail), "taken-over-password").await;
+    assert_eq!(
+        (r.status, r.body),
+        (StatusCode::BAD_REQUEST, refused.clone())
+    );
+    assert_eq!(
+        login(&app, "alice", "taken-over-password", "10.4.2.2")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    // the same address again (trimmed, any case): the link works
+    set_user(Some("  Alice@Example.TEST "), None).await;
+    let r = reset(&app, &token_of(&mail), "back-at-alice-1").await;
+    assert_eq!((r.status, r.body), (StatusCode::OK, json!({"ok": true})));
+
+    // disabled, then enabled again within the hour: the link is gone
+    forgot().await;
+    let mail2 = reset_mail(&loaf, 1, mail.id).await;
+    let unused = || async {
+        password_reset::Entity::find()
+            .filter(password_reset::Column::UserId.eq(1))
+            .filter(password_reset::Column::UsedAt.is_null())
+            .all(&db)
+            .await
+            .unwrap()
+            .len()
+    };
+    assert_eq!(unused().await, 1);
+    set_user(None, Some(true)).await;
+    assert_eq!(unused().await, 0, "disabling the user left a link");
+    set_user(None, Some(false)).await;
+    let r = reset(&app, &token_of(&mail2), "after-a-disable").await;
+    assert_eq!((r.status, r.body), (StatusCode::BAD_REQUEST, refused));
+    assert_eq!(
+        login(&app, "alice", "back-at-alice-1", "10.4.2.3")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_password_change_ends_every_session_of_the_user() {
     let (loaf, app) = app(local()).await;
     let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
@@ -1133,6 +1212,64 @@ async fn a_first_password_by_mail_unless_the_user_signs_in_with_sso() {
     // signed out: no options
     let r = call(&app, "GET", "/auth.api/password", None, None, "10.6.3.1").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    loaf.shutdown().await.unwrap();
+}
+
+/// `first_password_excludes` keeps a user from a first password by mail
+/// (here, by name: SNP's is its staff roles): no mail, no link, and a link
+/// mailed before the user was excluded sets nothing; others still get
+/// theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_password_exclusions_get_no_link() {
+    let excluded = Arc::new(std::sync::Mutex::new(vec!["dave".to_string()]));
+    let ex = excluded.clone();
+    let (loaf, app) = app(local()
+        .reset_sets_first_password(FirstPassword::UnlessSso)
+        .first_password_excludes(move |_loaf, u: user::Model| {
+            let hit = ex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&u.user_name);
+            async move { Ok(hit) }
+        }))
+    .await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let carl = user::ActiveModel {
+        user_name: Set("carl".into()),
+        email: Set(Some("carl@example.test".into())),
+        disabled: Set(false),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    for name in ["dave", "carl"] {
+        forgot_from(&app, name, "10.8.0.1").await;
+    }
+    // carl (not excluded): a first-password link; dave: nothing
+    let mail = reset_mail(&loaf, carl.id, 0).await;
+    assert_eq!(mail.data["firstPassword"], json!(true));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let all = email::Entity::find().all(&db).await.unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    let links = password_reset::Entity::find()
+        .filter(password_reset::Column::UserId.eq(4))
+        .all(&db)
+        .await
+        .unwrap();
+    assert!(links.is_empty(), "{links:?}");
+    // excluded after the mail: the link sets nothing
+    excluded
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push("carl".into());
+    let r = reset(&app, &token_of(&mail), "carls-password").await;
+    assert_eq!(
+        (r.status, r.body),
+        (StatusCode::BAD_REQUEST, json!({"error": RESET_FAILED}))
+    );
+    assert!(!has_password(&loaf, carl.id).await);
+    assert!(!has_password(&loaf, 4).await);
     loaf.shutdown().await.unwrap();
 }
 
