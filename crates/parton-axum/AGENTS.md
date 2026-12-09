@@ -1,0 +1,35 @@
+# AGENTS.md: parton-axum
+
+Rules for `crates/parton-axum/`. They add to the workspace rules in the root `AGENTS.md`
+(sandwich, slice dependencies, authorization, queues, startup DDL, clocks,
+workflow replay, checks before handing back): read that file too.
+
+- `parton-axum` and `parton-temporal` must stop taking work before any other
+  slice's `SHUTDOWN` runs (the unshifted `axum:drain` / `temporal:drain`
+  handlers). Keep the tests that prove it.
+- `parton-axum` serves through its own accept loop (`src/server.rs`): a
+  connection limit (`max_connections`, `PARTON_HTTP_MAX_CONNECTIONS`, 8192;
+  at the limit new connections wait), an idle timeout for connections with
+  no request in flight (`idle_timeout`, `PARTON_HTTP_IDLE_TIMEOUT`, 75 s)
+  that never cuts a running request, an event stream or an upgraded
+  websocket, and `503` for requests still running at `shutdown_timeout`
+  (then `DRAIN_GRACE`, then the rest is closed). An upgraded connection
+  keeps its slot until it closes and is closed when the drain ends (the
+  slot and the cut travel in the socket, `Socket`, which wakes reads and
+  writes separately and counts a server gone without a cut as cut); an
+  h2c websocket waits out the timeout instead (documented). Limits out of
+  range fail `start()`, naming the builder method or the variable. The client address is the
+  axum slice's `ClientIp`, taken from `X-Forwarded-For` only when the peer
+  is in `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, else
+  `TRUSTED_PROXIES`); slices read it rather than parsing the header
+  (auth-local's own `trusted_proxies` / `trust_forwarded_for` still win
+  when set); an `X-Forwarded-For` line that is not text is read as bytes,
+  never dropped (that would make a trusted proxy the client). Keep
+  `tests/hardening.rs` (spoofed header from an untrusted peer ignored, a
+  non-text line, limit, a websocket holding its slot and closed at the
+  drain, a raw upgrade split across two tasks woken in both directions, idle timeout leaving running requests, SSE and websockets alone
+  with the connection still reusable, 503 at the drain deadline with
+  `axum:drain` first, limits out of range failing start) and `server.rs`'s
+  test that a dropped cut sender closes sockets.
+- Redis session tests need the `redis` feature and `REDIS_URL`, and skip
+  without them. Use a throwaway Redis of your own, and remove it afterwards.

@@ -1,0 +1,272 @@
+# Upgrading
+
+parton-rs has no releases: apps (www-api, Manageware, …) pin it by `rev` in
+their `Cargo.toml`. This file lists, newest first, every change that can
+matter to such an app when it moves its `rev` forward: what changed, who is
+affected, and what to do. When you bump across several sections, apply them
+oldest first.
+
+Each section names the pull request and its merge commit on `main`. A `rev`
+at or after that commit has the change.
+
+Sections:
+
+- [sandwich 7042a22 and config sections (#9)](#sandwich-7042a22-and-config-sections-9)
+- [parton-clock (#10)](#parton-clock-10)
+- [parton-axum: client address, connection limit, idle timeout, 503 at the drain (#5, #8)](#parton-axum-client-address-connection-limit-idle-timeout-503-at-the-drain-5-8)
+- [Workflow replay tests (#7)](#workflow-replay-tests-7)
+- [Email and files fakes (#6)](#email-and-files-fakes-6)
+- [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
+
+The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## sandwich 7042a22 and config sections (#9)
+
+Merge `79a3be2`.
+
+**What changed.** The sandwich pin moves to `7042a22` (typed config sections
+and the `sandwich::testing` harness). `parton-temporal`, `parton-spicedb` and
+`parton-sea-orm` read their env-driven settings through sandwich config
+sections that their slices declare, so a bad value fails that slice at load
+(`LoadError::Section`) instead of panicking or being silently replaced by a
+default. Credentials are `Secret<String>`.
+
+| Section | Crate | Variables |
+|---|---|---|
+| `TemporalConfig` (`temporal`) | parton-temporal | `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `PARTON_TEMPORAL_QUEUES`, `PARTON_TEMPORAL_CALL_TIMEOUT`, `PARTON_TEMPORAL_CONNECT_TIMEOUT`, `PARTON_TEMPORAL_WORKER_THREADS` |
+| `SpiceDbConfig` (`spicedb`) | parton-spicedb | `SPICEDB_ENDPOINT`, `SPICEDB_PRESHARED_KEY` (`Secret`), `PARTON_SPICEDB_CONNECT_TIMEOUT` |
+| `DbConfig` (`sea-orm`) | parton-sea-orm | `DATABASE_URL` (`Secret`), `PARTON_DB_CONNECT_TIMEOUT` |
+| `DdlConfig` (`ddl`) | parton-sea-orm | `PARTON_DDL_DEADLINE`, `PARTON_DDL_ALLOW_STALE`, `PARTON_DDL_ALLOW_DOWNGRADE` |
+
+Every existing entry point keeps its name, defaults and "X is not set"
+errors (`TemporalSlice::poll_from_env` / `connect_timeout_value`,
+`QueueSet::from_env`, `SpiceDbSlice::from_env` / `connect_timeout_value`,
+`SeaOrmSlice::connect_timeout_value`, `ddl::set_deadline` /
+`set_allow_stale` / `scoped`). Builder values still beat the environment.
+
+New: `SeaOrmSlice::from_env`, `SpiceDbSlice::from_config`,
+`TemporalSlice::poll_from_config(&TemporalConfig)`, `ddl::env_config` and
+`parton_sea_orm::config::read_setting`.
+
+**Behaviour changes** (from the PR). Only values that were invalid before
+behave differently. Every valid value keeps its meaning.
+
+| Variable | Before | Now |
+|---|---|---|
+| `PARTON_DDL_DEADLINE` | an invalid value was ignored and 30 s used silently | load error for `SeaOrmSlice` (an error from `ensure_at_start` / `run_at_start` when no slice loaded the section) |
+| `PARTON_DDL_ALLOW_STALE`, `PARTON_DDL_ALLOW_DOWNGRADE` | any value other than `1`/`true`/`yes`/`on` meant `false` (so did `maybe`) | `0`/`false`/`no`/`off` mean `false`; anything else is an error. Unset or empty still means `false`. The policy is fail-closed, so a typo is now an error rather than a silent "no" |
+| `PARTON_*_CONNECT_TIMEOUT`, `PARTON_TEMPORAL_CALL_TIMEOUT` | an invalid value was an error at `INITIALIZE` / `poll_from_env`; `1h` was refused | an invalid value is an error at load (the slice's `LoadReport` failure); `1h` / `7d` are accepted; zero is still refused |
+| `PARTON_TEMPORAL_WORKER_THREADS` | an empty or whitespace value was an error | it is unset |
+| Any `TemporalConfig` variable in an app that configures `TemporalSlice` in code and never calls `poll_from_env` | `PARTON_TEMPORAL_QUEUES` / `_CALL_TIMEOUT` / `_WORKER_THREADS` were never read, so a bad value was ignored | `TemporalSlice` declares the section, so every field is checked at load and a bad value fails the slice (fail-closed) |
+| A jam's `with_env` for the queue settings (`PARTON_TEMPORAL_QUEUES`, `_CALL_TIMEOUT`, `_WORKER_THREADS`) | (no jam environment before) | checked at load, applied only through `poll_from_env` (the process) or `poll_from_config(&loaf.section::<TemporalConfig>()?)`; on its own it changes nothing. The connect timeout is applied from the jam at `INITIALIZE` |
+| A jam's `with_env("PARTON_DDL_*")` | (no jam environment before) | checked at load, never applied: the startup DDL reads the process environment only, as before this PR |
+| Error text | `PARTON_X: not a duration …` | config section `<name>`: `PARTON_X` has an invalid value "…": expected a duration above zero … (secrets are never printed) |
+
+**Who is affected.** Every app: it must build against sandwich `7042a22`.
+Apps whose deployments set any variable above to a value that was invalid
+before (a typo in `PARTON_DDL_ALLOW_STALE`, `maybe`, a malformed duration)
+now fail to load where they used to start.
+
+**What to do.**
+
+1. Pin sandwich to the same `rev` as parton-rs (`7042a22`) in your
+   workspace (`7042a22c6aafa09654b74b7869fc83d7af61e394`), or the two
+   sandwich versions won't unify. If your app reads
+   its own settings, consider sandwich config sections for them too.
+2. Check every deployment's values for the variables in the table: start
+   the app once per environment (or run `parton-server slices`, which loads
+   without connecting, see #4) and look for `LoadError::Section` failures.
+3. Code that matched on the old error text (`PARTON_X: not a duration`)
+   must match the new text, or better, the `LoadReport` failure.
+4. Tests that set these variables with `std::env::set_var` should use
+   `Jam::with_env(s)` / `isolated_env` instead; the DDL policy is set with
+   `ddl::scoped` / `set_deadline` / `set_allow_stale`, never through
+   `with_env` (a jam's `PARTON_DDL_*` is checked but not applied).
+
+**What to search for:** `sandwich` `rev =` in `Cargo.toml`;
+`PARTON_DDL_`, `PARTON_TEMPORAL_`, `_CONNECT_TIMEOUT` in deployment
+manifests; `not a duration` in code and tests; `set_var(` in tests.
+
+---
+
+## parton-clock (#10)
+
+Merge `42593ae`.
+
+**What changed.** A new crate, `parton-clock` (not a slice), is the one time
+source for every time-based security rule: temporalize's signed context
+`iat` / `exp`, auth-local's reset tokens, rate-limit windows and local
+session end, axum-oauth's session end, idle timeout, login-flow limit and
+step-up check, and the files store's presigned URL expiry. Slices take
+`.clock(..)` (`TemporalizeSlice`, its signer, `AuthLocalSlice`,
+`OAuthSlice`, `Store`), else the app's clock (`Jam::context(clock)`), else
+the system clock. New in axum-oauth: `SessionUser::active_at`,
+`session_clock(loaf)` and `begin_session_in(loaf, …)`.
+
+**Who is affected.** Production apps change nothing: with no clock set they
+get the system clock, and a missing clock never fails a load. Affected are:
+
+- apps with a login slice of their own that calls `begin_session` /
+  `begin_session_with` (those stamp on system time);
+- tests that forged timestamps or slept to make something expire.
+
+**What to do.**
+
+- A login slice of your own: log in through
+  `parton_axum_oauth::begin_session_in(loaf, handle, user)` so the session's
+  activity time and its idle check share the OAuth slice's clock.
+- Tests: set one clock on the jam (`Jam::context(FakeClock::new(..).clock())`)
+  and move it with `travel` / `travel_to` / `freeze` / `resume` instead of
+  sleeping. Give auth-local its own `.clock(..)` only if the OAuth slice has
+  the same one; without its own, auth-local follows `session_clock`.
+- A `FakeClock` is only ever made explicitly; don't build one from an
+  environment variable.
+
+**What to search for:** `begin_session(`, `begin_session_with(`,
+`tokio::time::sleep` / `std::thread::sleep` in expiry tests,
+`SystemTime::now()` in your own security checks.
+
+---
+
+## parton-axum: client address, connection limit, idle timeout, 503 at the drain (#5, #8)
+
+Merges `33852ce` (#5) and `7cb8f60` (#8). Pin at or after `7cb8f60` to get
+both.
+
+**What changed.**
+
+| | Before | Now |
+|---|---|---|
+| Client address | each slice read `X-Forwarded-For` itself (auth-local had `trusted_proxies` / `trust_forwarded_for`) | the axum slice puts a `ClientIp` on every request (also an extractor): the peer, or, when the peer is in `AxumSlice::trusted_proxies` (`PARTON_TRUSTED_PROXIES`, else `TRUSTED_PROXIES`), the rightmost `X-Forwarded-For` entry that is not a trusted proxy. A header from any other peer is ignored |
+| Connections | no limit | at most `max_connections` at once (default 8192, `PARTON_HTTP_MAX_CONNECTIONS`, `0` = no limit); at the limit new connections wait to be accepted. A websocket keeps its slot until it closes |
+| Idle connections | kept open | closed after `idle_timeout` with no request in flight (default 75 s, `PARTON_HTTP_IDLE_TIMEOUT` in seconds, `0` = off, at most 7 days). A running request, an event stream or a websocket is never idle |
+| Shutdown | requests still running at `shutdown_timeout` (30 s) were aborted: the connection dropped with no response | they get `503` with `Connection: close` if their response hasn't started, then `DRAIN_GRACE` (1 s), then the rest is closed; upgraded connections are closed when the drain ends. An h2c websocket instead holds its connection until `shutdown_timeout` + `DRAIN_GRACE` |
+| Bad limits | (none) | a value that doesn't parse or is out of range fails `start()`, naming the builder method (`AxumSlice::max_connections` / `idle_timeout`) or the variable |
+
+auth-local picks the address its rate limits count in this order:
+`AuthLocalSlice::trusted_proxies` when not empty, then
+`trust_forwarded_for`, then the axum slice's `ClientIp`, then the peer.
+`parton_auth_local::{Cidr, CidrError}` and `parton_auth_local::proxy::Cidr`
+are now re-exports of parton-axum's types. Neither auth-local builder is
+deprecated.
+
+**Who is affected.**
+
+- Apps behind a load balancer or reverse proxy: without `trusted_proxies`
+  every client has the proxy's address in `ClientIp` (and in auth-local's
+  rate limits, unless auth-local is configured itself).
+- Apps whose environment already has `TRUSTED_PROXIES` (for their own use):
+  the axum slice now reads it when `PARTON_TRUSTED_PROXIES` is unset.
+- Apps with more than 8192 concurrent connections per process (long-lived
+  event streams or websockets count), or clients that rely on keeping an
+  idle connection open more than 75 s.
+- Apps that parse `X-Forwarded-For` themselves.
+- Clients that treated a cut connection at shutdown differently from a
+  `503`.
+
+**What to do.**
+
+1. Behind a proxy, set the proxy's CIDR blocks once, on the axum slice
+   (`.trusted_proxies(Cidr::parse_list(..)?)` or `PARTON_TRUSTED_PROXIES`).
+   The blocks must contain only the proxies. You can then drop auth-local's
+   own `trusted_proxies` / `trust_forwarded_for`; if you keep them, they
+   still win for auth-local.
+2. Check what `TRUSTED_PROXIES` holds in each deployment, if it is set.
+3. Read the client address from `ClientIp` (extractor, or
+   `ClientIp::from_extensions`) instead of parsing `X-Forwarded-For`.
+4. Size `max_connections` / `idle_timeout` (builder or variable) if the
+   defaults don't fit; `0` turns either off. Keep the load balancer's idle
+   timeout below the app's (75 s by default) so it never reuses a
+   connection the app just closed.
+
+**What to search for:** `X-Forwarded-For`, `x-forwarded-for`,
+`trusted_proxies`, `trust_forwarded_for`, `TRUSTED_PROXIES`, `Cidr`.
+
+---
+
+## Workflow replay tests (#7)
+
+Merge `b14845e`.
+
+**What changed.** Every workflow parton registers has committed histories
+(`tests/histories/*.json`) replayed offline in `tests/replay.rs`, so a
+change that would break running workflows fails a plain `cargo test`.
+parton-temporal has a `replay` feature (`parton_temporal::replay::Replay`,
+`record_from_env`) and a `WorkflowRegistry` trait (not behind the feature).
+Each slice that registers workflows now does it through one public
+`register_workflows<R: WorkflowRegistry>` (parton-email, parton-workflows,
+parton-auth-local), used by both its worker and its replay test.
+Histories are recorded only when `PARTON_RECORD_HISTORIES=<dir>` is set,
+and only with an explicit `TEMPORAL_NAMESPACE`. No workflow logic changed.
+docs/specifications.md §6.5 says which workflow changes are safe while runs
+are in flight.
+
+**Who is affected.** No app needs to change. Apps with workflows of their
+own can use the same helper.
+
+**What to do (optional).**
+
+- Register your workflows through a `register_workflows<R: WorkflowRegistry>`
+  of your own, call it from your `TEMPORAL_WORKER` handler, and replay
+  recorded histories against it in a test (`parton-temporal` with
+  `features = ["replay"]` as a dev-dependency).
+- Record histories with `PARTON_RECORD_HISTORIES` against a namespace of
+  your own; re-record only for a deliberate, incompatible change, never to
+  make a failing replay pass (use `ctx.patched` or a new workflow type).
+
+**What to search for:** `register_workflow::<` in your own slices.
+
+---
+
+## Email and files fakes (#6)
+
+Merge `3b6c723`.
+
+**What changed.**
+
+- parton-email: a `Transport` seam (`Smtp` | `Recording`).
+  `EmailSlice::fake()` / `.transport(..)` choose a `RecordingMailer`, which
+  `.recording()` hands back (assertions `sent`, `sent_to`, `assert_sent`,
+  `assert_sent_count`, `assert_nothing_sent`; `fail_next`, `reject_next`).
+  The work of the `parton.email.send` / `parton.email.markFailed` activities
+  is now in public `deliver(loaf, id)` and `fail(loaf, id, reason)`, and
+  `send_queued(loaf)` sends every queued email without Temporal. Activity
+  names, inputs, outputs and workflows are unchanged.
+- parton-files: an in-memory `Store` (`Store::memory()`,
+  `FilesSlice::memory()` / `with_store`) whose presigned URLs are signed and
+  can be resolved in tests (`Store::resolve_presigned`). The S3 path is
+  unchanged.
+
+A fake is chosen only by an explicit builder call, never by an environment
+variable or a default.
+
+**Who is affected.** No app needs to change; production keeps
+`SmtpConfig::from_env` / `.smtp(..)` and S3.
+
+**What to do (optional).** In plain `cargo test`, use `EmailSlice::fake()`
+and `FilesSlice::memory()` instead of a MailHog / RustFS, and keep any live
+tests you have.
+
+---
+
+## parton-cli `slices` / `events` (#4)
+
+Merge `821eed5`.
+
+**What changed.** `CliSlice` adds two subcommands answered after parsing
+and before `initialize` (nothing connects): `slices [--json]` (loaded slices
+in dependency order, then every load failure; exit 1 if any failed) and
+`events [EVENT] [--json]` (each event's handlers in call order). The two
+names are reserved: if a slice adds a `slices` or `events` subcommand
+through `CLI_CONFIGURE`, `CliSlice::command` fails with "the subcommand
+`…` is reserved for parton-cli's introspection". Every other command
+behaves as before.
+
+**Who is affected.** Apps with a CLI subcommand named `slices` or `events`.
+
+**What to do.** Rename that subcommand. Otherwise nothing; `parton-server
+slices` is a quick way to check a deployment's configuration loads (see #9).
+
+**What to search for:** `Command::new("slices")`, `Command::new("events")`.
