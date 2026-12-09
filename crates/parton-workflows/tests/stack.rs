@@ -311,6 +311,8 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         username: Some("lee".into()),
         roles: vec![],
         expires_at: None,
+        auth_time: None,
+        acr: None,
         source: Default::default(),
         claims: json!({"sub": "kc-456"}),
     };
@@ -666,6 +668,8 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         username: Some("nine".into()),
         roles: vec![],
         expires_at: None,
+        auth_time: None,
+        acr: None,
         source: Default::default(),
         claims: json!({"sub": "kc-l9", "email_verified": true}),
     };
@@ -682,6 +686,8 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         username: Some("ten".into()),
         roles: vec![],
         expires_at: None,
+        auth_time: None,
+        acr: None,
         source: Default::default(),
         claims: json!({"sub": "kc-l10", "email_verified": false}),
     };

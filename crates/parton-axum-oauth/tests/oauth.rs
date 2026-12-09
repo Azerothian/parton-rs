@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use axum::extract::{Form, Query, State};
 use axum::http::header::{AUTHORIZATION, COOKIE, LOCATION, SET_COOKIE, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -16,7 +17,11 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use parton_axum::{AxumSlice, HttpError, MemoryStore, HTTP_ROUTES};
-use parton_axum_oauth::{AuthUser, MaybeAuthUser, OAuthSlice, OAUTH_LOGIN};
+use parton_axum_oauth::{
+    AuthRejection, AuthSource, AuthUser, BearerVerifier, BoxFuture, ClientConfig, MaybeAuthUser,
+    OAuthError, OAuthSlice, ProviderResolver, RefreshConfig, SessionBackend, SessionHandle,
+    OAUTH_AUTHENTICATE, OAUTH_LOGIN,
+};
 use sandwich::{slice, Error, Jam, Loaf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -53,6 +58,13 @@ impl SigningKey {
     }
 
     fn sign(&self, claims: &Value) -> String {
+        #[cfg(all(feature = "aws-lc-rs", feature = "rust-crypto"))]
+        {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| {
+                let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+            });
+        }
         let mut h = Header::new(Algorithm::ES256);
         h.kid = Some(self.kid.clone());
         jsonwebtoken::encode(&h, claims, &self.encoding).unwrap()
@@ -85,6 +97,9 @@ struct Grant {
     challenge: String,
     redirect_uri: String,
     person: Person,
+    client_id: String,
+    acr_values: Option<String>,
+    max_age: Option<String>,
 }
 
 struct Idp {
@@ -94,11 +109,35 @@ struct Idp {
     next: Mutex<Person>,
     /// Basic-auth credentials seen by the token endpoint.
     token_auth: Mutex<Vec<String>>,
+    /// Extra audiences to include in ID tokens (and whether to omit `azp`).
+    id_token_extra_aud: Mutex<Option<(Vec<String>, bool)>>,
+    /// Active rotating refresh tokens -> subject.
+    refresh_tokens: Mutex<HashMap<String, String>>,
+    /// `expires_in` returned on token responses.
+    access_ttl: Mutex<u64>,
+    /// Number of refresh exchanges completed.
+    refresh_count: Mutex<usize>,
+    /// Tokens revoked via `/revoke`.
+    revoked_tokens: Mutex<Vec<String>>,
+    /// Omit `name`/`email` from the ID token (to test UserInfo fallback).
+    omit_profile_in_id_token: Mutex<bool>,
+    /// Override `sub` returned by `/userinfo`.
+    userinfo_sub_override: Mutex<Option<String>>,
+    /// Discovery fetch count.
+    discovery_count: Mutex<usize>,
+    /// Override `auth_time` in issued ID tokens (for testing stale step-up).
+    auth_time_override: Mutex<Option<u64>>,
+    /// Override `acr` in issued ID tokens (for testing wrong step-up acr).
+    acr_override: Mutex<Option<String>>,
 }
 
 impl Idp {
     async fn start() -> Arc<Idp> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(listener).await
+    }
+
+    async fn start_on(listener: tokio::net::TcpListener) -> Arc<Idp> {
         let issuer = format!("http://{}/realms/test", listener.local_addr().unwrap());
         let idp = Arc::new(Idp {
             issuer,
@@ -110,6 +149,16 @@ impl Idp {
                 roles: vec!["admin".into()],
             }),
             token_auth: Mutex::new(Vec::new()),
+            id_token_extra_aud: Mutex::new(None),
+            refresh_tokens: Mutex::new(HashMap::new()),
+            access_ttl: Mutex::new(300),
+            refresh_count: Mutex::new(0),
+            revoked_tokens: Mutex::new(Vec::new()),
+            omit_profile_in_id_token: Mutex::new(false),
+            userinfo_sub_override: Mutex::new(None),
+            discovery_count: Mutex::new(0),
+            auth_time_override: Mutex::new(None),
+            acr_override: Mutex::new(None),
         });
         let app = Router::new()
             .route(
@@ -119,6 +168,8 @@ impl Idp {
             .route("/realms/test/jwks", get(jwks))
             .route("/realms/test/authorize", get(authorize))
             .route("/realms/test/token", post(token))
+            .route("/realms/test/revoke", post(revoke))
+            .route("/realms/test/userinfo", get(userinfo))
             .with_state(idp.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
         idp
@@ -148,6 +199,7 @@ impl Idp {
 }
 
 async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    *idp.discovery_count.lock().unwrap() += 1;
     let i = &idp.issuer;
     Json(json!({
         "issuer": i,
@@ -155,6 +207,32 @@ async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
         "token_endpoint": format!("{i}/token"),
         "jwks_uri": format!("{i}/jwks"),
         "end_session_endpoint": format!("{i}/logout"),
+        "revocation_endpoint": format!("{i}/revoke"),
+        "userinfo_endpoint": format!("{i}/userinfo"),
+    }))
+}
+
+async fn revoke(State(idp): State<Arc<Idp>>, Form(f): Form<HashMap<String, String>>) -> StatusCode {
+    if let Some(tok) = f.get("token") {
+        idp.refresh_tokens.lock().unwrap().remove(tok);
+        idp.revoked_tokens.lock().unwrap().push(tok.clone());
+    }
+    StatusCode::OK
+}
+
+async fn userinfo(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    let person = idp.next.lock().unwrap().clone();
+    let sub = idp
+        .userinfo_sub_override
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or(person.sub);
+    Json(json!({
+        "sub": sub,
+        "name": person.name,
+        "email": "userinfo@example.com",
+        "preferred_username": "ada-ui",
     }))
 }
 
@@ -178,7 +256,7 @@ async fn authorize(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     assert_eq!(q["response_type"], "code");
-    assert_eq!(q["client_id"], "my-app");
+    assert!(!q["client_id"].is_empty());
     assert_eq!(q["code_challenge_method"], "S256");
     assert!(q["scope"].split(' ').any(|s| s == "openid"));
     let code = random(16);
@@ -189,6 +267,9 @@ async fn authorize(
             challenge: q["code_challenge"].clone(),
             redirect_uri: q["redirect_uri"].clone(),
             person: idp.next.lock().unwrap().clone(),
+            client_id: q["client_id"].clone(),
+            acr_values: q.get("acr_values").cloned(),
+            max_age: q.get("max_age").cloned(),
         },
     );
     let mut to = url::Url::parse(&q["redirect_uri"]).unwrap();
@@ -208,6 +289,40 @@ async fn token(
         let creds = String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap();
         idp.token_auth.lock().unwrap().push(creds);
     }
+    if f.get("grant_type").map(String::as_str) == Some("refresh_token") {
+        let Some(rt) = f.get("refresh_token") else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_request"})),
+            )
+                .into_response();
+        };
+        // Rotating single-use refresh token: racing refreshes fail with invalid_grant.
+        let Some(sub) = idp.refresh_tokens.lock().unwrap().remove(rt) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_grant"})),
+            )
+                .into_response();
+        };
+        *idp.refresh_count.lock().unwrap() += 1;
+        let new_rt = random(16);
+        idp.refresh_tokens
+            .lock()
+            .unwrap()
+            .insert(new_rt.clone(), sub.clone());
+        let ttl = *idp.access_ttl.lock().unwrap();
+        let access_token = idp.key().sign(&json!({
+            "iss": idp.issuer, "sub": sub, "aud": "account", "exp": now() + ttl,
+        }));
+        return Json(json!({
+            "access_token": access_token,
+            "refresh_token": new_rt,
+            "expires_in": ttl,
+            "token_type": "Bearer",
+        }))
+        .into_response();
+    }
     let Some(grant) = idp.grants.lock().unwrap().remove(&f["code"]) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -225,18 +340,55 @@ async fn token(
     }
     let p = grant.person;
     let key = idp.key();
-    let id_token = key.sign(&json!({
-        "iss": idp.issuer, "sub": p.sub, "aud": "my-app", "azp": "my-app",
+    let mut id_claims = json!({
+        "iss": idp.issuer, "sub": p.sub, "aud": grant.client_id, "azp": grant.client_id,
         "exp": now() + 300, "iat": now(), "nonce": grant.nonce,
         "name": p.name, "email": "ada@example.com",
-    }));
+    });
+    if grant.max_age.as_deref() == Some("0") {
+        let auth_time = idp.auth_time_override.lock().unwrap().unwrap_or_else(now);
+        id_claims["auth_time"] = json!(auth_time);
+    }
+    if let Some(acr) = idp
+        .acr_override
+        .lock()
+        .unwrap()
+        .clone()
+        .or(grant.acr_values)
+    {
+        id_claims["acr"] = json!(acr);
+    }
+    if *idp.omit_profile_in_id_token.lock().unwrap() {
+        let obj = id_claims.as_object_mut().unwrap();
+        obj.remove("name");
+        obj.remove("email");
+    }
+    if let Some((auds, omit_azp)) = idp.id_token_extra_aud.lock().unwrap().clone() {
+        id_claims["aud"] = json!(auds);
+        if omit_azp {
+            id_claims.as_object_mut().unwrap().remove("azp");
+        }
+    }
+    let id_token = key.sign(&id_claims);
+    let ttl = *idp.access_ttl.lock().unwrap();
+    let refresh_token = random(16);
+    idp.refresh_tokens
+        .lock()
+        .unwrap()
+        .insert(refresh_token.clone(), p.sub.clone());
     // like Keycloak: roles only in the access token, whose aud is "account"
     let access_token = key.sign(&json!({
-        "iss": idp.issuer, "sub": p.sub, "aud": "account", "exp": now() + 300,
+        "iss": idp.issuer, "sub": p.sub, "aud": "account", "exp": now() + ttl,
         "realm_access": {"roles": p.roles},
     }));
-    Json(json!({"id_token": id_token, "access_token": access_token, "token_type": "Bearer"}))
-        .into_response()
+    Json(json!({
+        "id_token": id_token,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_in": ttl,
+        "token_type": "Bearer",
+    }))
+    .into_response()
 }
 
 // ----- the app under test ----------------------------------------------------------
@@ -249,7 +401,9 @@ impl Api {
     async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
         Ok(r.route("/private", get(private))
             .route("/admin", get(admin))
-            .route("/maybe", get(maybe)))
+            .route("/maybe", get(maybe))
+            .route("/local-login", post(local_login))
+            .route("/local-user", get(local_user)))
     }
 
     /// Refuses `banned`, and tags everyone else.
@@ -270,6 +424,54 @@ async fn private(user: AuthUser) -> String {
 async fn admin(user: AuthUser) -> Result<&'static str, HttpError> {
     user.require_role("admin")?;
     Ok("welcome, admin")
+}
+
+/// What `parton-auth-local` does at a password login: the request's session
+/// (whichever backend keeps it), logged in through `begin_session_with`.
+async fn local_login(State(loaf): State<Loaf>, parts: Parts) -> Response {
+    let session = parton_axum_oauth::request_session(&loaf, &parts)
+        .await
+        .unwrap()
+        .expect("a session");
+    let expires = now() + 3600;
+    let user = AuthUser {
+        subject: "local:7".into(),
+        name: Some("Local".into()),
+        email: None,
+        username: Some("local".into()),
+        roles: vec![],
+        expires_at: Some(expires),
+        auth_time: Some(now()),
+        acr: None,
+        source: AuthSource::Session,
+        claims: json!({"sub": "local:7", "parton:auth": "local"}),
+    };
+    parton_axum_oauth::begin_session_with(
+        session.as_ref(),
+        parton_axum_oauth::SessionUser::new(user, expires),
+    )
+    .await
+    .unwrap();
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    session.apply_to_response(&mut res);
+    res
+}
+
+/// What `parton-auth-local`'s layer reads: the session's user, if live.
+async fn local_user(State(loaf): State<Loaf>, parts: Parts) -> String {
+    let Some(session) = parton_axum_oauth::request_session(&loaf, &parts)
+        .await
+        .unwrap()
+    else {
+        return "no session".into();
+    };
+    match parton_axum_oauth::session_user(&loaf, session.as_ref())
+        .await
+        .unwrap()
+    {
+        Some(s) => s.user.subject,
+        None => "none".into(),
+    }
 }
 
 async fn maybe(MaybeAuthUser(user): MaybeAuthUser) -> String {
@@ -360,15 +562,24 @@ impl App {
         (res.status().as_u16(), res.text().await.unwrap())
     }
 
-    /// Start a login: (the session cookie holding the login in progress,
-    /// the callback URL the provider sends the browser to).
-    async fn start_login(&self, return_to: &str) -> (String, String) {
+    /// Start a login, optionally reusing an existing browser session cookie.
+    async fn start_login_with_cookie(
+        &self,
+        return_to: &str,
+        cookie: Option<&str>,
+    ) -> (String, String) {
+        let headers: Vec<(&str, &str)> = cookie.into_iter().map(|c| ("cookie", c)).collect();
         let start = self
-            .get(&format!("/auth/login?return_to={return_to}"), &[])
+            .get(&format!("/auth/login?return_to={return_to}"), &headers)
             .await;
         assert_eq!(start.status(), StatusCode::SEE_OTHER);
-        let cookie = cookie_pairs(&start);
-        assert!(cookie.starts_with("parton.sid="), "{cookie}");
+        let new_cookie = cookie_pairs(&start);
+        let effective_cookie = if new_cookie.is_empty() {
+            cookie.unwrap().to_owned()
+        } else {
+            assert!(new_cookie.starts_with("parton.sid="), "{new_cookie}");
+            new_cookie
+        };
         let to_idp = location(&start);
         assert!(
             to_idp.starts_with(&format!("{}/authorize?", self.idp.issuer)),
@@ -380,7 +591,13 @@ impl App {
             callback.starts_with(&self.url("/auth/callback?")),
             "{callback}"
         );
-        (cookie, callback)
+        (effective_cookie, callback)
+    }
+
+    /// Start a login: (the session cookie holding the login in progress,
+    /// the callback URL the provider sends the browser to).
+    async fn start_login(&self, return_to: &str) -> (String, String) {
+        self.start_login_with_cookie(return_to, None).await
     }
 
     async fn callback(&self, url: &str, cookie: Option<&str>) -> reqwest::Response {
@@ -616,6 +833,10 @@ async fn browser_login_sets_a_session_and_logout_ends_it() {
     assert_eq!(me["subject"], "user-1");
     assert_eq!(me["email"], "ada@example.com");
     assert!(me["expires_at"].as_u64().unwrap() > now() + 8 * 3600 - 60);
+    assert!(
+        me.get("claims").is_none(),
+        "raw protocol claims must not leak on /auth/me: {me}"
+    );
 
     // logout is POST only: a GET (a link or an image on another site, which
     // the SameSite=Lax cookie goes with) and a form POST are refused
@@ -657,7 +878,9 @@ async fn browser_login_sets_a_session_and_logout_ends_it() {
 #[tokio::test]
 async fn logout_ends_the_provider_session_when_configured() {
     let app = app(|o, a| with_login(o, a).after_logout("http://app.example/bye")).await;
-    let out = app.post_json("/auth/logout", &[]).await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    let out = app.post_json("/auth/logout", &[("cookie", &cookie)]).await;
     let to = url::Url::parse(&location(&out)).unwrap();
     assert_eq!(
         to.as_str().split('?').next().unwrap(),
@@ -666,10 +889,17 @@ async fn logout_ends_the_provider_session_when_configured() {
     let q: HashMap<_, _> = to.query_pairs().into_owned().collect();
     assert_eq!(q["client_id"], "my-app");
     assert_eq!(q["post_logout_redirect_uri"], "http://app.example/bye");
+    assert!(
+        q.get("id_token_hint").is_some_and(|h| !h.is_empty()),
+        "logged-in logout should include id_token_hint: {q:?}"
+    );
     // a script asks for JSON and navigates there itself
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
     let out = app
         .http
         .post(app.url("/auth/logout"))
+        .header("cookie", &cookie)
         .header("x-requested-with", "fetch")
         .header("accept", "application/json")
         .send()
@@ -677,7 +907,80 @@ async fn logout_ends_the_provider_session_when_configured() {
         .unwrap();
     assert_eq!(out.status(), StatusCode::OK);
     let body: Value = out.json().await.unwrap();
-    assert_eq!(body["redirect"].as_str(), Some(to.as_str()));
+    let to = url::Url::parse(body["redirect"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        to.as_str().split('?').next().unwrap(),
+        format!("{}/logout", app.idp.issuer)
+    );
+    let q: HashMap<_, _> = to.query_pairs().into_owned().collect();
+    assert_eq!(q["post_logout_redirect_uri"], "http://app.example/bye");
+    assert!(q.get("id_token_hint").is_some_and(|h| !h.is_empty()));
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        401
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn allow_get_logout_and_disable_me_options() {
+    let app = app(|o, a| with_login(o, a).allow_get_logout(true).disable_me()).await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    assert_eq!(
+        app.get("/auth/me", &[("cookie", &cookie)]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // an opted-in GET still needs a header no other site can send: a link
+    // or an image (which the SameSite=Lax cookie goes with) is refused
+    let out = app.get("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(out.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        200,
+        "still logged in"
+    );
+    let out = app
+        .get(
+            "/auth/logout",
+            &[("cookie", &cookie), ("x-requested-with", "fetch")],
+        )
+        .await;
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        401
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_tab_login_and_multi_audience_azp_validation() {
+    let app = app(with_login).await;
+
+    // Two tabs start login concurrently in the same browser session; both callbacks succeed.
+    let (cookie, cb_a) = app.start_login_with_cookie("/private", None).await;
+    let (cookie_b, cb_b) = app.start_login_with_cookie("/admin", Some(&cookie)).await;
+    assert_eq!(cookie, cookie_b);
+    let res_a = app.callback(&cb_a, Some(&cookie)).await;
+    assert_eq!(res_a.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&res_a), "/private");
+    let res_b = app.callback(&cb_b, Some(&cookie_pairs(&res_a))).await;
+    assert_eq!(res_b.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&res_b), "/admin");
+
+    // Multi-audience ID token without `azp` is rejected (OIDC Core §3.1.3.7).
+    *app.idp.id_token_extra_aud.lock().unwrap() =
+        Some((vec!["my-app".into(), "other-app".into()], true));
+    let (_, refused) = app.login("/").await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    // Multi-audience ID token with matching `azp` succeeds.
+    *app.idp.id_token_extra_aud.lock().unwrap() =
+        Some((vec!["my-app".into(), "other-app".into()], false));
+    let (_, ok) = app.login("/").await;
+    assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+
     app.loaf.shutdown().await.unwrap();
 }
 
@@ -904,6 +1207,28 @@ async fn discovery_problems_fail_start() {
     let e = loaf.start().await.unwrap_err();
     assert!(e.to_string().contains("issuer"), "{e}");
     loaf.shutdown().await.unwrap();
+
+    // the default HTTP client does not follow redirects on discovery
+    let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_issuer = format!("http://{}/realms/r", redir_listener.local_addr().unwrap());
+    let target = format!("{}/.well-known/openid-configuration", idp.issuer);
+    let redir_app = Router::new().route(
+        "/realms/r/.well-known/openid-configuration",
+        get(move || {
+            let target = target.clone();
+            async move { Redirect::temporary(&target) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(redir_listener, redir_app).await });
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .slice(OAuthSlice::new(redir_issuer, "my-app"))
+        .load()
+        .await
+        .unwrap();
+    let e = loaf.start().await.unwrap_err();
+    assert!(e.to_string().contains("OpenID discovery failed"), "{e}");
+    loaf.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -940,4 +1265,947 @@ fn config_is_validated() {
     assert!(OAuthSlice::new("i", "c").login("ftp://x/cb").is_err());
     let s = OAuthSlice::new("i", "c").login("https://app/cb").unwrap();
     assert!(s.login_enabled());
+}
+
+// ----- session lifecycle & discovery -----------------------------------------------
+
+#[tokio::test]
+async fn token_refresh_single_flight_revocation_and_backchannel_logout() {
+    let app = app(|o, a| {
+        with_login(o, a).token_refresh(RefreshConfig {
+            margin: Duration::from_secs(30),
+            backchannel_logout: true,
+        })
+    })
+    .await;
+    // Short access token TTL so the very next request triggers a refresh.
+    *app.idp.access_ttl.lock().unwrap() = 5;
+    let (_, done) = app.login("/").await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let cookie = cookie_pairs(&done);
+
+    // Next refresh returns a longer-lived token; fire 4 concurrent requests to
+    // prove the per-session lock serializes rotating refresh tokens cleanly.
+    *app.idp.access_ttl.lock().unwrap() = 600;
+    let call = || async { app.get("/private", &[("cookie", &cookie)]).await.status() };
+    let (r1, r2, r3, r4) = tokio::join!(call(), call(), call(), call());
+    assert_eq!([r1, r2, r3, r4], [200, 200, 200, 200]);
+    assert_eq!(
+        *app.idp.refresh_count.lock().unwrap(),
+        1,
+        "concurrent requests must share a single refresh exchange"
+    );
+
+    // Back-channel logout revokes the refresh token at the provider.
+    let out = app.post_json("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        app.idp.revoked_tokens.lock().unwrap().len(),
+        1,
+        "logout should revoke the stored refresh token"
+    );
+
+    // Remote revocation: clear all refresh tokens at the IDP, then expire access.
+    *app.idp.access_ttl.lock().unwrap() = 5;
+    let (_, done2) = app.login("/").await;
+    let cookie2 = cookie_pairs(&done2);
+    app.idp.refresh_tokens.lock().unwrap().clear();
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie2)]).await.status(),
+        401,
+        "revoked refresh token ends the local session"
+    );
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_timeout_expires_inactive_sessions() {
+    let app = app(|o, a| with_login(o, a).idle_timeout(Duration::from_secs(1))).await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        401,
+        "session should expire after idle timeout"
+    );
+    app.loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lazy_discovery_recovers_when_provider_appears_and_refreshes_metadata() {
+    // Pick an unbound port, then drop the listener so initial discovery fails.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let idp_addr = probe.local_addr().unwrap();
+    drop(probe);
+    let issuer = format!("http://{idp_addr}/realms/test");
+
+    let app_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(app_listener))
+        .slice(
+            OAuthSlice::new(&issuer, "my-app")
+                .lazy_discovery(true)
+                .metadata_ttl(Some(Duration::from_millis(50))),
+        )
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    assert!(!loaf.get::<OAuthSlice>().unwrap().is_ready());
+
+    // While IDP is down, requests get 503.
+    let res = reqwest::get(format!("http://{app_addr}/private"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Bring up the IDP on that exact port: lazy discovery now succeeds.
+    let idp_listener = tokio::net::TcpListener::bind(idp_addr).await.unwrap();
+    let idp = Idp::start_on(idp_listener).await;
+    let tok = idp.access_token("my-app", 300, &["admin"]);
+    let http = reqwest::Client::new();
+    let ok = http
+        .get(format!("http://{app_addr}/private"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(loaf.get::<OAuthSlice>().unwrap().is_ready());
+    let first_count = *idp.discovery_count.lock().unwrap();
+    assert!(first_count >= 1);
+
+    // After metadata_ttl elapses, the next request refreshes discovery metadata.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let ok2 = http
+        .get(format!("http://{app_addr}/private"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok2.status(), StatusCode::OK);
+    assert!(
+        *idp.discovery_count.lock().unwrap() > first_count,
+        "metadata_ttl should trigger re-discovery"
+    );
+
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fetch_userinfo_and_custom_role_extractor() {
+    let app = app(|o, a| {
+        with_login(o, a)
+            .fetch_userinfo(true)
+            .role_extractor(|claims, extra, _| {
+                let mut out = Vec::new();
+                for src in [Some(claims), extra].into_iter().flatten() {
+                    if let Some(arr) = src.get("groups").and_then(Value::as_array) {
+                        out.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                }
+                out
+            })
+    })
+    .await;
+    *app.idp.omit_profile_in_id_token.lock().unwrap() = true;
+    let (_, done) = app.login("/").await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let cookie = cookie_pairs(&done);
+    let me: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["name"], "Ada");
+    assert_eq!(me["email"], "userinfo@example.com");
+    assert_eq!(me["username"], "ada-ui");
+
+    // Custom role_extractor picks up `groups` on bearer tokens too.
+    let tok = app.idp.key().sign(&json!({
+        "iss": app.idp.issuer, "sub": "u-groups", "aud": "my-app",
+        "exp": now() + 300, "groups": ["admin", "ops"],
+    }));
+    assert_eq!(app.bearer("/admin", &tok).await.0, 200);
+
+    // Mismatched `sub` from UserInfo must refuse login (OIDC Core §5.3.4).
+    *app.idp.userinfo_sub_override.lock().unwrap() = Some("someone-else".into());
+    let (_, bad) = app.login("/").await;
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+// ----- extensibility: multi-tenant, step-up, bearer verifier, session backend ------
+
+struct TenantResolver {
+    tenants: HashMap<String, ClientConfig>,
+}
+
+impl ProviderResolver for TenantResolver {
+    fn resolve<'a>(
+        &'a self,
+        parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<ClientConfig, AuthRejection>> {
+        let tenant = parts
+            .headers
+            .get("x-tenant")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Box::pin(async move {
+            let Some(name) = tenant else {
+                return Err(AuthRejection::BadHeader);
+            };
+            self.tenants
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| AuthRejection::Forbidden(format!("unknown tenant {name}")))
+        })
+    }
+}
+
+#[tokio::test]
+async fn multi_tenant_resolver_isolates_issuers_and_sessions() {
+    let idp_a = Idp::start().await;
+    let idp_b = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cb = url::Url::parse(&format!("http://{addr}/auth/callback")).unwrap();
+
+    let mut tenants = HashMap::new();
+    tenants.insert(
+        "acme".into(),
+        ClientConfig::new(&idp_a.issuer, "acme-client")
+            .redirect_url(cb.clone())
+            .tenant("acme"),
+    );
+    tenants.insert(
+        "beta".into(),
+        ClientConfig::new(&idp_b.issuer, "beta-client")
+            .redirect_url(cb)
+            .tenant("beta"),
+    );
+
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener).sessions(MemoryStore::default()))
+        .slice(OAuthSlice::with_resolver(TenantResolver { tenants }).login_path("/auth/callback"))
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Bearer token from idp_a works for tenant acme, fails for tenant beta.
+    let tok_a = idp_a.access_token("acme-client", 300, &["admin"]);
+    let ok = http
+        .get(format!("http://{addr}/private"))
+        .header("x-tenant", "acme")
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let cross = http
+        .get(format!("http://{addr}/private"))
+        .header("x-tenant", "beta")
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::UNAUTHORIZED);
+
+    // Browser login for acme sets a session that cannot be reused at beta.
+    let start = http
+        .get(format!("http://{addr}/auth/login?return_to=/private"))
+        .header("x-tenant", "acme")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let pre_cookie = cookie_pairs(&start);
+    let back = http.get(location(&start)).send().await.unwrap();
+    let done = http
+        .get(location(&back))
+        .header("x-tenant", "acme")
+        .header(COOKIE, &pre_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let acme_cookie = cookie_pairs(&done);
+
+    assert_eq!(
+        http.get(format!("http://{addr}/private"))
+            .header("x-tenant", "acme")
+            .header(COOKIE, &acme_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("http://{addr}/private"))
+            .header("x-tenant", "beta")
+            .header(COOKIE, &acme_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED,
+        "acme session must not be accepted at tenant beta"
+    );
+
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn step_up_mfa_updates_session_acr_and_auth_time() {
+    let app = app(|o, a| with_login(o, a).step_up_acrs(["mfa"])).await;
+
+    // Unauthenticated step-up is 401; disallowed acr is 400.
+    assert_eq!(
+        app.get("/auth/step-up?acr=mfa", &[]).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.get("/auth/step-up?acr=unknown", &[]).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Normal login first.
+    let (_, done) = app.login("/private").await;
+    let cookie = cookie_pairs(&done);
+    let me_before: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(me_before["acr"].is_null());
+
+    // Step-up to `mfa`: preserves session and records fresh `auth_time` + `acr`.
+    let start = app
+        .get(
+            "/auth/step-up?acr=mfa&return_to=/private",
+            &[("cookie", &cookie)],
+        )
+        .await;
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let to_idp = location(&start);
+    assert!(to_idp.contains("max_age=0"), "{to_idp}");
+    assert!(to_idp.contains("acr_values=mfa"), "{to_idp}");
+    let back = app.http.get(&to_idp).send().await.unwrap();
+    let stepped = app.callback(&location(&back), Some(&cookie)).await;
+    assert_eq!(stepped.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&stepped), "/private");
+
+    let me_after: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_after["acr"], "mfa");
+    assert!(me_after["auth_time"].as_u64().is_some());
+    // Original roles from OAUTH_LOGIN are preserved across step-up.
+    assert_eq!(me_after["roles"], json!(["admin", "seen-by-hook"]));
+
+    // Stale `auth_time` is rejected.
+    *app.idp.auth_time_override.lock().unwrap() = Some(100);
+    let start_stale = app
+        .get("/auth/step-up?acr=mfa", &[("cookie", &cookie)])
+        .await;
+    let back_stale = app.http.get(location(&start_stale)).send().await.unwrap();
+    let stale_res = app.callback(&location(&back_stale), Some(&cookie)).await;
+    assert_eq!(stale_res.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong `acr` is rejected.
+    *app.idp.auth_time_override.lock().unwrap() = None;
+    *app.idp.acr_override.lock().unwrap() = Some("aal1".into());
+    let start_wrong = app
+        .get("/auth/step-up?acr=mfa", &[("cookie", &cookie)])
+        .await;
+    let back_wrong = app.http.get(location(&start_wrong)).send().await.unwrap();
+    let wrong_res = app.callback(&location(&back_wrong), Some(&cookie)).await;
+    assert_eq!(wrong_res.status(), StatusCode::UNAUTHORIZED);
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+struct OpaqueVerifier;
+
+impl BearerVerifier for OpaqueVerifier {
+    fn verify<'a>(
+        &'a self,
+        token: &'a str,
+        _parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<Option<AuthUser>, AuthRejection>> {
+        let matched = token == "mwt_service_key_1";
+        Box::pin(async move {
+            if matched {
+                Ok(Some(AuthUser {
+                    subject: "svc-1".into(),
+                    name: Some("Service".into()),
+                    email: None,
+                    username: None,
+                    roles: vec!["admin".into()],
+                    expires_at: None,
+                    auth_time: None,
+                    acr: None,
+                    source: AuthSource::Bearer,
+                    claims: Value::Null,
+                }))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+}
+
+/// A careless verifier: accepts every token it sees.
+struct AcceptAll;
+
+impl BearerVerifier for AcceptAll {
+    fn verify<'a>(
+        &'a self,
+        _token: &'a str,
+        _parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<Option<AuthUser>, AuthRejection>> {
+        Box::pin(async move {
+            Ok(Some(AuthUser {
+                subject: "anyone".into(),
+                name: None,
+                email: None,
+                username: None,
+                roles: vec!["admin".into()],
+                expires_at: None,
+                auth_time: None,
+                acr: None,
+                source: AuthSource::Bearer,
+                claims: Value::Null,
+            }))
+        })
+    }
+}
+
+/// `HS*` and `none` tokens are refused before any `BearerVerifier` runs, so
+/// not even one that accepts everything lets them in.
+#[tokio::test]
+async fn a_bearer_verifier_never_sees_hs_or_none_tokens() {
+    let app = app(|o, _| o.bearer_verifier(AcceptAll)).await;
+    let claims = json!({"iss": app.idp.issuer, "sub": "x", "aud": "my-app", "exp": now() + 300});
+    let mut tokens = Vec::new();
+    for alg in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+        tokens.push(
+            jsonwebtoken::encode(
+                &Header::new(alg),
+                &claims,
+                &EncodingKey::from_secret(b"secret").unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    for header in [
+        r#"{"alg":"none","typ":"JWT"}"#,
+        r#"{"alg":"None"}"#,
+        r#"{"alg":"hs256"}"#,
+        r#"{"alg":""}"#,
+        r#"{"alg":null}"#,
+    ] {
+        tokens.push(format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        ));
+    }
+    for token in &tokens {
+        let (status, body) = app.bearer("/private", token).await;
+        assert_eq!((status, body.as_str()), (401, "invalid token"), "{token}");
+    }
+    // an opaque token is the verifier's to judge
+    let (status, body) = app.bearer("/private", "opaque-key").await;
+    assert_eq!((status, body.as_str()), (200, r#"anyone Bearer ["admin"]"#));
+    app.loaf.shutdown().await.unwrap();
+}
+
+struct LiveAuthz {
+    revoked: Mutex<bool>,
+}
+
+#[slice(name = "live-authz", allow(OAUTH_AUTHENTICATE))]
+impl LiveAuthz {
+    #[on(OAUTH_AUTHENTICATE)]
+    async fn check(self: Arc<Self>, mut user: AuthUser) -> Result<AuthUser, Error> {
+        if *self.revoked.lock().unwrap() {
+            return Err(Error::msg("revoked by live authz"));
+        }
+        user.roles.push("live-checked".into());
+        Ok(user)
+    }
+}
+
+#[tokio::test]
+async fn custom_bearer_verifier_and_per_request_authenticate_hook() {
+    let idp = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let oauth = OAuthSlice::new(&idp.issuer, "my-app")
+        .bearer_verifier(OpaqueVerifier)
+        .disable_jwt_bearer();
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener))
+        .slice(oauth)
+        .slice(Api)
+        .slice(LiveAuthz {
+            revoked: Mutex::new(false),
+        })
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::new();
+
+    // Opaque token accepted and enriched by OAUTH_AUTHENTICATE.
+    let ok = http
+        .get(format!("http://{addr}/private"))
+        .bearer_auth("mwt_service_key_1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        ok.text().await.unwrap(),
+        r#"Service Bearer ["admin", "live-checked"]"#
+    );
+
+    // JWT rejected when disable_jwt_bearer() is set.
+    let jwt = idp.access_token("my-app", 300, &["admin"]);
+    let no_jwt = http
+        .get(format!("http://{addr}/private"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_jwt.status(), StatusCode::UNAUTHORIZED);
+
+    // Live revocation via OAUTH_AUTHENTICATE immediately returns 403.
+    *loaf.get::<LiveAuthz>().unwrap().revoked.lock().unwrap() = true;
+    let revoked = http
+        .get(format!("http://{addr}/private"))
+        .bearer_auth("mwt_service_key_1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+
+    loaf.shutdown().await.unwrap();
+}
+
+struct MapSessionBackend {
+    store: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
+}
+
+struct MapSessionHandle {
+    store: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
+    sid: Mutex<String>,
+    dirty_cookie: Mutex<Option<String>>,
+}
+
+impl SessionHandle for MapSessionHandle {
+    fn id(&self) -> Option<String> {
+        Some(self.sid.lock().unwrap().clone())
+    }
+
+    fn get_value<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Value>, String>> {
+        let sid = self.sid.lock().unwrap().clone();
+        let val = self
+            .store
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .and_then(|m| m.get(key))
+            .cloned();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn set_value<'a>(&'a self, key: &'a str, value: Value) -> BoxFuture<'a, Result<(), String>> {
+        let sid = self.sid.lock().unwrap().clone();
+        self.store
+            .lock()
+            .unwrap()
+            .entry(sid.clone())
+            .or_default()
+            .insert(key.to_owned(), value);
+        *self.dirty_cookie.lock().unwrap() = Some(format!("custom.sid={sid}; Path=/; HttpOnly"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn remove_value<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Value>, String>> {
+        let sid = self.sid.lock().unwrap().clone();
+        let removed = self
+            .store
+            .lock()
+            .unwrap()
+            .get_mut(&sid)
+            .and_then(|m| m.remove(key));
+        Box::pin(async move { Ok(removed) })
+    }
+
+    fn reload<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn save<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cycle_id<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        let mut sid = self.sid.lock().unwrap();
+        let old = self.store.lock().unwrap().remove(&*sid).unwrap_or_default();
+        let new_id = random(12);
+        self.store.lock().unwrap().insert(new_id.clone(), old);
+        *sid = new_id.clone();
+        *self.dirty_cookie.lock().unwrap() = Some(format!("custom.sid={new_id}; Path=/; HttpOnly"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_expiry(&self, _unix_seconds: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn flush<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        let sid = self.sid.lock().unwrap().clone();
+        self.store.lock().unwrap().remove(&sid);
+        *self.dirty_cookie.lock().unwrap() =
+            Some("custom.sid=; Path=/; HttpOnly; Max-Age=0".into());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn apply_to_response(&self, response: &mut Response) {
+        if let Some(cookie) = self.dirty_cookie.lock().unwrap().clone() {
+            response
+                .headers_mut()
+                .append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+        }
+    }
+}
+
+impl SessionBackend for MapSessionBackend {
+    fn resolve<'a>(
+        &'a self,
+        parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<Option<Arc<dyn SessionHandle>>, String>> {
+        let existing = parts
+            .headers
+            .get_all(COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(';'))
+            .filter_map(|p| p.trim().split_once('='))
+            .find(|(k, _)| *k == "custom.sid")
+            .map(|(_, v)| v.to_owned());
+        let sid = existing.unwrap_or_else(|| random(12));
+        let handle = Arc::new(MapSessionHandle {
+            store: self.store.clone(),
+            sid: Mutex::new(sid),
+            dirty_cookie: Mutex::new(None),
+        });
+        Box::pin(async move { Ok(Some(handle as Arc<dyn SessionHandle>)) })
+    }
+}
+
+#[tokio::test]
+async fn custom_session_backend_and_json_error_formatter() {
+    let idp = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let oauth = OAuthSlice::new(&idp.issuer, "my-app")
+        .login(&format!("http://{addr}/auth/callback"))
+        .unwrap()
+        .session_backend(MapSessionBackend {
+            store: Arc::new(Mutex::new(HashMap::new())),
+        })
+        .error_formatter(|err: OAuthError| {
+            (
+                err.status,
+                Json(json!({ "code": err.code, "message": err.message })),
+            )
+                .into_response()
+        });
+
+    // Note: AxumSlice has NO `.sessions(..)` configured — custom SessionBackend handles it.
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener))
+        .slice(oauth)
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Unauthenticated extractor rejection uses the custom JSON error formatter.
+    let unauth = http
+        .get(format!("http://{addr}/private"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = unauth.json().await.unwrap();
+    assert_eq!(body["code"], "unauthenticated");
+
+    // OAuth route error uses the custom JSON error formatter too.
+    let bad_cb = http
+        .get(format!("http://{addr}/auth/callback?code=x&state=y"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cb.status(), StatusCode::BAD_REQUEST);
+    let cb_body: Value = bad_cb.json().await.unwrap();
+    assert_eq!(cb_body["code"], "bad_request");
+
+    // Full login + authenticated request + logout via custom SessionBackend.
+    let start = http
+        .get(format!("http://{addr}/auth/login?return_to=/private"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let pre = cookie_pairs(&start);
+    assert!(pre.starts_with("custom.sid="), "{pre}");
+    let back = http.get(location(&start)).send().await.unwrap();
+    let done = http
+        .get(location(&back))
+        .header(COOKIE, &pre)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let authed = cookie_pairs(&done);
+    assert_ne!(authed, pre);
+
+    let ok = http
+        .get(format!("http://{addr}/private"))
+        .header(COOKIE, &authed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // the formatter only renders: it never learns why a token failed
+    let forged = format!(
+        "{}.{}.",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#),
+        URL_SAFE_NO_PAD.encode(json!({"iss": idp.issuer, "sub": "x", "aud": "my-app"}).to_string())
+    );
+    for token in [
+        forged.as_str(),
+        "not.a.jwt",
+        &idp.access_token("my-app", -120, &[]),
+    ] {
+        let res = http
+            .get(format!("http://{addr}/private"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(
+            body,
+            json!({"code": "invalid_token", "message": "invalid token"}),
+            "{token}"
+        );
+    }
+    // ...nor what the provider said about a refused login
+    let start = http
+        .get(format!("http://{addr}/auth/login"))
+        .header(COOKIE, &authed)
+        .send()
+        .await
+        .unwrap();
+    let state = url::Url::parse(&location(&start))
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let refused = http
+        .get(format!(
+            "http://{addr}/auth/callback?error=%3Cscript%3Eleak%3C%2Fscript%3E&state={state}"
+        ))
+        .header(COOKIE, &authed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"code": "login_failed", "message": "login failed"})
+    );
+
+    // logout through the custom backend: a form POST is refused (415, by
+    // the formatter) and changes nothing
+    let out = http
+        .post(format!("http://{addr}/auth/logout"))
+        .header(COOKIE, &authed)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("a=1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let body: Value = out.json().await.unwrap();
+    assert_eq!(body["code"], "unsupported_media_type");
+    assert_eq!(
+        http.get(format!("http://{addr}/private"))
+            .header(COOKIE, &authed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+        "still logged in"
+    );
+    assert_eq!(
+        http.get(format!("http://{addr}/auth/logout"))
+            .header(COOKIE, &authed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let out = http
+        .post(format!("http://{addr}/auth/logout"))
+        .header(COOKIE, &authed)
+        .header("x-requested-with", "fetch")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        http.get(format!("http://{addr}/private"))
+            .header(COOKIE, &authed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    loaf.shutdown().await.unwrap();
+}
+
+/// Another login slice (`parton-auth-local`) logs in through
+/// `request_session` + `begin_session_with`: the OIDC slice then sees that
+/// login, on tower-sessions and on a custom `SessionBackend` alike, with a
+/// new session id, and its logout ends it.
+#[tokio::test]
+async fn other_login_slices_share_the_session_whatever_its_backend() {
+    // tower-sessions
+    let app = app(|o, a| with_login(o, a).idle_timeout(Duration::from_secs(600))).await;
+    let start = app.get("/maybe", &[]).await;
+    assert_eq!(start.text().await.unwrap(), "anonymous");
+    let res = app.post_json("/local-login", &[]).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let cookie = cookie_pairs(&res);
+    let page = app.get("/private", &[("cookie", &cookie)]).await;
+    assert_eq!(page.text().await.unwrap(), r#"Local Session []"#);
+    let me: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["subject"], "local:7");
+    assert!(me.get("claims").is_none(), "{me}");
+    let out = app.post_json("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&out), "/");
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        401
+    );
+    app.loaf.shutdown().await.unwrap();
+
+    // a custom backend, without sessions on the axum slice
+    let idp = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let oauth = OAuthSlice::new(&idp.issuer, "my-app")
+        .login(&format!("http://{addr}/auth/callback"))
+        .unwrap()
+        .session_backend(MapSessionBackend {
+            store: Arc::new(Mutex::new(HashMap::new())),
+        });
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener))
+        .slice(oauth)
+        .slice(Api)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let res = http
+        .post(format!("http://{addr}/local-login"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let cookie = cookie_pairs(&res);
+    assert!(cookie.starts_with("custom.sid="), "{cookie}");
+    let page = http
+        .get(format!("http://{addr}/private"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.text().await.unwrap(), r#"Local Session []"#);
+    loaf.shutdown().await.unwrap();
+}
+
+/// The idle timeout holds for another login slice's session too, read the
+/// way `parton-auth-local`'s layer reads it.
+#[tokio::test]
+async fn the_idle_timeout_ends_other_login_slices_sessions() {
+    let app = app(|o, a| with_login(o, a).idle_timeout(Duration::from_secs(1))).await;
+    let res = app.post_json("/local-login", &[]).await;
+    let cookie = cookie_pairs(&res);
+    let user = app.get("/local-user", &[("cookie", &cookie)]).await;
+    assert_eq!(user.text().await.unwrap(), "local:7");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let user = app.get("/local-user", &[("cookie", &cookie)]).await;
+    assert_eq!(user.text().await.unwrap(), "none");
+    assert_eq!(
+        app.get("/private", &[("cookie", &cookie)]).await.status(),
+        401
+    );
+    app.loaf.shutdown().await.unwrap();
 }

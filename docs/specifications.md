@@ -429,14 +429,21 @@ drain was removed) and closes the session store.
 
 **Purpose.** OpenID Connect for the axum slice: bearer-token validation for
 APIs and a browser login (authorization code + PKCE) kept in the axum
-slice's server-side session. Depends on `AxumSlice`.
+slice's server-side session (or a custom `SessionBackend`). Depends on
+`AxumSlice`. One provider (`OAuthSlice::new`) or one per request
+(`OAuthSlice::with_resolver`, multi-tenant).
 
-### 5.1 Event
+### 5.1 Events
 
 `OAUTH_LOGIN` = `"axum-oauth:login"`: `Event<AuthUser>`, after a browser
 login is verified and before the session is created. A handler can record
 or adjust the user; an error refuses the login with `403 login refused`
 (the error is logged at `info`, not returned).
+
+`OAUTH_AUTHENTICATE` = `"axum-oauth:authenticate"`: `Event<AuthUser>`, on
+every authenticated request (bearer or session) before the extractor
+returns the user: live checks or enrichment; an error answers
+`403 forbidden` (the error is logged at `info`, not returned).
 
 ### 5.2 Builder
 
@@ -453,15 +460,38 @@ or adjust the user; an error refuses the login with `403 login refused`
 | `.scopes([..])` | `openid profile email` | `openid` always added |
 | `.route_prefix(p)` | `/auth` | trailing `/` trimmed (parton uses `/auth.api`) |
 | `.after_login(path)` | `/` | where a login without `return_to` lands |
-| `.after_logout(url)` | none | with an `end_session_endpoint`, logout also ends the provider session |
-| `.session_ttl(d)` | 8 h | login lifetime; not refreshed |
+| `.after_logout(url)` | none | with an `end_session_endpoint`, logout also ends the provider session (`id_token_hint` sent when the session has the ID token) |
+| `.session_ttl(d)` | 8 h | login lifetime (absolute) |
+| `.idle_timeout(d)` | none | a session unused for `d` ends; activity is recorded at most every `d/4` (1–60 s) |
+| `.refresh_tokens(true)` / `.token_refresh(RefreshConfig {margin, backchannel_logout})` | off | keep the provider's access / refresh tokens in the session (server-side only), refresh the access token `margin` (30 s) before it expires (single-flight per session: reload, re-check, refresh, save); a refresh the provider refuses (`400` / `401`) ends the session (logged out elsewhere), a failing provider answers `503`; on logout the refresh token is revoked (`revocation_endpoint`, else a `POST` to `end_session_endpoint`), best effort, when `backchannel_logout` (default) |
+| `.lazy_discovery(true)` | off | `INITIALIZE` doesn't fail when the provider is unreachable; requests answer `503` until discovery succeeds |
+| `.metadata_ttl(Option<d>)` | 10 min | rediscover after that on next use (the cached one is kept if that fails); `None`: never |
+| `.fetch_userinfo(true)` | off | at login, fill missing `name` / `email` / `preferred_username` from `userinfo_endpoint`; its `sub` must match (else `401 login failed`) |
+| `.role_extractor(f)` | `default_roles` | `f(claims, access_claims, client_id) -> Vec<String>` |
+| `.step_up_acrs([..])` | none | serves `GET {prefix}/step-up?acr=&return_to=` for these `acr` values (§5.5) |
+| `.bearer_verifier(v)` | none | a `BearerVerifier` tried before JWT verification: `Ok(Some(user))` accepts, `Ok(None)` falls through, `Err` refuses; **never sees an `HS*` / `none` JWT** (§5.3) |
+| `.disable_jwt_bearer()` | — | only the verifier accepts bearer tokens |
+| `.session_backend(b)` | axum sessions | a `SessionBackend` (`resolve(parts) -> SessionHandle`) instead of the axum slice's tower-sessions; then the axum slice needs no sessions |
+| `.error_formatter(f)` | plain text | renders every rejection and route error from an `OAuthError {status, code, message, www_authenticate}` — the same generic message the default answers (§5.4), never the reason |
+| `.allow_get_logout(true)` | off | also a `GET {prefix}/logout`, which still needs the preflight header (§5.5) |
+| `.disable_me()` | — | no `GET {prefix}/me` |
+| `OAuthSlice::with_resolver(r)` + `.login_path(p)` | — | a `ProviderResolver` gives each request its `ClientConfig {issuer, client_id, client_secret, audiences, redirect_url, scopes, tenant}`; providers are discovered on first use and cached per issuer (256); a session is bound to its issuer and tenant and is never accepted for another |
 
-`verify_token(token)` and `authenticate(headers, session)` are public, for
-middleware; `prefix()` returns the route prefix. `begin_session(session,
-user, expires)` is what the callback does after `OAUTH_LOGIN` (cycle the id,
-store `SessionUser {user, expires}` under `SESSION_USER_KEY` =
-`"parton.oauth.user"`, expiry `AtDateTime(expires)`); `parton-auth-local`
-calls it too, so both logins leave the same session.
+`verify_token(token)`, `authenticate(headers, session)` and
+`authenticate_parts(parts)` are public, for middleware; `prefix()` returns
+the route prefix; `start_step_up(parts, acr, return_to)` starts a step-up
+from a handler.
+
+**Shared session.** `begin_session(session, user, expires)` /
+`begin_session_with(handle, SessionUser)` is what the callback does after
+`OAUTH_LOGIN` (cycle the id, store the `SessionUser` under
+`SESSION_USER_KEY` = `"parton.oauth.user"`, expiry `AtDateTime(expires)`);
+`parton-auth-local` calls it too, on `request_session(loaf, parts)` (the
+`OAuthSlice`'s `SessionBackend` when it has one, else the axum session), so
+both logins leave the same session whatever keeps it. `SessionUser` has
+public `user` and `expires` (`SessionUser::new(user, expires)`); the ID
+token, provider tokens, issuer / tenant and the idle clock are private.
+`session_user(handle)` reads it.
 
 ### 5.3 Token validation
 
@@ -471,7 +501,10 @@ calls it too, so both logins leave the same session.
   skipped). With login on, the provider must have authorization and token
   endpoints. Any failure fails `start()`.
 - Allowed algorithms: `RS256/384/512`, `PS256/384/512`, `ES256`, `ES384`,
-  `EdDSA`. **`HS*` and `none` are never accepted** (`UnsupportedAlgorithm`).
+  `EdDSA`. **`HS*` and `none` are never accepted** (`UnsupportedAlgorithm`):
+  a bearer token whose JWT header names `none`, `HS*` (any case), an empty
+  or a non-string `alg` is refused before a `BearerVerifier` or anything
+  else sees it.
 - Key choice: keys whose `kid` matches (all keys when the token has no
   `kid`) and whose type and `alg` fit the token's algorithm. An unknown key
   triggers one JWKS refresh (single-flight, at most once per
@@ -484,7 +517,7 @@ calls it too, so both logins leave the same session.
 ### 5.4 `AuthUser`, extractors and rejections
 
 `AuthUser { subject, name, email, username (preferred_username), roles,
-expires_at, source: Bearer | Session, claims }`; roles from `roles`,
+expires_at, auth_time, acr, source: Bearer | Session, claims }`; roles from `roles`,
 `realm_access.roles` and `resource_access.<client_id>.roles`, deduplicated;
 `has_role`, `require_role` (403 `requires the \`role\` role`),
 `display_name` (name → username → email → sub).
@@ -499,7 +532,16 @@ in the request extensions. `AuthRejection`:
 | `Missing` | 401 | `authentication required`, `WWW-Authenticate: Bearer` |
 | `Invalid(_)` | 401 | **`invalid token`** only (reason logged at `debug`), `WWW-Authenticate: Bearer error="invalid_token"` |
 | `BadHeader` | 400 | header format message |
+| `Forbidden(_)` | 403 | **`forbidden`** only (`OAUTH_AUTHENTICATE` or a verifier / resolver refused; reason logged) |
 | `Unavailable` | 503 | no `OAuthSlice`, provider not connected, or session store error |
+| `Custom{..}` | any | already rendered by the `error_formatter` |
+
+With an `error_formatter`, each of these (and every route error) is
+rendered by it from an `OAuthError` carrying the same status and generic
+message and a code (`unauthenticated`, `invalid_token`,
+`bad_authorization_header`, `forbidden`, `unavailable`, `login_failed`,
+`login_refused`, `bad_request`, `unsupported_media_type`, ...): it cannot
+learn why a token or a login failed.
 
 `MaybeAuthUser` is `None` without credentials but still rejects an invalid
 bearer token.
@@ -508,10 +550,11 @@ bearer token.
 
 | Route | When | Behaviour |
 | --- | --- | --- |
-| `GET {prefix}/me` | always | the caller as JSON (`AuthUser`) |
-| `GET {prefix}/login?return_to=` | login on | stores a `Flow {state, nonce, verifier, return_to, created}` under session key `parton.oauth.flow` (state/nonce 24 random bytes, verifier 32, base64url) and redirects to the authorization endpoint with `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge` (S256), `code_challenge_method=S256` |
+| `GET {prefix}/me` | unless `disable_me` | the caller as a `PublicUser` (`subject, name, email, username, roles, expires_at, auth_time, acr, source`; no `claims`: no raw protocol claims or tokens reach the browser) |
+| `GET {prefix}/login?return_to=` | login on | adds a `Flow {state, nonce, verifier, return_to, created, step_up_acr}` to the pending flows under session key `parton.oauth.flow` (at most 4, so several tabs can log in at once; expired ones dropped; state/nonce 24 random bytes, verifier 32, base64url) and redirects to the authorization endpoint with `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge` (S256), `code_challenge_method=S256` |
 | `GET <redirect path>` | login on | the callback (below) |
-| `POST {prefix}/logout` | login on | **`POST` only** (a `GET` is `405`: with `SameSite=Lax` the cookie goes with any site's top-level `GET`, so a link or an image could log users out), and only as `application/json` or with a non-empty `X-Requested-With` / `GraphQL-Require-Preflight` header (`is_preflighted_post`; else `415`: an HTML form from another site sends neither). Then `session.flush()` (deletes it from the store) and where to go next: the provider's end-session URL with `client_id` and `post_logout_redirect_uri` (if `after_logout` and the endpoint exist), else `after_logout`, else `/`; as `200 {"redirect": url}` when the request accepts `application/json` (the page then navigates there: RP-initiated logout), else `303` to it (`end_session(session, headers, location)`, shared with `parton-auth-local`) |
+| `GET {prefix}/step-up?acr=&return_to=` | `step_up_acrs` set | `acr` must be listed (else `400`) and the caller signed in for this issuer / tenant (else `401`); a login with `max_age=0` and `acr_values=acr`. Its callback needs the same `sub`, `acr` = the requested one and an `auth_time` not before the flow started (each else `401 login failed`), and updates the session in place (`auth_time`, `acr`, ID token, tokens) |
+| `POST {prefix}/logout` | login on | **`POST` only** (a `GET` is `405`: with `SameSite=Lax` the cookie goes with any site's top-level `GET`, so a link or an image could log users out; `allow_get_logout` adds a `GET` held to the same header rule), and only as `application/json` or with a non-empty `X-Requested-With` / `GraphQL-Require-Preflight` header (`is_preflighted_post`; else `415`, before anything is read or deleted: an HTML form from another site sends neither). Then `session.flush()` (deletes it from the store), the refresh token revoked at the provider (with token refresh and `backchannel_logout`), and where to go next: the provider's end-session URL with `client_id`, `post_logout_redirect_uri` and `id_token_hint` (if `after_logout` and the endpoint exist), else `after_logout`, else `/`; as `200 {"redirect": url}` when the request accepts `application/json` (the page then navigates there: RP-initiated logout), else `303` to it. `end_session(session, headers, location)` / `end_session_with(handle, ..)` is the same, shared with `parton-auth-local` |
 
 `return_to` is accepted only if it is `/`, or `/` followed by a character
 that is neither `/` nor `\`, made of printable ASCII only (no space, tab,
@@ -525,19 +568,22 @@ beyond printable ASCII (`/%2Fevil`, `/%5Cevil`, `/%09/evil` are refused;
 redirect). `safe_return_to` / `is_safe_return_to` are public, for other
 slices that redirect to a path from input.
 
-Callback steps: the flow is **removed** from the session first (single use);
-missing flow → 400; provider `error` → 401 `login failed` (the provider's
-value is logged at `info`, never echoed); state
-mismatch → 400; flow older than 10 minutes → 400; no code → 400; code
+Callback steps: the flow matching `state` (compared in constant time) is
+**removed** from the session first (single use; an unknown or missing
+`state` drops every pending flow); no pending flow → 400; provider `error`
+→ 401 `login failed` (the provider's value is logged at `info`, never
+echoed); state mismatch → 400; flow older than 10 minutes → 400; no code → 400; code
 exchange (form POST with `code_verifier`, Basic auth when confidential;
 unreachable → 502, refused → 401 `login failed`, bad body → 502); no ID
 token → 502; ID token verified with `aud = client_id`, `nonce` must match,
-`azp` if present must be the client id (each failure → 401 `login failed`,
-reason logged at `warn`); roles also taken from the access token when it
-verifies against the same provider; `expires_at = now + session_ttl`;
-`OAUTH_LOGIN` waterfall; **`session.cycle_id()`** (new session id at login,
-against fixation); store `SessionUser {user, expires}` under
-`parton.oauth.user`; session expiry `AtDateTime(expires)`; redirect to
+`azp` if present must be the client id, and present when `aud` has several
+(each failure → 401 `login failed`, reason logged at `warn`); roles also
+taken from the access token when it verifies against the cached keys;
+userinfo (when on); `expires_at = now + session_ttl`; `OAUTH_LOGIN`
+waterfall; `begin_session_with`: **`cycle_id()`** (new session id at login,
+against fixation), store the `SessionUser` (with the ID token, the issuer
+and tenant, and the provider tokens with token refresh) under
+`parton.oauth.user`, session expiry `AtDateTime(expires)`; redirect to
 `return_to`. Session store failures answer 503 `sessions are unavailable`.
 
 ---
@@ -3232,9 +3278,11 @@ and their passwords; verification off the runtime (`spawn_blocking`), or a
 dummy argon2id verification when there is none; a disabled user, an
 oversized password or no match → `401` and both counters count; success
 clears the account counter, rehashes a legacy or old-parameter hash
-(conditional update on the old hash), and calls `begin_session` with an
+(conditional update on the old hash), and calls `begin_session_with` on
+`parton_axum_oauth::request_session` (the axum session, or the
+`OAuthSlice`'s `SessionBackend` when it has one) with an
 `AuthUser { subject: users.subject or "local:<id>", username, email, name,
-roles: [], source: Session, claims: {sub, preferred_username, email,
+roles: [], auth_time: now, acr: None, source: Session, claims: {sub, preferred_username, email,
 given_name, family_name, amr: ["pwd"], exp, "parton:user_id": id,
 "parton:auth": "local", "parton:session_generation": g} }`, where `g` is
 the `user_passwords.session_generation` of the row whose hash it
@@ -3251,7 +3299,10 @@ generations) with the row's: a different one, or no row, ends the
 session (flushed), as a disabled user's does. The session that changed
 the password ends too (a reset is usually made signed out; an admin who
 sets their own password signs in again). An OIDC session is not affected
-(it never used the password).
+(it never used the password), and the OIDC slice's own session checks
+(idle timeout, token refresh, back-channel logout) leave a local session
+to this: it has no provider tokens, so it is never refreshed or revoked at
+the provider, while the idle timeout applies to it as to any session.
 
 Forgot: the first matching user that is enabled, has a local password and
 an email gets, at most `per_account` times an hour, a `password_resets` row
@@ -3272,7 +3323,8 @@ user needs no grant on `password_resets`).
 
 On `HTTP_LAYERS`, ordered outside `ContextSlice` (`depends(on(HTTP_LAYERS)
 .optional_before(["parton-context"]))`): a request without `Authorization`
-whose session holds an unexpired `SessionUser` with `parton:auth = "local"`
+whose session (`request_session`: the axum session or the OIDC slice's
+`SessionBackend`) holds an unexpired `SessionUser` with `parton:auth = "local"`
 gets the user, reloaded by `parton:user_id`, as a `UserRef` extension
 (ContextSlice step 1). A disabled or missing user's session is flushed,
 and so is one whose `parton:session_generation` is not the user's

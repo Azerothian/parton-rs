@@ -8,27 +8,119 @@ use sha2::{Digest, Sha256};
 
 use crate::AuthUser;
 
-/// Session key of a login in progress, between `/login` and the callback.
+/// Session key of logins in progress, between `/login` and the callback.
 pub(crate) const FLOW_KEY: &str = "parton.oauth.flow";
 /// Session key of the logged-in user (a [`SessionUser`]), whichever slice
 /// logged it in.
 pub const USER_KEY: &str = "parton.oauth.user";
+/// Maximum concurrent login flows kept in a single browser session (multi-tab login).
+pub(crate) const MAX_PENDING_FLOWS: usize = 4;
 
-/// A login in progress.
-#[derive(Debug, Serialize, Deserialize)]
+/// A login (or step-up MFA) in progress.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Flow {
     pub state: String,
     pub nonce: String,
     pub verifier: String,
     pub return_to: String,
     pub created: u64,
+    /// When `Some`, this flow is a step-up re-authentication requiring this
+    /// `acr` value and a fresh `auth_time`, updating an existing session.
+    #[serde(default)]
+    pub step_up_acr: Option<String>,
 }
 
-/// The logged-in user, and when the login ends (unix seconds).
+/// Pending login flows in a browser session (bounded so multiple tabs can start
+/// a login without overwriting each other).
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PendingFlows {
+    pub flows: Vec<Flow>,
+}
+
+impl PendingFlows {
+    /// Drop expired entries and add `flow`, keeping at most `MAX_PENDING_FLOWS`.
+    pub fn push(&mut self, flow: Flow, now: u64, ttl: u64) {
+        self.flows.retain(|f| now.saturating_sub(f.created) <= ttl);
+        if self.flows.len() >= MAX_PENDING_FLOWS {
+            let drop_count = self.flows.len() + 1 - MAX_PENDING_FLOWS;
+            self.flows.drain(..drop_count);
+        }
+        self.flows.push(flow);
+    }
+
+    /// Remove and return the flow whose `state` matches (in constant time).
+    pub fn take_by_state(&mut self, state: &str) -> Option<Flow> {
+        let mut matched = None;
+        for (i, flow) in self.flows.iter().enumerate() {
+            if constant_time_eq(&flow.state, state) && matched.is_none() {
+                matched = Some(i);
+            }
+        }
+        matched.map(|i| self.flows.remove(i))
+    }
+}
+
+/// Server-side provider tokens kept in the session when token refresh is enabled.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SessionTokens {
+    pub access_token: String,
+    pub access_expires_at: u64,
+    pub refresh_token: Option<String>,
+}
+
+/// The logged-in user, and when the login ends (unix seconds), as every
+/// login slice keeps it under [`USER_KEY`] (the OIDC callback, and
+/// `parton-auth-local` through [`crate::begin_session`]). The provider's
+/// tokens, the ID token, the issuer / tenant binding and the idle clock are
+/// kept here too, server-side only (never in `/me`), and are not public.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionUser {
     pub user: AuthUser,
     pub expires: u64,
+    /// Raw ID token kept server-side for `id_token_hint` on provider logout.
+    #[serde(default)]
+    pub(crate) id_token: Option<String>,
+    /// Last activity timestamp (unix seconds), used for idle timeouts.
+    #[serde(default)]
+    pub(crate) touched_at: u64,
+    /// Server-side access/refresh tokens (never serialized to `/me`).
+    #[serde(default)]
+    pub(crate) tokens: Option<SessionTokens>,
+    /// Normalized issuer this session was authenticated against.
+    #[serde(default)]
+    pub(crate) issuer: Option<String>,
+    /// Optional tenant key this session is bound to.
+    #[serde(default)]
+    pub(crate) tenant: Option<String>,
+}
+
+impl SessionUser {
+    /// A login of `user` until `expires` (unix seconds), not bound to an
+    /// issuer or tenant and without provider tokens (a local login).
+    pub fn new(user: AuthUser, expires: u64) -> Self {
+        SessionUser {
+            user,
+            expires,
+            id_token: None,
+            touched_at: now(),
+            tokens: None,
+            issuer: None,
+            tenant: None,
+        }
+    }
+}
+
+/// Compares two strings without short-circuiting on the first differing byte.
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// `n` random bytes, base64url without padding.

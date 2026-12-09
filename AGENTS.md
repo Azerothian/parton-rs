@@ -37,10 +37,18 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `Session` (`parton.oauth.*` keys). Keep the session cookie `SameSite=Lax`
   by default (`Strict` breaks the provider's redirect back), the id change at
   login, and logout's `flush`. Logout (axum-oauth's and auth-local's, both
-  through `parton_axum_oauth::end_session`) is `POST` only, as JSON or with
-  a preflight header: `SameSite=Lax` sends the cookie with any site's
-  top-level `GET`. Keep the tests that a `GET` (405) and a form (415) leave
-  the session.
+  through `parton_axum_oauth::end_session` / `end_session_with`) is `POST`
+  only, as JSON or with a preflight header: `SameSite=Lax` sends the cookie
+  with any site's top-level `GET` (`allow_get_logout` adds a `GET` that
+  still needs the header). Keep the tests that a `GET` (405) and a form
+  (415) leave the session. Every login slice logs in through
+  `begin_session` / `begin_session_with` on `request_session` (the axum
+  session, or `OAuthSlice::session_backend`'s) and reads it through
+  `session_user` (expiry and the idle timeout), so a custom `SessionBackend`
+  keeps local and OIDC sessions identical; keep
+  `other_login_slices_share_the_session_whatever_its_backend`. `/me` answers
+  a `PublicUser` (no `claims`); provider tokens and the ID token stay
+  server-side.
 - The slice crates don't depend on each other, except `parton-axum-oauth`,
   which extends the axum slice (`depends(AxumSlice)`, `HTTP_ROUTES`,
   `HttpError`), and `parton-gqlize`, which uses `parton-sea-orm` and serves
@@ -151,10 +159,11 @@ Slice crates for sandwich-rs: `crates/parton-core`, `crates/parton-data`,
   `GraphQL-Require-Preflight` or `X-Requested-With`. Its websocket refuses a
   browser `Origin` that is not the server's own or in `ws_origins`. Keep
   `tests/http_upload.rs` and `tests/ws.rs`.
-- `parton-axum-oauth` never accepts `HS*` or `none` tokens, never leaks why
-  a token or a login failed to the client (not even the provider's `error`
-  value on the callback; it is logged), and only redirects to on-site paths after
-  login. Its tests run against the in-process fake provider in
+- `parton-axum-oauth` never accepts `HS*` or `none` tokens (refused before
+  a `BearerVerifier` sees them), never leaks why a token or a login failed
+  to the client (not even the provider's `error` value on the callback; it
+  is logged; an `error_formatter` gets only the generic `OAuthError`), and
+  only redirects to on-site paths after login. Its tests run against the in-process fake provider in
   `tests/oauth.rs`; keep the forgery and bad-callback cases.
 - `parton-auth-local` (local login; builds on axum-oauth's session, graphql,
   temporalize and `parton-email`) logs into the same session as the OIDC

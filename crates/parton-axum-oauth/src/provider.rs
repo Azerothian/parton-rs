@@ -1,8 +1,11 @@
 //! The OpenID provider: discovery, signing keys (JWKS) and token checks.
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, PublicKeyUse};
 use jsonwebtoken::{errors::ErrorKind, Algorithm, DecodingKey, Header, Validation};
 use serde::Deserialize;
@@ -17,6 +20,7 @@ pub struct ProviderMetadata {
     pub token_endpoint: Option<String>,
     pub jwks_uri: String,
     pub end_session_endpoint: Option<String>,
+    pub revocation_endpoint: Option<String>,
     pub userinfo_endpoint: Option<String>,
 }
 
@@ -33,6 +37,26 @@ const ALLOWED: &[Algorithm] = &[
     Algorithm::ES384,
     Algorithm::EdDSA,
 ];
+
+/// The `alg` a JWT-shaped token (`header.payload[.signature]`) names when
+/// it is a symmetric (`HS*`) or `none` one: such a token is refused before
+/// any verifier sees it (a [`crate::BearerVerifier`] included), so no
+/// configuration can accept one. `None` for anything else (an opaque token,
+/// or a JWT with another algorithm).
+pub(crate) fn forbidden_algorithm(token: &str) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut parts = token.split('.');
+    let (header, _payload) = (parts.next()?, parts.next()?);
+    let bytes = URL_SAFE_NO_PAD.decode(header.trim_end_matches('=')).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let alg = value.as_object()?.get("alg")?;
+    let Some(alg) = alg.as_str() else {
+        // a JWT header whose `alg` isn't even a string
+        return Some(alg.to_string());
+    };
+    let lower = alg.trim().to_ascii_lowercase();
+    (lower.is_empty() || lower == "none" || lower.starts_with("hs")).then(|| alg.to_owned())
+}
 
 /// Why a token was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +100,22 @@ pub(crate) struct Provider {
     keys: RwLock<Keys>,
     refresh: tokio::sync::Mutex<()>,
     min_refresh: Duration,
+    discovered_at: Instant,
+}
+
+pub(crate) struct RefreshedTokens {
+    pub access_token: String,
+    pub expires_in: Option<u64>,
+    pub refresh_token: Option<String>,
+    pub id_token: Option<String>,
+}
+
+pub(crate) enum RefreshError {
+    /// The provider rejected the refresh token (e.g. `invalid_grant`, revoked,
+    /// or user signed out elsewhere). The local session should be ended.
+    Revoked,
+    /// Network failure, 5xx, or unreadable response.
+    Unavailable(String),
 }
 
 impl Provider {
@@ -95,20 +135,135 @@ impl Provider {
             ));
         }
         let set = fetch_jwks(&http, &metadata.jwks_uri).await?;
+        let now = Instant::now();
         Ok(Provider {
             metadata,
             http,
             keys: RwLock::new(Keys {
                 set: Arc::new(set),
-                fetched: Instant::now(),
+                fetched: now,
             }),
             refresh: tokio::sync::Mutex::new(()),
             min_refresh,
+            discovered_at: now,
         })
+    }
+
+    pub(crate) fn is_stale(&self, ttl: Duration) -> bool {
+        self.discovered_at.elapsed() >= ttl
     }
 
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// Exchange a refresh token for fresh tokens.
+    pub(crate) async fn exchange_refresh_token(
+        &self,
+        client_id: &str,
+        client_secret: Option<&str>,
+        refresh_token: &str,
+    ) -> Result<RefreshedTokens, RefreshError> {
+        #[derive(Deserialize)]
+        struct Body {
+            access_token: String,
+            expires_in: Option<u64>,
+            refresh_token: Option<String>,
+            id_token: Option<String>,
+        }
+        let Some(endpoint) = self.metadata.token_endpoint.as_deref() else {
+            return Err(RefreshError::Unavailable(
+                "the provider has no token endpoint".into(),
+            ));
+        };
+        let req = self
+            .http
+            .post(endpoint)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", client_id),
+            ]);
+        let req = apply_client_auth(req, client_id, client_secret);
+        let res = req
+            .send()
+            .await
+            .map_err(|e| RefreshError::Unavailable(e.to_string()))?;
+        let status = res.status();
+        if status.is_success() {
+            let body: Body = res
+                .json()
+                .await
+                .map_err(|e| RefreshError::Unavailable(e.to_string()))?;
+            Ok(RefreshedTokens {
+                access_token: body.access_token,
+                expires_in: body.expires_in,
+                refresh_token: body.refresh_token,
+                id_token: body.id_token,
+            })
+        } else if status == reqwest::StatusCode::BAD_REQUEST
+            || status == reqwest::StatusCode::UNAUTHORIZED
+        {
+            Err(RefreshError::Revoked)
+        } else {
+            Err(RefreshError::Unavailable(format!(
+                "token endpoint returned {status}"
+            )))
+        }
+    }
+
+    /// Best-effort back-channel logout / token revocation when a user signs out.
+    pub(crate) async fn backchannel_logout(
+        &self,
+        client_id: &str,
+        client_secret: Option<&str>,
+        refresh_token: &str,
+    ) {
+        let req = if let Some(endpoint) = self.metadata.revocation_endpoint.as_deref() {
+            self.http.post(endpoint).form(&[
+                ("token", refresh_token),
+                ("token_type_hint", "refresh_token"),
+                ("client_id", client_id),
+            ])
+        } else if let Some(endpoint) = self.metadata.end_session_endpoint.as_deref() {
+            self.http
+                .post(endpoint)
+                .form(&[("refresh_token", refresh_token), ("client_id", client_id)])
+        } else {
+            return;
+        };
+        let req = apply_client_auth(req, client_id, client_secret);
+        match req.send().await {
+            Ok(res) if res.status().is_success() => {}
+            Ok(res) => {
+                tracing::warn!(
+                    status = %res.status(),
+                    "oauth: back-channel logout was refused by the provider"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "oauth: back-channel logout failed");
+            }
+        }
+    }
+
+    /// Fetch the OIDC UserInfo document with an access token.
+    pub(crate) async fn fetch_userinfo(&self, access_token: &str) -> Result<Value, String> {
+        let Some(endpoint) = self.metadata.userinfo_endpoint.as_deref() else {
+            return Err("the provider has no userinfo endpoint".into());
+        };
+        self.http
+            .get(endpoint)
+            .bearer_auth(access_token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("GET {endpoint}: {e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("GET {endpoint}: {e}"))
     }
 
     /// Verify a JWT's signature, `iss`, `exp`/`nbf` and, if `audiences` is
@@ -120,6 +275,7 @@ impl Provider {
         audiences: Option<&[String]>,
         leeway: u64,
     ) -> Result<Value, TokenError> {
+        ensure_crypto_provider();
         let header = jsonwebtoken::decode_header(token).map_err(|_| TokenError::Malformed)?;
         if !ALLOWED.contains(&header.alg) {
             return Err(TokenError::UnsupportedAlgorithm(format!(
@@ -134,6 +290,25 @@ impl Provider {
             }
             other => other,
         }
+    }
+
+    /// Verify a JWT against currently cached keys without triggering a JWKS
+    /// refresh (used for best-effort access-token role extraction on callback).
+    pub(crate) fn verify_without_refresh(
+        &self,
+        token: &str,
+        audiences: Option<&[String]>,
+        leeway: u64,
+    ) -> Result<Value, TokenError> {
+        ensure_crypto_provider();
+        let header = jsonwebtoken::decode_header(token).map_err(|_| TokenError::Malformed)?;
+        if !ALLOWED.contains(&header.alg) {
+            return Err(TokenError::UnsupportedAlgorithm(format!(
+                "{:?}",
+                header.alg
+            )));
+        }
+        self.try_keys(token, &header, audiences, leeway)
     }
 
     fn try_keys(
@@ -214,6 +389,98 @@ impl Provider {
             Err(e) => tracing::warn!(error = %e, "oauth: could not refresh the JWKS"),
         }
     }
+}
+
+/// When both `aws-lc-rs` and `rust-crypto` features are enabled in the same
+/// dependency graph (for example `--all-features`), `jsonwebtoken` requires a
+/// default provider to be installed explicitly. Prefer `aws-lc-rs`.
+#[cfg(all(feature = "aws-lc-rs", feature = "rust-crypto"))]
+pub(crate) fn ensure_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+    });
+}
+
+#[cfg(not(all(feature = "aws-lc-rs", feature = "rust-crypto")))]
+pub(crate) fn ensure_crypto_provider() {}
+
+/// Bounded cache of discovered [`Provider`] instances keyed by normalized
+/// issuer URL, with per-issuer single-flight discovery locks.
+pub(crate) struct ProviderRegistry {
+    providers: RwLock<HashMap<String, Arc<Provider>>>,
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    max_entries: usize,
+}
+
+impl ProviderRegistry {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        ProviderRegistry {
+            providers: RwLock::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(crate) fn get(&self, issuer: &str) -> Option<Arc<Provider>> {
+        let key = issuer.trim_end_matches('/');
+        self.providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn insert(&self, provider: Arc<Provider>) {
+        let key = provider.metadata.issuer.trim_end_matches('/').to_owned();
+        let mut map = self.providers.write().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&key) && map.len() >= self.max_entries {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, p)| p.discovered_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(key, provider);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.providers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub(crate) fn issuer_lock(&self, issuer: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = issuer.trim_end_matches('/');
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if locks.len() > self.max_entries {
+            locks.retain(|_, v| v.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+/// Apply RFC 6749 §2.3.1 `client_secret_basic` authentication when a secret is set.
+pub(crate) fn apply_client_auth(
+    req: reqwest::RequestBuilder,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let Some(secret) = client_secret else {
+        return req;
+    };
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let basic = STANDARD.encode(format!("{}:{}", enc(client_id), enc(secret)));
+    req.header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"))
 }
 
 /// Whether `key` can verify a token signed with `alg`.

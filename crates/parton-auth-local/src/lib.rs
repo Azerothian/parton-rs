@@ -106,8 +106,8 @@ use base64::Engine;
 use chrono::Utc;
 use gqlize::schema::ExtendField;
 use gqlize::SchemaOptions;
-use parton_axum::{AxumSlice, Session, HTTP_LAYERS, HTTP_ROUTES};
-use parton_axum_oauth::{AuthSource, AuthUser, OAuthSlice, SessionUser, SESSION_USER_KEY};
+use parton_axum::{AxumSlice, HTTP_LAYERS, HTTP_ROUTES};
+use parton_axum_oauth::{AuthSource, AuthUser, OAuthSlice, SessionHandle, SessionUser};
 use parton_core::{ContextRequest, PartonContext, RoleRef, UserRef};
 use parton_data::{user, DataSlice};
 use parton_email::{EmailSlice, NewEmail};
@@ -837,13 +837,20 @@ impl AuthLocalSlice {
         let host = {
             let (parts, body) = req.into_parts();
             let host = parton_core::hostname(&parts);
-            let session = parts.extensions.get::<Session>().cloned();
+            let session = parton_axum_oauth::request_session(&loaf, &parts).await;
             (host, session, Request::from_parts(parts, body))
         };
         let (hostname, session, req) = host;
-        let Some(session) = session else {
-            tracing::error!("auth-local: no session layer on this request");
-            return refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
+        let session = match session {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                tracing::error!("auth-local: no session layer on this request");
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "auth-local: the session backend failed");
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
+            }
         };
         let body: LoginBody = match json_body(req).await {
             Ok(b) => b,
@@ -915,6 +922,8 @@ impl AuthLocalSlice {
             username: Some(user.user_name.clone()),
             roles: Vec::new(),
             expires_at: Some(expires),
+            auth_time: Some(now_secs()),
+            acr: None,
             source: AuthSource::Session,
             claims: json!({
                 "sub": subject,
@@ -930,7 +939,10 @@ impl AuthLocalSlice {
                 SESSION_GENERATION_CLAIM: generation,
             }),
         };
-        if let Err(e) = parton_axum_oauth::begin_session(&session, auth, expires).await {
+        if let Err(e) =
+            parton_axum_oauth::begin_session_with(session.as_ref(), SessionUser::new(auth, expires))
+                .await
+        {
             tracing::error!(error = %e, "auth-local: the session store failed");
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
         }
@@ -946,7 +958,7 @@ impl AuthLocalSlice {
             .await
             .ok()
             .and_then(|c| c.role);
-        Json(json!({
+        let mut res = Json(json!({
             "id": id,
             "userName": user.user_name,
             "firstName": user.first_name,
@@ -955,7 +967,10 @@ impl AuthLocalSlice {
             "disabled": user.disabled,
             "role": role.map(|RoleRef { id, name }| json!({"id": id, "name": name})),
         }))
-        .into_response()
+        .into_response();
+        // a custom session backend's cookie
+        session.apply_to_response(&mut res);
+        res
     }
 
     async fn forgot(self: Arc<Self>, loaf: Loaf, req: Request) -> Response {
@@ -1298,10 +1313,14 @@ impl AuthLocalSlice {
         let axum = loaf
             .get::<AxumSlice>()
             .ok_or_else(|| Error::missing("axum"))?;
-        if !axum.sessions_enabled() {
+        let custom = loaf
+            .get::<OAuthSlice>()
+            .is_some_and(|o| o.has_session_backend());
+        if !axum.sessions_enabled() && !custom {
             return Err(Error::msg(
                 "local login needs sessions: configure the axum slice with \
-                 `.sessions(store)` or `.redis_sessions(url)`",
+                 `.sessions(store)` or `.redis_sessions(url)`, or the OAuth \
+                 slice with `.session_backend(..)`",
             ));
         }
         if let Some(u) = &self.reset_url {
@@ -1372,7 +1391,10 @@ impl AuthLocalSlice {
             );
         }
         if self.serves_logout(&loaf) {
-            r = r.route(&format!("{p}/logout"), post(logout));
+            r = r.route(
+                &format!("{p}/logout"),
+                post(|State(loaf): State<Loaf>, req: Request| logout(loaf, req)),
+            );
         }
         Ok(r)
     }
@@ -1386,8 +1408,21 @@ impl AuthLocalSlice {
                 let loaf = loaf.clone();
                 async move {
                     let bearer = req.headers().contains_key(AUTHORIZATION);
-                    let session = req.extensions().get::<Session>().cloned();
-                    if let Some(u) = session_user(&loaf, bearer, session).await {
+                    let session = if bearer {
+                        None
+                    } else {
+                        let (parts, body) = req.into_parts();
+                        let session = parton_axum_oauth::request_session(&loaf, &parts).await;
+                        req = Request::from_parts(parts, body);
+                        match session {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!(error = %e, "auth-local: the session backend failed");
+                                None
+                            }
+                        }
+                    };
+                    if let Some(u) = session_user(&loaf, bearer, session.as_deref()).await {
                         req.extensions_mut().insert(u);
                     }
                     next.run(req).await
@@ -1468,12 +1503,16 @@ fn user_ref(u: &user::Model) -> UserRef {
 /// The user of a local login in this request's session, if it is still
 /// valid and the user exists and is enabled. A bearer token wins over the
 /// session, as in `parton-axum-oauth`.
-async fn session_user(loaf: &Loaf, bearer: bool, session: Option<Session>) -> Option<UserRef> {
+async fn session_user(
+    loaf: &Loaf,
+    bearer: bool,
+    session: Option<&dyn SessionHandle>,
+) -> Option<UserRef> {
     if bearer {
         return None;
     }
     let session = session?;
-    let stored = match session.get::<SessionUser>(SESSION_USER_KEY).await {
+    let stored = match parton_axum_oauth::session_user(loaf, session).await {
         Ok(s) => s?,
         Err(e) => {
             tracing::error!(error = %e, "auth-local: could not read the session");
@@ -1532,9 +1571,23 @@ async fn session_user(loaf: &Loaf, bearer: bool, session: Option<Session>) -> Op
 }
 
 /// `POST` only, as `application/json` or with `X-Requested-With`: see
-/// [`parton_axum_oauth::end_session`].
-async fn logout(session: Session, headers: HeaderMap) -> Response {
-    parton_axum_oauth::end_session(&session, &headers, "/").await
+/// [`parton_axum_oauth::end_session`] (on the shared session, whichever
+/// backend keeps it).
+async fn logout(loaf: Loaf, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    match parton_axum_oauth::request_session(&loaf, &parts).await {
+        Ok(Some(session)) => {
+            parton_axum_oauth::end_session_with(session.as_ref(), &parts.headers, "/").await
+        }
+        Ok(None) => {
+            tracing::error!("auth-local: no session layer on this request");
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable")
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "auth-local: the session backend failed");
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable")
+        }
+    }
 }
 
 #[cfg(test)]

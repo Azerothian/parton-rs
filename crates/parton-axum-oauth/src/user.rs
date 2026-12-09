@@ -5,12 +5,12 @@ use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use parton_axum::{HttpError, Session};
+use parton_axum::HttpError;
 use sandwich::Loaf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{OAuthSlice, TokenError};
+use crate::{OAuthError, OAuthSlice, TokenError, OAUTH_AUTHENTICATE};
 
 /// Where an [`AuthUser`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -49,14 +49,75 @@ pub struct AuthUser {
     pub roles: Vec<String>,
     /// Unix seconds: the token's `exp`, or the session's end.
     pub expires_at: Option<u64>,
+    /// When the user last actively authenticated (OIDC `auth_time`, unix seconds).
+    #[serde(default)]
+    pub auth_time: Option<u64>,
+    /// Authentication Context Class Reference (OIDC `acr`), e.g. after step-up MFA.
+    #[serde(default)]
+    pub acr: Option<String>,
     #[serde(default)]
     pub source: AuthSource,
     /// Every claim of the token (the ID token, for a session).
+    ///
+    /// Kept in server-side sessions and available to Rust handlers, but omitted
+    /// from the JSON returned by `GET {prefix}/me` (see [`PublicUser`]).
     #[serde(default)]
     pub claims: Value,
 }
 
+/// The caller view returned by `GET {prefix}/me`: omits raw protocol `claims`
+/// (`nonce`, `sid`, `azp`, `at_hash`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicUser {
+    pub subject: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub username: Option<String>,
+    pub roles: Vec<String>,
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub auth_time: Option<u64>,
+    #[serde(default)]
+    pub acr: Option<String>,
+    pub source: AuthSource,
+}
+
+impl From<AuthUser> for PublicUser {
+    fn from(u: AuthUser) -> Self {
+        PublicUser {
+            subject: u.subject,
+            name: u.name,
+            email: u.email,
+            username: u.username,
+            roles: u.roles,
+            expires_at: u.expires_at,
+            auth_time: u.auth_time,
+            acr: u.acr,
+            source: u.source,
+        }
+    }
+}
+
+/// Extracts role names from verified ID/access token claims for `client_id`.
+pub type RoleExtractor =
+    std::sync::Arc<dyn Fn(&Value, Option<&Value>, &str) -> Vec<String> + Send + Sync>;
+
 impl AuthUser {
+    /// A view of this user safe to serialize to browser clients (omits raw `claims`).
+    pub fn public_view(&self) -> PublicUser {
+        PublicUser {
+            subject: self.subject.clone(),
+            name: self.name.clone(),
+            email: self.email.clone(),
+            username: self.username.clone(),
+            roles: self.roles.clone(),
+            expires_at: self.expires_at,
+            auth_time: self.auth_time,
+            acr: self.acr.clone(),
+            source: self.source,
+        }
+    }
+
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r == role)
     }
@@ -89,17 +150,14 @@ impl AuthUser {
         extra: Option<&Value>,
         client_id: &str,
         source: AuthSource,
+        role_extractor: Option<&RoleExtractor>,
     ) -> Result<AuthUser, TokenError> {
         let text = |k: &str| claims.get(k).and_then(Value::as_str).map(str::to_owned);
         let subject = text("sub").ok_or_else(|| TokenError::Invalid("missing `sub`".into()))?;
-        let mut roles = roles_in(&claims, client_id);
-        if let Some(extra) = extra {
-            for r in roles_in(extra, client_id) {
-                if !roles.contains(&r) {
-                    roles.push(r);
-                }
-            }
-        }
+        let roles = match role_extractor {
+            Some(f) => f(&claims, extra, client_id),
+            None => default_roles(&claims, extra, client_id),
+        };
         Ok(AuthUser {
             subject,
             name: text("name"),
@@ -107,10 +165,40 @@ impl AuthUser {
             username: text("preferred_username"),
             roles,
             expires_at: claims.get("exp").and_then(Value::as_u64),
+            auth_time: claims.get("auth_time").and_then(Value::as_u64),
+            acr: text("acr"),
             source,
             claims,
         })
     }
+
+    /// Merge missing profile fields from an OIDC UserInfo response.
+    pub(crate) fn merge_userinfo(&mut self, info: &Value) {
+        let text = |k: &str| info.get(k).and_then(Value::as_str).map(str::to_owned);
+        if self.name.is_none() {
+            self.name = text("name");
+        }
+        if self.email.is_none() {
+            self.email = text("email");
+        }
+        if self.username.is_none() {
+            self.username = text("preferred_username");
+        }
+    }
+}
+
+/// The default role extractor: reads `roles`, `realm_access.roles`, and
+/// `resource_access.<client_id>.roles` from `claims` and `extra`, deduplicated.
+pub fn default_roles(claims: &Value, extra: Option<&Value>, client_id: &str) -> Vec<String> {
+    let mut roles = roles_in(claims, client_id);
+    if let Some(extra) = extra {
+        for r in roles_in(extra, client_id) {
+            if !roles.contains(&r) {
+                roles.push(r);
+            }
+        }
+    }
+    roles
 }
 
 fn roles_in(claims: &Value, client_id: &str) -> Vec<String> {
@@ -150,8 +238,61 @@ pub enum AuthRejection {
     Invalid(TokenError),
     /// The `Authorization` header isn't `Bearer <token>`: `400`.
     BadHeader,
+    /// Rejected by [`OAUTH_AUTHENTICATE`] or a custom verifier/resolver: `403`.
+    Forbidden(String),
     /// No `OAuthSlice` loaded, or it hasn't reached the provider yet: `503`.
     Unavailable,
+    /// A rejection already rendered by a custom [`crate::ErrorFormatter`].
+    Custom {
+        status: StatusCode,
+        message: String,
+        response: Response,
+    },
+}
+
+impl AuthRejection {
+    pub(crate) fn into_oauth_error(self) -> Result<OAuthError, Response> {
+        match self {
+            AuthRejection::Custom { response, .. } => Err(response),
+            AuthRejection::Missing => Ok(OAuthError {
+                status: StatusCode::UNAUTHORIZED,
+                code: "unauthenticated",
+                message: "authentication required".into(),
+                www_authenticate: Some("Bearer"),
+            }),
+            AuthRejection::Invalid(e) => {
+                tracing::debug!(error = %e, "oauth: rejected a bearer token");
+                Ok(OAuthError {
+                    status: StatusCode::UNAUTHORIZED,
+                    code: "invalid_token",
+                    // the reason stays in the log: clients only learn the token failed
+                    message: "invalid token".into(),
+                    www_authenticate: Some(r#"Bearer error="invalid_token""#),
+                })
+            }
+            AuthRejection::BadHeader => Ok(OAuthError {
+                status: StatusCode::BAD_REQUEST,
+                code: "bad_authorization_header",
+                message: "the Authorization header must be `Bearer <token>`".into(),
+                www_authenticate: None,
+            }),
+            AuthRejection::Forbidden(why) => {
+                tracing::debug!(reason = %why, "oauth: request refused");
+                Ok(OAuthError {
+                    status: StatusCode::FORBIDDEN,
+                    code: "forbidden",
+                    message: "forbidden".into(),
+                    www_authenticate: None,
+                })
+            }
+            AuthRejection::Unavailable => Ok(OAuthError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "unavailable",
+                message: "authentication is not available".into(),
+                www_authenticate: None,
+            }),
+        }
+    }
 }
 
 impl std::fmt::Display for AuthRejection {
@@ -162,7 +303,9 @@ impl std::fmt::Display for AuthRejection {
             AuthRejection::BadHeader => {
                 f.write_str("the Authorization header must be `Bearer <token>`")
             }
+            AuthRejection::Forbidden(why) => write!(f, "forbidden: {why}"),
             AuthRejection::Unavailable => f.write_str("authentication is not available"),
+            AuthRejection::Custom { message, .. } => f.write_str(message),
         }
     }
 }
@@ -171,29 +314,17 @@ impl std::error::Error for AuthRejection {}
 
 impl IntoResponse for AuthRejection {
     fn into_response(self) -> Response {
-        let (status, challenge) = match &self {
-            AuthRejection::Missing => (StatusCode::UNAUTHORIZED, Some("Bearer")),
-            AuthRejection::Invalid(e) => {
-                tracing::debug!(error = %e, "oauth: rejected a bearer token");
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Some(r#"Bearer error="invalid_token""#),
-                )
+        match self.into_oauth_error() {
+            Err(response) => response,
+            Ok(err) => {
+                let mut res = (err.status, err.message).into_response();
+                if let Some(c) = err.www_authenticate {
+                    res.headers_mut()
+                        .insert(WWW_AUTHENTICATE, HeaderValue::from_static(c));
+                }
+                res
             }
-            AuthRejection::BadHeader => (StatusCode::BAD_REQUEST, None),
-            AuthRejection::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, None),
-        };
-        // the reason stays in the log: clients only learn the token failed
-        let body = match &self {
-            AuthRejection::Invalid(_) => "invalid token".to_string(),
-            other => other.to_string(),
-        };
-        let mut res = (status, body).into_response();
-        if let Some(c) = challenge {
-            res.headers_mut()
-                .insert(WWW_AUTHENTICATE, HeaderValue::from_static(c));
         }
-        res
     }
 }
 
@@ -207,9 +338,17 @@ async fn authenticate(parts: &mut Parts, loaf: &Loaf) -> Result<Option<AuthUser>
         return Ok(done.clone());
     }
     let slice = loaf.get::<OAuthSlice>().ok_or(AuthRejection::Unavailable)?;
-    // the axum slice's session layer puts the session here
-    let session = parts.extensions.get::<Session>().cloned();
-    let user = slice.authenticate(&parts.headers, session.as_ref()).await?;
+    let user = match slice.authenticate_parts(parts).await {
+        Ok(Some(user)) => match loaf.execute(OAUTH_AUTHENTICATE, user, ()).await {
+            Ok(user) => Some(user),
+            Err(e) => {
+                tracing::info!(error = %e, "oauth: a slice refused the request");
+                return Err(slice.format_rejection(AuthRejection::Forbidden(e.to_string())));
+            }
+        },
+        Ok(None) => None,
+        Err(rej) => return Err(slice.format_rejection(rej)),
+    };
     parts.extensions.insert(Authenticated(user.clone()));
     Ok(user)
 }
@@ -222,9 +361,17 @@ where
     type Rejection = AuthRejection;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        authenticate(parts, &Loaf::from_ref(state))
-            .await?
-            .ok_or(AuthRejection::Missing)
+        let loaf = Loaf::from_ref(state);
+        match authenticate(parts, &loaf).await? {
+            Some(user) => Ok(user),
+            None => {
+                let rej = AuthRejection::Missing;
+                Err(match loaf.get::<OAuthSlice>() {
+                    Some(slice) => slice.format_rejection(rej),
+                    None => rej,
+                })
+            }
+        }
     }
 }
 
@@ -261,7 +408,8 @@ mod tests {
             "resource_access": {"my-app": {"roles": ["c"]}, "other": {"roles": ["x"]}},
         });
         let extra = json!({"realm_access": {"roles": ["d", "b"]}});
-        let u = AuthUser::from_claims(claims, Some(&extra), "my-app", AuthSource::Bearer).unwrap();
+        let u = AuthUser::from_claims(claims, Some(&extra), "my-app", AuthSource::Bearer, None)
+            .unwrap();
         assert_eq!(u.roles, ["a", "b", "c", "d"]);
         assert!(u.has_role("c") && !u.has_role("x"));
         assert_eq!(u.display_name(), "u1");
@@ -273,6 +421,6 @@ mod tests {
 
     #[test]
     fn a_user_needs_a_subject() {
-        assert!(AuthUser::from_claims(json!({}), None, "c", AuthSource::Bearer).is_err());
+        assert!(AuthUser::from_claims(json!({}), None, "c", AuthSource::Bearer, None).is_err());
     }
 }

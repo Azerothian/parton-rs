@@ -100,6 +100,7 @@ loaf.shutdown().await?;
 | `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached) |
 | `HTTP_SERVING` | `Signal<SocketAddr>` | axum | the server is accepting connections |
 | `OAUTH_LOGIN` | `Event<AuthUser>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
+| `OAUTH_AUTHENTICATE` | `Event<AuthUser>` | axum-oauth | on every authenticated request (bearer or session): live authz/enrichment, or return an error (`403`) |
 | `TEMPORAL_CONNECTED` | `Signal` | temporal | the client is connected |
 | `TEMPORAL_WORKER` | `Event<WorkerOptions>` | temporal | once per task queue: `register_workflow::<W>()`, `register_activities(..)`; check `opts.task_queue` |
 | `TEMPORAL_WORKERS_STARTED` | `Signal<Vec<String>>` | temporal | the workers are polling |
@@ -148,11 +149,14 @@ async fn admin(user: AuthUser) -> Result<String, HttpError> {
 ```
 
 Routes: `GET /auth/login?return_to=/path`, the callback (the redirect URL's
-path), `POST /auth/logout`, and `GET /auth/me` (the caller as JSON). Logout
-takes only a `POST` as JSON (or with `X-Requested-With`), so no other site
-can log a user out; it answers `303` to where to go next, or
-`{"redirect": url}` to `Accept: application/json` (with `.after_logout(..)`,
-the provider's end-session URL: the page navigates there).
+path), `POST /auth/logout`, `GET /auth/me` (the caller as a `PublicUser`:
+no raw token claims; `.disable_me()` drops it) and, with `.step_up_acrs(..)`,
+`GET /auth/step-up?acr=..&return_to=..`. Logout takes only a `POST` as JSON
+(or with `X-Requested-With`), so no other site can log a user out (a `GET` is
+`405`; `.allow_get_logout(true)` adds a `GET` that still needs that header);
+it answers `303` to where to go next, or `{"redirect": url}` to
+`Accept: application/json` (with `.after_logout(..)`, the provider's
+end-session URL with `id_token_hint`: the page navigates there).
 Bearer tokens must name the client id in `aud`; Keycloak access tokens need
 an audience mapper for that, or use `.audiences([..])` / `.any_audience()`.
 Roles come from `roles`, `realm_access.roles` and
@@ -160,12 +164,24 @@ Roles come from `roles`, `realm_access.roles` and
 slice's session, so browser login needs `.sessions(..)` or
 `.redis_sessions(..)` there (`start()` fails without). The session id is
 replaced at login, and logout deletes the session from the store. Logins
-last 8 h (`.session_ttl`) and aren't refreshed. The crate enables jsonwebtoken's `rust_crypto` backend; an
-app that also turns on `aws_lc_rs` must install a jsonwebtoken
-`CryptoProvider` itself.
+last 8 h (`.session_ttl`), or less without activity (`.idle_timeout`). With
+`.refresh_tokens(true)` the provider's tokens stay server-side in the
+session and are refreshed before they expire; a refresh the provider refuses
+(logged out elsewhere) ends the session, and logout revokes the refresh
+token (back-channel). Also: `.fetch_userinfo(true)`, `.role_extractor(..)`,
+step-up MFA (`.step_up_acrs(..)` / `OAuthSlice::start_step_up`),
+`.lazy_discovery(true)`, and for multi-tenant or custom setups
+`OAuthSlice::with_resolver(..)` (`ProviderResolver`; a session is bound to
+its issuer and tenant), `.bearer_verifier(..)` (`BearerVerifier`, for opaque
+tokens; it never sees an `HS*` / `none` JWT, which is refused first),
+`.session_backend(..)` (`SessionBackend`) and `.error_formatter(..)` (renders
+the same generic errors: never why a token or a login failed). The crate
+defaults to jsonwebtoken's `aws-lc-rs` backend (feature `aws-lc-rs`; pass
+`--no-default-features --features rust-crypto` for the pure-Rust backend).
 
 Local passwords (`parton-auth-local`) log into the same session
-(`parton_axum_oauth::begin_session`), so the rest of parton sees the same
+(`parton_axum_oauth::begin_session_with` on `request_session`, whichever
+backend keeps it), so the rest of parton sees the same
 user either way, and a user may have both:
 
 ```rust
