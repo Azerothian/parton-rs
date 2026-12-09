@@ -24,6 +24,11 @@
 //!   never a CORS simple request, so a page on another site cannot send one
 //!   without the server's CORS consent.
 //!
+//! Tests and local tools may serve from memory instead
+//! ([`FilesSlice::memory`], [`Store::memory`]): the same operations and
+//! answers, presigned URLs resolved with [`Store::resolve_presigned`]. It is
+//! chosen only by that explicit call and never replaces the RustFS tests.
+//!
 //! The store is configured from `S3_ENDPOINT`, `S3_BUCKET`,
 //! `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and `S3_REGION`
 //! ([`S3Config::from_env`]); the bucket is created on `INITIALIZE` if it is
@@ -87,8 +92,10 @@ pub fn policies(p: RlsPolicies) -> RlsPolicies {
     )
 }
 
+mod memory;
 mod store;
 
+pub use memory::MemoryResponse;
 pub use store::{
     parse_timeout, BucketError, BucketErrorKind, Bytes, GetOptions, ObjectInfo, ObjectStream,
     Presigned, PutOptions, S3Config, S3Error, StableSigning, Store, StoreTimeouts, MAX_EXPIRY,
@@ -96,7 +103,8 @@ pub use store::{
 
 /// The slice. See the [crate docs](crate).
 pub struct FilesSlice {
-    config: S3Config,
+    /// `None`: the store was given ([`FilesSlice::with_store`]).
+    config: Option<S3Config>,
     store: std::sync::Mutex<Option<Store>>,
     app_role: String,
     max_bytes: usize,
@@ -124,11 +132,30 @@ fn unique_key() -> String {
 impl FilesSlice {
     pub fn new(config: S3Config) -> Self {
         FilesSlice {
-            config,
+            config: Some(config),
             store: std::sync::Mutex::new(None),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
         }
+    }
+
+    /// Serve from `store` (made by the caller; its bucket is still ensured
+    /// on `INITIALIZE`). With [`Store::memory`], for tests: keep a clone of
+    /// the store to look at what was uploaded.
+    pub fn with_store(store: Store) -> Self {
+        FilesSlice {
+            config: None,
+            store: std::sync::Mutex::new(Some(store)),
+            app_role: parton_data::APP_ROLE.into(),
+            max_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// [`FilesSlice::with_store`] with a new [`Store::memory`]: for tests, no
+    /// S3 service. Only ever chosen by calling this, never from the
+    /// environment.
+    pub fn memory() -> Self {
+        Self::with_store(Store::memory())
     }
 
     /// The largest upload (default 64 MiB).
@@ -137,7 +164,8 @@ impl FilesSlice {
         self
     }
 
-    /// The store, once `INITIALIZE` has made it.
+    /// The store, once `INITIALIZE` has made it (at once when it was
+    /// given).
     pub fn store(&self) -> Result<Store, Error> {
         self.store
             .lock()
@@ -148,7 +176,10 @@ impl FilesSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>) -> Result<(), Error> {
-        let store = Store::new(&self.config)?;
+        let store = match &self.config {
+            Some(c) => Store::new(c)?,
+            None => self.store()?,
+        };
         // the store may still be starting: a few tries before failing start
         let mut tries = 0;
         loop {

@@ -38,6 +38,19 @@
 //! [`NewEmail::secret`]: they are rendered like `data` and cleared once the
 //! email is sent or has failed.
 //!
+//! ## Testing without an SMTP server
+//!
+//! [`EmailSlice::fake`] (or [`EmailSlice::transport`] with a
+//! [`Transport::Recording`]) sends into a [`RecordingMailer`] instead: the
+//! same rendering, message building, retry accounting and clearing of
+//! secret values, with every message kept for assertions
+//! ([`RecordingMailer::assert_sent`], [`RecordingMailer::assert_nothing_sent`]).
+//! Without Temporal, [`deliver`] runs the `parton.email.send` activity's
+//! work once and [`send_queued`] sends every queued email the way the
+//! workflow would (attempts, then failed). The fake is only ever chosen by
+//! that explicit call, never from the environment, and it does not replace
+//! the live MailHog tests.
+//!
 //! The workflow's input is only the email id (and its schedule): anyone who
 //! can start workflows on the namespace can at most make a queued email go
 //! out early; a sent or failed email is never sent again by it.
@@ -75,10 +88,12 @@ pub mod entities;
 pub mod render;
 mod seed;
 mod smtp;
+mod transport;
 
 pub use entities::{email, email_template, email_template_attachment};
 pub use seed::{seed_templates, SeedReport};
 pub use smtp::{SmtpConfig, SmtpSecurity};
+pub use transport::{RecordingMailer, SentAttachment, SentEmail, Transport};
 
 /// The slice name.
 pub const NAME: &str = "email";
@@ -288,7 +303,7 @@ const DEFAULT_ATTEMPTS: u32 = 8;
 
 /// The email slice. See the [crate docs](crate).
 pub struct EmailSlice {
-    smtp: Option<SmtpConfig>,
+    sender: Option<Transport>,
     queue: String,
     seed_dir: Option<PathBuf>,
     max_attempts: u32,
@@ -309,7 +324,7 @@ impl EmailSlice {
     /// worker on [`EMAIL_QUEUE`]) in the process that sends.
     pub fn new() -> Self {
         EmailSlice {
-            smtp: None,
+            sender: None,
             queue: EMAIL_QUEUE.into(),
             seed_dir: None,
             max_attempts: DEFAULT_ATTEMPTS,
@@ -322,8 +337,30 @@ impl EmailSlice {
     /// Send through this SMTP server. Without it this process registers no
     /// email worker (another process sends).
     pub fn smtp(mut self, config: SmtpConfig) -> Self {
-        self.smtp = Some(config);
+        self.sender = Some(Transport::Smtp(config));
         self
+    }
+
+    /// Send through `transport`: [`Transport::Smtp`] (what
+    /// [`EmailSlice::smtp`] sets) or, in tests, [`Transport::Recording`].
+    pub fn transport(mut self, transport: Transport) -> Self {
+        self.sender = Some(transport);
+        self
+    }
+
+    /// Send into a new [`RecordingMailer`] (for tests): nothing leaves the
+    /// process. Get it back with [`EmailSlice::recording`], or make one and
+    /// pass it to [`EmailSlice::transport`] to keep a handle.
+    pub fn fake() -> Self {
+        Self::new().transport(Transport::Recording(RecordingMailer::new()))
+    }
+
+    /// The [`RecordingMailer`] this slice sends into, if it is a fake.
+    pub fn recording(&self) -> Option<RecordingMailer> {
+        match &self.sender {
+            Some(Transport::Recording(r)) => Some(r.clone()),
+            _ => None,
+        }
     }
 
     /// The activities' task queue (default [`EMAIL_QUEUE`]; the workflows
@@ -369,15 +406,14 @@ impl EmailSlice {
         Ok(id)
     }
 
-    fn transport(&self) -> Result<AsyncSmtpTransport<Tokio1Executor>, Error> {
+    fn smtp_transport(&self) -> Result<AsyncSmtpTransport<Tokio1Executor>, Error> {
         let mut t = self.transport.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = t.as_ref() {
             return Ok(t.clone());
         }
-        let smtp = self
-            .smtp
-            .as_ref()
-            .ok_or_else(|| Error::msg("email: no SMTP server is configured"))?;
+        let Some(Transport::Smtp(smtp)) = &self.sender else {
+            return Err(Error::msg("email: no SMTP server is configured"));
+        };
         let built = smtp.transport()?;
         *t = Some(built.clone());
         Ok(built)
@@ -422,13 +458,13 @@ impl EmailSlice {
         mut opts: WorkerOptions,
     ) -> Result<WorkerOptions, Error> {
         if opts.task_queue == self.queue {
-            let Some(smtp) = &self.smtp else {
+            let Some(sender) = &self.sender else {
                 return Err(Error::msg(format!(
                     "email: a worker on `{}` needs `EmailSlice::smtp`",
                     self.queue
                 )));
             };
-            smtp.sender()?;
+            sender.sender()?;
             opts.register_activities(EmailActivities { loaf: loaf.clone() });
         }
         if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
@@ -443,7 +479,7 @@ impl EmailSlice {
     /// The activities' queue, in the process that sends.
     #[on(TEMPORAL_QUEUES)]
     async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
-        if self.smtp.is_some() {
+        if self.sender.is_some() {
             q.push(self.queue.clone());
         }
         Ok(q)
@@ -455,7 +491,7 @@ impl EmailSlice {
         loaf: Loaf,
         mut specs: Vec<ScheduleSpec>,
     ) -> Result<Vec<ScheduleSpec>, Error> {
-        if let (Some(cron), true) = (&self.sweep, self.smtp.is_some()) {
+        if let (Some(cron), true) = (&self.sweep, self.sender.is_some()) {
             specs.push(
                 ScheduleSpec::new(
                     SWEEP_SCHEDULE,
@@ -531,10 +567,6 @@ impl EmailActivities {
     }
 }
 
-fn id32(id: i64) -> Result<i32, ActivityError> {
-    i32::try_from(id).map_err(|_| permanent("Parton.Email.Invalid", "bad email id"))
-}
-
 #[activities]
 impl EmailActivities {
     /// Render and send one email, then mark it sent. Returns `sent`, or
@@ -545,83 +577,10 @@ impl EmailActivities {
         _ctx: ActivityContext,
         email_id: i64,
     ) -> Result<String, ActivityError> {
-        let db = self.db()?;
-        let row = email::Entity::find_by_id(id32(email_id)?)
-            .one(&db)
+        deliver(&self.loaf, email_id)
             .await
-            .map_err(transient)?
-            .ok_or_else(|| permanent("Parton.Email.Invalid", format!("no email {email_id}")))?;
-        if row.sent || row.failed {
-            return Ok("skipped".into());
-        }
-        let template = match row.template_id {
-            Some(t) => email_template::Entity::find_by_id(t)
-                .one(&db)
-                .await
-                .map_err(transient)?,
-            None => None,
-        };
-        let Some(template) = template else {
-            return Err(record(&db, row, "its template was deleted".into()).await);
-        };
-        let attachments = email_template_attachment::Entity::find()
-            .filter(email_template_attachment::Column::TemplateId.eq(template.id))
-            .order_by_asc(email_template_attachment::Column::Id)
-            .all(&db)
-            .await
-            .map_err(transient)?;
-        let mut data = row.data.clone();
-        if let (Value::Object(d), Some(Value::Object(s))) = (&mut data, &row.secret_data) {
-            for (k, v) in s {
-                d.insert(k.clone(), v.clone());
-            }
-        }
-        let rendered = match render::render(&template.subject, &template.body, &data) {
-            Ok(r) => r,
-            Err(e) => return Err(record(&db, row, e.to_string()).await),
-        };
-        let slice = self
-            .loaf
-            .get::<EmailSlice>()
-            .ok_or_else(|| transient("the email slice is not loaded"))?;
-        let from = slice
-            .smtp
-            .as_ref()
-            .ok_or_else(|| transient("no SMTP server is configured"))?
-            .sender()
-            .map_err(transient)?;
-        let msg = match smtp::message(from, &row.to, &rendered, &attachments) {
-            Ok(m) => m,
-            Err(f) => return Err(record(&db, row, f.message).await),
-        };
-        let transport = slice.transport().map_err(transient)?;
-        let attempts = row.attempts + 1;
-        match smtp::send(&transport, msg).await {
-            Ok(()) => {
-                let mut am: email::ActiveModel = row.into();
-                am.sent = Set(true);
-                am.sent_at = Set(Some(Utc::now()));
-                am.attempts = Set(attempts);
-                am.error = Set(None);
-                am.secret_data = Set(None);
-                am.update(&db).await.map_err(transient)?;
-                Ok("sent".into())
-            }
-            Err(f) => {
-                tracing::warn!(email = email_id, error = %f.message, "email: send failed");
-                let mut am: email::ActiveModel = row.into();
-                am.attempts = Set(attempts);
-                am.error = Set(Some(f.message.clone()));
-                if let Err(e) = am.update(&db).await {
-                    tracing::warn!(email = email_id, error = %e, "email: recording the failure");
-                }
-                Err(if f.permanent {
-                    permanent("Parton.Email.Rejected", f.message)
-                } else {
-                    transient(f.message)
-                })
-            }
-        }
+            .map(|d| d.as_str().to_string())
+            .map_err(activity_error)
     }
 
     /// Mark an email failed (and drop its secret data).
@@ -631,25 +590,9 @@ impl EmailActivities {
         _ctx: ActivityContext,
         input: FailInput,
     ) -> Result<(), ActivityError> {
-        let db = self.db()?;
-        let Some(row) = email::Entity::find_by_id(id32(input.email_id)?)
-            .one(&db)
+        fail(&self.loaf, input.email_id, input.reason)
             .await
-            .map_err(transient)?
-        else {
-            return Ok(());
-        };
-        if row.sent {
-            return Ok(());
-        }
-        // the activity's own reason, when it recorded one, says more
-        let reason = row.error.clone().unwrap_or(input.reason);
-        let mut am: email::ActiveModel = row.into();
-        am.failed = Set(true);
-        am.secret_data = Set(None);
-        am.error = Set(Some(reason));
-        am.update(&db).await.map_err(transient)?;
-        Ok(())
+            .map_err(activity_error)
     }
 
     /// Start the workflow of every email neither sent nor failed that was
@@ -688,14 +631,256 @@ impl EmailActivities {
 }
 
 /// Record why `row` cannot be sent; the error is not retried.
-async fn record(db: &sea_orm::DatabaseConnection, row: email::Model, why: String) -> ActivityError {
+async fn record(db: &sea_orm::DatabaseConnection, row: email::Model, why: String) -> DeliveryError {
     tracing::warn!(email = row.id, error = %why, "email: cannot be sent");
     let mut am: email::ActiveModel = row.into();
     am.error = Set(Some(why.clone()));
     if let Err(e) = am.update(db).await {
         tracing::warn!(error = %e, "email: recording the failure");
     }
-    permanent("Parton.Email.Invalid", why)
+    DeliveryError::permanent(INVALID, why)
+}
+
+const INVALID: &str = "Parton.Email.Invalid";
+const REJECTED: &str = "Parton.Email.Rejected";
+
+/// What [`deliver`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Sent (and marked sent; its secret values cleared).
+    Sent,
+    /// Already sent or failed: nothing done.
+    Skipped,
+}
+
+impl Delivery {
+    /// `sent` / `skipped`, the `parton.email.send` activity's answer.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Delivery::Sent => "sent",
+            Delivery::Skipped => "skipped",
+        }
+    }
+}
+
+/// Why [`deliver`] (or [`fail`]) did not succeed. A `permanent` one is not
+/// retried (a bad address, a refusal, a template that does not render).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryError {
+    pub permanent: bool,
+    /// The Temporal failure type of a permanent error
+    /// (`Parton.Email.Invalid`, `Parton.Email.Rejected`).
+    pub kind: Option<&'static str>,
+    pub message: String,
+}
+
+impl DeliveryError {
+    fn permanent(kind: &'static str, message: impl Into<String>) -> Self {
+        DeliveryError {
+            permanent: true,
+            kind: Some(kind),
+            message: message.into(),
+        }
+    }
+
+    fn transient(e: impl std::fmt::Display) -> Self {
+        DeliveryError {
+            permanent: false,
+            kind: None,
+            message: e.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DeliveryError {}
+
+/// The activity's failure for `e`: permanent ones are not retried.
+fn activity_error(e: DeliveryError) -> ActivityError {
+    match e.kind {
+        Some(kind) if e.permanent => permanent(kind, e.message),
+        _ => transient(e.message),
+    }
+}
+
+fn id32(id: i64) -> Result<i32, DeliveryError> {
+    i32::try_from(id).map_err(|_| DeliveryError::permanent(INVALID, "bad email id"))
+}
+
+/// Render and send email `email_id` once through the slice's transport, then
+/// mark it sent (clearing its secret values): the `parton.email.send`
+/// activity's work, callable without Temporal (tests, a CLI). A failed
+/// attempt is counted and its reason recorded; the email stays queued
+/// (call [`fail`] to give up on it, as the workflow does after its last
+/// attempt or a permanent error).
+pub async fn deliver(loaf: &Loaf, email_id: i64) -> Result<Delivery, DeliveryError> {
+    let db = SeaOrmSlice::from_loaf(loaf).map_err(DeliveryError::transient)?;
+    let row = email::Entity::find_by_id(id32(email_id)?)
+        .one(&db)
+        .await
+        .map_err(DeliveryError::transient)?
+        .ok_or_else(|| DeliveryError::permanent(INVALID, format!("no email {email_id}")))?;
+    if row.sent || row.failed {
+        return Ok(Delivery::Skipped);
+    }
+    let template = match row.template_id {
+        Some(t) => email_template::Entity::find_by_id(t)
+            .one(&db)
+            .await
+            .map_err(DeliveryError::transient)?,
+        None => None,
+    };
+    let Some(template) = template else {
+        return Err(record(&db, row, "its template was deleted".into()).await);
+    };
+    let attachments = email_template_attachment::Entity::find()
+        .filter(email_template_attachment::Column::TemplateId.eq(template.id))
+        .order_by_asc(email_template_attachment::Column::Id)
+        .all(&db)
+        .await
+        .map_err(DeliveryError::transient)?;
+    let mut data = row.data.clone();
+    if let (Value::Object(d), Some(Value::Object(s))) = (&mut data, &row.secret_data) {
+        for (k, v) in s {
+            d.insert(k.clone(), v.clone());
+        }
+    }
+    let rendered = match render::render(&template.subject, &template.body, &data) {
+        Ok(r) => r,
+        Err(e) => return Err(record(&db, row, e.to_string()).await),
+    };
+    let slice = loaf
+        .get::<EmailSlice>()
+        .ok_or_else(|| DeliveryError::transient("the email slice is not loaded"))?;
+    let sender = slice
+        .sender
+        .as_ref()
+        .ok_or_else(|| DeliveryError::transient("no SMTP server is configured"))?;
+    let from = sender.sender().map_err(DeliveryError::transient)?;
+    let msg = match smtp::message(from, &row.to, &rendered, &attachments) {
+        Ok(m) => m,
+        Err(f) => return Err(record(&db, row, f.message).await),
+    };
+    let attempts = row.attempts + 1;
+    let outcome = match sender {
+        Transport::Smtp(_) => {
+            let transport = slice.smtp_transport().map_err(DeliveryError::transient)?;
+            smtp::send(&transport, msg).await
+        }
+        Transport::Recording(r) => r.record(email_id, &msg, &row.to, &rendered, &attachments),
+    };
+    match outcome {
+        Ok(()) => {
+            let mut am: email::ActiveModel = row.into();
+            am.sent = Set(true);
+            am.sent_at = Set(Some(Utc::now()));
+            am.attempts = Set(attempts);
+            am.error = Set(None);
+            am.secret_data = Set(None);
+            am.update(&db).await.map_err(DeliveryError::transient)?;
+            Ok(Delivery::Sent)
+        }
+        Err(f) => {
+            tracing::warn!(email = email_id, error = %f.message, "email: send failed");
+            let mut am: email::ActiveModel = row.into();
+            am.attempts = Set(attempts);
+            am.error = Set(Some(f.message.clone()));
+            if let Err(e) = am.update(&db).await {
+                tracing::warn!(email = email_id, error = %e, "email: recording the failure");
+            }
+            Err(if f.permanent {
+                DeliveryError::permanent(REJECTED, f.message)
+            } else {
+                DeliveryError::transient(f.message)
+            })
+        }
+    }
+}
+
+/// Mark email `email_id` failed and drop its secret data (the
+/// `parton.email.markFailed` activity's work). A sent or missing email is
+/// left alone. The reason the last attempt recorded wins over `reason`.
+pub async fn fail(loaf: &Loaf, email_id: i64, reason: String) -> Result<(), DeliveryError> {
+    let db = SeaOrmSlice::from_loaf(loaf).map_err(DeliveryError::transient)?;
+    let Some(row) = email::Entity::find_by_id(id32(email_id)?)
+        .one(&db)
+        .await
+        .map_err(DeliveryError::transient)?
+    else {
+        return Ok(());
+    };
+    if row.sent {
+        return Ok(());
+    }
+    // the activity's own reason, when it recorded one, says more
+    let reason = row.error.clone().unwrap_or(reason);
+    let mut am: email::ActiveModel = row.into();
+    am.failed = Set(true);
+    am.secret_data = Set(None);
+    am.error = Set(Some(reason));
+    am.update(&db).await.map_err(DeliveryError::transient)?;
+    Ok(())
+}
+
+/// What [`send_queued`] did with one email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedOutcome {
+    Sent,
+    Failed,
+}
+
+/// Send every queued email (neither sent nor failed) now, the way
+/// `sendEmail` would but without Temporal and without waiting: up to the
+/// slice's [`EmailSlice::max_attempts`] tries each (no backoff, `schedule`
+/// ignored), then [`fail`] after a permanent error or the last attempt.
+/// For tests and tools; a running app sends through the workflow. Returns
+/// each email id with what happened, in id order.
+pub async fn send_queued(loaf: &Loaf) -> Result<Vec<(i64, QueuedOutcome)>, Error> {
+    let db = SeaOrmSlice::from_loaf(loaf)?;
+    let slice = loaf
+        .get::<EmailSlice>()
+        .ok_or_else(|| Error::msg("email: the email slice is not loaded"))?;
+    if slice.sender.is_none() {
+        return Err(Error::msg(
+            "email: send_queued needs a transport (`EmailSlice::smtp` or `EmailSlice::fake`)",
+        ));
+    }
+    let max = slice.max_attempts;
+    let ids: Vec<i32> = email::Entity::find()
+        .select_only()
+        .column(email::Column::Id)
+        .filter(email::Column::Sent.eq(false))
+        .filter(email::Column::Failed.eq(false))
+        .order_by_asc(email::Column::Id)
+        .into_tuple()
+        .all(&db)
+        .await
+        .handler_err()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = i64::from(id);
+        let mut tries = 0;
+        let outcome = loop {
+            tries += 1;
+            match deliver(loaf, id).await {
+                Ok(_) => break QueuedOutcome::Sent,
+                Err(e) if e.permanent || tries >= max => {
+                    fail(loaf, id, e.message)
+                        .await
+                        .map_err(|e| Error::msg(e.to_string()))?;
+                    break QueuedOutcome::Failed;
+                }
+                Err(_) => {}
+            }
+        };
+        out.push((id, outcome));
+    }
+    Ok(out)
 }
 
 fn step(queue: &Option<String>) -> ActivityOptions {
