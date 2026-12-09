@@ -18,15 +18,32 @@
 //!   `OAuthSlice` instead when its login is on the same prefix: the same
 //!   session, the same flush, the provider's end-session URL).
 //! - `POST {prefix}/forgot-password` `{"username"}` (a user name or email):
-//!   always `200 {"ok": true}`; if a user with a local password and an email
-//!   address matches, a single-use reset link (a random 256-bit token; only
-//!   its SHA-256 is stored; [`AuthLocalSlice::reset_ttl`], 1 h by default) is
-//!   mailed through `parton-email` (template
-//!   [`AuthLocalSlice::reset_template`]). The work runs after the answer, so
-//!   neither the answer nor its timing says whether the account exists.
+//!   always `200 {"ok": true}`; if an enabled user with an email address
+//!   matches and has a local password, a single-use reset link (a random
+//!   256-bit token; only its SHA-256 is stored, the raw token rides in the
+//!   queued mail's secret data until it is sent;
+//!   [`AuthLocalSlice::reset_ttl`], 1 h by default) is mailed through
+//!   `parton-email` (template [`AuthLocalSlice::reset_template`]). A user
+//!   **without** a local password (created by an SSO login, or migrated
+//!   without a usable hash) gets one only as
+//!   [`AuthLocalSlice::reset_sets_first_password`] allows ([`FirstPassword`]:
+//!   never, by default; the link then sets their first password, the mail
+//!   to their address being the proof they own it); one it leaves out
+//!   because they sign in with SSO is mailed
+//!   [`AuthLocalSlice::sso_reset_template`] instead (if set: "sign in with
+//!   SSO"). The work runs after the answer, so neither the answer nor its
+//!   timing says whether the account exists, or which mail it got.
 //! - `POST {prefix}/reset-password` `{"token", "password"}`: sets the
 //!   password and uses the token up (`200 {"ok": true}`); an unknown, used or
-//!   expired token, or a disabled user, is `400` with one message.
+//!   expired token, a disabled user, or a first password the policy no
+//!   longer allows (the user signs in with SSO since), is `400` with one
+//!   message.
+//! - `GET {prefix}/password`: for the signed-in user (local or OIDC login;
+//!   `401` otherwise), which password options apply to their own account:
+//!   `{"local"` (they have a local password), `"sso"` (they are linked to an
+//!   SSO subject), `"reset"}` (a forgot-password request would mail them a
+//!   link that sets one), for a profile page to offer the right one. Their
+//!   own account only: the login's answers stay generic.
 //! - Admins: `setPassword(userId: Int!, password: String!): Boolean` in the
 //!   GraphQL schema of [`AuthLocalSlice::admin_roles`]; it hashes the
 //!   password and runs `setPasswordWorkflow` with a system context (a
@@ -77,7 +94,7 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -113,6 +130,7 @@ pub mod workflow;
 pub use entities::{password_reset, user_password};
 pub use hash::{HashParams, Hasher, Scheme, Verified};
 pub use limit::RateLimit;
+
 pub use proxy::{Cidr, CidrError};
 pub use workflow::{AuthLocalActivities, SetPasswordInput, SetPasswordWorkflow};
 
@@ -132,6 +150,47 @@ pub const RESET_FAILED: &str = "The reset link is invalid or has expired";
 /// only reads 72 bytes anyway.
 pub const MAX_PASSWORD_BYTES: usize = 1024;
 
+/// Whom a forgot-password request may mail a link that sets a **first**
+/// local password (users who have one always get a reset link). See
+/// [`AuthLocalSlice::reset_sets_first_password`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirstPassword {
+    /// Nobody: only users with a local password get a link (the default).
+    #[default]
+    Never,
+    /// A user without one, unless they sign in with SSO (`users.subject`
+    /// set): those are mailed [`AuthLocalSlice::sso_reset_template`]
+    /// instead, and a link never gives them a local password.
+    UnlessSso,
+    /// Any enabled user with an email address.
+    Always,
+}
+
+/// What a forgot-password request does for a user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResetFor {
+    /// A reset link (`first`: it sets their first password).
+    Link { first: bool },
+    /// The "sign in with SSO" mail.
+    Sso,
+    /// Nothing.
+    Nothing,
+}
+
+impl FirstPassword {
+    fn allows(self, u: &user::Model) -> bool {
+        match self {
+            FirstPassword::Never => false,
+            FirstPassword::UnlessSso => !has_subject(u),
+            FirstPassword::Always => true,
+        }
+    }
+}
+
+fn has_subject(u: &user::Model) -> bool {
+    u.subject.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
 /// The local login slice. See the [crate docs](crate).
 pub struct AuthLocalSlice {
     prefix: String,
@@ -139,6 +198,8 @@ pub struct AuthLocalSlice {
     reset_url: Option<String>,
     reset_template: String,
     reset_ttl: Duration,
+    first_password: FirstPassword,
+    sso_template: Option<String>,
     admin_roles: Vec<String>,
     min_password: usize,
     account_limit: RateLimit,
@@ -367,6 +428,8 @@ impl AuthLocalSlice {
             reset_url: None,
             reset_template: "forgot-password".into(),
             reset_ttl: Duration::from_secs(3600),
+            first_password: FirstPassword::Never,
+            sso_template: None,
             admin_roles: Vec::new(),
             min_password: 8,
             account_limit: RateLimit::new(5, Duration::from_secs(15 * 60)),
@@ -410,6 +473,45 @@ impl AuthLocalSlice {
     pub fn reset_template(mut self, name: impl Into<String>) -> Self {
         self.reset_template = name.into();
         self
+    }
+
+    /// Who without a local password a forgot-password request may mail a
+    /// link that sets their first ([`FirstPassword`]; default
+    /// [`FirstPassword::Never`]). The reset mail's data then has
+    /// `firstPassword: true`.
+    pub fn reset_sets_first_password(mut self, policy: FirstPassword) -> Self {
+        self.first_password = policy;
+        self
+    }
+
+    /// The template mailed instead of a link to a user
+    /// [`FirstPassword::UnlessSso`] leaves out because they sign in with SSO
+    /// ("use your SSO login"; data: `name`, `firstName`, `lastName`,
+    /// `userName`, `email`). Unset (the default): they get no mail.
+    pub fn sso_reset_template(mut self, name: impl Into<String>) -> Self {
+        self.sso_template = Some(name.into());
+        self
+    }
+
+    /// What a forgot-password request does for `u` (`has_password`: they
+    /// have a local password).
+    fn reset_for(&self, u: &user::Model, has_password: bool) -> ResetFor {
+        if u.disabled || !u.email.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+            return ResetFor::Nothing;
+        }
+        if has_password {
+            return ResetFor::Link { first: false };
+        }
+        if self.first_password.allows(u) {
+            return ResetFor::Link { first: true };
+        }
+        if self.first_password == FirstPassword::UnlessSso
+            && has_subject(u)
+            && self.sso_template.is_some()
+        {
+            return ResetFor::Sso;
+        }
+        ResetFor::Nothing
     }
 
     /// How long a reset link works (default 1 hour).
@@ -816,12 +918,15 @@ impl AuthLocalSlice {
                 .await
                 .handler_err()?
                 .is_some();
-            if !u.disabled && has_password && u.email.as_deref().is_some_and(|e| !e.is_empty()) {
-                target = Some(u);
-                break;
+            match self.reset_for(&u, has_password) {
+                ResetFor::Nothing => {}
+                what => {
+                    target = Some((u, what));
+                    break;
+                }
             }
         }
-        let Some(u) = target else {
+        let Some((u, what)) = target else {
             tracing::info!("auth-local: forgot-password for no usable account");
             return Ok(());
         };
@@ -838,6 +943,40 @@ impl AuthLocalSlice {
             tracing::info!(user = u.id, "auth-local: reset mails rate limited");
             return Ok(());
         }
+        if loaf.get::<EmailSlice>().is_none() {
+            return Err(Error::msg("no email slice: the reset mail was not sent"));
+        }
+        // whom to greet: the first name, else the user name (a template's
+        // `{{ name }}` is never empty)
+        let name = u
+            .first_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(u.user_name.trim())
+            .to_string();
+        let first = match what {
+            ResetFor::Link { first } => first,
+            _ => {
+                let template = self.sso_template.as_deref().unwrap_or_default();
+                let email = NewEmail::new(u.email.clone().unwrap_or_default(), template)
+                    .user(u.id.into())
+                    .data(json!({
+                        "name": name,
+                        "firstName": u.first_name,
+                        "lastName": u.last_name,
+                        "userName": u.user_name,
+                        "email": u.email,
+                    }));
+                let id = EmailSlice::enqueue(loaf, email).await?;
+                tracing::info!(
+                    user = u.id,
+                    email = id,
+                    "auth-local: SSO sign-in mail queued"
+                );
+                return Ok(());
+            }
+        };
         let mut raw = [0u8; 32];
         rand::fill(&mut raw[..]);
         let token = URL_SAFE_NO_PAD.encode(raw);
@@ -859,20 +998,15 @@ impl AuthLocalSlice {
         let email = NewEmail::new(u.email.clone().unwrap_or_default(), &self.reset_template)
             .user(u.id.into())
             .data(json!({
-                // whom to greet: the first name, else the user name (a
-                // template's `{{ name }}` is never empty)
-                "name": u.first_name.as_deref().map(str::trim).filter(|n| !n.is_empty())
-                    .unwrap_or(u.user_name.trim()),
+                "name": name,
                 "firstName": u.first_name,
                 "lastName": u.last_name,
                 "userName": u.user_name,
                 "email": u.email,
                 "expiresMinutes": self.reset_ttl.as_secs() / 60,
+                "firstPassword": first,
             }))
             .secret(json!({ "resetUrl": link.as_str(), "token": token }));
-        if loaf.get::<EmailSlice>().is_none() {
-            return Err(Error::msg("no email slice: the reset mail was not sent"));
-        }
         let id = EmailSlice::enqueue(loaf, email).await?;
         tracing::info!(user = u.id, email = id, "auth-local: reset mail queued");
         Ok(())
@@ -957,9 +1091,22 @@ impl AuthLocalSlice {
             .one(&txn)
             .await
             .handler_err()?;
-        match user {
-            Some(u) if !u.disabled => {}
-            _ => return Ok(false),
+        let Some(u) = user.filter(|u| !u.disabled) else {
+            return Ok(false);
+        };
+        // a first password only while the policy still allows it (the
+        // user may sign in with SSO since the link was sent)
+        let has_password = user_password::Entity::find_by_id(row.user_id)
+            .one(&txn)
+            .await
+            .handler_err()?
+            .is_some();
+        if !has_password && !self.first_password.allows(&u) {
+            tracing::info!(
+                user = row.user_id,
+                "auth-local: a reset link would set a first password the policy refuses"
+            );
+            return Ok(false);
         }
         store_hash(&txn, row.user_id, &hash).await.handler_err()?;
         // the user's other links stop working too
@@ -979,6 +1126,56 @@ impl AuthLocalSlice {
         }
         tracing::info!(user = row.user_id, "auth-local: password reset");
         Ok(true)
+    }
+
+    /// `GET {prefix}/password`: the signed-in user's own password options
+    /// (see the [crate docs](crate)).
+    async fn password_options(self: Arc<Self>, loaf: Loaf, req: Request) -> Response {
+        let (mut parts, _) = req.into_parts();
+        let id = match parts.extensions.get::<UserRef>() {
+            Some(u) => i32::try_from(u.id).ok(),
+            None => {
+                let login =
+                    match <parton_axum_oauth::MaybeAuthUser as axum::extract::FromRequestParts<
+                        Loaf,
+                    >>::from_request_parts(&mut parts, &loaf)
+                    .await
+                    {
+                        Ok(parton_axum_oauth::MaybeAuthUser(u)) => u,
+                        Err(_) => None,
+                    };
+                login
+                    .and_then(|u| u.claims.get(PARTON_USER_ID_CLAIM).and_then(Value::as_i64))
+                    .and_then(|i| i32::try_from(i).ok())
+            }
+        };
+        let Some(id) = id else {
+            return refuse(StatusCode::UNAUTHORIZED, "Not signed in");
+        };
+        let Ok(db) = SeaOrmSlice::from_loaf(&loaf) else {
+            return unavailable();
+        };
+        let found = match user::Entity::find_by_id(id).one(&db).await {
+            Ok(Some(u)) => user_password::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .map(|p| Some((u, p.is_some()))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok(Some((u, local))) if !u.disabled => {
+                let reset = self.reset_url.is_some()
+                    && matches!(self.reset_for(&u, local), ResetFor::Link { .. });
+                Json(json!({ "local": local, "sso": has_subject(&u), "reset": reset }))
+                    .into_response()
+            }
+            Ok(_) => refuse(StatusCode::UNAUTHORIZED, "Not signed in"),
+            Err(e) => {
+                tracing::error!(error = %e, "auth-local: reading a user's password options");
+                unavailable()
+            }
+        }
     }
 
     fn serves_logout(&self, loaf: &Loaf) -> bool {
@@ -1019,6 +1216,13 @@ impl AuthLocalSlice {
         let mut r = r.route(
             &format!("{p}/login"),
             post(move |State(loaf): State<Loaf>, req: Request| me.clone().login(loaf, req)),
+        );
+        let me = self.clone();
+        r = r.route(
+            &format!("{p}/password"),
+            get(move |State(loaf): State<Loaf>, req: Request| {
+                me.clone().password_options(loaf, req)
+            }),
         );
         if self.reset_url.is_some() {
             let me = self.clone();

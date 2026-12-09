@@ -14,14 +14,15 @@ use axum::http::{header, Request, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use http_body_util::BodyExt;
+use parton_auth_local::entities::auth_rate_limit;
 use parton_auth_local::{
-    import_hash, password_reset, set_password, user_password, AuthLocalSlice, Cidr, HashParams,
-    RateLimit, SetPasswordInput, LOGIN_FAILED, RESET_FAILED,
+    import_hash, password_reset, set_password, user_password, AuthLocalSlice, Cidr, FirstPassword,
+    HashParams, RateLimit, SetPasswordInput, LOGIN_FAILED, RESET_FAILED,
 };
 use parton_axum::{AxumSlice, MemoryStore, Session, HTTP_ROUTES};
 use parton_core::PartonContext;
 use parton_data::{user, DataSlice};
-use parton_email::{email, EmailSlice};
+use parton_email::{email, email_template, EmailSlice};
 use parton_sea_orm::{ConnectOptions, Db, SchemaMode, SeaOrmSlice, DB_READY};
 use parton_temporal::TemporalSlice;
 use parton_temporalize::TemporalizeSlice;
@@ -983,5 +984,251 @@ async fn set_password_is_a_system_only_workflow() {
             .status,
         StatusCode::OK
     );
+    loaf.shutdown().await.unwrap();
+}
+
+async fn forgot_from(app: &Router, name: &str, ip: &str) -> Reply {
+    call(
+        app,
+        "POST",
+        "/auth.api/forgot-password",
+        Some(json!({"username": name})),
+        None,
+        ip,
+    )
+    .await
+}
+
+/// A user with an OIDC subject and an email, and no local password (`sam`).
+async fn add_sso_user(loaf: &Loaf) -> i32 {
+    let db = SeaOrmSlice::from_loaf(loaf).unwrap();
+    user::ActiveModel {
+        user_name: Set("sam".into()),
+        subject: Set(Some("kc|sam".into())),
+        email: Set(Some("sam@example.test".into())),
+        first_name: Set(Some("Sam".into())),
+        disabled: Set(false),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap()
+    .id
+}
+
+async fn template_of(loaf: &Loaf, mail: &email::Model) -> String {
+    let db = SeaOrmSlice::from_loaf(loaf).unwrap();
+    email_template::Entity::find_by_id(mail.template_id.unwrap())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap()
+        .name
+}
+
+async fn has_password(loaf: &Loaf, id: i32) -> bool {
+    let db = SeaOrmSlice::from_loaf(loaf).unwrap();
+    user_password::Entity::find_by_id(id)
+        .one(&db)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// With `FirstPassword::UnlessSso`: a user without a local password and
+/// without an SSO subject (migrated without a usable hash: `dave`) is
+/// mailed a link that sets their first password, and logs in with it; an
+/// SSO-only user (`sam`) is mailed the "sign in with SSO" template, no
+/// link, and no password is set; the answers are the same for both (and
+/// for nobody). A link sent before the user was linked to SSO no longer
+/// sets a first password. `GET /auth.api/password` tells a signed-in user
+/// which options are theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_password_by_mail_unless_the_user_signs_in_with_sso() {
+    let (loaf, app) = app(local()
+        .reset_sets_first_password(FirstPassword::UnlessSso)
+        .sso_reset_template("forgot-password-sso"))
+    .await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let sam = add_sso_user(&loaf).await;
+    assert!(!has_password(&loaf, 4).await);
+    for name in ["dave", "sam", "nobody"] {
+        let r = forgot_from(&app, name, "10.6.0.1").await;
+        assert_eq!(
+            (r.status, r.body),
+            (StatusCode::OK, json!({"ok": true})),
+            "{name}"
+        );
+    }
+    // dave: a link that sets his first password
+    let mail = reset_mail(&loaf, 4, 0).await;
+    assert_eq!(template_of(&loaf, &mail).await, "forgot-password");
+    assert_eq!(mail.to, "dave@example.test");
+    assert_eq!(mail.data["firstPassword"], json!(true));
+    let token = token_of(&mail);
+    let r = reset(&app, &token, "daves-first-password").await;
+    assert_eq!((r.status, r.body), (StatusCode::OK, json!({"ok": true})));
+    assert!(has_password(&loaf, 4).await);
+    let r = login(&app, "dave", "daves-first-password", "10.6.1.1").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let cookie = r.cookie.unwrap();
+    let opts = call(
+        &app,
+        "GET",
+        "/auth.api/password",
+        None,
+        Some(&cookie),
+        "10.6.1.1",
+    )
+    .await;
+    assert_eq!(
+        (opts.status, opts.body),
+        (
+            StatusCode::OK,
+            json!({"local": true, "sso": false, "reset": true})
+        )
+    );
+
+    // sam: the SSO mail, no link, no password
+    let mail = reset_mail(&loaf, sam, 0).await;
+    assert_eq!(template_of(&loaf, &mail).await, "forgot-password-sso");
+    assert_eq!(mail.to, "sam@example.test");
+    assert_eq!(mail.data["name"], json!("Sam"));
+    assert!(mail.secret_data.is_none(), "{:?}", mail.secret_data);
+    let links = password_reset::Entity::find()
+        .filter(password_reset::Column::UserId.eq(sam))
+        .all(&db)
+        .await
+        .unwrap();
+    assert!(links.is_empty(), "{links:?}");
+    assert!(!has_password(&loaf, sam).await);
+    // nothing else was mailed (nobody)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(email::Entity::find().all(&db).await.unwrap().len(), 2);
+
+    // a link mailed before the user was linked to SSO sets nothing now
+    let before = email::Entity::find().all(&db).await.unwrap().len() as i32;
+    let carl = user::ActiveModel {
+        user_name: Set("carl".into()),
+        email: Set(Some("carl@example.test".into())),
+        disabled: Set(false),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    forgot_from(&app, "carl", "10.6.2.1").await;
+    let mail = reset_mail(&loaf, carl.id, before).await;
+    assert_eq!(mail.data["firstPassword"], json!(true));
+    let mut am: user::ActiveModel = carl.clone().into();
+    am.subject = Set(Some("kc|carl".into()));
+    am.update(&db).await.unwrap();
+    let r = reset(&app, &token_of(&mail), "carls-password").await;
+    assert_eq!(
+        (r.status, r.body),
+        (StatusCode::BAD_REQUEST, json!({"error": RESET_FAILED}))
+    );
+    assert!(!has_password(&loaf, carl.id).await);
+
+    // signed out: no options
+    let r = call(&app, "GET", "/auth.api/password", None, None, "10.6.3.1").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    loaf.shutdown().await.unwrap();
+}
+
+/// By default (`FirstPassword::Never`) a user without a local password gets
+/// no mail at all, SSO or not, and the options say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_first_password_by_default() {
+    let (loaf, app) = app(local()).await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    let sam = add_sso_user(&loaf).await;
+    for name in ["dave", "sam", "alice"] {
+        forgot_from(&app, name, "10.7.0.1").await;
+    }
+    reset_mail(&loaf, 1, 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let all = email::Entity::find().all(&db).await.unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(!has_password(&loaf, 4).await && !has_password(&loaf, sam).await);
+    let r = login(&app, "alice", "alice-password", "10.7.1.1").await;
+    let opts = call(
+        &app,
+        "GET",
+        "/auth.api/password",
+        None,
+        Some(&r.cookie.unwrap()),
+        "10.7.1.1",
+    )
+    .await;
+    assert_eq!(
+        opts.body,
+        json!({"local": true, "sso": false, "reset": true})
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+async fn rate_row(loaf: &Loaf, key: &str) -> Option<auth_rate_limit::Model> {
+    let db = SeaOrmSlice::from_loaf(loaf).unwrap();
+    auth_rate_limit::Entity::find_by_id(key.to_string())
+        .one(&db)
+        .await
+        .unwrap()
+}
+
+/// Forgot-password requests: 10 per address per hour, the 11th is `429`
+/// (counted in `auth_rate_limits` as `forgot:i:<address>`); mails: 3 per
+/// account per hour (`forgot:a:<user id>`), the 4th request (from other
+/// addresses) still answered `200` but sends nothing; a completed reset
+/// clears the account's count.
+#[tokio::test(flavor = "multi_thread")]
+async fn forgot_password_is_rate_limited_per_address_and_per_account() {
+    let (loaf, app) = app(local()).await;
+    let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
+    // per address: ten unknown names, then a 429 (even for a real one)
+    for i in 0..10 {
+        let r = forgot_from(&app, &format!("nobody{i}"), "10.8.0.1").await;
+        assert_eq!(r.status, StatusCode::OK, "request {i}");
+    }
+    let row = rate_row(&loaf, "forgot:i:10.8.0.1").await.unwrap();
+    assert_eq!(
+        (row.count, row.max_count, row.window_ms),
+        (10, 10, 3_600_000)
+    );
+    let r = forgot_from(&app, "alice", "10.8.0.1").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // per account: three mails, then silence (each request from its own
+    // address, so only the account limit applies)
+    let mut last = 0;
+    for i in 0..3 {
+        let r = forgot_from(&app, "alice", &format!("10.8.1.{i}")).await;
+        assert_eq!(r.status, StatusCode::OK);
+        last = reset_mail(&loaf, 1, last).await.id;
+    }
+    let row = rate_row(&loaf, "forgot:a:1").await.unwrap();
+    assert_eq!((row.count, row.max_count), (3, 3));
+    let r = forgot_from(&app, "alice", "10.8.1.9").await;
+    assert_eq!((r.status, r.body), (StatusCode::OK, json!({"ok": true})));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mails = email::Entity::find()
+        .filter(email::Column::UserId.eq(1))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(mails.len(), 3, "the 4th mail was sent");
+    // (the refused take is counted too: the row stays over its limit)
+    let row = rate_row(&loaf, "forgot:a:1").await.unwrap();
+    assert!(row.count >= row.max_count, "{row:?}");
+    // a completed reset clears the account's count
+    let mail = email::Entity::find_by_id(last)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let r = reset(&app, &token_of(&mail), "alice-new-password").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(rate_row(&loaf, "forgot:a:1")
+        .await
+        .is_none_or(|r| r.count == 0));
     loaf.shutdown().await.unwrap();
 }
