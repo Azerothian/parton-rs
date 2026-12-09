@@ -1271,7 +1271,10 @@ impl TemporalSlice {
     /// (and the process polls a queue), once it gives none (checked every
     /// second, in the background; given up at `SHUTDOWN`). Held workers
     /// that then fail to start stop the process (exit code 1, after
-    /// `SHUTDOWN`), as a start failure would have.
+    /// `SHUTDOWN`), as a start failure would have. A stop already asked
+    /// for (a signal: `SHUTDOWN` began) is a clean stop, which a failure
+    /// meanwhile does not turn into exit code 1: the orchestrator is
+    /// replacing the process anyway, and its own shutdown ends it.
     async fn start_workers_unless_held(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         let held = loaf.execute(TEMPORAL_HOLD, Vec::new(), ()).await?;
         if held.is_empty() || self.queues_to_poll(&loaf).await?.is_empty() {
