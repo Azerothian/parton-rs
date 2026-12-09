@@ -11,7 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
-- [parton-config: PARTON_ENV and startup checks](#parton-config-parton_env-and-startup-checks)
+- [parton-config: PARTON_ENV and startup checks](#parton-config-parton_env-and-startup-checks-12)
 - [sandwich 7042a22 and config sections (#9)](#sandwich-7042a22-and-config-sections-9)
 - [parton-clock (#10)](#parton-clock-10)
 - [parton-axum: client address, connection limit, idle timeout, 503 at the drain (#5, #8)](#parton-axum-client-address-connection-limit-idle-timeout-503-at-the-drain-5-8)
@@ -23,9 +23,9 @@ The starting point is `a194352` (snp-support merged into main).
 
 ---
 
-## parton-config: PARTON_ENV and startup checks
+## parton-config: PARTON_ENV and startup checks (#12)
 
-Merge: this section's pull request (`t3/j-parton-config`).
+Pull request #12 (merge commit: see `main`).
 
 **What changed.** A new crate, `parton-config` (not a slice), holds the
 app-level settings (`AppConfig`: `PARTON_ENV`, `PARTON_DEBUG`, `PARTON_URL`,
