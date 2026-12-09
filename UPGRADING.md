@@ -75,9 +75,12 @@ authz sections (#15) of the same round.
 - **`parton-server`** is a `parton-cli` app: no subcommand (or `serve`)
   serves as before; `config` / `slices` / `events` answer without
   connecting. It reads `.env` from the working directory (the process
-  wins), reads no variable itself (every setting is a slice's section;
-  `PARTON_ADDR` is its own), and commits `examples/parton-server/.env.example`,
-  which a test keeps equal to `parton-server config example`.
+  wins) and reads no variable itself: every slice is built with its
+  `from_env()` (#13, #15), and whether email, files, password reset, OIDC
+  and CORS are on is decided from those slices' sections (either name of a
+  variable, layer first, blank as unset; CORS keeps credentials on). It
+  commits `examples/parton-server/.env.example`, which a test keeps equal
+  to `parton-server config example`.
 
 **Who is affected.**
 
@@ -122,32 +125,32 @@ subcommands, `TemporalSlice::from_env` without `.poll(..)`.
 | `TEMPORAL_NAMESPACE` | `PARTON_TEMPORAL_NAMESPACE` | parton-temporal, examples |
 | `SPICEDB_ENDPOINT` | `PARTON_SPICEDB_ENDPOINT` | parton-spicedb |
 | `SPICEDB_PRESHARED_KEY` | `PARTON_SPICEDB_PRESHARED_KEY` | parton-spicedb |
-| `SMTP_HOST` | `PARTON_SMTP_HOST` | parton-email, parton-server |
-| `SMTP_PORT` | `PARTON_SMTP_PORT` | parton-email |
-| `SMTP_SECURITY` | `PARTON_SMTP_SECURITY` | parton-email |
-| `SMTP_USERNAME` | `PARTON_SMTP_USERNAME` | parton-email |
-| `SMTP_PASSWORD` | `PARTON_SMTP_PASSWORD` | parton-email |
-| `EMAIL_FROM` | `PARTON_EMAIL_FROM` | parton-email |
-| `EMAIL_TEMPLATES` | `PARTON_EMAIL_TEMPLATES` | parton-server |
-| `OIDC_ISSUER` | `PARTON_OIDC_ISSUER` | parton-server (axum-oauth) |
-| `OIDC_CLIENT_ID` | `PARTON_OIDC_CLIENT_ID` | parton-server (axum-oauth) |
-| `OIDC_CLIENT_SECRET` | `PARTON_OIDC_CLIENT_SECRET` | parton-server (axum-oauth) |
-| `OIDC_REDIRECT` | `PARTON_OIDC_REDIRECT` | parton-server (axum-oauth) |
-| `S3_ENDPOINT` | `PARTON_S3_ENDPOINT` | parton-files, parton-server |
-| `S3_PUBLIC_ENDPOINT` | `PARTON_S3_PUBLIC_ENDPOINT` | parton-files |
-| `S3_BUCKET` | `PARTON_S3_BUCKET` | parton-files |
-| `S3_REGION` | `PARTON_S3_REGION` | parton-files |
-| `S3_ACCESS_KEY_ID` | `PARTON_S3_ACCESS_KEY_ID` | parton-files |
-| `S3_SECRET_ACCESS_KEY` | `PARTON_S3_SECRET_ACCESS_KEY` | parton-files |
-| `S3_CONNECT_TIMEOUT` | `PARTON_S3_CONNECT_TIMEOUT` | parton-files |
-| `S3_READ_TIMEOUT` | `PARTON_S3_READ_TIMEOUT` | parton-files |
-| `S3_REQUEST_TIMEOUT` | `PARTON_S3_REQUEST_TIMEOUT` | parton-files |
-| `REDIS_URL` | `PARTON_REDIS_URL` | parton-axum (`redis`) |
-| `TRUSTED_PROXIES` | `PARTON_TRUSTED_PROXIES` (already read first) | parton-axum |
-| `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-server (parton-cors) |
-| `AUTHZ_FILE` | `PARTON_AUTHZ_FILE` | parton-server (parton-authz) |
-| `RESET_URL` | `PARTON_RESET_URL` | parton-server (auth-local) |
-| `ADDR` | `PARTON_ADDR` | examples (parton-axum's bind address) |
+| `SMTP_HOST` | `PARTON_SMTP_HOST` | parton-email (`EmailConfig`) |
+| `SMTP_PORT` | `PARTON_SMTP_PORT` | parton-email (`EmailConfig`) |
+| `SMTP_SECURITY` | `PARTON_SMTP_SECURITY` | parton-email (`EmailConfig`; `none` off-machine refused in production) |
+| `SMTP_USERNAME` | `PARTON_SMTP_USERNAME` | parton-email (`EmailConfig`) |
+| `SMTP_PASSWORD` | `PARTON_SMTP_PASSWORD` | parton-email (`EmailConfig`, `Secret`) |
+| `EMAIL_FROM` | `PARTON_EMAIL_FROM` | parton-email (`EmailConfig`) |
+| `EMAIL_TEMPLATES` | `PARTON_EMAIL_TEMPLATES` | parton-email (`EmailConfig`) |
+| `OIDC_ISSUER` | `PARTON_OIDC_ISSUER` | parton-axum-oauth (`OAuthSlice::from_env`) |
+| `OIDC_CLIENT_ID` | `PARTON_OIDC_CLIENT_ID` | parton-axum-oauth (`OAuthSlice::from_env`) |
+| `OIDC_CLIENT_SECRET` | `PARTON_OIDC_CLIENT_SECRET` | parton-axum-oauth (`OAuthSlice::from_env`) |
+| `OIDC_REDIRECT` | `PARTON_OIDC_REDIRECT` | parton-axum-oauth (`OAuthSlice::from_env`) |
+| `S3_ENDPOINT` | `PARTON_S3_ENDPOINT` | parton-files (`FilesConfig`; plain http off-machine refused in production) |
+| `S3_PUBLIC_ENDPOINT` | `PARTON_S3_PUBLIC_ENDPOINT` | parton-files (`FilesConfig`; as the endpoint) |
+| `S3_BUCKET` | `PARTON_S3_BUCKET` | parton-files (`FilesConfig`) |
+| `S3_REGION` | `PARTON_S3_REGION` | parton-files (`FilesConfig`) |
+| `S3_ACCESS_KEY_ID` | `PARTON_S3_ACCESS_KEY_ID` | parton-files (`FilesConfig`) |
+| `S3_SECRET_ACCESS_KEY` | `PARTON_S3_SECRET_ACCESS_KEY` | parton-files (`FilesConfig`, `Secret`) |
+| `S3_CONNECT_TIMEOUT` | `PARTON_S3_CONNECT_TIMEOUT` | parton-files (`FilesConfig`) |
+| `S3_READ_TIMEOUT` | `PARTON_S3_READ_TIMEOUT` | parton-files (`FilesConfig`) |
+| `S3_REQUEST_TIMEOUT` | `PARTON_S3_REQUEST_TIMEOUT` | parton-files (`FilesConfig`) |
+| `REDIS_URL` | `PARTON_REDIS_URL` | parton-axum (`sessions_from_env`) |
+| `TRUSTED_PROXIES` | `PARTON_TRUSTED_PROXIES` | parton-axum |
+| `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-cors (`CorsSlice::from_env`) |
+| `AUTHZ_FILE` | `PARTON_AUTHZ_FILE` | parton-authz (`AuthzConfig`) |
+| `RESET_URL` | `PARTON_RESET_URL` | parton-auth-local (`AuthLocalConfig`; not https off-machine refused in production) |
+| `ADDR` | `PARTON_ADDR` | parton-axum (`AxumSlice::from_env`) |
 
 
 Already canonical: `PARTON_SIGNING_KEY`, `PARTON_DB_CONNECT_TIMEOUT`,

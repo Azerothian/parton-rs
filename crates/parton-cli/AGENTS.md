@@ -4,13 +4,9 @@ Rules for `crates/parton-cli/`. They add to the workspace rules in the root `AGE
 (sandwich, slice dependencies, authorization, queues, startup DDL, clocks,
 workflow replay, checks before handing back): read that file too.
 
-- `parton-cli`'s `slices` / `events` introspection answers after parsing and
-  before `initialize` (nothing connects), and a slice may not add those two
-  names. Keep the `tests/cli.rs` cases (INITIALIZE never runs; a load
-  failure is exit 1 for `slices` and an error for any other command).
-- `config` (`show`, `check`, `example`) answers the same way, and its name
-  is reserved too. Keep the `tests/cli.rs` cases: INITIALIZE never runs;
-  `config show` never prints a secret and names the deprecated alias that
+- `config` (`show`, `check`, `example`) answers like `slices` / `events`
+  below, and its name is reserved too. Keep the `tests/cli.rs` cases:
+  INITIALIZE never runs; `config show` never prints a secret and names the deprecated alias that
   set a value; `config check` lists section errors, load failures,
   refusals and warnings together, exits 1 only on an error or a
   production refusal, and suggests the closest name for an unknown
@@ -20,3 +16,7 @@ workflow replay, checks before handing back): read that file too.
   config example`; keep `examples/parton-server/tests/env_example.rs`
   (the committed file equals the output, and `config` answers with no
   service, `.env` below the process, secrets never printed).
+- `parton-cli`'s `slices` / `events` introspection answers after parsing and
+  before `initialize` (nothing connects), and a slice may not add those two
+  names. Keep the `tests/cli.rs` cases (INITIALIZE never runs; a load
+  failure is exit 1 for `slices` and an error for any other command).

@@ -539,7 +539,7 @@ async fn config_check_lists_errors_refusals_and_warnings_together() {
 async fn config_example_documents_every_section_from_metadata_only() {
     let shop = Arc::new(Shop::default());
     let (loaf, _, known) = loaded(config_jam(&shop, &[])).await;
-    let example = render_example("app", &loaf, &known);
+    let example = render_example("app", &loaf, &known, "");
     // the listed sections first, then the registry's
     let files = example.find("# ---- files ----").expect(&example);
     let shop_at = example.find("# ---- shop ----").expect(&example);
@@ -555,6 +555,12 @@ async fn config_example_documents_every_section_from_metadata_only() {
         assert!(example.contains(want), "missing {want:?} in:\n{example}");
     }
     assert!(!example.contains("dev-key"), "{example}");
+    // the app's note, as comments under the header
+    let noted = render_example("app", &loaf, &known, "Shop notes.\n\nMore.");
+    assert!(
+        noted.contains("# Shop notes.\n#\n# More.\n\n# ---- files ----"),
+        "{noted}"
+    );
 
     // values in the environment never reach it
     let set = [
@@ -562,7 +568,7 @@ async fn config_example_documents_every_section_from_metadata_only() {
         ("PARTON_SHOP_TOKEN", SECRET),
     ];
     let (loaf, _, known) = loaded(config_jam(&shop, &set)).await;
-    assert_eq!(render_example("app", &loaf, &known), example);
+    assert_eq!(render_example("app", &loaf, &known, ""), example);
 
     let out = run(config_jam(&shop, &[]), ["app", "config", "example"]).await;
     assert_eq!(out.unwrap(), CliOutcome::Exit(0));

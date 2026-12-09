@@ -351,13 +351,14 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// A `.env.example` for `app`: every section (the listed ones first, in
+/// A `.env.example` for `app` (`note`, the app's own words, as comments
+/// under the header): every section (the listed ones first, in
 /// their order, then the rest of the registry by name), each field's doc
 /// comment as a comment, its deprecated names, whether it is required, and
 /// `NAME=` its default (empty for a secret or when there is none). Values
 /// from the environment never appear, so the output is the same wherever it
 /// runs.
-pub fn render_example(app: &str, loaf: &Loaf, known: &[KnownSection]) -> String {
+pub fn render_example(app: &str, loaf: &Loaf, known: &[KnownSection], note: &str) -> String {
     let mut sections: Vec<(&'static str, &[FieldInfo])> = Vec::new();
     let mut seen = BTreeSet::new();
     for k in known {
@@ -379,6 +380,16 @@ pub fn render_example(app: &str, loaf: &Loaf, known: &[KnownSection]) -> String 
          # what you need. Optional settings are commented out with their default;\n\
          # secrets are always left empty.\n"
     );
+    if !note.is_empty() {
+        out.push_str("#\n");
+    }
+    for line in note.lines() {
+        out.push_str(if line.is_empty() { "#\n" } else { "# " });
+        if !line.is_empty() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     let all = sections
         .iter()
         .map(|(n, f)| (*n, *f))

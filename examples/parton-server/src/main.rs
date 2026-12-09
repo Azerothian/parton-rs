@@ -115,7 +115,8 @@ async fn main() -> ExitCode {
                     .about("parton's API server")
                     .version(env!("CARGO_PKG_VERSION")),
             )
-            .sections(wiring::sections());
+            .sections(wiring::sections())
+            .example_note(wiring::EXAMPLE_NOTE);
             parton_cli::main(jam.slice(cli).slice(Serve)).await
         }
         Err(e) => {

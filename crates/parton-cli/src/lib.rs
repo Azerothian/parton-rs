@@ -111,6 +111,7 @@ impl CliOutcome {
 pub struct CliSlice {
     command: Option<Command>,
     sections: Vec<KnownSection>,
+    example_note: String,
 }
 
 #[slice(name = NAME, allow(CLI_CONFIGURE, CLI_RUN))]
@@ -125,6 +126,7 @@ impl CliSlice {
         CliSlice {
             command: Some(command),
             sections: Vec::new(),
+            example_note: String::new(),
         }
     }
 
@@ -139,6 +141,13 @@ impl CliSlice {
     /// [`CliSlice::section`] for several, in order.
     pub fn sections(mut self, sections: impl IntoIterator<Item = KnownSection>) -> Self {
         self.sections.extend(sections);
+        self
+    }
+
+    /// Text `config example` puts under its header, as comments (what the
+    /// app does with its settings that the sections can't say).
+    pub fn example_note(mut self, note: impl Into<String>) -> Self {
+        self.example_note = note.into();
         self
     }
 
@@ -302,7 +311,10 @@ where
                 m.get_flag("json"),
             ),
             Some(("check", _)) => config::render_check(&loaf, &report, known).await,
-            _ => (config::render_example(loaf.name(), &loaf, known), 0),
+            _ => (
+                config::render_example(loaf.name(), &loaf, known, &cli.example_note),
+                0,
+            ),
         };
         match code {
             0 => println!("{out}"),

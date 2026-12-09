@@ -1,21 +1,23 @@
 //! Which slices the server loads, and how: every setting comes from a
 //! slice's own config section, read from the jam's environment (the
-//! process, then `.env`). Only *whether* an optional slice is on is decided
-//! here, from those same sections.
+//! process, then `.env`) by the slice's `from_env()` at `LOAD`. Only
+//! *whether* an optional slice is on is decided here ([`switches`]), from
+//! those same sections, so both names of a variable count, the higher
+//! layer wins whatever the name, and a blank value is unset.
 
 use std::sync::Arc;
 
-use parton_auth_local::AuthLocalSlice;
-use parton_authz::{AuthzFile, AuthzFileSlice};
-use parton_axum::{AxumSlice, MemoryStore};
-use parton_axum_oauth::OAuthSlice;
+use parton_auth_local::{AuthLocalConfig, AuthLocalSlice};
+use parton_authz::{AuthzConfig, AuthzFile, AuthzFileSlice};
+use parton_axum::{AxumConfig, AxumSlice, MemoryStore};
+use parton_axum_oauth::{OAuthSlice, OidcConfig};
 use parton_cli::KnownSection;
 use parton_config::AppConfig;
-use parton_cors::CorsSlice;
+use parton_cors::{CorsConfig, CorsSlice};
 use parton_data::{DataSlice, FieldHashSlice};
-use parton_email::{EmailSlice, SmtpConfig};
+use parton_email::{EmailConfig, EmailSlice};
 use parton_event_log::EventLogSlice;
-use parton_files::{FilesSlice, S3Config};
+use parton_files::{FilesConfig, FilesSlice};
 use parton_gqljdt::GqljdtSlice;
 use parton_graphql::{graphql, ContextSlice, GraphqlOptions, ModelSchemaSlice};
 use parton_healthz::HealthzSlice;
@@ -29,16 +31,18 @@ use parton_temporal::{TemporalConfig, TemporalSlice};
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{WorkflowMutationsSlice, WorkflowsSlice};
 use sandwich::config::{Env, FromEnv};
-use sandwich::{Error, Jam, Section};
+use sandwich::{Error, Jam};
 
-/// The server's own settings.
-#[derive(Debug, Clone, Section)]
-#[section(name = "server")]
-pub struct ServerConfig {
-    /// The address the API listens on.
-    #[env("PARTON_ADDR", default = "0.0.0.0:3000", alias = "ADDR")]
-    pub addr: String,
-}
+/// The built-in authorization file (`PARTON_AUTHZ_FILE` names another).
+pub const AUTHZ_YAML: &str = include_str!("../authz.yaml");
+
+/// What `.env.example` says about the server's own choices.
+pub const EXAMPLE_NOTE: &str = "\
+parton-server turns on: email when PARTON_SMTP_HOST is set (and password reset
+when PARTON_RESET_URL is set too), /file.api when PARTON_S3_ENDPOINT is set,
+OIDC login when PARTON_OIDC_ISSUER is set, and CORS when PARTON_CORS_ORIGINS
+is set, always with credentials (PARTON_CORS_CREDENTIALS doesn't turn them
+off). PARTON_AUTHZ_FILE replaces the built-in authz.yaml.";
 
 /// Every config section the server can load, for `parton-server config`:
 /// the optional slices' too, so `config example` documents them and
@@ -46,53 +50,66 @@ pub struct ServerConfig {
 pub fn sections() -> Vec<KnownSection> {
     vec![
         KnownSection::of::<AppConfig>(),
-        KnownSection::of::<ServerConfig>(),
+        KnownSection::of::<AxumConfig>(),
         KnownSection::of::<DbConfig>(),
         KnownSection::of::<DdlConfig>(),
         KnownSection::of::<SpiceDbConfig>(),
         KnownSection::of::<TemporalConfig>(),
+        KnownSection::of::<AuthzConfig>(),
+        KnownSection::of::<OidcConfig>(),
+        KnownSection::of::<CorsConfig>(),
+        KnownSection::of::<EmailConfig>(),
+        KnownSection::of::<AuthLocalConfig>(),
+        KnownSection::of::<FilesConfig>(),
     ]
 }
 
-/// The first of `names` set in `env`, not blank.
-fn set(env: &Env, names: &[&str]) -> Option<String> {
-    env.get_any(names)
-        .map(|(_, v)| v)
-        .filter(|v| !v.trim().is_empty())
+/// Which optional slices are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Switches {
+    /// An SMTP host is set: email, with a worker on `parton.email`.
+    pub email: bool,
+    /// Email is on and a reset page is set: forgot / reset password.
+    pub reset: bool,
+    /// An S3 endpoint is set: `/file.api` and the files table's policies.
+    pub files: bool,
+    /// An OIDC issuer is set: OIDC login at `/auth.api`.
+    pub oidc: bool,
+    /// CORS origins are set: CORS, with credentials.
+    pub cors: bool,
+}
+
+/// Whether `T`'s setting is set: a section that doesn't read (a bad
+/// value) counts as on, so the slice loads and fails with that error,
+/// naming the variable, where `config check` shows it.
+fn on<T: FromEnv>(env: &Env, set: impl Fn(&T) -> bool) -> bool {
+    T::from_env(env).map_or(true, |c| set(&c))
+}
+
+/// [`Switches`] from `env`, through the slices' sections.
+pub fn switches(env: &Env) -> Switches {
+    let email = on::<EmailConfig>(env, |c| c.smtp_host.is_some());
+    Switches {
+        email,
+        reset: email && on::<AuthLocalConfig>(env, |c| c.reset_url.is_some()),
+        files: on::<FilesConfig>(env, |c| c.endpoint.is_some()),
+        oidc: on::<OidcConfig>(env, OidcConfig::is_configured),
+        cors: on::<CorsConfig>(env, |c| c.origins.as_ref().is_some_and(|o| !o.is_empty())),
+    }
+}
+
+/// The authorization file: `PARTON_AUTHZ_FILE` (or `AUTHZ_FILE`), else
+/// the built-in one.
+pub fn authz_file(env: &Env) -> Result<AuthzFile, Error> {
+    AuthzFile::from_env_or(env, AUTHZ_YAML)
 }
 
 /// The jam: every slice, configured from `env` (the slices read their own
 /// sections from it at `LOAD`; nothing connects before `INITIALIZE`).
 pub fn jam(env: &Env) -> Result<Jam, Error> {
-    let server = ServerConfig::from_env(env).map_err(Error::Section)?;
-    // both logins (local and OIDC) keep their state in sessions (one
-    // process: memory; several: `AxumSlice::redis_sessions` with the `redis`
-    // feature)
-    let axum = AxumSlice::bind(server.addr).sessions(MemoryStore::default());
-    // email when an SMTP host is set: templates seeded from
-    // PARTON_EMAIL_TEMPLATES, sent by a worker on parton.email; a reset URL
-    // then enables the forgot-password mail
-    let email = match set(env, &["PARTON_SMTP_HOST", "SMTP_HOST"]) {
-        Some(_) => {
-            let mut e = EmailSlice::new().smtp(SmtpConfig::from_env()?);
-            if let Some(dir) = set(env, &["PARTON_EMAIL_TEMPLATES", "EMAIL_TEMPLATES"]) {
-                e = e.seed_dir(dir);
-            }
-            Some(e)
-        }
-        None => None,
-    };
-    let mut local = AuthLocalSlice::new().admin_roles(["admin"]);
-    if let (Some(_), Some(url)) = (&email, set(env, &["PARTON_RESET_URL", "RESET_URL"])) {
-        local = local.reset_url(url);
-    }
-    let authz = match set(env, &["PARTON_AUTHZ_FILE", "AUTHZ_FILE"]) {
-        Some(path) => AuthzFile::load(path),
-        None => AuthzFile::from_yaml(include_str!("../authz.yaml")),
-    }
-    .map_err(Error::handler)?;
-    // `FilesSlice` is loaded (so the `files` table exists)
-    let files = set(env, &["PARTON_S3_ENDPOINT", "S3_ENDPOINT"]).is_some();
+    let on = switches(env);
+    let authz = authz_file(env)?;
+    let files = on.files;
     let mut jam = Jam::new("parton-server")
         .env(env.clone())
         .slice(SeaOrmSlice::from_env()?)
@@ -125,10 +142,21 @@ pub fn jam(env: &Env) -> Result<Jam, Error> {
         .slice(WorkflowMutationsSlice::new([
             "Site", "SiteRole", "User", "Role", "Config",
         ]))
-        .slice(axum)
+        // PARTON_ADDR; both logins (local and OIDC) keep their state in
+        // sessions (one process: memory; several: `redis_sessions` with the
+        // `redis` feature)
+        .slice(AxumSlice::from_env().sessions(MemoryStore::default()))
         // POST /auth.api/login (user name or email + password), logout,
-        // and setPassword for admins
-        .slice(local)
+        // and setPassword for admins; forgot / reset password only with
+        // email
+        .slice(
+            if on.reset {
+                AuthLocalSlice::from_env()
+            } else {
+                AuthLocalSlice::new()
+            }
+            .admin_roles(["admin"]),
+        )
         .slice(ContextSlice::new())
         .slice(graphql(GraphqlOptions {
             admin_roles: vec!["admin".into()],
@@ -137,33 +165,123 @@ pub fn jam(env: &Env) -> Result<Jam, Error> {
         .slice(GqljdtSlice::new())
         .slice(HealthzSlice::new())
         .slice(MetricsSlice::new());
-    // comma-separated origins allowed to call the API from a browser, with
-    // credentials (none by default)
-    if let Some(origins) = set(env, &["PARTON_CORS_ORIGINS", "CORS_ORIGINS"]) {
-        let mut cors = CorsSlice::new().credentials(true);
-        for o in origins.split(',').map(str::trim).filter(|o| !o.is_empty()) {
-            cors = cors.origin(o);
-        }
-        jam = jam.slice(cors);
+    // the origins allowed to call the API from a browser, with credentials
+    // (the UI's session cookie) as before
+    if on.cors {
+        jam = jam.slice(CorsSlice::from_env().credentials(true));
     }
-    if let Some(e) = email {
-        jam = jam.slice(e);
+    // templates seeded from PARTON_EMAIL_TEMPLATES, sent by a worker on
+    // parton.email
+    if on.email {
+        jam = jam.slice(EmailSlice::from_env());
     }
-    // /file.api on RustFS (or any S3) when an S3 endpoint is set
-    if files {
-        jam = jam.slice(FilesSlice::new(S3Config::from_env()?));
+    // /file.api on RustFS (or any S3)
+    if on.files {
+        jam = jam.slice(FilesSlice::from_env());
     }
-    if let Some(issuer) = set(env, &["PARTON_OIDC_ISSUER", "OIDC_ISSUER"]) {
-        let client_id = set(env, &["PARTON_OIDC_CLIENT_ID", "OIDC_CLIENT_ID"])
-            .ok_or_else(|| Error::msg("PARTON_OIDC_CLIENT_ID is not set"))?;
-        let mut oauth = OAuthSlice::new(issuer, client_id).route_prefix("/auth.api");
-        if let Some(secret) = set(env, &["PARTON_OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET"]) {
-            oauth = oauth.client_secret(secret);
-        }
-        if let Some(redirect) = set(env, &["PARTON_OIDC_REDIRECT", "OIDC_REDIRECT"]) {
-            oauth = oauth.login(&redirect)?;
-        }
-        jam = jam.slice(oauth);
+    if on.oidc {
+        jam = jam.slice(OAuthSlice::from_env().route_prefix("/auth.api"));
     }
     Ok(jam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(vars: &[(&str, &str)]) -> Env {
+        let mut env = Env::isolated();
+        for (k, v) in vars {
+            env.set(*k, *v);
+        }
+        env
+    }
+
+    #[test]
+    fn nothing_set_turns_every_optional_slice_off() {
+        assert_eq!(switches(&env(&[])), Switches::default());
+    }
+
+    #[test]
+    fn each_switch_follows_the_canonical_and_the_old_name() {
+        type Get = fn(&Switches) -> bool;
+        let cases: [(&str, &str, &str, Get); 4] = [
+            ("PARTON_SMTP_HOST", "SMTP_HOST", "mail", |s| s.email),
+            ("PARTON_S3_ENDPOINT", "S3_ENDPOINT", "http://s3:9000", |s| {
+                s.files
+            }),
+            (
+                "PARTON_OIDC_ISSUER",
+                "OIDC_ISSUER",
+                "https://id.example",
+                |s| s.oidc,
+            ),
+            (
+                "PARTON_CORS_ORIGINS",
+                "CORS_ORIGINS",
+                "https://app.example",
+                |s| s.cors,
+            ),
+        ];
+        for (canonical, old, value, get) in cases {
+            assert!(get(&switches(&env(&[(canonical, value)]))), "{canonical}");
+            assert!(get(&switches(&env(&[(old, value)]))), "{old}");
+            // a blank canonical value never hides the old name
+            assert!(
+                get(&switches(&env(&[(canonical, "  "), (old, value)]))),
+                "blank {canonical} with {old}"
+            );
+            assert!(
+                !get(&switches(&env(&[(canonical, " ")]))),
+                "blank {canonical}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reset_page_needs_email() {
+        let reset = |vars: &[(&str, &str)]| switches(&env(vars)).reset;
+        assert!(!reset(&[("PARTON_RESET_URL", "https://app.example/reset")]));
+        assert!(reset(&[
+            ("PARTON_SMTP_HOST", "mail"),
+            ("PARTON_RESET_URL", "https://app.example/reset"),
+        ]));
+        assert!(reset(&[
+            ("SMTP_HOST", "mail"),
+            ("RESET_URL", "https://app.example/reset"),
+        ]));
+    }
+
+    #[test]
+    fn the_deployments_authz_file_is_read_under_either_name() {
+        let dir = std::env::temp_dir().join(format!("parton-server-authz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("authz.yaml");
+        // the deployment's own file: one role, `auditor`
+        std::fs::write(
+            &path,
+            "roles:\n  auditor:\n    models:\n      Site: [query]\n",
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        for name in ["PARTON_AUTHZ_FILE", "AUTHZ_FILE"] {
+            let file = authz_file(&env(&[(name, path)])).unwrap();
+            let roles: Vec<_> = file.spec().roles.keys().cloned().collect();
+            assert_eq!(roles, ["auditor"], "{name}");
+        }
+        // unset: the built-in file
+        let builtin = authz_file(&env(&[])).unwrap();
+        assert!(builtin.spec().roles.contains_key("admin"));
+        // a file that isn't there fails, naming the variable: never the
+        // built-in file instead
+        let missing = dir.join("missing.yaml");
+        let missing = missing.to_str().unwrap();
+        for name in ["PARTON_AUTHZ_FILE", "AUTHZ_FILE"] {
+            let e = authz_file(&env(&[(name, missing)]))
+                .err()
+                .unwrap_or_else(|| panic!("{name}: a missing file is an error"));
+            assert!(e.to_string().contains("PARTON_AUTHZ_FILE"), "{name}: {e}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
