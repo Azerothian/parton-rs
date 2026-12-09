@@ -53,7 +53,17 @@ async fn forget(session: Session) -> &'static str {
 }
 
 async fn start(axum: AxumSlice) -> Result<(Loaf, String), Error> {
-    let (loaf, report) = Jam::new("t").slice(axum).slice(Counter).load().await?;
+    start_in(Jam::new("t"), axum).await
+}
+
+/// [`start`] outside production: a cookie that is not `Secure` is refused
+/// there (parton-config's checks).
+async fn start_testing(axum: AxumSlice) -> Result<(Loaf, String), Error> {
+    start_in(Jam::new("t").with_env("PARTON_ENV", "testing"), axum).await
+}
+
+async fn start_in(jam: Jam, axum: AxumSlice) -> Result<(Loaf, String), Error> {
+    let (loaf, report) = jam.slice(axum).slice(Counter).load().await?;
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     loaf.start().await?;
     let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
@@ -145,7 +155,7 @@ async fn sessions_with_adjusts_the_layer() {
 /// (memory here; the Redis case is in `mod redis`).
 #[tokio::test]
 async fn sessions_from_with_sets_the_cookie_options() {
-    let (loaf, base) = start(
+    let (loaf, base) = start_testing(
         AxumSlice::bind("127.0.0.1:0")
             .sessions_from_with(None, SessionCookie::default().secure(false)),
     )
@@ -240,7 +250,7 @@ mod redis {
     #[tokio::test]
     async fn sessions_from_with_sets_the_redis_cookie_options() {
         let Some(url) = redis_url() else { return };
-        let (loaf, base) = start(
+        let (loaf, base) = start_testing(
             AxumSlice::bind("127.0.0.1:0")
                 .sessions_from_with(Some(url), SessionCookie::default().secure(false)),
         )

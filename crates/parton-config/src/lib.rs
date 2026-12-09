@@ -94,10 +94,10 @@
 //! | `SMTP_PASSWORD` | `PARTON_SMTP_PASSWORD` | parton-email |
 //! | `EMAIL_FROM` | `PARTON_EMAIL_FROM` | parton-email |
 //! | `EMAIL_TEMPLATES` | `PARTON_EMAIL_TEMPLATES` | parton-server |
-//! | `OIDC_ISSUER` | `PARTON_OIDC_ISSUER` | parton-server (axum-oauth) |
-//! | `OIDC_CLIENT_ID` | `PARTON_OIDC_CLIENT_ID` | parton-server (axum-oauth) |
-//! | `OIDC_CLIENT_SECRET` | `PARTON_OIDC_CLIENT_SECRET` | parton-server (axum-oauth) |
-//! | `OIDC_REDIRECT` | `PARTON_OIDC_REDIRECT` | parton-server (axum-oauth) |
+//! | `OIDC_ISSUER` | `PARTON_OIDC_ISSUER` | parton-axum-oauth (`OAuthSlice::from_env`) |
+//! | `OIDC_CLIENT_ID` | `PARTON_OIDC_CLIENT_ID` | parton-axum-oauth (`OAuthSlice::from_env`) |
+//! | `OIDC_CLIENT_SECRET` | `PARTON_OIDC_CLIENT_SECRET` | parton-axum-oauth (`OAuthSlice::from_env`) |
+//! | `OIDC_REDIRECT` | `PARTON_OIDC_REDIRECT` | parton-axum-oauth (`OAuthSlice::from_env`) |
 //! | `S3_ENDPOINT` | `PARTON_S3_ENDPOINT` | parton-files, parton-server |
 //! | `S3_PUBLIC_ENDPOINT` | `PARTON_S3_PUBLIC_ENDPOINT` | parton-files |
 //! | `S3_BUCKET` | `PARTON_S3_BUCKET` | parton-files |
@@ -107,15 +107,16 @@
 //! | `S3_CONNECT_TIMEOUT` | `PARTON_S3_CONNECT_TIMEOUT` | parton-files |
 //! | `S3_READ_TIMEOUT` | `PARTON_S3_READ_TIMEOUT` | parton-files |
 //! | `S3_REQUEST_TIMEOUT` | `PARTON_S3_REQUEST_TIMEOUT` | parton-files |
-//! | `REDIS_URL` | `PARTON_REDIS_URL` | parton-axum (`redis`) |
-//! | `TRUSTED_PROXIES` | `PARTON_TRUSTED_PROXIES` (already read first) | parton-axum |
-//! | `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-server (parton-cors) |
+//! | `REDIS_URL` | `PARTON_REDIS_URL` | parton-axum (`sessions_from_env`) |
+//! | `TRUSTED_PROXIES` | `PARTON_TRUSTED_PROXIES` | parton-axum |
+//! | `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-cors (`CorsSlice::from_env`) |
 //! | `AUTHZ_FILE` | `PARTON_AUTHZ_FILE` | parton-server (parton-authz) |
 //! | `RESET_URL` | `PARTON_RESET_URL` | parton-server (auth-local) |
-//! | `ADDR` | `PARTON_ADDR` | examples (parton-axum's bind address) |
+//! | `ADDR` | `PARTON_ADDR` | parton-axum (`AxumSlice::from_env`) |
 //!
 //! Already canonical: `PARTON_SIGNING_KEY`, `PARTON_DB_CONNECT_TIMEOUT`,
-//! `PARTON_DDL_*`, `PARTON_HTTP_*`, `PARTON_SPICEDB_CONNECT_TIMEOUT`,
+//! `PARTON_DDL_*`, `PARTON_HTTP_*`, `PARTON_CORS_CREDENTIALS` (new, parton-cors),
+//! `PARTON_SPICEDB_CONNECT_TIMEOUT`,
 //! `PARTON_TEMPORAL_*`, `PARTON_RECORD_HISTORIES`.
 
 mod app;

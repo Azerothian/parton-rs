@@ -451,6 +451,33 @@ async fn limits_out_of_range_fail_start() {
     }
 }
 
+/// A limit out of range in the environment fails the load (the slice's
+/// config section), naming the variable.
+#[tokio::test]
+async fn limits_out_of_range_in_the_environment_fail_load() {
+    let too_many = (parton_axum::MAX_CONNECTIONS_LIMIT + 1).to_string();
+    let too_long = u64::MAX.to_string();
+    for (k, v) in [
+        ("PARTON_HTTP_MAX_CONNECTIONS", too_many.as_str()),
+        ("PARTON_HTTP_IDLE_TIMEOUT", too_long.as_str()),
+    ] {
+        let (_, report) = Jam::new("t")
+            .isolated_env()
+            .with_env(k, v)
+            .slice(AxumSlice::bind("127.0.0.1:0"))
+            .load()
+            .await
+            .unwrap();
+        let failure = report.failures.first().expect("the slice fails its load");
+        assert!(
+            matches!(failure.error, sandwich::LoadError::Section { .. }),
+            "{:?}",
+            failure.error
+        );
+        assert!(failure.error.to_string().contains(k), "{}", failure.error);
+    }
+}
+
 #[tokio::test]
 async fn an_upgraded_socket_split_across_tasks_is_closed_in_both_directions() {
     let (loaf, addr, _) = start(axum().shutdown_timeout(Duration::from_secs(5))).await;

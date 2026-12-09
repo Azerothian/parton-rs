@@ -19,6 +19,8 @@ redis = ["parton-axum/redis"]
 [dependencies]
 sandwich = { workspace = true }
 parton-clock = { workspace = true }
+# the production checks (`parton_config::check`)
+parton-config = { workspace = true }
 # extends the axum slice: contributes to its HTTP_ROUTES and uses HttpError
 parton-axum = { workspace = true }
 axum = { workspace = true, features = ["query"] }

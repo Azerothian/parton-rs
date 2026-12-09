@@ -37,7 +37,7 @@
 //! keeps its slot until it closes. A
 //! connection with no request in flight for [`AxumSlice::idle_timeout`]
 //! (default [`DEFAULT_IDLE_TIMEOUT`], `PARTON_HTTP_IDLE_TIMEOUT` in
-//! seconds, `0` for none, at most [`MAX_IDLE_TIMEOUT`]) is closed; a
+//! seconds or with a unit, `0` for none, at most [`MAX_IDLE_TIMEOUT`]) is closed; a
 //! request still running, a response
 //! still being written (an event stream) and an upgraded connection (a
 //! websocket) are never idle.
@@ -52,14 +52,36 @@
 //! is in one is skipped like a proxy, and the entry to its left (one it
 //! wrote) becomes its address.
 //!
-//! The environment variables are read at `INITIALIZE`, each only when its
-//! builder method was not called; a value that does not parse fails
-//! `start()`.
+//!
+//! **Settings.** The variables are the [`AxumConfig`] config section, read
+//! through the jam (`Jam::with_env`, `.env` files, the process), each used
+//! only when its builder method was not called; a value that does not parse
+//! or is out of range fails the slice's load (`LoadError::Section`, naming
+//! the variable), a builder value out of range fails `start()`. Unset,
+//! empty or only whitespace is unset.
+//!
+//! A variable is checked even when its builder method was called: a bad
+//! value fails the load regardless.
+//!
+//! **Production checks** ([`parton_config`], contributed at `LOAD`): a
+//! session cookie that is not `Secure` and trusted proxy blocks that
+//! together cover every address (`0.0.0.0/0`, `::/0`, two `/1`s) are
+//! refused in production (a warning elsewhere); a block broader than a `/8`
+//! (IPv4) or `/16` (IPv6) and sessions in memory from
+//! [`AxumSlice::sessions_from_env`] are warnings.
+//!
+//! **Every app using this slice enforces parton-config's checks.** Because
+//! the slice contributes one, parton-config's enforcer runs at the front of
+//! `INITIALIZE` whether or not the app calls `parton_config::enforce`, with
+//! its built-in checks: `PARTON_ENV` unset is **production**, `PARTON_DEBUG`
+//! on and a short `PARTON_SIGNING_KEY` are refused there, and a bad
+//! `PARTON_ENV` fails the load. Set `PARTON_ENV=local` for development (and
+//! `testing` in tests).
 //!
 //! **Sessions:** [`AxumSlice::sessions`] (any tower-sessions store, such as
 //! [`MemoryStore`]) or, with the `redis` feature,
 //! [`AxumSlice::redis_sessions`]; [`AxumSlice::sessions_from_env`] picks
-//! Redis when `REDIS_URL` is set and memory otherwise
+//! Redis when `PARTON_REDIS_URL` (or `REDIS_URL`) is set and memory otherwise
 //! ([`AxumSlice::sessions_from_env_with`] sets the cookie's [`SessionCookie`]
 //! options on either). Handlers then take a [`Session`].
 //!
@@ -111,6 +133,7 @@
 
 mod client;
 mod compression;
+mod config;
 mod error;
 mod extract;
 mod server;
@@ -129,6 +152,10 @@ use tokio::task::JoinHandle;
 
 pub use client::{client_address, client_from, forwarded_for, Cidr, CidrError, ClientIp};
 pub use compression::DEFAULT_SKIP as COMPRESSION_SKIP;
+pub use config::{
+    AxumConfig, DEFAULT_ADDR, ENV_ADDR, ENV_ADDR_FALLBACK, ENV_IDLE_TIMEOUT, ENV_MAX_CONNECTIONS,
+    ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK, ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK,
+};
 pub use error::HttpError;
 pub use extract::{Inject, InjectRejection};
 pub use sandwich::FromCall;
@@ -175,16 +202,6 @@ pub const MAX_CONNECTIONS_LIMIT: usize = tokio::sync::Semaphore::MAX_PERMITS;
 /// The longest idle timeout ([`AxumSlice::idle_timeout`]).
 pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// The trusted proxies (CIDR blocks, comma- or space-separated).
-pub const ENV_TRUSTED_PROXIES: &str = "PARTON_TRUSTED_PROXIES";
-/// Read when [`ENV_TRUSTED_PROXIES`] is not set (the name apps used with
-/// `parton-auth-local`).
-pub const ENV_TRUSTED_PROXIES_FALLBACK: &str = "TRUSTED_PROXIES";
-/// The connection limit; `0`: none.
-pub const ENV_MAX_CONNECTIONS: &str = "PARTON_HTTP_MAX_CONNECTIONS";
-/// The idle timeout in seconds; `0`: none.
-pub const ENV_IDLE_TIMEOUT: &str = "PARTON_HTTP_IDLE_TIMEOUT";
-
 /// What the builder and the environment settled on.
 #[derive(Clone, Debug)]
 struct Settings {
@@ -195,6 +212,9 @@ struct Settings {
 
 enum Bind {
     Addr(String),
+    /// [`AxumSlice::from_env`]: `PARTON_ADDR` at `INITIALIZE`, else
+    /// [`DEFAULT_ADDR`].
+    Env,
     Std(Mutex<Option<std::net::TcpListener>>),
 }
 
@@ -218,15 +238,30 @@ pub struct AxumSlice {
     max_connections: Option<usize>,
     idle_timeout: Option<Duration>,
     settings: Mutex<Option<Settings>>,
+    /// The session cookie's `Secure`, when the slice knows it (`None`: a
+    /// `configure` function the app wrote, or no sessions).
+    cookie_secure: Option<bool>,
 }
 
-#[slice(name = NAME, allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_SERVING))]
+#[slice(
+    name = NAME,
+    sections(AxumConfig),
+    allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_SERVING)
+)]
 impl AxumSlice {
     /// Serve on `addr` (`"0.0.0.0:8080"`, `"localhost:3000"`; port `0` picks
     /// a free port, see [`AxumSlice::local_addr`]). The address is bound
     /// during `INITIALIZE`, and again on each restart.
     pub fn bind(addr: impl Into<String>) -> Self {
         Self::with(Bind::Addr(addr.into()))
+    }
+
+    /// Serve on the address in `PARTON_ADDR` (or `ADDR`; [`AxumConfig`],
+    /// read through the jam), else [`DEFAULT_ADDR`]. A value that is
+    /// not `host:port` fails the load; like [`AxumSlice::bind`], the
+    /// address is bound during `INITIALIZE`.
+    pub fn from_env() -> Self {
+        Self::with(Bind::Env)
     }
 
     /// Serve on a listener the app already bound. It is used once: a restart
@@ -249,14 +284,15 @@ impl AxumSlice {
             max_connections: None,
             idle_timeout: None,
             settings: Mutex::new(None),
+            cookie_secure: None,
         }
     }
 
     /// The proxies (address blocks: only the proxies' own, since a client
     /// inside one can choose its address) whose `X-Forwarded-For` is
     /// believed for [`ClientIp`]. Empty: the peer always. Without this,
-    /// `PARTON_TRUSTED_PROXIES` (or `TRUSTED_PROXIES`) is read at
-    /// `INITIALIZE`; default none.
+    /// `PARTON_TRUSTED_PROXIES` (or `TRUSTED_PROXIES`, [`AxumConfig`]);
+    /// default none. A `/0` block is refused in production.
     pub fn trusted_proxies(mut self, blocks: Vec<Cidr>) -> Self {
         self.trusted_proxies = Some(blocks);
         self
@@ -266,7 +302,7 @@ impl AxumSlice {
     /// to be accepted, and an upgraded connection (a websocket) keeps its
     /// slot until it closes. `0`: no limit; more than
     /// [`MAX_CONNECTIONS_LIMIT`] fails `start()`. Without this,
-    /// `PARTON_HTTP_MAX_CONNECTIONS` is read at `INITIALIZE`; default
+    /// `PARTON_HTTP_MAX_CONNECTIONS` ([`AxumConfig`]); default
     /// [`DEFAULT_MAX_CONNECTIONS`].
     pub fn max_connections(mut self, n: usize) -> Self {
         self.max_connections = Some(n);
@@ -277,63 +313,38 @@ impl AxumSlice {
     /// (`Duration::ZERO`: never; longer than [`MAX_IDLE_TIMEOUT`] fails
     /// `start()`). A running request, a response still being
     /// written (an event stream) and an upgraded connection (a websocket)
-    /// are never idle. Without this, `PARTON_HTTP_IDLE_TIMEOUT` (seconds) is
-    /// read at `INITIALIZE`; default [`DEFAULT_IDLE_TIMEOUT`].
+    /// are never idle. Without this, `PARTON_HTTP_IDLE_TIMEOUT`
+    /// ([`AxumConfig`]); default [`DEFAULT_IDLE_TIMEOUT`].
     pub fn idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = Some(timeout);
         self
     }
 
-    /// The builder's settings, with the environment (`var`) for those the
-    /// builder left out.
-    fn settle(&self, var: impl Fn(&str) -> Option<String>) -> Result<Settings, String> {
-        let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
-        let trusted_proxies = match &self.trusted_proxies {
-            Some(t) => t.clone(),
-            None => match var(ENV_TRUSTED_PROXIES)
-                .map(|v| (ENV_TRUSTED_PROXIES, v))
-                .or_else(|| {
-                    var(ENV_TRUSTED_PROXIES_FALLBACK).map(|v| (ENV_TRUSTED_PROXIES_FALLBACK, v))
-                }) {
-                Some((name, v)) => Cidr::parse_list(&v).map_err(|e| format!("{name}: {e}"))?,
-                None => Vec::new(),
-            },
-        };
-        let max_connections = match self.max_connections {
-            Some(n) => n,
-            None => match var(ENV_MAX_CONNECTIONS) {
-                Some(v) => v.trim().parse().map_err(|_| {
-                    format!("{ENV_MAX_CONNECTIONS}: `{v}` is not a number of connections")
-                })?,
-                None => DEFAULT_MAX_CONNECTIONS,
-            },
-        };
-        let idle_timeout = match self.idle_timeout {
-            Some(t) => t,
-            None => match var(ENV_IDLE_TIMEOUT) {
-                Some(v) => Duration::from_secs(v.trim().parse().map_err(|_| {
-                    format!("{ENV_IDLE_TIMEOUT}: `{v}` is not a number of seconds")
-                })?),
-                None => DEFAULT_IDLE_TIMEOUT,
-            },
-        };
-        // name where an out-of-range value came from
-        if max_connections > MAX_CONNECTIONS_LIMIT {
-            let from = match self.max_connections {
-                Some(_) => "AxumSlice::max_connections",
-                None => ENV_MAX_CONNECTIONS,
-            };
+    /// The builder's settings, with the section (`config`, the environment)
+    /// for those the builder left out. The section's values were checked at
+    /// load; a builder value out of range is an error naming the method.
+    fn settle(&self, config: &AxumConfig) -> Result<Settings, String> {
+        let trusted_proxies = self
+            .trusted_proxies
+            .clone()
+            .or_else(|| config.trusted_proxies.clone())
+            .unwrap_or_default();
+        let max_connections = self
+            .max_connections
+            .or(config.max_connections)
+            .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+        let idle_timeout = self
+            .idle_timeout
+            .or(config.idle_timeout)
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT);
+        if let Some(n) = self.max_connections.filter(|n| *n > MAX_CONNECTIONS_LIMIT) {
             return Err(format!(
-                "{from}: {max_connections} connections is more than {MAX_CONNECTIONS_LIMIT}"
+                "AxumSlice::max_connections: {n} connections is more than {MAX_CONNECTIONS_LIMIT}"
             ));
         }
-        if idle_timeout > MAX_IDLE_TIMEOUT {
-            let from = match self.idle_timeout {
-                Some(_) => "AxumSlice::idle_timeout",
-                None => ENV_IDLE_TIMEOUT,
-            };
+        if let Some(t) = self.idle_timeout.filter(|t| *t > MAX_IDLE_TIMEOUT) {
             return Err(format!(
-                "{from}: {idle_timeout:?} is longer than {MAX_IDLE_TIMEOUT:?}"
+                "AxumSlice::idle_timeout: {t:?} is longer than {MAX_IDLE_TIMEOUT:?}"
             ));
         }
         Ok(Settings {
@@ -351,11 +362,12 @@ impl AxumSlice {
         }
         // a builder value out of range fails INITIALIZE; until then (a
         // router built without starting) only the trusted proxies matter
-        self.settle(|_| None).unwrap_or_else(|_| Settings {
-            trusted_proxies: self.trusted_proxies.clone().unwrap_or_default().into(),
-            max_connections: DEFAULT_MAX_CONNECTIONS,
-            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
-        })
+        self.settle(&AxumConfig::default())
+            .unwrap_or_else(|_| Settings {
+                trusted_proxies: self.trusted_proxies.clone().unwrap_or_default().into(),
+                max_connections: DEFAULT_MAX_CONNECTIONS,
+                idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            })
     }
 
     /// Compress responses (gzip, brotli) when the client accepts it
@@ -377,22 +389,23 @@ impl AxumSlice {
         self
     }
 
-    /// Sessions from the environment: in Redis at `REDIS_URL` when it is set
-    /// and not empty (which needs the `redis` feature: without it, `start()`
-    /// fails rather than quietly keeping sessions in memory), else in memory
-    /// ([`MemoryStore`]: per replica, lost on restart; a warning is logged).
+    /// Sessions from the environment: in Redis at `PARTON_REDIS_URL` (or
+    /// `REDIS_URL`) when it is set and not empty, else in memory
+    /// ([`MemoryStore`]: per replica, lost on restart; a config-check
+    /// warning). The variable is read through the jam ([`AxumConfig`]) and
+    /// the store picked at the first `INITIALIZE`. A URL without the `redis`
+    /// feature fails the load rather than quietly keeping sessions in memory.
     pub fn sessions_from_env(self) -> Self {
         self.sessions_from_env_with(SessionCookie::default())
     }
 
     /// [`AxumSlice::sessions_from_env`], with `cookie` applied to whichever
     /// store it picks (`SessionCookie::default().secure(false)` for plain
-    /// `http` in development).
-    pub fn sessions_from_env_with(self, cookie: SessionCookie) -> Self {
-        let url = std::env::var("REDIS_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        self.sessions_from_with(url, cookie)
+    /// `http` in development; refused in production).
+    pub fn sessions_from_env_with(mut self, cookie: SessionCookie) -> Self {
+        self.cookie_secure = Some(cookie.secure);
+        self.sessions = sessions::Sessions::FromEnv(sessions::FromEnvSessions::new(cookie));
+        self
     }
 
     /// [`AxumSlice::sessions_from_env`] with the URL given: Redis at `url`,
@@ -404,7 +417,8 @@ impl AxumSlice {
     /// [`AxumSlice::sessions_from`], with `cookie` applied to the store's
     /// layer.
     pub fn sessions_from_with(self, redis_url: Option<String>, cookie: SessionCookie) -> Self {
-        match redis_url {
+        let secure = cookie.secure;
+        let mut me = match redis_url {
             #[cfg(feature = "redis")]
             Some(url) => self.redis_sessions_with(url, move |l| cookie.apply(l)),
             #[cfg(not(feature = "redis"))]
@@ -422,7 +436,9 @@ impl AxumSlice {
                 );
                 self.sessions_with(MemoryStore::default(), move |l| cookie.apply(l))
             }
-        }
+        };
+        me.cookie_secure = Some(secure);
+        me
     }
 
     /// Server-side sessions in `store`: handlers take a [`Session`]
@@ -434,7 +450,9 @@ impl AxumSlice {
     /// let axum = AxumSlice::bind("0.0.0.0:3000").sessions(MemoryStore::default());
     /// ```
     pub fn sessions<St: SessionStore + Clone>(self, store: St) -> Self {
-        self.sessions_with(store, |layer| layer)
+        let mut me = self.sessions_with(store, |layer| layer);
+        me.cookie_secure = Some(true);
+        me
     }
 
     /// [`AxumSlice::sessions`], then `configure` adjusts the layer (cookie
@@ -447,6 +465,7 @@ impl AxumSlice {
     {
         let layer = configure(sessions::default_layer(store));
         self.sessions = sessions::Sessions::Ready(sessions::apply(layer));
+        self.cookie_secure = None;
         self
     }
 
@@ -456,7 +475,9 @@ impl AxumSlice {
     /// Sessions outlive app restarts and are shared by every replica.
     #[cfg(feature = "redis")]
     pub fn redis_sessions(self, url: impl Into<String>) -> Self {
-        self.redis_sessions_with(url, |layer| layer)
+        let mut me = self.redis_sessions_with(url, |layer| layer);
+        me.cookie_secure = Some(true);
+        me
     }
 
     /// [`AxumSlice::redis_sessions`], then `configure` adjusts the layer.
@@ -469,6 +490,7 @@ impl AxumSlice {
             url.into(),
             Box::new(configure),
         ));
+        self.cookie_secure = None;
         self
     }
 
@@ -524,14 +546,84 @@ impl AxumSlice {
         }
     }
 
+    /// Reads the section (a bad value already failed the load) and
+    /// contributes the production checks ([`parton_config::check`]): a
+    /// session cookie that is not `Secure` and trusted proxy blocks that
+    /// together cover every address are refused; a block broader than a /8
+    /// (IPv4) or /16 (IPv6) and sessions in memory from
+    /// [`AxumSlice::sessions_from_env`] are a warning.
+    #[on(events::LOAD)]
+    async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        let config = loaf.section::<AxumConfig>()?;
+        let from_env = matches!(self.sessions, sessions::Sessions::FromEnv(_));
+        if from_env && config.redis_url.is_some() && !cfg!(feature = "redis") {
+            return Err(Error::msg(format!(
+                "axum: {ENV_REDIS_URL} is set, but parton-axum was built without the `redis` feature"
+            )));
+        }
+        // the trusted proxies, and where they came from (named in the checks)
+        let (proxies, proxies_from) = match &self.trusted_proxies {
+            Some(t) => (t.clone(), "AxumSlice::trusted_proxies"),
+            None => (
+                config.trusted_proxies.clone().unwrap_or_default(),
+                config::first_set(
+                    loaf.env(),
+                    &[ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK],
+                )
+                .map_or(ENV_TRUSTED_PROXIES, |(name, _)| name),
+            ),
+        };
+        let open_proxies = Cidr::cover_every_address(&proxies);
+        let broad_proxies: Vec<String> = proxies
+            .iter()
+            .filter(|b| b.is_broad())
+            .map(Cidr::to_string)
+            .collect();
+        let insecure_cookie = self.cookie_secure == Some(false);
+        let memory_sessions = from_env && config.redis_url.is_none();
+        parton_config::check(&loaf, NAME, move |c| {
+            if insecure_cookie {
+                c.refuse(
+                    "SessionCookie::secure",
+                    "the session cookie is not `Secure`: browsers send it over plain http",
+                );
+            }
+            if open_proxies {
+                c.refuse(
+                    proxies_from,
+                    "trusts every address as a proxy: any client can choose its own address \
+                     with X-Forwarded-For",
+                );
+            } else if !broad_proxies.is_empty() {
+                c.warn(
+                    proxies_from,
+                    format!(
+                        "trusts a block broader than a /8 (IPv4) or /16 (IPv6) as proxies ({}): \
+                         a client inside it can choose its own address",
+                        broad_proxies.join(", ")
+                    ),
+                );
+            }
+            if memory_sessions {
+                c.warn(
+                    ENV_REDIS_URL,
+                    "is not set: sessions are in memory (per replica, lost on restart)",
+                );
+            }
+        })
+    }
+
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let settings = self
-            .settle(|name| std::env::var(name).ok())
-            .map_err(Error::msg)?;
+        let config = loaf.section::<AxumConfig>()?;
+        let settings = self.settle(&config).map_err(Error::msg)?;
         *lock(&self.settings) = Some(settings);
         let listener = match &self.bind {
             Bind::Addr(addr) => TcpListener::bind(addr.as_str()).await.handler_err()?,
+            Bind::Env => {
+                let addr = config.addr.as_deref().unwrap_or(DEFAULT_ADDR);
+                TcpListener::bind(addr).await.handler_err()?
+            }
             Bind::Std(std) => {
                 let std = lock(std)
                     .take()
@@ -542,7 +634,9 @@ impl AxumSlice {
         };
         *lock(&self.local_addr) = Some(listener.local_addr().handler_err()?);
         *lock(&self.listener) = Some(listener);
-        self.sessions.connect().await?;
+        self.sessions
+            .connect(config.redis_url.as_ref().map(|u| u.expose().as_str()))
+            .await?;
 
         // Drain the server before every other SHUTDOWN handler. Slice
         // handlers run in reverse dependency order, which would stop the
@@ -640,83 +734,53 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
-    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |name| {
-            vars.iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v.to_string())
-        }
-    }
-
     #[test]
-    fn settings_come_from_the_builder_then_the_environment() {
-        let s = AxumSlice::bind("127.0.0.1:0").settle(env(&[])).unwrap();
+    fn settings_come_from_the_builder_then_the_section() {
+        let none = AxumConfig::default();
+        let s = AxumSlice::bind("127.0.0.1:0").settle(&none).unwrap();
         assert!(s.trusted_proxies.is_empty());
         assert_eq!(s.max_connections, DEFAULT_MAX_CONNECTIONS);
         assert_eq!(s.idle_timeout, Some(DEFAULT_IDLE_TIMEOUT));
 
-        let vars = [
-            (ENV_TRUSTED_PROXIES_FALLBACK, "10.0.0.0/8"),
-            (ENV_MAX_CONNECTIONS, "0"),
-            (ENV_IDLE_TIMEOUT, " 0 "),
-        ];
-        let s = AxumSlice::bind("127.0.0.1:0").settle(env(&vars)).unwrap();
-        assert_eq!(s.trusted_proxies.len(), 1, "TRUSTED_PROXIES is read");
+        let config = AxumConfig {
+            trusted_proxies: Some(Cidr::parse_list("127.0.0.1, ::1").unwrap()),
+            max_connections: Some(0),
+            idle_timeout: Some(Duration::ZERO),
+            redis_url: None,
+            addr: None,
+        };
+        let s = AxumSlice::bind("127.0.0.1:0").settle(&config).unwrap();
+        assert_eq!(s.trusted_proxies.len(), 2);
         assert_eq!(s.max_connections, 0);
         assert_eq!(s.idle_timeout, None);
 
-        // the PARTON_ name wins over the fallback
-        let vars = [
-            (ENV_TRUSTED_PROXIES, "127.0.0.1, ::1"),
-            (ENV_TRUSTED_PROXIES_FALLBACK, "10.0.0.0/8"),
-            (ENV_IDLE_TIMEOUT, "5"),
-        ];
-        let s = AxumSlice::bind("127.0.0.1:0").settle(env(&vars)).unwrap();
-        assert_eq!(s.trusted_proxies.len(), 2);
-        assert_eq!(s.idle_timeout, Some(Duration::from_secs(5)));
-
-        // the builder wins over the environment
+        // the builder wins over the section
         let s = AxumSlice::bind("127.0.0.1:0")
             .trusted_proxies(Vec::new())
             .max_connections(3)
-            .idle_timeout(Duration::ZERO)
-            .settle(env(&vars))
+            .idle_timeout(Duration::from_secs(5))
+            .settle(&config)
             .unwrap();
         assert!(s.trusted_proxies.is_empty());
         assert_eq!(s.max_connections, 3);
-        assert_eq!(s.idle_timeout, None);
+        assert_eq!(s.idle_timeout, Some(Duration::from_secs(5)));
 
-        // bad values are errors that name the variable
-        let too_many = (MAX_CONNECTIONS_LIMIT + 1).to_string();
-        let too_long = u64::MAX.to_string();
-        for (k, v) in [
-            (ENV_TRUSTED_PROXIES, "10.0.0.0/8,nope"),
-            (ENV_MAX_CONNECTIONS, "-1"),
-            (ENV_IDLE_TIMEOUT, "1.5"),
-            (ENV_MAX_CONNECTIONS, too_many.as_str()),
-            (ENV_IDLE_TIMEOUT, too_long.as_str()),
-        ] {
-            let err = AxumSlice::bind("127.0.0.1:0")
-                .settle(env(&[(k, v)]))
-                .unwrap_err();
-            assert!(err.starts_with(k), "{err}");
-        }
-        // the builder's values are checked too, and the error names the
-        // builder method, not the variable
+        // the builder's values are checked at start, and the error names
+        // the builder method (the section's were checked at load)
         let err = AxumSlice::bind("127.0.0.1:0")
             .max_connections(usize::MAX)
-            .settle(env(&[]))
+            .settle(&none)
             .unwrap_err();
         assert!(err.starts_with("AxumSlice::max_connections:"), "{err}");
         let err = AxumSlice::bind("127.0.0.1:0")
             .idle_timeout(Duration::MAX)
-            .settle(env(&[]))
+            .settle(&none)
             .unwrap_err();
         assert!(err.starts_with("AxumSlice::idle_timeout:"), "{err}");
         assert!(AxumSlice::bind("127.0.0.1:0")
             .max_connections(MAX_CONNECTIONS_LIMIT)
             .idle_timeout(MAX_IDLE_TIMEOUT)
-            .settle(env(&[]))
+            .settle(&none)
             .is_ok());
     }
 }

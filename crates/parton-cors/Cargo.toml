@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 parton-axum = { workspace = true }
 sandwich = { workspace = true }
+# the production checks (`parton_config::check`)
+parton-config = { workspace = true }
 axum = { workspace = true }
 tower-http = { version = "0.6", features = ["cors"] }
 
