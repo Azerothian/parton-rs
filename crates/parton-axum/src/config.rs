@@ -14,6 +14,15 @@ use sandwich::Secret;
 
 use crate::{Cidr, MAX_CONNECTIONS_LIMIT, MAX_IDLE_TIMEOUT};
 
+/// `PARTON_ADDR`: where [`AxumSlice::from_env`](crate::AxumSlice::from_env)
+/// listens (`host:port`).
+pub const ENV_ADDR: &str = "PARTON_ADDR";
+/// The old name of [`ENV_ADDR`], still read as its alias.
+pub const ENV_ADDR_FALLBACK: &str = "ADDR";
+/// [`AxumSlice::from_env`](crate::AxumSlice::from_env)'s address when
+/// [`ENV_ADDR`] is unset.
+pub const DEFAULT_ADDR: &str = "0.0.0.0:3000";
+
 /// `PARTON_TRUSTED_PROXIES`: the trusted proxies (CIDR blocks, comma- or
 /// space-separated).
 pub const ENV_TRUSTED_PROXIES: &str = "PARTON_TRUSTED_PROXIES";
@@ -31,6 +40,7 @@ pub const ENV_REDIS_URL: &str = "PARTON_REDIS_URL";
 /// The old name of [`ENV_REDIS_URL`], still read as its alias.
 pub const ENV_REDIS_URL_FALLBACK: &str = "REDIS_URL";
 
+const ADDR_NAMES: &[&str] = &[ENV_ADDR, ENV_ADDR_FALLBACK];
 const TRUSTED_PROXIES_NAMES: &[&str] = &[ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK];
 const REDIS_URL_NAMES: &[&str] = &[ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK];
 
@@ -38,6 +48,9 @@ const REDIS_URL_NAMES: &[&str] = &[ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK];
 /// unset (the builder's value, else the slice's default, applies).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AxumConfig {
+    /// [`ENV_ADDR`] (alias [`ENV_ADDR_FALLBACK`]): `host:port`, for
+    /// [`AxumSlice::from_env`](crate::AxumSlice::from_env) only.
+    pub addr: Option<String>,
     /// [`ENV_TRUSTED_PROXIES`] (alias [`ENV_TRUSTED_PROXIES_FALLBACK`]).
     pub trusted_proxies: Option<Vec<Cidr>>,
     /// [`ENV_MAX_CONNECTIONS`], at most [`MAX_CONNECTIONS_LIMIT`].
@@ -65,6 +78,11 @@ fn invalid(variable: &str, why: impl std::fmt::Display) -> SectionError {
 }
 
 const FIELDS: &[FieldInfo] = &[
+    FieldInfo::new(AxumConfig::NAME, "addr", ENV_ADDR)
+        .with_aliases(&[ENV_ADDR_FALLBACK])
+        .with_default(DEFAULT_ADDR)
+        .with_kind(ValueKind::Text)
+        .with_doc("Where AxumSlice::from_env listens (host:port)."),
     FieldInfo::new(AxumConfig::NAME, "trusted_proxies", ENV_TRUSTED_PROXIES)
         .with_aliases(&[ENV_TRUSTED_PROXIES_FALLBACK])
         .with_kind(ValueKind::List)
@@ -97,6 +115,18 @@ impl FromEnv for AxumConfig {
     }
 
     fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
+        if let Some((name, v)) = first_set(env, ADDR_NAMES) {
+            let v = v.trim();
+            // `host:port` with a numeric port (the host may be a name, so it
+            // is resolved when it is bound, at INITIALIZE)
+            let ok = v
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+            if !ok {
+                return Err(invalid(name, format!("`{v}` is not a `host:port` address")));
+            }
+            self.addr = Some(v.to_string());
+        }
         if let Some((name, v)) = first_set(env, TRUSTED_PROXIES_NAMES) {
             self.trusted_proxies = Some(Cidr::parse_list(&v).map_err(|e| invalid(name, e))?);
         }

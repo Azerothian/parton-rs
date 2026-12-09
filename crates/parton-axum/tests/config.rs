@@ -331,3 +331,39 @@ async fn a_slice_with_no_variables_starts_in_production() {
     loaf.start().await.unwrap();
     loaf.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn from_env_listens_on_parton_addr_or_its_alias() {
+    let c = config(jam().with_env("ADDR", "localhost:8080")).await;
+    assert_eq!(c.addr.as_deref(), Some("localhost:8080"));
+    let c = config(jam().with_envs([("ADDR", "old:1"), ("PARTON_ADDR", "new:2")])).await;
+    assert_eq!(c.addr.as_deref(), Some("new:2"));
+
+    // the slice binds it at INITIALIZE
+    let (loaf, report) = jam()
+        .with_env("PARTON_ADDR", "127.0.0.1:0")
+        .slice(AxumSlice::from_env())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let addr = loaf.get::<AxumSlice>().unwrap().local_addr().unwrap();
+    assert!(addr.ip().is_loopback() && addr.port() != 0, "{addr}");
+    loaf.shutdown().await.unwrap();
+
+    for bad in ["3000", "localhost", ":80", "host:http"] {
+        let (_, report) = jam()
+            .with_env("PARTON_ADDR", bad)
+            .slice(AxumSlice::from_env())
+            .load()
+            .await
+            .unwrap();
+        let failure = report.failures.first().expect("the slice fails its load");
+        assert!(
+            failure.error.to_string().contains("PARTON_ADDR"),
+            "{bad}: {}",
+            failure.error
+        );
+    }
+}

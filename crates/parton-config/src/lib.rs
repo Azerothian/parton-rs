@@ -112,7 +112,7 @@
 //! | `CORS_ORIGINS` | `PARTON_CORS_ORIGINS` | parton-cors |
 //! | `AUTHZ_FILE` | `PARTON_AUTHZ_FILE` | parton-server (parton-authz) |
 //! | `RESET_URL` | `PARTON_RESET_URL` | parton-server (auth-local) |
-//! | `ADDR` | `PARTON_ADDR` | examples (parton-axum's bind address) |
+//! | `ADDR` | `PARTON_ADDR` | parton-axum (`AxumSlice::from_env`) |
 //!
 //! Already canonical: `PARTON_SIGNING_KEY`, `PARTON_DB_CONNECT_TIMEOUT`,
 //! `PARTON_DDL_*`, `PARTON_HTTP_*`, `PARTON_CORS_CREDENTIALS` (new, parton-cors),

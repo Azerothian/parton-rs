@@ -34,6 +34,7 @@ workflow replay, checks before handing back): read that file too.
   `axum:drain` first, limits out of range failing start) and `server.rs`'s
   test that a dropped cut sender closes sockets.
 - The slice's settings are a sandwich config section (`AxumConfig`:
+  `PARTON_ADDR` alias `ADDR` for `AxumSlice::from_env`,
   `PARTON_TRUSTED_PROXIES` alias `TRUSTED_PROXIES`, `PARTON_HTTP_*`,
   `PARTON_REDIS_URL` alias `REDIS_URL`, a `Secret`), read through the jam,
   never `std::env`; `sessions_from_env` picks its store at `INITIALIZE`

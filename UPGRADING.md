@@ -38,6 +38,7 @@ when both are set):
 
 | Old name | Canonical | Read by |
 |---|---|---|
+| `ADDR` | `PARTON_ADDR` | `AxumSlice::from_env` (new; default `0.0.0.0:3000`) |
 | `TRUSTED_PROXIES` | `PARTON_TRUSTED_PROXIES` | `AxumSlice` |
 | `REDIS_URL` | `PARTON_REDIS_URL` | `AxumSlice::sessions_from_env` |
 | `OIDC_ISSUER` | `PARTON_OIDC_ISSUER` | `OAuthSlice::from_env` (new) |

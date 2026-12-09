@@ -141,8 +141,8 @@ use tokio::task::JoinHandle;
 pub use client::{client_address, client_from, forwarded_for, Cidr, CidrError, ClientIp};
 pub use compression::DEFAULT_SKIP as COMPRESSION_SKIP;
 pub use config::{
-    AxumConfig, ENV_IDLE_TIMEOUT, ENV_MAX_CONNECTIONS, ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK,
-    ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK,
+    AxumConfig, DEFAULT_ADDR, ENV_ADDR, ENV_ADDR_FALLBACK, ENV_IDLE_TIMEOUT, ENV_MAX_CONNECTIONS,
+    ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK, ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK,
 };
 pub use error::HttpError;
 pub use extract::{Inject, InjectRejection};
@@ -200,6 +200,9 @@ struct Settings {
 
 enum Bind {
     Addr(String),
+    /// [`AxumSlice::from_env`]: `PARTON_ADDR` at `INITIALIZE`, else
+    /// [`DEFAULT_ADDR`].
+    Env,
     Std(Mutex<Option<std::net::TcpListener>>),
 }
 
@@ -239,6 +242,14 @@ impl AxumSlice {
     /// during `INITIALIZE`, and again on each restart.
     pub fn bind(addr: impl Into<String>) -> Self {
         Self::with(Bind::Addr(addr.into()))
+    }
+
+    /// Serve on the address in `PARTON_ADDR` (or `ADDR`; [`AxumConfig`],
+    /// read through the jam), else [`DEFAULT_ADDR`]. A value that is
+    /// not `host:port` fails the load; like [`AxumSlice::bind`], the
+    /// address is bound during `INITIALIZE`.
+    pub fn from_env() -> Self {
+        Self::with(Bind::Env)
     }
 
     /// Serve on a listener the app already bound. It is used once: a restart
@@ -589,6 +600,10 @@ impl AxumSlice {
         *lock(&self.settings) = Some(settings);
         let listener = match &self.bind {
             Bind::Addr(addr) => TcpListener::bind(addr.as_str()).await.handler_err()?,
+            Bind::Env => {
+                let addr = config.addr.as_deref().unwrap_or(DEFAULT_ADDR);
+                TcpListener::bind(addr).await.handler_err()?
+            }
             Bind::Std(std) => {
                 let std = lock(std)
                     .take()
@@ -712,6 +727,7 @@ mod tests {
             max_connections: Some(0),
             idle_timeout: Some(Duration::ZERO),
             redis_url: None,
+            addr: None,
         };
         let s = AxumSlice::bind("127.0.0.1:0").settle(&config).unwrap();
         assert_eq!(s.trusted_proxies.len(), 2);
