@@ -128,6 +128,7 @@ pub struct AxumSlice {
     running: Mutex<Option<Running>>,
     drain_registered: AtomicBool,
     sessions: sessions::Sessions,
+    connect_info: bool,
 }
 
 #[slice(name = NAME, allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_SERVING))]
@@ -154,7 +155,26 @@ impl AxumSlice {
             running: Mutex::new(None),
             drain_registered: AtomicBool::new(false),
             sessions: sessions::Sessions::Off,
+            connect_info: false,
         }
+    }
+
+    /// Serve with the peer's address, so handlers and middleware can take
+    /// [`ConnectInfo<SocketAddr>`](axum::extract::ConnectInfo) (for rate
+    /// limits or logging). Works with [`AxumSlice::bind`] and
+    /// [`AxumSlice::from_listener`]. Off by default.
+    ///
+    /// [`build_router`] doesn't know the peer; in tests that call the router
+    /// directly, add [`MockConnectInfo`](axum::extract::connect_info::MockConnectInfo)
+    /// as a layer.
+    pub fn with_connect_info(mut self) -> Self {
+        self.connect_info = true;
+        self
+    }
+
+    /// Whether [`AxumSlice::with_connect_info`] is on.
+    pub fn connect_info_enabled(&self) -> bool {
+        self.connect_info
     }
 
     /// Server-side sessions in `store`: handlers take a [`Session`]
@@ -298,13 +318,23 @@ impl AxumSlice {
         let addr = listener.local_addr().handler_err()?;
 
         let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-        });
+        let stopped = async {
+            let _ = stopped.await;
+        };
+        let task = if self.connect_info {
+            let app = app.into_make_service_with_connect_info::<SocketAddr>();
+            tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(stopped)
+                    .await
+            })
+        } else {
+            tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(stopped)
+                    .await
+            })
+        };
         *lock(&self.running) = Some(Running { stop, task });
         tracing::info!(%addr, "axum: serving");
         loaf.emit(HTTP_SERVING, addr).await

@@ -83,6 +83,18 @@ layer wraps every route and `HTTP_LAYERS` middleware. A Redis pool connects
 during `INITIALIZE` (so an unreachable Redis fails `start()`) and closes on
 `SHUTDOWN`. Redis sessions survive restarts and are shared by replicas.
 
+### Server options
+
+```rust
+AxumSlice::bind("0.0.0.0:3000").with_connect_info()  // handlers can take ConnectInfo<SocketAddr>
+```
+
+`with_connect_info()` serves with
+`into_make_service_with_connect_info::<SocketAddr>()` (for `bind` and
+`from_listener`), so rate limiters and loggers can read the peer address.
+`build_router` doesn't know the peer: add axum's `MockConnectInfo` layer in
+`oneshot` tests.
+
 ### Authentication
 
 ```rust
