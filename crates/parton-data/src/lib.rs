@@ -52,11 +52,15 @@ use serde_json::Value;
 
 pub mod current_user;
 pub mod entities;
+pub mod extend;
 pub mod rls;
 
 pub use current_user::{with_current_user, CurrentUserGate};
-
 pub use entities::{config, role, site, site_role, user};
+pub use extend::{
+    extensions, registry, ColumnExt, ModelExtension, ModelExtensions, DATA_MODEL_EXTENSIONS,
+};
+pub use gqlize::ormize::definition::DataType;
 pub use rls::{enforced, request_txn, request_txn_json, rls_config, SystemDb, APP_ROLE};
 
 /// The slice name.
@@ -226,6 +230,8 @@ pub struct DataSlice {
     /// Problems with [`DataSlice::core_model`] calls, reported by
     /// `DB_SCHEMA` (so `start()` fails instead of a panic).
     override_errors: Vec<String>,
+    /// Apply missing [`DATA_MODEL_EXTENSIONS`] columns on `DB_READY`.
+    auto_apply_extensions: bool,
     /// The owner connection `getCurrentUser` reads with.
     db: current_user::DbCell,
 }
@@ -309,7 +315,11 @@ impl Snapshot {
     }
 }
 
-#[slice(name = NAME, depends(SeaOrmSlice), allow(DATA_MODELS, CONTEXT_CREATE, ROLES))]
+#[slice(
+    name = NAME,
+    depends(SeaOrmSlice),
+    allow(DATA_MODELS, DATA_MODEL_EXTENSIONS, CONTEXT_CREATE, ROLES)
+)]
 impl DataSlice {
     pub fn new() -> Self {
         DataSlice {
@@ -318,8 +328,18 @@ impl DataSlice {
             resolver: None,
             overrides: HashMap::new(),
             override_errors: Vec::new(),
+            auto_apply_extensions: true,
             db: Arc::default(),
         }
+    }
+
+    /// Whether `DB_READY` adds missing columns contributed via
+    /// [`DATA_MODEL_EXTENSIONS`] (default `true`; checks the database catalog
+    /// first so already-present columns take no table locks). Set to `false`
+    /// when migrations exclusively manage extension columns.
+    pub fn auto_apply_extensions(mut self, on: bool) -> Self {
+        self.auto_apply_extensions = on;
+        self
     }
 
     /// Describe core model `name` (`"User"`, `"Role"`, `"Site"`,
@@ -457,10 +477,18 @@ impl DataSlice {
             }))
     }
 
-    /// Keeps the owner connection for `getCurrentUser`.
+    /// Keeps the owner connection for `getCurrentUser` and applies any missing
+    /// [`DATA_MODEL_EXTENSIONS`] columns when enabled.
     #[on(DB_READY)]
-    async fn db_ready(self: Arc<Self>, db: Db) -> Result<(), Error> {
+    async fn db_ready(self: Arc<Self>, db: Db, loaf: Loaf) -> Result<(), Error> {
         *self.db.write().unwrap_or_else(|e| e.into_inner()) = Some((*db).clone());
+        if self.auto_apply_extensions {
+            let ext = extensions(&loaf).await?;
+            if ext.has_columns() {
+                let reg = registry(&loaf).await?;
+                ext.apply_columns(&db, &reg).await?;
+            }
+        }
         Ok(())
     }
 

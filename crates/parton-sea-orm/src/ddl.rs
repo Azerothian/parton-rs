@@ -1379,6 +1379,12 @@ fn backoff(attempt: u32, lock_timeout: Duration) -> Duration {
     jittered(full)
 }
 
+/// Sleep for one jittered backoff pause after lock-timeout attempt `attempt`
+/// (1, 2, ...), using [`DDL_LOCK_TIMEOUT`].
+pub async fn retry_pause(attempt: u32) {
+    tokio::time::sleep(backoff(attempt, DDL_LOCK_TIMEOUT)).await;
+}
+
 /// Between all of `d` and half as long again.
 fn jittered(d: Duration) -> Duration {
     let nanos = SystemTime::now()

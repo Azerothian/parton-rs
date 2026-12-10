@@ -608,12 +608,7 @@ impl TemporalizeSlice {
 
     #[on(DB_READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let registry = Arc::new(
-            parton_data::models(&loaf)
-                .await?
-                .registry()
-                .map_err(|e| Error::msg(e.0))?,
-        );
+        let registry = Arc::new(parton_data::registry(&loaf).await?);
         let pool = gqlize::ormize::adapter::sea_orm::pool(SeaOrmSlice::from_loaf(&loaf)?);
         let permissions = self.permissions.clone();
         let may_call = self.permissions.clone();

@@ -117,7 +117,6 @@ use sea_orm::{
     TransactionTrait,
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 mod config;
 pub mod format;
@@ -864,10 +863,7 @@ impl AuthzFile {
             .all_policies(env)
             .sql()
             .map_err(|e| AuthzFileError::one("policies", e.0))?;
-        let sha: String = Sha256::digest(sql.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let sha = parton_shared::sha256_hex(&sql);
         let stored = query(
             env.db,
             "SELECT policies_sha FROM authz_file_state WHERE source = $1",
@@ -1748,10 +1744,7 @@ impl AuthzFileSlice {
             .ok_or_else(|| Error::missing("spicedb"))?;
         let authz = spicedb.authz()?;
         let schema = spicedb.schema()?;
-        let registry = parton_data::models(loaf)
-            .await?
-            .registry()
-            .map_err(|e| Error::msg(e.0))?;
+        let registry = parton_data::registry(loaf).await?;
         let materializer = loaf.get::<MaterializerSlice>();
         let targets = materializer.as_ref().map(|m| m.targets().to_vec());
         let mut functions = loaf

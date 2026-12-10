@@ -659,7 +659,7 @@ pub fn graphql(options: GraphqlOptions) -> GqlizeSlice {
     let admins = Arc::new(options.admin_roles.clone());
     let grantable = Arc::new(options.grantable.clone());
     let csv = options.csv;
-    GqlizeSlice::deferred(|loaf: Loaf| async move { parton_data::models(&loaf).await })
+    GqlizeSlice::deferred_registry(|loaf: Loaf| async move { parton_data::registry(&loaf).await })
         .path(PATH)
         .graphiql(options.graphiql)
         .rls(parton_data::rls_config(&options.app_role))

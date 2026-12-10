@@ -83,6 +83,17 @@ pub type DeferredModels = Arc<
         + Sync,
 >;
 
+/// Builds a resolved registry from the jam (see
+/// [`GqlizeSlice::deferred_registry`]).
+pub type DeferredRegistry = Arc<
+    dyn Fn(
+            Loaf,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Registry, Error>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Lists the schema variants, `(key, options)` (see [`GqlizeSlice::variants`]).
 pub type VariantsFn = Arc<
     dyn Fn(
@@ -105,6 +116,7 @@ pub const MAX_BATCH: usize = 20;
 pub struct GqlizeSlice {
     registry: Mutex<Option<Arc<Registry>>>,
     deferred: Option<DeferredModels>,
+    deferred_registry: Option<DeferredRegistry>,
     variants: Option<VariantsFn>,
     select: Option<SelectFn>,
     executors: Mutex<std::collections::HashMap<String, Arc<Executor>>>,
@@ -129,6 +141,7 @@ impl GqlizeSlice {
         Ok(GqlizeSlice {
             registry: Mutex::new(Some(Arc::new(models.registry()?))),
             deferred: None,
+            deferred_registry: None,
             variants: None,
             select: None,
             executors: Mutex::new(Default::default()),
@@ -155,6 +168,34 @@ impl GqlizeSlice {
         GqlizeSlice {
             registry: Mutex::new(None),
             deferred: Some(Arc::new(move |l| Box::pin(models(l)))),
+            deferred_registry: None,
+            variants: None,
+            select: None,
+            executors: Mutex::new(Default::default()),
+            options: SchemaOptions::default(),
+            path: "/graphql".into(),
+            graphiql: false,
+            on_scope_miss: ScopeMiss::Silent,
+            context: None,
+            rls: None,
+            ws_origins: Vec::new(),
+            executor: Mutex::new(None),
+            rebuilding: tokio::sync::Mutex::new(()),
+            generation: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    /// gqlize over a resolved registry the jam supplies: `registry` runs on
+    /// `DB_SCHEMA` (for example after collecting models and model extensions).
+    pub fn deferred_registry<F, Fut>(registry: F) -> Self
+    where
+        F: Fn(Loaf) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Registry, Error>> + Send + 'static,
+    {
+        GqlizeSlice {
+            registry: Mutex::new(None),
+            deferred: None,
+            deferred_registry: Some(Arc::new(move |l| Box::pin(registry(l)))),
             variants: None,
             select: None,
             executors: Mutex::new(Default::default()),
@@ -355,7 +396,10 @@ impl GqlizeSlice {
         loaf: Loaf,
         mut b: SchemaBuilder,
     ) -> Result<SchemaBuilder, Error> {
-        if let Some(f) = &self.deferred {
+        if let Some(f) = &self.deferred_registry {
+            let registry = f(loaf).await?;
+            *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
+        } else if let Some(f) = &self.deferred {
             let models = f(loaf).await?;
             let registry = models.registry().map_err(|e| Error::msg(e.0))?;
             *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
