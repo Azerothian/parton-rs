@@ -2380,3 +2380,115 @@ async fn the_axum_slice_error_formatter_renders_oauth_errors() {
     let body: Value = bad_cb.json().await.unwrap();
     assert_eq!(body["code"], "bad_request");
 }
+
+parton_axum::axum_instance!(pub struct AdminPort = "admin");
+
+/// The `Api` routes, on the admin server.
+struct AdminApi;
+
+#[slice(name = "admin-api")]
+impl AdminApi {
+    #[on(AdminPort::ROUTES)]
+    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
+        Ok(r.route("/private", get(private))
+            .route("/admin", get(admin)))
+    }
+}
+
+#[tokio::test]
+async fn oauth_mounts_on_another_axum_instance() {
+    let idp = Idp::start().await;
+    let main = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (main_addr, admin_addr) = (
+        main.local_addr().unwrap(),
+        admin_listener.local_addr().unwrap(),
+    );
+    let oauth = OAuthSlice::new(&idp.issuer, "my-app")
+        .jwks_refresh_interval(Duration::ZERO)
+        .login(&format!("http://{admin_addr}/auth/callback"))
+        .unwrap()
+        .on_instance::<AdminPort>();
+    assert_eq!(oauth.axum_instance(), "admin");
+    let (loaf, report) = Jam::new("t")
+        // the primary server has no sessions: login only needs the admin one's
+        .slice(AxumSlice::from_listener(main))
+        .slice(
+            AxumSlice::from_listener(admin_listener)
+                .sessions(MemoryStore::default())
+                .instance::<AdminPort>(),
+        )
+        .slice(oauth)
+        .slice(AdminApi)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let token = idp.access_token("my-app", 300, &["admin"]);
+    let ok = http
+        .get(format!("http://{admin_addr}/admin"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.text().await.unwrap(), "welcome, admin");
+    let missing = http
+        .get(format!("http://{admin_addr}/private"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 401);
+
+    // the login routes live on the admin server only
+    let login = http
+        .get(format!("http://{admin_addr}/auth/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    let on_main = http
+        .get(format!("http://{main_addr}/auth/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(on_main.status(), 404);
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn oauth_on_an_instance_needs_that_instance() {
+    // only the primary server is loaded: the slice fails to load
+    let (_loaf, report) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))
+        .slice(OAuthSlice::new("http://127.0.0.1:1", "my-app").on_instance::<AdminPort>())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failure("axum-oauth").is_some(), "depends on admin");
+
+    // login on an instance without sessions fails start, even when the
+    // primary server has them
+    let idp = Idp::start().await;
+    let (loaf, report) = Jam::new("t")
+        .slice(AxumSlice::bind("127.0.0.1:0").sessions(MemoryStore::default()))
+        .slice(AxumSlice::bind("127.0.0.1:0").instance::<AdminPort>())
+        .slice(
+            OAuthSlice::new(&idp.issuer, "my-app")
+                .login("http://127.0.0.1:1/auth/callback")
+                .unwrap()
+                .on_instance::<AdminPort>(),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let err = loaf.start().await.unwrap_err();
+    assert!(err.to_string().contains("sessions"), "{err}");
+}

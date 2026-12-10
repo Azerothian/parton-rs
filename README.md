@@ -194,7 +194,8 @@ Each instance is its own slice type (`AxumSlice<Health>`, found with
 events (`Health::ROUTES`, `LAYERS`, `PRE_ROUTING`, `SERVING`), sessions and
 options, and each drains at the front of `SHUTDOWN`.
 `build_router_for::<Health>(&loaf)` builds its app.
-parton-axum-oauth works with the primary instance.
+`OAuthSlice::on_instance::<I>()` mounts parton-axum-oauth on another
+instance (its routes, extractors and sessions are that server's).
 
 ### OpenAPI (`utoipa` feature)
 
