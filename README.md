@@ -185,6 +185,15 @@ tokio blocking thread: use a multi-thread runtime.
 - **Errors.** `HttpError: From<sandwich::Error>`: a missing or not-ready
   slice gives `503`, anything else `500`. 5xx bodies are just the status text
   (the details are logged with `tracing`); 4xx bodies carry your message.
+  Responses are plain text unless you set
+  `AxumSlice::error_formatter(|e: ErrorInfo| ..)`, which renders every
+  `HttpError`, `Inject<T>` rejection and parton-axum-oauth rejection
+  (`ErrorInfo { status, code, message, details }`) — for example as a JSON
+  `{code, message, fields?}` envelope. `HttpError::with_code`,
+  `with_details` and `with_header` (kept through formatting, e.g.
+  `Retry-After`) fill it in; your own error types can respond with an
+  `ErrorInfo` to opt in. `OAuthSlice::error_formatter` still overrides it
+  for OAuth errors only.
 - **Schema modes.** `SchemaMode::Apply` (default: create tables, for fresh
   databases), `Sync` (`schema-sync` feature: diff against an existing DB),
   `None` (migrations live elsewhere).

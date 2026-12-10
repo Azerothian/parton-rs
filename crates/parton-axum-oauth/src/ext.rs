@@ -225,7 +225,32 @@ pub struct OAuthError {
 }
 
 /// Formats [`OAuthError`] values into HTTP responses (e.g. JSON Problem Details).
+///
+/// Usually you don't need one: without it, OAuth errors respond as
+/// [`parton_axum::ErrorInfo`] (with the code above and `WWW-Authenticate`
+/// kept), so the axum slice's [`parton_axum::AxumSlice::error_formatter`]
+/// renders them like every other error. Set this only to render OAuth errors
+/// differently; its responses are not passed to the axum slice's formatter.
 pub type ErrorFormatter = Arc<dyn Fn(OAuthError) -> Response + Send + Sync>;
+
+impl From<OAuthError> for parton_axum::ErrorInfo {
+    fn from(e: OAuthError) -> Self {
+        parton_axum::ErrorInfo::new(e.status, e.code, e.message)
+    }
+}
+
+impl From<OAuthError> for parton_axum::HttpError {
+    fn from(e: OAuthError) -> Self {
+        let err = parton_axum::HttpError::new(e.status, e.message).with_code(e.code);
+        match e.www_authenticate {
+            Some(v) => err.with_header(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static(v),
+            ),
+            None => err,
+        }
+    }
+}
 
 pub(crate) async fn session_get<T: serde::de::DeserializeOwned>(
     handle: &dyn SessionHandle,

@@ -113,7 +113,7 @@ pub(crate) async fn start_step_up_flow(
 ) -> Result<Response, HttpError> {
     start_auth_flow(me, parts, return_to, Some(acr))
         .await
-        .map_err(|e| HttpError::new(e.status, e.message))
+        .map_err(HttpError::from)
 }
 
 async fn start_auth_flow(

@@ -16,6 +16,7 @@ sandwich = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing = { workspace = true }
+serde_json = { workspace = true }
 tower-sessions = "0.15"
 tower-sessions-redis-store = { version = "0.17", optional = true }
 

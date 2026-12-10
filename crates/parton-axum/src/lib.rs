@@ -78,7 +78,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-pub use error::HttpError;
+pub use error::{default_code, format_errors, ErrorFormatter, ErrorInfo, HttpError};
 pub use extract::{Inject, InjectRejection};
 pub use sandwich::FromCall;
 #[cfg(feature = "redis")]
@@ -144,6 +144,7 @@ pub struct AxumSlice {
     sessions: sessions::Sessions,
     connect_info: bool,
     pre_routing: Option<WrapRouter>,
+    error_formatter: Option<ErrorFormatter>,
 }
 
 type WrapRouter = Arc<dyn Fn(Router) -> Router + Send + Sync>;
@@ -174,7 +175,33 @@ impl AxumSlice {
             sessions: sessions::Sessions::Off,
             connect_info: false,
             pre_routing: None,
+            error_formatter: None,
         }
+    }
+
+    /// Render errors with `formatter` instead of as plain text: every
+    /// [`HttpError`], [`InjectRejection`], parton-axum-oauth rejection and
+    /// other [`ErrorInfo`] response, from any route or middleware. Headers
+    /// such as `WWW-Authenticate` or `Retry-After` are kept.
+    ///
+    /// ```no_run
+    /// # use parton_axum::{AxumSlice, ErrorInfo};
+    /// use axum::{response::IntoResponse, Json};
+    ///
+    /// let axum = AxumSlice::bind("0.0.0.0:3000").error_formatter(|e: ErrorInfo| {
+    ///     let mut body = serde_json::json!({ "code": e.code, "message": e.message });
+    ///     if let Some(fields) = e.details {
+    ///         body["fields"] = fields;
+    ///     }
+    ///     (e.status, Json(body)).into_response()
+    /// });
+    /// ```
+    pub fn error_formatter<F>(mut self, formatter: F) -> Self
+    where
+        F: Fn(ErrorInfo) -> axum::response::Response + Send + Sync + 'static,
+    {
+        self.error_formatter = Some(Arc::new(formatter));
+        self
     }
 
     /// Wrap the app in middleware that runs before route matching, like an
@@ -398,7 +425,8 @@ impl AxumSlice {
 /// everything in the session layer if sessions are configured (a Redis
 /// store only after `INITIALIZE` has connected it), then make that the
 /// fallback of an empty router and run [`AxumSlice::pre_routing`] and
-/// [`HTTP_PRE_ROUTING`] on it.
+/// [`HTTP_PRE_ROUTING`] on it. Last, the [`AxumSlice::error_formatter`] (if
+/// any) wraps it all, so it renders errors from every layer.
 ///
 /// Useful in tests (`tower::ServiceExt::oneshot`) or to serve the app
 /// yourself.
@@ -418,7 +446,11 @@ pub async fn build_router(loaf: &Loaf) -> Result<Router, Error> {
         Some(wrap) => wrap(outer),
         None => outer,
     };
-    loaf.execute(HTTP_PRE_ROUTING, outer, ()).await
+    let outer = loaf.execute(HTTP_PRE_ROUTING, outer, ()).await?;
+    Ok(match slice.and_then(|a| a.error_formatter.clone()) {
+        Some(formatter) => format_errors(outer, formatter),
+        None => outer,
+    })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
