@@ -123,9 +123,9 @@ use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use parton_axum::{AxumSlice, HttpError, Session, HTTP_ROUTES};
+use parton_axum::{AxumInstance, AxumSlice, HttpError, Primary, Session};
 use parton_clock::{Clock, SliceClock};
-use sandwich::{events, slice, Dep, Error, Event, Loaf, ResultExt};
+use sandwich::{events, slice, Dependency, Error, Event, Loaf, Registrar, ResultExt};
 use serde_json::Value;
 use url::Url;
 
@@ -328,13 +328,30 @@ pub struct OAuthSlice {
     http_client: RwLock<Option<reqwest::Client>>,
     registry: ProviderRegistry,
     refresh_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    mount: Mount,
 }
 
-#[slice(
-    name = NAME,
-    depends(AxumSlice),
-    allow(OAUTH_LOGIN, OAUTH_AUTHENTICATE)
-)]
+/// Which axum server the slice is mounted on ([`OAuthSlice::on_instance`]).
+#[derive(Clone, Copy)]
+struct Mount {
+    name: &'static str,
+    routes: Event<Router<Loaf>>,
+    dependency: fn() -> Dependency,
+    sessions_enabled: fn(&Loaf) -> Option<bool>,
+}
+
+impl Mount {
+    fn of<I: AxumInstance>() -> Self {
+        Mount {
+            name: I::NAME,
+            routes: I::ROUTES,
+            dependency: Dependency::slice::<AxumSlice<I>>,
+            sessions_enabled: |loaf| loaf.get::<AxumSlice<I>>().map(|a| a.sessions_enabled()),
+        }
+    }
+}
+
+#[slice(name = NAME, allow(OAUTH_LOGIN, OAUTH_AUTHENTICATE))]
 impl OAuthSlice {
     /// Bearer-token validation for the provider at `issuer` (its discovery
     /// document is `{issuer}/.well-known/openid-configuration`), for the
@@ -397,7 +414,45 @@ impl OAuthSlice {
             http_client: RwLock::new(None),
             registry: ProviderRegistry::new(256),
             refresh_locks: Mutex::new(HashMap::new()),
+            mount: Mount::of::<Primary>(),
         }
+    }
+
+    /// Mount on the axum server of instance `I` (declared with
+    /// `parton_axum::axum_instance!`) instead of the primary `AxumSlice`:
+    /// the slice then depends on `AxumSlice<I>`, adds its routes through
+    /// `I::ROUTES`, and uses that server's sessions. [`AuthUser`] and the
+    /// other extractors work on that server's routes.
+    ///
+    /// ```no_run
+    /// # use parton_axum::{axum_instance, AxumSlice, MemoryStore};
+    /// # use parton_axum_oauth::OAuthSlice;
+    /// axum_instance!(pub struct Admin = "admin");
+    ///
+    /// let admin = AxumSlice::bind("0.0.0.0:8081")
+    ///     .sessions(MemoryStore::default())
+    ///     .instance::<Admin>();
+    /// let oauth = OAuthSlice::new("https://auth.example.com/realms/main", "admin-ui")
+    ///     .on_instance::<Admin>();
+    /// ```
+    pub fn on_instance<I: AxumInstance>(mut self) -> Self {
+        self.mount = Mount::of::<I>();
+        self
+    }
+
+    /// The name of the axum slice this one is mounted on (`"axum"` unless
+    /// [`OAuthSlice::on_instance`] was used).
+    pub fn axum_instance(&self) -> &'static str {
+        self.mount.name
+    }
+
+    /// Depends on the chosen axum slice and adds the routes to its waterfall.
+    #[register]
+    fn mount(&self, r: &mut Registrar<Self>) {
+        r.depends((self.mount.dependency)());
+        r.on(self.mount.routes, |me: Arc<Self>, _cx, router| async move {
+            Ok(routes::add(me, router))
+        });
     }
 
     fn static_config_mut(&mut self) -> Option<&mut ClientConfig> {
@@ -1140,9 +1195,11 @@ impl OAuthSlice {
     }
 
     #[on(events::INITIALIZE)]
-    async fn initialize(self: Arc<Self>, axum: Dep<AxumSlice>) -> Result<(), Error> {
+    async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         provider::ensure_crypto_provider();
-        if self.login_enabled() && self.session_backend.is_none() && !axum.sessions_enabled() {
+        let sessions = (self.mount.sessions_enabled)(&loaf)
+            .ok_or_else(|| Error::SliceNotFound(self.mount.name.into()))?;
+        if self.login_enabled() && self.session_backend.is_none() && !sessions {
             return Err(Error::msg(
                 "browser login needs sessions: configure the axum slice with \
                  `.sessions(store)` or `.redis_sessions(url)`, or set `.session_backend(..)`",
@@ -1174,11 +1231,6 @@ impl OAuthSlice {
             }
         }
         Ok(())
-    }
-
-    #[on(HTTP_ROUTES)]
-    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
-        Ok(routes::add(self, r))
     }
 
     #[on(events::SHUTDOWN)]
