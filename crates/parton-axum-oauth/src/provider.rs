@@ -391,18 +391,24 @@ impl Provider {
     }
 }
 
-/// When both `aws-lc-rs` and `rust-crypto` features are enabled in the same
-/// dependency graph (for example `--all-features`), `jsonwebtoken` requires a
-/// default provider to be installed explicitly. Prefer `aws-lc-rs`.
-#[cfg(all(feature = "aws-lc-rs", feature = "rust-crypto"))]
+/// Install jsonwebtoken's process-wide `CryptoProvider` once, when the
+/// features don't pick exactly one by themselves: with `ring` (ours; jsonwebtoken
+/// has no ring backend of its own) or with both of jsonwebtoken's
+/// (`--all-features`). Precedence: `aws-lc-rs`, then `ring`, then
+/// `rust-crypto`. A provider the app installed first is kept.
+#[cfg(any(feature = "ring", all(feature = "aws-lc-rs", feature = "rust-crypto")))]
 pub(crate) fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        #[cfg(feature = "aws-lc-rs")]
+        let provider = &jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER;
+        #[cfg(not(feature = "aws-lc-rs"))]
+        let provider = &crate::ring_crypto::RING_PROVIDER;
+        let _ = provider.install_default();
     });
 }
 
-#[cfg(not(all(feature = "aws-lc-rs", feature = "rust-crypto")))]
+#[cfg(not(any(feature = "ring", all(feature = "aws-lc-rs", feature = "rust-crypto"))))]
 pub(crate) fn ensure_crypto_provider() {}
 
 /// Bounded cache of discovered [`Provider`] instances keyed by normalized

@@ -3470,6 +3470,7 @@ dependencies = [
  "parton-config",
  "rand 0.10.4",
  "reqwest",
+ "ring",
  "sandwich",
  "serde",
  "serde_json",

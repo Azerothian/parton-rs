@@ -268,9 +268,21 @@ step-up MFA (`.step_up_acrs(..)` / `OAuthSlice::start_step_up`),
 its issuer and tenant), `.bearer_verifier(..)` (`BearerVerifier`, for opaque
 tokens; it never sees an `HS*` / `none` JWT, which is refused first),
 `.session_backend(..)` (`SessionBackend`) and `.error_formatter(..)` (renders
-the same generic errors: never why a token or a login failed). The crate
-defaults to jsonwebtoken's `aws-lc-rs` backend (feature `aws-lc-rs`; pass
-`--no-default-features --features rust-crypto` for the pure-Rust backend).
+the same generic errors: never why a token or a login failed). JWTs are
+checked by jsonwebtoken on the crypto backend a feature picks:
+
+| Feature | JWT crypto | Pulls in | Use |
+|---|---|---|---|
+| `aws-lc-rs` (default) | jsonwebtoken's `aws_lc_rs` provider | `aws-lc-rs`, `aws-lc-sys` | the default |
+| `ring` | `parton_axum_oauth::RING_PROVIDER`, this crate's jsonwebtoken `CryptoProvider` on `ring` | `ring` only (no `aws-lc-*`, no `rsa`) | `--no-default-features --features ring`, for apps whose `deny.toml` allows only `ring` |
+| `rust-crypto` | jsonwebtoken's `rust_crypto` provider | RustCrypto, including `rsa` (RUSTSEC-2023-0071) | `--no-default-features --features rust-crypto`, pure Rust |
+| `redis` | | `parton-axum/redis` | Redis sessions on the axum slice |
+
+With more than one backend on, `aws-lc-rs` wins, then `ring`. The slice installs
+the backend itself; under `ring`, code that uses jsonwebtoken before the
+slice starts calls `parton_axum_oauth::install_crypto_provider()` first
+(jsonwebtoken cannot pick ring on its own). `reqwest`'s rustls (discovery, JWKS, token calls) runs on
+`ring` under every feature.
 
 Local passwords (`parton-auth-local`) log into the same session
 (`parton_axum_oauth::begin_session_with` on `request_session`, whichever
