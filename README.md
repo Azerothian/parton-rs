@@ -61,6 +61,7 @@ loaf.shutdown().await?;
 | `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached; runs after route matching) |
 | `HTTP_PRE_ROUTING` | `Event<Router>` | axum | wrap the whole app in middleware that runs *before* route matching (rewrite the URI) |
 | `HTTP_SERVING` | `Signal<SocketAddr>` | axum | the server is accepting connections |
+| `I::ROUTES`, `I::LAYERS`, `I::PRE_ROUTING`, `I::SERVING` | as above | `AxumSlice<I>` | the same, for an instance declared with `axum_instance!` |
 | `OAUTH_LOGIN` | `Event<AuthUser>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
 | `OAUTH_AUTHENTICATE` | `Event<AuthUser>` | axum-oauth | on every authenticated request (bearer or session): live authz/enrichment, or return an error (`403`) |
 | `TEMPORAL_CONNECTED` | `Signal` | temporal | the client is connected |
@@ -104,6 +105,34 @@ been picked, so it can't change which route a request reaches.
 whose fallback is the whole app (routes, `HTTP_LAYERS`, sessions); their
 layers run first and can rewrite the URI (strip `/o/<slug>`, say). The
 builder's function is innermost, then each `HTTP_PRE_ROUTING` handler.
+
+### Several servers in one app
+
+`AxumSlice` is the primary instance (slice `axum`, `HTTP_ROUTES`, …). For a
+second port, such as health checks next to the API, declare an instance and
+turn a slice into it with `.instance::<I>()`:
+
+```rust
+axum_instance!(pub struct Health = "health");   // slice "health", events "health:routes", …
+
+Jam::new("app")
+    .slice(AxumSlice::bind("0.0.0.0:8080").with_connect_info())
+    .slice(AxumSlice::bind("0.0.0.0:9000").instance::<Health>())
+    .slice(Probes)
+
+#[slice(name = "probes", depends(AxumSlice::<Health>))]
+impl Probes {
+    #[on(Health::ROUTES)]
+    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> { .. }
+}
+```
+
+Each instance is its own slice type (`AxumSlice<Health>`, found with
+`loaf.get::<AxumSlice<Health>>()` or `Dep<AxumSlice<Health>>`) with its own
+events (`Health::ROUTES`, `LAYERS`, `PRE_ROUTING`, `SERVING`), sessions and
+options, and each drains at the front of `SHUTDOWN`.
+`build_router_for::<Health>(&loaf)` builds its app.
+parton-axum-oauth works with the primary instance.
 
 ### Authentication
 

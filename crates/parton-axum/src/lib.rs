@@ -19,6 +19,10 @@
 //!   in-flight requests (up to [`AxumSlice::shutdown_timeout`]) **before any
 //!   slice's `SHUTDOWN` handler runs**, so no request sees a half-stopped app.
 //!
+//! **More than one server:** [`axum_instance!`] declares another instance
+//! (a health port next to the API); `AxumSlice::bind(..).instance::<I>()`
+//! is its slice, with its own events.
+//!
 //! **Sessions:** [`AxumSlice::sessions`] (any tower-sessions store, such as
 //! [`MemoryStore`]) or, with the `redis` feature,
 //! [`AxumSlice::redis_sessions`]. Handlers then take a [`Session`].
@@ -65,8 +69,10 @@
 
 mod error;
 mod extract;
+mod instance;
 mod sessions;
 
+use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -80,6 +86,9 @@ use tokio::task::JoinHandle;
 
 pub use error::{default_code, format_errors, ErrorFormatter, ErrorInfo, HttpError};
 pub use extract::{Inject, InjectRejection};
+#[doc(hidden)]
+pub use instance::__private;
+pub use instance::{AxumInstance, Primary};
 pub use sandwich::FromCall;
 #[cfg(feature = "redis")]
 pub use sessions::redis::RedisSessionLayer;
@@ -90,7 +99,7 @@ pub use tower_sessions::{self, Expiry, MemoryStore, Session, SessionManagerLayer
 #[cfg(feature = "redis")]
 pub use tower_sessions_redis_store as redis_store;
 
-/// The slice name.
+/// The slice name (of the [`Primary`] instance).
 pub const NAME: &str = "axum";
 
 /// Waterfall: each slice adds its routes and returns the router. The router
@@ -134,7 +143,13 @@ struct Running {
 
 /// The slice. Build it with [`AxumSlice::bind`] or
 /// [`AxumSlice::from_listener`] and add it to the `Jam`.
-pub struct AxumSlice {
+///
+/// `AxumSlice` is the [`Primary`] instance: slice `axum`, [`HTTP_ROUTES`] and
+/// friends. For a second server in the same app (a health port next to the
+/// API), declare an instance with [`axum_instance!`] and add
+/// `AxumSlice::bind(..).instance::<Health>()`: it is a different slice type,
+/// named after the instance, with its own events, sessions and options.
+pub struct AxumSlice<I = Primary> {
     bind: Bind,
     shutdown_timeout: Duration,
     listener: Mutex<Option<TcpListener>>,
@@ -145,11 +160,11 @@ pub struct AxumSlice {
     connect_info: bool,
     pre_routing: Option<WrapRouter>,
     error_formatter: Option<ErrorFormatter>,
+    _instance: PhantomData<fn() -> I>,
 }
 
 type WrapRouter = Arc<dyn Fn(Router) -> Router + Send + Sync>;
 
-#[slice(name = NAME, allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_PRE_ROUTING, HTTP_SERVING))]
 impl AxumSlice {
     /// Serve on `addr` (`"0.0.0.0:8080"`, `"localhost:3000"`; port `0` picks
     /// a free port, see [`AxumSlice::local_addr`]). The address is bound
@@ -163,7 +178,10 @@ impl AxumSlice {
     pub fn from_listener(listener: std::net::TcpListener) -> Self {
         Self::with(Bind::Std(Mutex::new(Some(listener))))
     }
+}
 
+#[slice(name = I::NAME, allow(I::ROUTES, I::LAYERS, I::PRE_ROUTING, I::SERVING))]
+impl<I: AxumInstance> AxumSlice<I> {
     fn with(bind: Bind) -> Self {
         AxumSlice {
             bind,
@@ -176,7 +194,43 @@ impl AxumSlice {
             connect_info: false,
             pre_routing: None,
             error_formatter: None,
+            _instance: PhantomData,
         }
+    }
+
+    /// Make this the server of instance `J` (declared with
+    /// [`axum_instance!`]), keeping every option set so far. The slice is
+    /// then named `J::NAME`, builds its app from `J::ROUTES`, `J::LAYERS` and
+    /// `J::PRE_ROUTING`, and is found with `loaf.get::<AxumSlice<J>>()` or
+    /// `Dep<AxumSlice<J>>`.
+    ///
+    /// ```no_run
+    /// use parton_axum::{axum_instance, AxumSlice};
+    ///
+    /// axum_instance!(pub struct Health = "health");
+    ///
+    /// let api = AxumSlice::bind("0.0.0.0:8080");
+    /// let health = AxumSlice::bind("0.0.0.0:9000").instance::<Health>();
+    /// ```
+    pub fn instance<J: AxumInstance>(self) -> AxumSlice<J> {
+        AxumSlice {
+            bind: self.bind,
+            shutdown_timeout: self.shutdown_timeout,
+            listener: self.listener,
+            local_addr: self.local_addr,
+            running: self.running,
+            drain_registered: self.drain_registered,
+            sessions: self.sessions,
+            connect_info: self.connect_info,
+            pre_routing: self.pre_routing,
+            error_formatter: self.error_formatter,
+            _instance: PhantomData,
+        }
+    }
+
+    /// The instance's slice name (`"axum"` for [`Primary`]).
+    pub fn instance_name(&self) -> &'static str {
+        I::NAME
     }
 
     /// Render errors with `formatter` instead of as plain text: every
@@ -331,9 +385,13 @@ impl AxumSlice {
         match tokio::time::timeout(self.shutdown_timeout, &mut task).await {
             Ok(Ok(result)) => result.handler_err(),
             Ok(Err(join)) if join.is_cancelled() => Ok(()),
-            Ok(Err(join)) => Err(Error::msg(format!("the axum server task failed: {join}"))),
+            Ok(Err(join)) => Err(Error::msg(format!(
+                "the {} server task failed: {join}",
+                I::NAME
+            ))),
             Err(_elapsed) => {
                 tracing::warn!(
+                    instance = I::NAME,
                     timeout = ?self.shutdown_timeout,
                     "axum: in-flight requests did not finish in time; aborting them"
                 );
@@ -348,9 +406,9 @@ impl AxumSlice {
         let listener = match &self.bind {
             Bind::Addr(addr) => TcpListener::bind(addr.as_str()).await.handler_err()?,
             Bind::Std(std) => {
-                let std = lock(std)
-                    .take()
-                    .ok_or_else(|| Error::NotReady("the axum listener (already used)".into()))?;
+                let std = lock(std).take().ok_or_else(|| {
+                    Error::NotReady(format!("the {} listener (already used)", I::NAME))
+                })?;
                 std.set_nonblocking(true).handler_err()?;
                 TcpListener::from_std(std).handler_err()?
             }
@@ -365,7 +423,8 @@ impl AxumSlice {
         // the chain runs before all of them.
         if !self.drain_registered.swap(true, Ordering::SeqCst) {
             let me = Arc::downgrade(&self);
-            loaf.unshift_signal(events::SHUTDOWN, "axum:drain", move |_cx| {
+            let label = format!("{}:drain", I::NAME);
+            loaf.unshift_signal(events::SHUTDOWN, &label, move |_cx| {
                 let me = me.upgrade();
                 async move {
                     match me {
@@ -380,10 +439,10 @@ impl AxumSlice {
 
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let app = build_router(&loaf).await?;
+        let app = build_router_for::<I>(&loaf).await?;
         let listener = lock(&self.listener)
             .take()
-            .ok_or_else(|| Error::NotReady("the axum listener".into()))?;
+            .ok_or_else(|| Error::NotReady(format!("the {} listener", I::NAME)))?;
         let addr = listener.local_addr().handler_err()?;
 
         let (stop, stopped) = oneshot::channel::<()>();
@@ -405,8 +464,8 @@ impl AxumSlice {
             })
         };
         *lock(&self.running) = Some(Running { stop, task });
-        tracing::info!(%addr, "axum: serving");
-        loaf.emit(HTTP_SERVING, addr).await
+        tracing::info!(instance = I::NAME, %addr, "axum: serving");
+        loaf.emit(I::SERVING, addr).await
     }
 
     /// Stops the server if the drain handler was removed (`loaf.clear`),
@@ -429,12 +488,19 @@ impl AxumSlice {
 /// any) wraps it all, so it renders errors from every layer.
 ///
 /// Useful in tests (`tower::ServiceExt::oneshot`) or to serve the app
-/// yourself.
+/// yourself. For another instance, use [`build_router_for`].
 pub async fn build_router(loaf: &Loaf) -> Result<Router, Error> {
-    let routes = loaf.execute(HTTP_ROUTES, Router::new(), ()).await?;
+    build_router_for::<Primary>(loaf).await
+}
+
+/// [`build_router`] for the server of instance `I`: its own events
+/// (`I::ROUTES`, `I::LAYERS`, `I::PRE_ROUTING`) and the options of the
+/// loaded `AxumSlice<I>`.
+pub async fn build_router_for<I: AxumInstance>(loaf: &Loaf) -> Result<Router, Error> {
+    let routes = loaf.execute(I::ROUTES, Router::new(), ()).await?;
     let app = routes.with_state(loaf.clone());
-    let app = loaf.execute(HTTP_LAYERS, app, ()).await?;
-    let slice = loaf.get::<AxumSlice>();
+    let app = loaf.execute(I::LAYERS, app, ()).await?;
+    let slice = loaf.get::<AxumSlice<I>>();
     let app = match slice.as_ref().and_then(|a| a.sessions.current()) {
         Some(apply) => apply(app),
         None => app,
@@ -446,7 +512,7 @@ pub async fn build_router(loaf: &Loaf) -> Result<Router, Error> {
         Some(wrap) => wrap(outer),
         None => outer,
     };
-    let outer = loaf.execute(HTTP_PRE_ROUTING, outer, ()).await?;
+    let outer = loaf.execute(I::PRE_ROUTING, outer, ()).await?;
     Ok(match slice.and_then(|a| a.error_formatter.clone()) {
         Some(formatter) => format_errors(outer, formatter),
         None => outer,
