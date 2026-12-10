@@ -25,6 +25,7 @@ parton-temporal = { path = "crates/parton-temporal" }
 
 axum = "0.8"
 sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros"] }
+sea-orm-migration = { version = "2.0.4", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", default-features = false }
 tracing = "0.1"

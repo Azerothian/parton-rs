@@ -7,7 +7,7 @@ through events.
 
 | Crate | What it does |
 | --- | --- |
-| [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
+| [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE` (from `ConnectOptions`, or your own sqlx pool or connector), emits `DB_MIGRATE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
 | [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature). |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. |
 | [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` parameter. |
@@ -55,6 +55,7 @@ loaf.shutdown().await?;
 
 | Key | Kind | Owner | Use |
 | --- | --- | --- | --- |
+| `DB_MIGRATE` | `Signal` | sea-orm | right after connecting, before `DB_SCHEMA`: run your own migrations (raw SQL, a `MigratorTrait` under an advisory lock) with a `Db` |
 | `DB_SCHEMA` | `Event<SchemaBuilder>` | sea-orm | `b.register(Entity)`; order doesn't matter (SeaORM sorts foreign keys) |
 | `DB_READY` | `Signal` | sea-orm | seed data after the schema exists |
 | `HTTP_ROUTES` | `Event<Router<Loaf>>` | axum | add routes |
@@ -165,7 +166,16 @@ tokio blocking thread: use a multi-thread runtime.
   (the details are logged with `tracing`); 4xx bodies carry your message.
 - **Schema modes.** `SchemaMode::Apply` (default: create tables, for fresh
   databases), `Sync` (`schema-sync` feature: diff against an existing DB),
-  `None` (migrations live elsewhere).
+  `Migrate` (`migration` feature: `SchemaMode::migrate::<Migrator>()` runs a
+  `sea_orm_migration::MigratorTrait`'s pending migrations instead of the
+  entities), `None` (migrations live elsewhere, or in `DB_MIGRATE`).
+- **Migrations.** `DB_MIGRATE` handlers run before the schema step, with the
+  connection already available as `Db`. Use it when migrating takes more than
+  `Migrator::up`: an advisory lock so instances starting together take turns
+  (`db.begin()`, `pg_advisory_xact_lock`, `Migrator::up(&txn, None)`,
+  `commit`), a check that the database isn't newer than the binary. If
+  `DB_MIGRATE`, `DB_SCHEMA` or the schema mode fails, the connection is
+  closed and `start` returns the error.
 - **Database drivers.** Features `sqlite` (default), `postgres`, `mysql` on
   `parton-sea-orm`.
 - **Your own pool.** `SeaOrmSlice::from_connector(|| async { .. })` builds
@@ -190,10 +200,11 @@ Building `parton-temporal` needs `protoc` and the protobuf includes
 
 ```sh
 cargo test --workspace                       # Temporal server tests are skipped
+cargo test -p parton-sea-orm --features migration            # SchemaMode::Migrate tests (sqlite)
 TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
   cargo test -p parton-temporal              # with `temporal server start-dev`
 POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/postgres \
-  cargo test -p parton-sea-orm --features postgres   # makes and drops its own database and role
+  cargo test -p parton-sea-orm --features postgres,migration   # makes and drops its own databases and roles
 REDIS_URL=redis://127.0.0.1:6379/0 \
   cargo test -p parton-axum -p parton-axum-oauth --features parton-axum/redis,parton-axum-oauth/redis
 cargo clippy --workspace --all-targets -- -D warnings

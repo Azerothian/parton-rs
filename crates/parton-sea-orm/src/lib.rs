@@ -8,10 +8,17 @@
 //! 1. connects with the [`ConnectOptions`] it was built with, or through the
 //!    connector it was given ([`SeaOrmSlice::from_connector`],
 //!    [`SeaOrmSlice::from_pool`]),
-//! 2. runs the [`DB_SCHEMA`] waterfall: every contributing slice registers its
+//! 2. emits [`DB_MIGRATE`]: run your own migrations here (raw SQL, an
+//!    advisory lock, a `MigratorTrait`); the [`Db`] is already available,
+//! 3. runs the [`DB_SCHEMA`] waterfall: every contributing slice registers its
 //!    entities on the [`SchemaBuilder`] and returns it,
-//! 3. applies the collected schema according to its [`SchemaMode`],
-//! 4. emits [`DB_READY`] (seed data, warm caches).
+//! 4. applies the collected schema according to its [`SchemaMode`]
+//!    (`SchemaMode::Migrate` runs a `sea_orm_migration` migrator instead,
+//!    with the `migration` feature),
+//! 5. emits [`DB_READY`] (seed data, warm caches).
+//!
+//! If step 2, 3 or 4 fails, the connection is closed again and `start`
+//! returns the error.
 //!
 //! Other slices reach the connection with a [`Db`] handler parameter,
 //! [`SeaOrmSlice::from_loaf`], or `loaf.get::<SeaOrmSlice>()?.db()`. With
@@ -87,6 +94,9 @@ use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
 pub use sea_orm::sqlx;
 use sea_orm::Database;
 pub use sea_orm::{ConnectOptions, DatabaseConnection, SchemaBuilder};
+/// The `sea_orm_migration` this crate was built with (`migration` feature).
+#[cfg(feature = "migration")]
+pub use sea_orm_migration;
 
 /// The slice name.
 pub const NAME: &str = "sea-orm";
@@ -95,6 +105,14 @@ pub const NAME: &str = "sea-orm";
 /// and returns it. SeaORM orders tables by their foreign keys, so the order
 /// of contributions does not matter.
 pub const DB_SCHEMA: Event<SchemaBuilder> = Event::new("sea-orm:schema");
+
+/// Emitted right after connecting, before [`DB_SCHEMA`], still inside
+/// `INITIALIZE`. Handlers take a [`Db`] and run migrations the slice doesn't
+/// know about: raw SQL files, a `sea_orm_migration::MigratorTrait` under an
+/// advisory lock, a check that the database isn't newer than the binary. An
+/// error fails `start` and closes the connection. Handlers run in dependency
+/// order, one at a time.
+pub const DB_MIGRATE: Signal = Signal::new("sea-orm:migrate");
 
 /// Emitted right after the schema is applied, still inside `INITIALIZE`.
 pub const DB_READY: Signal = Signal::new("sea-orm:ready");
@@ -113,7 +131,72 @@ pub enum SchemaMode {
     /// Leave the schema alone (for example, migrations run elsewhere).
     /// `DB_SCHEMA` still runs, so contributors don't need to know.
     None,
+    /// Run a `sea_orm_migration` migrator's pending migrations
+    /// (`Migrator::up(db, None)`) instead of applying the entities: see
+    /// [`SchemaMode::migrate`]. `DB_SCHEMA` still runs, and its schema is
+    /// ignored. Needs the `migration` feature.
+    #[cfg(feature = "migration")]
+    Migrate(Migration),
 }
+
+#[cfg(feature = "migration")]
+impl SchemaMode {
+    /// `SchemaMode::Migrate` for the migrator `M`.
+    pub fn migrate<M: sea_orm_migration::MigratorTrait + 'static>() -> Self {
+        SchemaMode::Migrate(Migration::of::<M>())
+    }
+}
+
+/// A `sea_orm_migration::MigratorTrait` to run, for [`SchemaMode::Migrate`].
+/// Build it with [`Migration::of`].
+#[cfg(feature = "migration")]
+#[derive(Clone, Copy)]
+pub struct Migration {
+    name: &'static str,
+    up: for<'a> fn(&'a DatabaseConnection) -> MigrateFuture<'a>,
+}
+
+#[cfg(feature = "migration")]
+type MigrateFuture<'a> = Pin<Box<dyn Future<Output = Result<(), sea_orm::DbErr>> + Send + 'a>>;
+
+#[cfg(feature = "migration")]
+impl Migration {
+    /// The migrator `M`.
+    pub fn of<M: sea_orm_migration::MigratorTrait + 'static>() -> Self {
+        fn up<M: sea_orm_migration::MigratorTrait + 'static>(
+            db: &DatabaseConnection,
+        ) -> MigrateFuture<'_> {
+            M::up(db, None)
+        }
+        Migration {
+            name: std::any::type_name::<M>(),
+            up: up::<M>,
+        }
+    }
+
+    /// The migrator's type name.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+#[cfg(feature = "migration")]
+impl std::fmt::Debug for Migration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Migration").field(&self.name).finish()
+    }
+}
+
+/// Two `Migration`s are equal if they run the same migrator type.
+#[cfg(feature = "migration")]
+impl PartialEq for Migration {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+#[cfg(feature = "migration")]
+impl Eq for Migration {}
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Result<DatabaseConnection, Error>> + Send>>;
 type ConnectFn = dyn Fn() -> ConnectFuture + Send + Sync;
@@ -127,7 +210,7 @@ pub struct SeaOrmSlice {
     db: Mutex<Option<DatabaseConnection>>,
 }
 
-#[slice(name = NAME, allow(DB_SCHEMA, DB_READY))]
+#[slice(name = NAME, allow(DB_MIGRATE, DB_SCHEMA, DB_READY))]
 impl SeaOrmSlice {
     /// A slice that connects with `opts` during `INITIALIZE`.
     pub fn new(opts: impl Into<ConnectOptions>) -> Self {
@@ -238,15 +321,15 @@ impl SeaOrmSlice {
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         let db = (self.connect)().await?;
-        let builder = loaf.execute(DB_SCHEMA, db.get_schema_builder(), ()).await?;
-        match self.schema {
-            SchemaMode::Apply => builder.apply(&db).await.handler_err()?,
-            #[cfg(feature = "schema-sync")]
-            SchemaMode::Sync => builder.sync(&db).await.handler_err()?,
-            SchemaMode::None => {}
+        // stored first, so DB_MIGRATE handlers can take a `Db`; a temporary
+        // guard, dropped at the `;`: never held across `.await`
+        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
+        if let Err(e) = prepare(&loaf, &db, self.schema).await {
+            self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
+            // the error that matters is `e`; closing is best effort
+            let _ = db.close().await;
+            return Err(e);
         }
-        // a temporary guard, dropped at the `;`: never held across `.await`
-        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db);
         loaf.emit(DB_READY, ()).await
     }
 
@@ -257,6 +340,20 @@ impl SeaOrmSlice {
             db.close().await.handler_err()?;
         }
         Ok(())
+    }
+}
+
+/// `DB_MIGRATE`, then `DB_SCHEMA` and the schema mode.
+async fn prepare(loaf: &Loaf, db: &DatabaseConnection, mode: SchemaMode) -> Result<(), Error> {
+    loaf.emit(DB_MIGRATE, ()).await?;
+    let builder = loaf.execute(DB_SCHEMA, db.get_schema_builder(), ()).await?;
+    match mode {
+        SchemaMode::Apply => builder.apply(db).await.handler_err(),
+        #[cfg(feature = "schema-sync")]
+        SchemaMode::Sync => builder.sync(db).await.handler_err(),
+        #[cfg(feature = "migration")]
+        SchemaMode::Migrate(m) => (m.up)(db).await.handler_err(),
+        SchemaMode::None => Ok(()),
     }
 }
 

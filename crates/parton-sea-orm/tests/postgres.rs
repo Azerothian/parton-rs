@@ -1,9 +1,10 @@
 //! `from_connector` with a Postgres pool whose hooks keep session state from
 //! leaking between checkouts, the way manageware's store does.
 //!
-//! Needs the `postgres` feature and `POSTGRES_URL` (a login that may create
-//! databases and roles); skipped without them. Each run makes its own
-//! database and role, and drops both at the end.
+//! Needs the `postgres` feature (and `migration` for the migrate tests) and
+//! `POSTGRES_URL` (a login that may create databases and roles); skipped
+//! without them. Each test makes its own database and role, and drops both
+//! at the end.
 #![cfg(feature = "postgres")]
 
 use std::sync::Arc;
@@ -81,6 +82,17 @@ async fn pool(options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
 
 #[tokio::test]
 async fn postgres_pool_hooks_reset_the_session_between_checkouts() {
+    with_database("hooks", check).await;
+}
+
+/// Runs `test` on a database and a `NOLOGIN` role of its own (the login is
+/// a member), then drops both, pass or fail. Returns early without
+/// `POSTGRES_URL`.
+async fn with_database<F, Fut>(tag: &str, test: F)
+where
+    F: FnOnce(PgConnectOptions, String) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let Ok(url) = std::env::var("POSTGRES_URL") else {
         eprintln!("POSTGRES_URL not set; skipping");
         return;
@@ -89,7 +101,7 @@ async fn postgres_pool_hooks_reset_the_session_between_checkouts() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .subsec_nanos();
-    let run = format!("parton_test_{}_{nanos}", std::process::id());
+    let run = format!("parton_test_{tag}_{}_{nanos}", std::process::id());
     let role = format!("{run}_api");
 
     let mut admin = PgConnection::connect(&url).await.unwrap();
@@ -102,7 +114,7 @@ async fn postgres_pool_hooks_reset_the_session_between_checkouts() {
         .unwrap()
         .database(&run)
         .application_name("parton-before-hook");
-    let result = tokio::spawn(check(options, role.clone())).await;
+    let result = tokio::spawn(test(options, role.clone())).await;
 
     admin_sql(&mut admin, format!("DROP DATABASE \"{run}\" WITH (FORCE)")).await;
     admin_sql(&mut admin, format!("DROP ROLE \"{role}\"")).await;
@@ -190,4 +202,145 @@ async fn check(options: PgConnectOptions, role: String) {
 
     loaf.shutdown().await.unwrap();
     assert!(pg.is_closed());
+}
+
+/// manageware's migrate, on `DB_MIGRATE`: raw SQL migrations through a
+/// `MigratorTrait`, under an advisory lock so two instances starting at once
+/// take turns.
+#[cfg(feature = "migration")]
+mod migrate {
+    use super::*;
+    use parton_sea_orm::sea_orm_migration::{
+        async_trait::async_trait, MigrationName, MigrationTrait, MigratorTrait, SchemaManager,
+    };
+    use parton_sea_orm::{SchemaMode, DB_MIGRATE};
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+
+    struct RawSql(&'static str, &'static str);
+
+    impl MigrationName for RawSql {
+        fn name(&self) -> &str {
+            self.0
+        }
+    }
+
+    #[async_trait]
+    impl MigrationTrait for RawSql {
+        async fn up(&self, m: &SchemaManager) -> Result<(), sea_orm::DbErr> {
+            m.get_connection()
+                .execute_unprepared(self.1)
+                .await
+                .map(drop)
+        }
+    }
+
+    struct Migrator;
+
+    impl MigratorTrait for Migrator {
+        fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+            vec![
+                Box::new(RawSql(
+                    "0001_things",
+                    "CREATE TABLE thing (id serial PRIMARY KEY, name text NOT NULL)",
+                )),
+                // slow enough that the other instance has to wait on the lock
+                Box::new(RawSql(
+                    "0002_seed",
+                    "SELECT pg_sleep(0.2); INSERT INTO thing (name) VALUES ('first')",
+                )),
+            ]
+        }
+    }
+
+    struct Migrate;
+
+    #[slice(name = "migrate", depends(SeaOrmSlice))]
+    impl Migrate {
+        #[on(DB_MIGRATE)]
+        async fn migrate(self: Arc<Self>, db: Db) -> Result<(), Error> {
+            let txn = db.begin().await.map_err(Error::handler)?;
+            txn.execute_unprepared("SELECT pg_advisory_xact_lock(7243)")
+                .await
+                .map_err(Error::handler)?;
+            Migrator::up(&txn, None).await.map_err(Error::handler)?;
+            txn.commit().await.map_err(Error::handler)
+        }
+    }
+
+    async fn instance(options: PgConnectOptions) -> sandwich::Loaf {
+        let (loaf, report) = Jam::new("t")
+            .slice(
+                SeaOrmSlice::from_connector(move || {
+                    let options = options.clone();
+                    async move {
+                        Ok::<_, sqlx::Error>(SqlxPostgresConnector::from_sqlx_postgres_pool(
+                            pool(options).await?,
+                        ))
+                    }
+                })
+                .schema_mode(SchemaMode::None),
+            )
+            .slice(Migrate)
+            .load()
+            .await
+            .unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        loaf
+    }
+
+    #[tokio::test]
+    async fn two_instances_migrate_once_under_an_advisory_lock() {
+        with_database("migrate", |options, _role| async move {
+            let (a, b) = (instance(options.clone()).await, instance(options).await);
+            let (ra, rb) = tokio::join!(a.start(), b.start());
+            ra.unwrap();
+            rb.unwrap();
+
+            let pg: PgPool = a.get::<SeaOrmSlice>().unwrap().pool().unwrap();
+            let things: i64 = sqlx::query_scalar("SELECT count(*) FROM thing")
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+            assert_eq!(things, 1, "the seed ran once");
+            let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM seaql_migrations")
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+            assert_eq!(applied, 2);
+            a.shutdown().await.unwrap();
+            b.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    /// The same migrator as a schema mode, for apps that need no lock.
+    #[tokio::test]
+    async fn schema_mode_migrate_on_postgres() {
+        with_database("mode", |options, _role| async move {
+            let (loaf, _) = Jam::new("t")
+                .slice(
+                    SeaOrmSlice::from_connector(move || {
+                        let options = options.clone();
+                        async move {
+                            Ok::<_, sqlx::Error>(SqlxPostgresConnector::from_sqlx_postgres_pool(
+                                pool(options).await?,
+                            ))
+                        }
+                    })
+                    .schema_mode(SchemaMode::migrate::<Migrator>()),
+                )
+                .load()
+                .await
+                .unwrap();
+            loaf.start().await.unwrap();
+            let pg: PgPool = loaf.get::<SeaOrmSlice>().unwrap().pool().unwrap();
+            let things: i64 = sqlx::query_scalar("SELECT count(*) FROM thing")
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+            assert_eq!(things, 1);
+            loaf.shutdown().await.unwrap();
+        })
+        .await;
+    }
 }
