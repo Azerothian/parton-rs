@@ -5,7 +5,9 @@
 //! workers.
 //!
 //! - **`INITIALIZE`** connects the client, so an unreachable server fails
-//!   `loaf.start()`. Then it emits [`TEMPORAL_CONNECTED`].
+//!   `loaf.start()`. Then it emits [`TEMPORAL_CONNECTED`]. With
+//!   [`TemporalSlice::lazy_connect`] it doesn't wait: it connects in the
+//!   background instead, retrying with back-off (see below).
 //! - **`READY`** builds one worker per task queue given to
 //!   [`TemporalSlice::worker`]. For each queue it runs the
 //!   [`TEMPORAL_WORKER`] waterfall, where slices register their workflows and
@@ -22,6 +24,19 @@
 //! [`Connection`] (raw gRPC services, its own namespaced clients) takes a
 //! [`TemporalConnection`] instead, or calls
 //! [`TemporalSlice::connection_from_loaf`]; it is the client's connection.
+//!
+//! ## Connecting in the background
+//!
+//! [`TemporalSlice::lazy_connect`] keeps `loaf.start()` from failing when
+//! Temporal is down for a moment (a rolling restart, a pod that starts before
+//! the server). `INITIALIZE` returns at once and a background task connects,
+//! retrying with exponential back-off ([`ConnectRetry`]) until it connects or
+//! the loaf shuts down. When it connects it emits [`TEMPORAL_CONNECTED`], and
+//! the workers start once both that and `READY` have happened. Until then
+//! [`TemporalSlice::client`] / [`TemporalClient`] are `Error::NotReady`.
+//! Errors after `start()` returned (a failing `TEMPORAL_CONNECTED` handler, a
+//! worker that can't be built) are logged, since there is no caller to return
+//! them to.
 //!
 //! ## Activities that use other slices
 //!
@@ -82,7 +97,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 pub use temporalio_client::{
@@ -106,6 +121,34 @@ pub const TEMPORAL_WORKER: Event<WorkerOptions> = Event::new("temporal:worker");
 /// Emitted once every worker is running, with their task queues.
 pub const TEMPORAL_WORKERS_STARTED: Signal<Vec<String>> = Signal::new("temporal:workers-started");
 
+/// How [`TemporalSlice::lazy_connect`] retries: wait `initial_delay` after
+/// the first failed attempt, doubling each time up to `max_delay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectRetry {
+    pub initial_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for ConnectRetry {
+    /// 500 ms, doubling up to 10 s.
+    fn default() -> Self {
+        ConnectRetry {
+            initial_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(10),
+        }
+    }
+}
+
+impl ConnectRetry {
+    /// The delays between attempts.
+    pub fn delays(self) -> impl Iterator<Item = Duration> {
+        let max = self.max_delay.max(self.initial_delay);
+        std::iter::successors(Some(self.initial_delay), move |d| {
+            Some(d.saturating_mul(2).min(max))
+        })
+    }
+}
+
 /// How long `SHUTDOWN` waits for each worker's in-flight tasks by default.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -126,12 +169,23 @@ pub struct TemporalSlice {
     client_options: ClientOptions,
     task_queues: Vec<String>,
     shutdown_timeout: Duration,
+    lazy: Option<ConnectRetry>,
     /// Taken when the runtime is made (`RuntimeOptions` isn't `Clone`).
     runtime_options: Mutex<Option<RuntimeOptions>>,
     client: Mutex<Option<Client>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     workers: Mutex<Vec<RunningWorker>>,
     drain_registered: AtomicBool,
+    /// `READY` has run since the last `INITIALIZE`.
+    ready_reached: AtomicBool,
+    /// The workers were started since the last `INITIALIZE`.
+    workers_started: AtomicBool,
+    /// `true` once stopping; tells the background connector to give up.
+    stopping: watch::Sender<bool>,
+    /// Serialises starting and stopping the workers.
+    start_lock: tokio::sync::Mutex<()>,
+    /// The background connector of [`TemporalSlice::lazy_connect`].
+    connector: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[slice(name = NAME, allow(TEMPORAL_CONNECTED, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED))]
@@ -143,11 +197,17 @@ impl TemporalSlice {
             client_options,
             task_queues: Vec::new(),
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            lazy: None,
             runtime_options: Mutex::new(None),
             client: Mutex::new(None),
             runtime: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
             drain_registered: AtomicBool::new(false),
+            ready_reached: AtomicBool::new(false),
+            workers_started: AtomicBool::new(false),
+            stopping: watch::channel(false).0,
+            start_lock: tokio::sync::Mutex::new(()),
+            connector: Mutex::new(None),
         }
     }
 
@@ -196,6 +256,15 @@ impl TemporalSlice {
         self
     }
 
+    /// Don't fail `INITIALIZE` when Temporal is unreachable: connect in the
+    /// background, retrying with `retry`'s back-off until connected or shut
+    /// down, and start the workers once connected. Until then the client is
+    /// `Error::NotReady`. See the crate docs.
+    pub fn lazy_connect(mut self, retry: ConnectRetry) -> Self {
+        self.lazy = Some(retry);
+        self
+    }
+
     /// Options for the SDK [`Runtime`] the workers share, for example
     /// [`TelemetryOptions`] with your metrics meter. The default is
     /// `RuntimeOptions::default()`. The runtime is made once, when the first
@@ -213,12 +282,13 @@ impl TemporalSlice {
         &self.task_queues
     }
 
-    /// The client (cheap to clone). `Error::NotReady` before `INITIALIZE`
-    /// has connected and after `SHUTDOWN`.
+    /// The client (cheap to clone). `Error::NotReady` before it has
+    /// connected (in `INITIALIZE`, or later with
+    /// [`TemporalSlice::lazy_connect`]) and after `SHUTDOWN`.
     pub fn client(&self) -> Result<Client, Error> {
         lock(&self.client)
             .clone()
-            .ok_or_else(|| Error::NotReady("the temporal client".into()))
+            .ok_or_else(|| Error::NotReady("the temporal client (not connected)".into()))
     }
 
     /// Shorthand for `loaf.get::<TemporalSlice>()?.client()`.
@@ -235,7 +305,7 @@ impl TemporalSlice {
         lock(&self.client)
             .as_ref()
             .map(|c| c.connection().clone())
-            .ok_or_else(|| Error::NotReady("the temporal connection".into()))
+            .ok_or_else(|| Error::NotReady("the temporal connection (not connected)".into()))
     }
 
     /// Shorthand for `loaf.get::<TemporalSlice>()?.connection()`.
@@ -257,9 +327,25 @@ impl TemporalSlice {
     }
 
     /// Stop every worker: stop polling, wait for in-flight tasks up to the
-    /// shutdown timeout. Idempotent. `SHUTDOWN` calls it for you. Returns
-    /// the first worker error, after stopping all of them.
+    /// shutdown timeout. Also stops a background connect, and no workers
+    /// start after it until the next `INITIALIZE`. Idempotent. `SHUTDOWN`
+    /// calls it for you. Returns the first worker error, after stopping all
+    /// of them.
     pub async fn stop_workers(&self) -> Result<(), Error> {
+        self.stopping.send_replace(true);
+        let connector = lock(&self.connector).take();
+        if let Some(mut connector) = connector {
+            // it stops at once while connecting; give a TEMPORAL_CONNECTED
+            // handler or a worker start in progress the shutdown timeout
+            if tokio::time::timeout(self.shutdown_timeout, &mut connector)
+                .await
+                .is_err()
+            {
+                tracing::warn!("temporal: the background connect did not stop in time");
+                connector.abort();
+            }
+        }
+        let _starting = self.start_lock.lock().await;
         let workers = std::mem::take(&mut *lock(&self.workers));
         let mut first_err = None;
         for RunningWorker {
@@ -292,17 +378,35 @@ impl TemporalSlice {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let connection = Connection::connect(self.connection.clone())
-            .await
-            .handler_err()?;
-        let client = Client::new(connection, self.client_options.clone()).handler_err()?;
-        *lock(&self.client) = Some(client);
+        self.stopping.send_replace(false);
+        self.ready_reached.store(false, Ordering::SeqCst);
+        self.workers_started.store(false, Ordering::SeqCst);
+        self.register_drain(&loaf)?;
+        match self.lazy {
+            None => {
+                let connection = Connection::connect(self.connection.clone())
+                    .await
+                    .handler_err()?;
+                let client = Client::new(connection, self.client_options.clone()).handler_err()?;
+                *lock(&self.client) = Some(client);
+                loaf.emit(TEMPORAL_CONNECTED, ()).await
+            }
+            Some(retry) => {
+                let task = tokio::spawn(self.clone().connect_in_background(loaf, retry));
+                if let Some(old) = lock(&self.connector).replace(task) {
+                    old.abort();
+                }
+                Ok(())
+            }
+        }
+    }
 
+    fn register_drain(self: &Arc<Self>, loaf: &Loaf) -> Result<(), Error> {
         // Stop the workers before every other SHUTDOWN handler: slice
         // handlers run in reverse dependency order, which would shut down
         // the slices our activities use while the workers still poll.
         if !self.drain_registered.swap(true, Ordering::SeqCst) {
-            let me = Arc::downgrade(&self);
+            let me = Arc::downgrade(self);
             loaf.unshift_signal(events::SHUTDOWN, "temporal:drain", move |_cx| {
                 let me = me.upgrade();
                 async move {
@@ -313,15 +417,91 @@ impl TemporalSlice {
                 }
             })?;
         }
-        loaf.emit(TEMPORAL_CONNECTED, ()).await
+        Ok(())
+    }
+
+    /// Connect, retrying until connected or stopping; then emit
+    /// `TEMPORAL_CONNECTED` and start the workers if `READY` has run.
+    async fn connect_in_background(self: Arc<Self>, loaf: Loaf, retry: ConnectRetry) {
+        let mut stopping = self.stopping.subscribe();
+        let mut delays = retry.delays();
+        let connection = loop {
+            let attempt = tokio::select! {
+                c = Connection::connect(self.connection.clone()) => c,
+                _ = stopping.wait_for(|s| *s) => return,
+            };
+            match attempt {
+                Ok(c) => break c,
+                Err(e) => {
+                    let delay = delays.next().unwrap_or(retry.max_delay);
+                    tracing::warn!(
+                        error = %e,
+                        retry_in_ms = delay.as_millis() as u64,
+                        "temporal: could not connect; retrying"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = stopping.wait_for(|s| *s) => return,
+                    }
+                }
+            }
+        };
+        let client = match Client::new(connection, self.client_options.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = %e, "temporal: could not make the client; not retrying");
+                return;
+            }
+        };
+        *lock(&self.client) = Some(client);
+        tracing::info!("temporal: connected");
+        if let Err(e) = loaf.emit(TEMPORAL_CONNECTED, ()).await {
+            tracing::error!(error = %e, "temporal: a TEMPORAL_CONNECTED handler failed");
+        }
+        if let Err(e) = self.start_workers_once(&loaf).await {
+            tracing::error!(error = %e, "temporal: could not start the workers");
+        }
     }
 
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        self.ready_reached.store(true, Ordering::SeqCst);
+        self.start_workers_once(&loaf).await
+    }
+
+    /// Start the workers if `READY` has run, the client is connected, and
+    /// they haven't started yet (and we aren't stopping).
+    async fn start_workers_once(&self, loaf: &Loaf) -> Result<(), Error> {
         if self.task_queues.is_empty() {
             return Ok(());
         }
-        let client = self.client()?;
+        let started = {
+            let _starting = self.start_lock.lock().await;
+            match self.start_workers_locked(loaf).await? {
+                Some(started) => started,
+                None => return Ok(()),
+            }
+        };
+        tracing::info!(task_queues = ?started, "temporal: workers running");
+        loaf.emit(TEMPORAL_WORKERS_STARTED, started).await
+    }
+
+    /// The body of [`Self::start_workers_once`], under `start_lock`. `None`
+    /// when there is nothing to start now.
+    async fn start_workers_locked(&self, loaf: &Loaf) -> Result<Option<Vec<String>>, Error> {
+        if *self.stopping.borrow()
+            || !self.ready_reached.load(Ordering::SeqCst)
+            || self.workers_started.load(Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        let client = match self.client() {
+            Ok(c) => c,
+            // lazy and not connected yet: the connector starts them
+            Err(_) if self.lazy.is_some() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        self.workers_started.store(true, Ordering::SeqCst);
         let runtime = self.runtime()?;
         let mut started = Vec::new();
         for q in &self.task_queues {
@@ -332,8 +512,7 @@ impl TemporalSlice {
             lock(&self.workers).push(worker);
             started.push(q.clone());
         }
-        tracing::info!(task_queues = ?started, "temporal: workers running");
-        loaf.emit(TEMPORAL_WORKERS_STARTED, started).await
+        Ok(Some(started))
     }
 
     /// Also stops the workers, in case the drain handler was removed.

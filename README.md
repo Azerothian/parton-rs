@@ -176,6 +176,17 @@ TemporalSlice::from_env()?.worker("orders").runtime_options(options)
 The client's own request metrics go on `ConnectionOptions::metrics_meter`
 (pass it to `TemporalSlice::new`).
 
+**Connecting in the background.** By default `INITIALIZE` connects, so an
+unreachable Temporal fails `loaf.start()`. With
+`.lazy_connect(ConnectRetry::default())` it doesn't wait: a background task
+connects, retrying with exponential back-off (500 ms doubling to 10 s by
+default) until it connects or the loaf shuts down. Then it emits
+`TEMPORAL_CONNECTED`, and the workers start once both that and `READY` have
+happened. Until then `client()` / `TemporalClient` / `TemporalConnection`
+are `Error::NotReady` ("the temporal client (not connected) is not ready",
+a `503` over HTTP). Errors after `start()` has returned (a failing
+`TEMPORAL_CONNECTED` handler, a worker that can't be built) are logged.
+
 ### Behaviour worth knowing
 
 - **Shutdown order.** sandwich runs `SHUTDOWN` in reverse dependency order,

@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use parton_temporal::{
-    RuntimeOptions, TelemetryOptions, TemporalClient, TemporalConnection, TemporalSlice,
-    WorkerOptions, TEMPORAL_CONNECTED, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
+    ConnectRetry, RuntimeOptions, TelemetryOptions, TemporalClient, TemporalConnection,
+    TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
 };
 use sandwich::{events, slice, Dep, Error, Jam, LoadError, Loaf, ResultExt};
 use temporalio_client::{NamespacedClient, WorkflowGetResultOptions, WorkflowStartOptions};
@@ -512,4 +512,213 @@ async fn runtime_options_are_validated_and_unused_without_workers() {
         .unwrap();
     assert!(loaf.get::<TemporalSlice>().is_some());
     assert!(meter.names.lock().unwrap().is_empty());
+}
+
+// ----- lazy connect ---------------------------------------------------------------
+
+/// A TCP proxy to `target` on a port picked now but only listened on once
+/// [`LateProxy::open`] is called: until then connections are refused, as if
+/// Temporal were down.
+struct LateProxy {
+    addr: std::net::SocketAddr,
+    target: String,
+}
+
+impl LateProxy {
+    async fn reserve(target: &str) -> LateProxy {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        LateProxy {
+            addr,
+            target: target.trim_start_matches("http://").to_string(),
+        }
+    }
+
+    async fn open(&self) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::TcpListener::bind(self.addr).await.unwrap();
+        let target = self.target.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let target = target.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        })
+    }
+}
+
+async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn quick_retry() -> ConnectRetry {
+    ConnectRetry {
+        initial_delay: Duration::from_millis(50),
+        max_delay: Duration::from_millis(200),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lazy_connect_starts_while_temporal_is_down_and_shuts_down_cleanly() {
+    // nothing listens on port 1
+    let queue = "q".to_string();
+    let greeter = Arc::new(Greeter::new(&queue));
+    let (loaf, _) = Jam::new("t")
+        .slice_arc(greeter.clone())
+        .slice(
+            TemporalSlice::connect("127.0.0.1:1", "default")
+                .unwrap()
+                .worker(&queue)
+                .lazy_connect(quick_retry()),
+        )
+        .load()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), loaf.start())
+        .await
+        .expect("start doesn't wait for Temporal")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await; // a few attempts
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    let e = temporal.client().unwrap_err();
+    assert!(matches!(e, Error::NotReady(_)), "{e}");
+    assert!(e.to_string().contains("not connected"), "{e}");
+    assert!(matches!(
+        TemporalSlice::connection_from_loaf(&loaf),
+        Err(Error::NotReady(_))
+    ));
+    assert!(temporal.running_workers().is_empty());
+    assert!(
+        greeter.events.lock().unwrap().is_empty(),
+        "not connected yet"
+    );
+    tokio::time::timeout(Duration::from_secs(5), loaf.shutdown())
+        .await
+        .expect("shutdown stops the background connect")
+        .unwrap();
+    assert!(temporal.running_workers().is_empty());
+}
+
+#[test]
+fn connect_retry_backs_off_exponentially_up_to_the_max() {
+    let delays: Vec<_> = ConnectRetry::default().delays().take(7).collect();
+    let ms: Vec<_> = delays.iter().map(|d| d.as_millis()).collect();
+    assert_eq!(ms, [500, 1000, 2000, 4000, 8000, 10000, 10000]);
+    // a max below the initial delay doesn't shrink it
+    let r = ConnectRetry {
+        initial_delay: Duration::from_secs(3),
+        max_delay: Duration::from_secs(1),
+    };
+    assert!(r.delays().take(3).all(|d| d == Duration::from_secs(3)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lazy_connect_connects_once_temporal_comes_up_then_starts_workers() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let proxy = LateProxy::reserve(&address).await;
+    let queue = unique("parton-lazy");
+    let greeter = Arc::new(Greeter::new(&queue));
+    let (loaf, _) = Jam::new("t")
+        .slice_arc(greeter.clone())
+        .slice(
+            TemporalSlice::connect(&proxy.addr.to_string(), &namespace)
+                .unwrap()
+                .worker(&queue)
+                .lazy_connect(quick_retry())
+                .shutdown_timeout(Duration::from_secs(20)),
+        )
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(matches!(temporal.client(), Err(Error::NotReady(_))));
+    assert!(temporal.running_workers().is_empty());
+
+    // Temporal comes up
+    let proxy_task = proxy.open().await;
+    eventually("the workers started", || {
+        temporal.running_workers() == std::slice::from_ref(&queue)
+    })
+    .await;
+    eventually("TEMPORAL_WORKERS_STARTED ran", || {
+        greeter.events.lock().unwrap().len() == 3
+    })
+    .await;
+    assert_eq!(
+        *greeter.events.lock().unwrap(),
+        [
+            format!("connected:{namespace}"),
+            "connection".to_string(),
+            format!("workers:{queue}")
+        ]
+    );
+
+    let client = temporal.client().unwrap();
+    let handle = client
+        .start_workflow(
+            GreetWorkflow::run,
+            "Lazy".to_string(),
+            WorkflowStartOptions::new(queue.as_str(), unique("wf").as_str()).build(),
+        )
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.get_result(WorkflowGetResultOptions::default()),
+    )
+    .await
+    .expect("workflow finished in time")
+    .unwrap();
+    assert_eq!(result, "Hello, Lazy!");
+
+    loaf.shutdown().await.unwrap();
+    assert!(temporal.running_workers().is_empty());
+    assert_eq!(*greeter.workers_at_shutdown.lock().unwrap(), Some(vec![]));
+    proxy_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lazy_connect_with_temporal_up_behaves_like_connect() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let queue = unique("parton-lazy-up");
+    let (loaf, _) = Jam::new("t")
+        .slice(Greeter::new(&queue))
+        .slice(
+            TemporalSlice::connect(&address, &namespace)
+                .unwrap()
+                .worker(&queue)
+                .lazy_connect(ConnectRetry::default()),
+        )
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    eventually("the workers started", || {
+        temporal.running_workers() == std::slice::from_ref(&queue)
+    })
+    .await;
+    // restart: connects again in the background, workers start again
+    loaf.shutdown().await.unwrap();
+    assert!(temporal.running_workers().is_empty());
+    loaf.start().await.unwrap();
+    eventually("the workers started again", || {
+        temporal.running_workers() == std::slice::from_ref(&queue)
+    })
+    .await;
+    loaf.shutdown().await.unwrap();
 }

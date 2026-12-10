@@ -23,7 +23,7 @@ temporalio-macros = { workspace = true }
 temporalio-workflow = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "net", "io-util"] }
 
 [lints]
 workspace = true
