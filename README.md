@@ -28,7 +28,7 @@ change to check when you move the `rev` forward.
 | [`parton-gqljdt`](crates/parton-gqljdt) | The TS `gqljdt` module: each role's schema as minified JTD 4.0 (CBOR or JSON) at `/gqljdt.api/<roleHex>`, for the caller's own role. |
 | [`parton-items`](crates/parton-items) | The TS `items` module: the item tree as rows under RLS (folder grants in SpiceDB, inherited through `ancestor_ids`), the import (subtree globs only), private values, `getPage` (with dynamic paths) and a cache keyed by the caller's set memberships and the grants' version, and subtree moves under RLS (`moveItem`; SpiceDB's parent follows through a workflow). |
 | [`parton-event-log`](crates/parton-event-log) | Append-only `<table>_log` per listed table, written by triggers with the request's `app.user_id`. |
-| [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. Settings from the environment through config sections: `DbConfig` (`PARTON_DATABASE_URL`, or the old `DATABASE_URL`, as a `Secret`, read from the jam at `LOAD` by `SeaOrmSlice::from_env`; `PARTON_DB_CONNECT_TIMEOUT`) and `DdlConfig` (`PARTON_DDL_DEADLINE`, `PARTON_DDL_ALLOW_STALE`, `PARTON_DDL_ALLOW_DOWNGRADE`; a bad value fails the slice at load, and the startup DDL reads them from the process environment only, never a jam's). |
+| [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE` (from `ConnectOptions`, or your own sqlx pool or connector), emits `DB_CONNECTED` and `DB_MIGRATE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema (or runs a `sea_orm_migration` migrator with the `migration` feature), then emits `DB_READY`. Handlers take a `Db` parameter (`db.pool::<sqlx::PgPool>()`). Closes the pool on `SHUTDOWN`. Settings from the environment through config sections: `DbConfig` (`PARTON_DATABASE_URL`, or the old `DATABASE_URL`, as a `Secret`, read from the jam at `LOAD` by `SeaOrmSlice::from_env`; `PARTON_DB_CONNECT_TIMEOUT`) and `DdlConfig` (`PARTON_DDL_DEADLINE`, `PARTON_DDL_ALLOW_STALE`, `PARTON_DDL_ALLOW_DOWNGRADE`; a bad value fails the slice at load, and the startup DDL reads them from the process environment only, never a jam's). |
 | [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down; requests still running at `shutdown_timeout` are answered `503`. At most 8,192 connections at once (`max_connections`, `PARTON_HTTP_MAX_CONNECTIONS`), and a connection with no request in flight for 75 s is closed (`idle_timeout`, `PARTON_HTTP_IDLE_TIMEOUT`; never a running request, an event stream or a websocket). Every request carries its `ClientIp`: the peer, or behind `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, or `TRUSTED_PROXIES`) the rightmost `X-Forwarded-For` entry that is not a proxy. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature; `sessions_from_env` reads `PARTON_REDIS_URL`, or `REDIS_URL`). The settings are the `AxumConfig` config section (a bad value fails the load); in production it refuses a session cookie that is not `Secure` and a `/0` trusted proxy block. |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. `OAuthSlice::from_env` reads the provider from `PARTON_OIDC_ISSUER`, `PARTON_OIDC_CLIENT_ID`, `PARTON_OIDC_CLIENT_SECRET` and `PARTON_OIDC_REDIRECT` (the `OIDC_*` names are aliases); in production a plain `http` issuer or redirect off this machine is refused. |
 | [`parton-gqlize`](crates/parton-gqlize) | Serves [gqlize-rs](https://github.com/Azerothian/gqlize-rs) (a wire-compatible Rust port of [gqlize](https://github.com/Azerothian/gqlize), over its model layer [ormize-rs](https://github.com/Azerothian/ormize-rs)) as a slice: `DB_SCHEMA` registers the models' entities, `DB_READY` builds the schema, `HTTP_ROUTES` serves `POST`/`GET`, multipart uploads, GraphiQL and `graphql-transport-ws` subscriptions. Re-exports the `gqlize` crate. |
@@ -100,12 +100,16 @@ loaf.shutdown().await?;
 
 | Key | Kind | Owner | Use |
 | --- | --- | --- | --- |
+<<<<<<< HEAD
 | `CONTEXT_CREATE` | `Event<PartonContext, ContextRequest>` | core | fill in a request's site, role and site role |
 | `ROLES` | `Event<Vec<RoleRef>>` | core | append the roles you know (data: the database's) |
 | `DATA_MODELS` | `Event<Models>` | data | add your gqlize models and global hooks |
 | `DATA_MODEL_EXTENSIONS` | `Event<ModelExtensions>` | data | extend any registered model (core or domain) with extra columns, relationships, hooks, methods, or field flags |
 | `TEMPORALIZE_REQUEST` | `Event<Request, RequestInfo>` | temporalize | validate, rewrite or refuse a temporalize request (with the rebuilt `PartonContext` and its origin) |
 | `DB_CONNECTED` | `Signal` | sea-orm | connected, before the schema step (what it needs first: a database extension; `MigrateSlice::before_schema`) |
+=======
+| `DB_MIGRATE` | `Signal` | sea-orm | right after connecting, before `DB_SCHEMA`: run your own migrations (raw SQL, a `MigratorTrait` under an advisory lock) with a `Db` |
+>>>>>>> origin/sea-orm-port-gaps
 | `DB_SCHEMA` | `Event<SchemaBuilder>` | sea-orm | `b.register(Entity)`; order doesn't matter (SeaORM sorts foreign keys) |
 | `DB_READY` | `Signal` | sea-orm | seed data after the schema exists |
 | `HTTP_ROUTES` | `Event<Router<Loaf>>` | axum | add routes |
@@ -261,9 +265,30 @@ are safe, patch markers, versioned workflow types and re-recording with
   (the details are logged with `tracing`); 4xx bodies carry your message.
 - **Schema modes.** `SchemaMode::Apply` (default: create tables, for fresh
   databases), `Sync` (`schema-sync` feature: diff against an existing DB),
-  `None` (migrations live elsewhere).
+  `Migrate` (`migration` feature: `SchemaMode::migrate::<Migrator>()` runs a
+  `sea_orm_migration::MigratorTrait`'s pending migrations instead of the
+  entities), `None` (migrations live elsewhere, or in `DB_MIGRATE`).
+- **Migrations.** `DB_MIGRATE` handlers run before the schema step, with the
+  connection already available as `Db`. Use it when migrating takes more than
+  `Migrator::up`: an advisory lock so instances starting together take turns
+  (`db.begin()`, `pg_advisory_xact_lock`, `Migrator::up(&txn, None)`,
+  `commit`), a check that the database isn't newer than the binary. If
+  `DB_MIGRATE`, `DB_SCHEMA` or the schema mode fails, the connection is
+  closed and `start` returns the error.
 - **Database drivers.** Features `sqlite` (default), `postgres`, `mysql` on
   `parton-sea-orm`.
+- **Your own pool.** `SeaOrmSlice::from_connector(|| async { .. })` builds
+  the connection on every `INITIALIZE`, so the app controls things
+  `ConnectOptions` can't, such as sqlx's `after_connect` / `after_release`
+  hooks (`SET ROLE`, resetting session settings between checkouts).
+  `SeaOrmSlice::from_pool(pool)` takes a `PgPool` / `SqlitePool` /
+  `MySqlPool` you already built; the slice closes it on `SHUTDOWN`, so it
+  can't start again (use `from_connector` for that). Schema modes work the
+  same with either.
+- **The raw sqlx pool.** `db.pool::<sqlx::PgPool>()` on a `Db`, or
+  `slice.pool::<sqlx::PgPool>()`, gives the pool back for code on plain sqlx
+  (`None` / an error, never a panic, if the connection is another kind).
+  `parton_sea_orm::sqlx` is the sqlx SeaORM was built with.
 - `parton_axum::build_router(&loaf)` builds the app without serving it, for
   `tower::ServiceExt::oneshot` tests.
 - **Role changes apply at once.** `SpiceDbRoles` reads a user's role at
@@ -293,10 +318,18 @@ Building `parton-temporal` needs `protoc` and the protobuf includes
 
 ```sh
 cargo test --workspace                       # Temporal server tests are skipped
+cargo test -p parton-sea-orm --features migration            # SchemaMode::Migrate tests (sqlite)
 TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
   cargo test -p parton-temporal              # with `temporal server start-dev`
+<<<<<<< HEAD
 TEMPORAL_ADDRESS=... TEMPORAL_NAMESPACE=... MAILHOG_SMTP=127.0.0.1:1025 \
   MAILHOG_API=http://127.0.0.1:8025 cargo test -p parton-email   # your own MailHog
+=======
+POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/postgres \
+  cargo test -p parton-sea-orm --features postgres,migration   # makes and drops its own databases and roles
+MYSQL_URL=mysql://root:pw@127.0.0.1:3306/mysql \
+  cargo test -p parton-sea-orm --features mysql,migration      # makes and drops its own databases
+>>>>>>> origin/sea-orm-port-gaps
 REDIS_URL=redis://127.0.0.1:6379/0 \
   cargo test -p parton-axum -p parton-axum-oauth --features parton-axum/redis,parton-axum-oauth/redis
 cargo clippy --workspace --all-targets -- -D warnings

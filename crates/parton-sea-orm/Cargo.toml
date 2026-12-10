@@ -9,16 +9,27 @@ publish.workspace = true
 
 [features]
 default = ["sqlite"]
-sqlite = ["sea-orm/sqlx-sqlite"]
-postgres = ["sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls"]
-mysql = ["sea-orm/sqlx-mysql", "sea-orm/runtime-tokio-rustls"]
+sqlite = ["sea-orm/sqlx-sqlite", "sea-orm-migration?/sqlx-sqlite"]
+postgres = [
+    "sea-orm/sqlx-postgres",
+    "sea-orm/runtime-tokio-rustls",
+    "sea-orm-migration?/sqlx-postgres",
+]
+mysql = [
+    "sea-orm/sqlx-mysql",
+    "sea-orm/runtime-tokio-rustls",
+    "sea-orm-migration?/sqlx-mysql",
+]
 # `SchemaMode::Sync` (diff the entities against an existing database).
 schema-sync = ["sea-orm/schema-sync"]
+# `SchemaMode::Migrate` (run a `sea_orm_migration::MigratorTrait`).
+migration = ["dep:sea-orm-migration", "sea-orm-migration/runtime-tokio"]
 
 [dependencies]
 parton-shared = { workspace = true }
 sandwich = { workspace = true }
 sea-orm = { workspace = true }
+sea-orm-migration = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time", "rt"] }
 tracing = { workspace = true }
 sha2 = "0.10"

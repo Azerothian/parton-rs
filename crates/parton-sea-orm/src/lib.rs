@@ -5,23 +5,47 @@
 //!
 //! During `INITIALIZE` the slice:
 //!
-//! 1. connects with the [`ConnectOptions`] it was built with, and emits
-//!    [`DB_CONNECTED`] (what the schema itself needs, such as a database
-//!    extension a column type comes from). The driver itself waits out a
-//!    refused connection and a server still starting up (for the pool's
-//!    acquire timeout); a connection reset or dropped while connecting is
-//!    retried (never a TLS or certificate failure) with backoff for up to
-//!    the **connect timeout**
+//! 1. connects with the [`ConnectOptions`] it was built with (or through the
+//!    connector it was given: [`SeaOrmSlice::from_connector`],
+//!    [`SeaOrmSlice::from_pool`]), and emits [`DB_CONNECTED`] (what the schema
+//!    itself needs, such as a database extension a column type comes from). For
+//!    `ConnectOptions`, the driver itself waits out a refused connection and a
+//!    server still starting up (for the pool's acquire timeout); a connection
+//!    reset or dropped while connecting is retried (never a TLS or certificate
+//!    failure) with backoff for up to the **connect timeout**
 //!    ([`SeaOrmSlice::connect_timeout`], `PARTON_DB_CONNECT_TIMEOUT`,
 //!    default [`DEFAULT_CONNECT_TIMEOUT`]), then start fails,
-//! 2. runs the [`DB_SCHEMA`] waterfall: every contributing slice registers its
+//! 2. emits [`DB_MIGRATE`]: run your own migrations here (raw SQL, an
+//!    advisory lock, a `MigratorTrait`); the [`Db`] is already available,
+//! 3. runs the [`DB_SCHEMA`] waterfall: every contributing slice registers its
 //!    entities on the [`SchemaBuilder`] and returns it,
-//! 3. applies the collected schema according to its [`SchemaMode`],
-//! 4. emits [`DB_READY`] (seed data, warm caches).
+//! 4. applies the collected schema according to its [`SchemaMode`]
+//!    (`SchemaMode::Migrate` runs a `sea_orm_migration` migrator instead,
+//!    with the `migration` feature),
+//! 5. emits [`DB_READY`] (seed data, warm caches).
+//!
+//! If step 2, 3 or 4 fails, the connection is closed again and `start`
+//! returns the error.
 //!
 //! Other slices reach the connection with a [`Db`] handler parameter,
 //! [`SeaOrmSlice::from_loaf`], or `loaf.get::<SeaOrmSlice>()?.db()`. With
 //! `parton-axum`, an HTTP handler takes `Inject<Db>`.
+//!
+//! ## Bringing your own pool
+//!
+//! `ConnectOptions` can't express every `sqlx` pool option, such as the
+//! `after_connect` / `after_release` hooks. Build the pool yourself and hand
+//! it over:
+//!
+//! - [`SeaOrmSlice::from_connector`] takes a closure that builds the
+//!   connection. It runs on every `INITIALIZE`, so the slice can start again
+//!   after `SHUTDOWN`.
+//! - [`SeaOrmSlice::from_pool`] takes a pool you have already built. The
+//!   slice closes it on `SHUTDOWN`, so it can't start again.
+//!
+//! [`Db::pool`] and [`SeaOrmSlice::pool`] give the `sqlx` pool back
+//! (`db.pool::<sqlx::PgPool>()`), for code that uses `sqlx` directly. The
+//! `sqlx` crate SeaORM was built with is re-exported as [`sqlx`].
 //!
 //! On `SHUTDOWN` the connection is closed. `SHUTDOWN` runs in reverse
 //! dependency order, so slices that depend on this one can still use the
@@ -71,15 +95,22 @@
 pub mod config;
 pub mod ddl;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sandwich::config::{Env, FromEnv};
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Section, Signal};
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub use sea_orm::sqlx;
 use sea_orm::Database;
 
 pub use config::{DbConfig, DdlConfig, PositiveDuration, DATABASE_URL_ALIAS, DATABASE_URL_ENV};
 pub use sea_orm::{ConnectOptions, DatabaseConnection, SchemaBuilder};
+/// The `sea_orm_migration` this crate was built with (`migration` feature).
+#[cfg(feature = "migration")]
+pub use sea_orm_migration;
 
 /// The slice name.
 pub const NAME: &str = "sea-orm";
@@ -88,6 +119,14 @@ pub const NAME: &str = "sea-orm";
 /// and returns it. SeaORM orders tables by their foreign keys, so the order
 /// of contributions does not matter.
 pub const DB_SCHEMA: Event<SchemaBuilder> = Event::new("sea-orm:schema");
+
+/// Emitted right after connecting, before [`DB_SCHEMA`], still inside
+/// `INITIALIZE`. Handlers take a [`Db`] and run migrations the slice doesn't
+/// know about: raw SQL files, a `sea_orm_migration::MigratorTrait` under an
+/// advisory lock, a check that the database isn't newer than the binary. An
+/// error fails `start` and closes the connection. Handlers run in dependency
+/// order, one at a time.
+pub const DB_MIGRATE: Signal = Signal::new("sea-orm:migrate");
 
 /// Emitted right after the schema is applied, still inside `INITIALIZE`.
 pub const DB_READY: Signal = Signal::new("sea-orm:ready");
@@ -114,6 +153,12 @@ pub enum SchemaMode {
     /// Leave the schema alone (for example, migrations run elsewhere).
     /// `DB_SCHEMA` still runs, so contributors don't need to know.
     None,
+    /// Run a `sea_orm_migration` migrator's pending migrations
+    /// (`Migrator::up(db, None)`) instead of applying the entities: see
+    /// [`SchemaMode::migrate`]. `DB_SCHEMA` still runs, and its schema is
+    /// ignored. Needs the `migration` feature.
+    #[cfg(feature = "migration")]
+    Migrate(Migration),
 }
 
 /// The environment variable `INITIALIZE` reads for the connect timeout
@@ -125,12 +170,82 @@ pub const CONNECT_TIMEOUT_ENV: &str = "PARTON_DB_CONNECT_TIMEOUT";
 /// connecting, by default ([`SeaOrmSlice::connect_timeout`]).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The slice. Build it with [`SeaOrmSlice::new`],
-/// [`SeaOrmSlice::from_url`] or [`SeaOrmSlice::from_env`] and add it to the
-/// `Jam`.
+#[cfg(feature = "migration")]
+impl SchemaMode {
+    /// `SchemaMode::Migrate` for the migrator `M`.
+    pub fn migrate<M: sea_orm_migration::MigratorTrait + 'static>() -> Self {
+        SchemaMode::Migrate(Migration::of::<M>())
+    }
+}
+
+/// A `sea_orm_migration::MigratorTrait` to run, for [`SchemaMode::Migrate`].
+/// Build it with [`Migration::of`].
+#[cfg(feature = "migration")]
+#[derive(Clone, Copy)]
+pub struct Migration {
+    name: &'static str,
+    up: for<'a> fn(&'a DatabaseConnection) -> MigrateFuture<'a>,
+}
+
+#[cfg(feature = "migration")]
+type MigrateFuture<'a> = Pin<Box<dyn Future<Output = Result<(), sea_orm::DbErr>> + Send + 'a>>;
+
+#[cfg(feature = "migration")]
+impl Migration {
+    /// The migrator `M`.
+    pub fn of<M: sea_orm_migration::MigratorTrait + 'static>() -> Self {
+        fn up<M: sea_orm_migration::MigratorTrait + 'static>(
+            db: &DatabaseConnection,
+        ) -> MigrateFuture<'_> {
+            M::up(db, None)
+        }
+        Migration {
+            name: std::any::type_name::<M>(),
+            up: up::<M>,
+        }
+    }
+
+    /// The migrator's type name.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+#[cfg(feature = "migration")]
+impl std::fmt::Debug for Migration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Migration").field(&self.name).finish()
+    }
+}
+
+/// Two `Migration`s are equal if they run the same migrator type.
+#[cfg(feature = "migration")]
+impl PartialEq for Migration {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+#[cfg(feature = "migration")]
+impl Eq for Migration {}
+
+type ConnectFuture = Pin<Box<dyn Future<Output = Result<DatabaseConnection, Error>> + Send>>;
+type ConnectFn = dyn Fn() -> ConnectFuture + Send + Sync;
+
+enum Source {
+    /// Explicit [`ConnectOptions`] (`SeaOrmSlice::new` / `from_url`).
+    Options(ConnectOptions),
+    /// [`SeaOrmSlice::from_env`]: resolved at `LOAD` into `resolved`.
+    Env,
+    /// Caller-supplied connector (`SeaOrmSlice::from_connector` / `from_pool`).
+    Connector(Box<ConnectFn>),
+}
+
+/// The slice. Build it with [`SeaOrmSlice::new`], [`SeaOrmSlice::from_url`],
+/// [`SeaOrmSlice::from_env`], [`SeaOrmSlice::from_connector`] or
+/// [`SeaOrmSlice::from_pool`] and add it to the `Jam`.
 pub struct SeaOrmSlice {
-    /// `None`: [`SeaOrmSlice::from_env`], resolved at `LOAD` into `resolved`.
-    opts: Option<ConnectOptions>,
+    source: Source,
     resolved: Mutex<Option<ConnectOptions>>,
     schema: SchemaMode,
     connect_timeout: Option<Duration>,
@@ -152,14 +267,56 @@ const METRICS_REGISTRY: Signal<prometheus::Registry> = Signal::new("metrics:regi
 
 #[slice(
     name = NAME,
-    allow(DB_CONNECTED, DB_SCHEMA, DB_READY, TEMPORAL_HOLD),
+    allow(DB_CONNECTED, DB_MIGRATE, DB_SCHEMA, DB_READY, TEMPORAL_HOLD),
     sections(DbConfig, DdlConfig)
 )]
 impl SeaOrmSlice {
     /// A slice that connects with `opts` during `INITIALIZE`.
     pub fn new(opts: impl Into<ConnectOptions>) -> Self {
         SeaOrmSlice {
-            opts: Some(opts.into()),
+            source: Source::Options(opts.into()),
+            resolved: Mutex::new(None),
+            schema: SchemaMode::default(),
+            connect_timeout: None,
+            db: Mutex::new(None),
+        }
+    }
+
+    /// A slice that gets its connection from `connect` during `INITIALIZE`,
+    /// for pools `ConnectOptions` can't describe (`sqlx` `after_connect` /
+    /// `after_release` hooks, say). It is called again on every
+    /// `INITIALIZE`, so the slice can start again after `SHUTDOWN`. An error
+    /// fails `INITIALIZE` like a connect error, with `err` as its source.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "postgres")] {
+    /// use parton_sea_orm::{sqlx, SeaOrmSlice};
+    /// use sea_orm::SqlxPostgresConnector;
+    ///
+    /// let slice = SeaOrmSlice::from_connector(|| async {
+    ///     let pool = sqlx::postgres::PgPoolOptions::new()
+    ///         .after_connect(|conn, _meta| {
+    ///             Box::pin(async move {
+    ///                 sqlx::raw_sql("SET ROLE app").execute(conn).await.map(drop)
+    ///             })
+    ///         })
+    ///         .connect("postgres://localhost/app")
+    ///         .await?;
+    ///     Ok::<_, sqlx::Error>(SqlxPostgresConnector::from_sqlx_postgres_pool(pool))
+    /// });
+    /// # }
+    /// ```
+    pub fn from_connector<F, Fut, E>(connect: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<DatabaseConnection, E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        SeaOrmSlice {
+            source: Source::Connector(Box::new(move || {
+                let fut = connect();
+                Box::pin(async move { fut.await.handler_err() })
+            })),
             resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
@@ -175,8 +332,29 @@ impl SeaOrmSlice {
     /// callers of the earlier, eager version).
     pub fn from_env() -> Result<Self, Error> {
         Ok(SeaOrmSlice {
-            opts: None,
-            ..Self::new(ConnectOptions::new(String::new()))
+            source: Source::Env,
+            resolved: Mutex::new(None),
+            schema: SchemaMode::default(),
+            connect_timeout: None,
+            db: Mutex::new(None),
+        })
+    }
+
+    /// A slice that uses a `sqlx` pool you built (a `PgPool`, `SqlitePool`
+    /// or `MySqlPool`), with whatever `PoolOptions` hooks it has.
+    ///
+    /// The slice closes the pool on `SHUTDOWN`, and a closed pool can't be
+    /// opened again, so a second `start` after `shutdown` fails. Use
+    /// [`SeaOrmSlice::from_connector`] to build a fresh pool on every start.
+    pub fn from_pool<P: SqlxPool>(pool: P) -> Self {
+        Self::from_connector(move || {
+            let pool = pool.clone();
+            async move {
+                if pool.is_closed() {
+                    return Err(PoolClosed);
+                }
+                Ok(pool.into_connection())
+            }
         })
     }
 
@@ -227,6 +405,9 @@ impl SeaOrmSlice {
     /// [`Database::connect`], retrying a [`transient`] failure with
     /// backoff (100 ms doubling to 2 s) until the connect timeout.
     async fn connect(&self, timeout: Duration) -> Result<DatabaseConnection, Error> {
+        if let Source::Connector(connect) = &self.source {
+            return (connect)().await;
+        }
         let deadline = Instant::now() + timeout;
         let mut backoff = Duration::from_millis(100);
         let mut attempts = 0u32;
@@ -260,6 +441,16 @@ impl SeaOrmSlice {
             .ok_or_else(|| Error::NotReady("the sea-orm connection".into()))
     }
 
+    /// The `sqlx` pool under the connection, such as `sqlx::PgPool`: see
+    /// [`SqlxPool`]. An `Error::NotReady` while there is no connection, and an
+    /// error if the connection is not a pool of type `P`.
+    pub fn pool<P: SqlxPool>(&self) -> Result<P, Error> {
+        let db = self.db()?;
+        P::from_connection(&db)
+            .cloned()
+            .ok_or_else(|| wrong_pool::<P>(&db))
+    }
+
     /// Shorthand for `loaf.get::<SeaOrmSlice>()?.db()`.
     pub fn from_loaf(loaf: &Loaf) -> Result<DatabaseConnection, Error> {
         loaf.get::<SeaOrmSlice>()
@@ -270,7 +461,7 @@ impl SeaOrmSlice {
     /// The options to connect with: the builder's, else those resolved at
     /// `LOAD`.
     fn options(&self) -> Result<ConnectOptions, Error> {
-        if let Some(o) = &self.opts {
+        if let Source::Options(o) = &self.source {
             return Ok(o.clone());
         }
         self.resolved
@@ -283,7 +474,7 @@ impl SeaOrmSlice {
     /// [`SeaOrmSlice::from_env`]: the URL from the jam's [`DbConfig`].
     #[on(events::LOAD)]
     async fn load(self: Arc<Self>, config: Section<DbConfig>) -> Result<(), Error> {
-        if self.opts.is_some() {
+        if !matches!(self.source, Source::Env) {
             return Ok(());
         }
         let url = config.url.as_ref().ok_or_else(|| {
@@ -308,19 +499,15 @@ impl SeaOrmSlice {
         // the startup DDL reads it from the process environment only
         // (`ddl::env_config`), so no jam's settings reach another's DDL
         let db = self.connect(self.connect_timeout_from(&config)).await?;
-        // available to DB_CONNECTED handlers; a temporary guard, dropped at
-        // the `;`: never held across `.await`
-        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
-        loaf.emit(DB_CONNECTED, ()).await?;
-        let builder = loaf.execute(DB_SCHEMA, db.get_schema_builder(), ()).await?;
-        match self.schema {
-            SchemaMode::Apply => builder.apply(&db).await.handler_err()?,
-            #[cfg(feature = "schema-sync")]
-            SchemaMode::Sync => builder.sync(&db).await.handler_err()?,
-            SchemaMode::None => {}
-        }
+        // stored first, so DB_CONNECTED / DB_MIGRATE handlers can take a `Db`;
         // a temporary guard, dropped at the `;`: never held across `.await`
-        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db);
+        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
+        if let Err(e) = prepare(&loaf, &db, self.schema).await {
+            self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
+            // the error that matters is `e`; closing is best effort
+            let _ = db.close().await;
+            return Err(e);
+        }
         loaf.emit(DB_READY, ()).await
     }
 
@@ -415,6 +602,21 @@ impl prometheus::core::Collector for DeferredDdlCollector {
     }
 }
 
+/// `DB_CONNECTED`, `DB_MIGRATE`, then `DB_SCHEMA` and the schema mode.
+async fn prepare(loaf: &Loaf, db: &DatabaseConnection, mode: SchemaMode) -> Result<(), Error> {
+    loaf.emit(DB_CONNECTED, ()).await?;
+    loaf.emit(DB_MIGRATE, ()).await?;
+    let builder = loaf.execute(DB_SCHEMA, db.get_schema_builder(), ()).await?;
+    match mode {
+        SchemaMode::Apply => builder.apply(db).await.handler_err(),
+        #[cfg(feature = "schema-sync")]
+        SchemaMode::Sync => builder.sync(db).await.handler_err(),
+        #[cfg(feature = "migration")]
+        SchemaMode::Migrate(m) => (m.up)(db).await.handler_err(),
+        SchemaMode::None => Ok(()),
+    }
+}
+
 /// A handler parameter holding the connection:
 /// `async fn h(self: Arc<Self>, db: Db) -> Result<(), Error>`.
 ///
@@ -427,12 +629,24 @@ impl Db {
     pub fn into_inner(self) -> DatabaseConnection {
         self.0
     }
+
+    /// The `sqlx` pool under the connection (`db.pool::<sqlx::PgPool>()`),
+    /// or `None` if the connection is not a pool of type `P`.
+    pub fn pool<P: SqlxPool>(&self) -> Option<&P> {
+        P::from_connection(&self.0)
+    }
 }
 
 impl std::ops::Deref for Db {
     type Target = DatabaseConnection;
     fn deref(&self) -> &DatabaseConnection {
         &self.0
+    }
+}
+
+impl From<DatabaseConnection> for Db {
+    fn from(db: DatabaseConnection) -> Self {
+        Db(db)
     }
 }
 
@@ -513,6 +727,88 @@ pub(crate) fn tls_failure(e: &(dyn std::error::Error + 'static)) -> bool {
         next = e.source();
     }
     false
+}
+
+/// A `sqlx` pool that SeaORM can wrap: `sqlx::PgPool` (`postgres`
+/// feature), `sqlx::SqlitePool` (`sqlite`) or `sqlx::MySqlPool` (`mysql`).
+/// Used by [`SeaOrmSlice::from_pool`], [`SeaOrmSlice::pool`] and
+/// [`Db::pool`].
+pub trait SqlxPool: Clone + Send + Sync + 'static {
+    /// Wraps the pool as a SeaORM connection.
+    fn into_connection(self) -> DatabaseConnection;
+    /// The pool under `db`, if it is a pool of this type. Never panics, unlike
+    /// `DatabaseConnection::get_postgres_connection_pool` and friends.
+    fn from_connection(db: &DatabaseConnection) -> Option<&Self>;
+    /// Whether the pool has been closed.
+    fn is_closed(&self) -> bool;
+}
+
+macro_rules! sqlx_pool {
+    ($feature:literal, $pool:ty, $variant:ident, $wrap:path, $get:ident) => {
+        #[cfg(feature = $feature)]
+        impl SqlxPool for $pool {
+            fn into_connection(self) -> DatabaseConnection {
+                $wrap(self)
+            }
+            fn from_connection(db: &DatabaseConnection) -> Option<&Self> {
+                match &db.inner {
+                    // the getter panics on any other variant; this is the one
+                    sea_orm::DatabaseConnectionType::$variant(_) => Some(db.$get()),
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                }
+            }
+            fn is_closed(&self) -> bool {
+                sqlx::Pool::is_closed(self)
+            }
+        }
+    };
+}
+
+sqlx_pool!(
+    "postgres",
+    sqlx::PgPool,
+    SqlxPostgresPoolConnection,
+    sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool,
+    get_postgres_connection_pool
+);
+sqlx_pool!(
+    "sqlite",
+    sqlx::SqlitePool,
+    SqlxSqlitePoolConnection,
+    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool,
+    get_sqlite_connection_pool
+);
+sqlx_pool!(
+    "mysql",
+    sqlx::MySqlPool,
+    SqlxMySqlPoolConnection,
+    sea_orm::SqlxMySqlConnector::from_sqlx_mysql_pool,
+    get_mysql_connection_pool
+);
+
+/// [`SeaOrmSlice::from_pool`] was started again after `SHUTDOWN` closed its
+/// pool.
+#[derive(Debug)]
+struct PoolClosed;
+
+impl std::fmt::Display for PoolClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the pool given to SeaOrmSlice::from_pool was closed by SHUTDOWN; \
+             use SeaOrmSlice::from_connector to start again",
+        )
+    }
+}
+
+impl std::error::Error for PoolClosed {}
+
+fn wrong_pool<P>(db: &DatabaseConnection) -> Error {
+    Error::msg(format!(
+        "the sea-orm connection ({:?}) is not a {}",
+        db.get_database_backend(),
+        std::any::type_name::<P>()
+    ))
 }
 
 #[cfg(test)]
