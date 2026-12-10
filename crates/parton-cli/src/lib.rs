@@ -160,6 +160,16 @@ impl CliSlice {
         self
     }
 
+    /// The program's name as `config example` writes it: the root
+    /// command's (from [`CliSlice::with_command`], the binary a user runs),
+    /// else the jam's.
+    pub fn program<'a>(&'a self, loaf: &'a Loaf) -> &'a str {
+        self.command
+            .as_ref()
+            .map(|c| c.get_name())
+            .unwrap_or_else(|| loaf.name())
+    }
+
     /// The sections listed with [`CliSlice::section`].
     pub fn known_sections(&self) -> &[KnownSection] {
         &self.sections
@@ -323,7 +333,7 @@ where
                 config::render_check(&loaf, &report, known, &cli.check_warnings).await
             }
             _ => (
-                config::render_example(loaf.name(), &loaf, known, &cli.example_note),
+                config::render_example(cli.program(&loaf), &loaf, known, &cli.example_note),
                 0,
             ),
         };

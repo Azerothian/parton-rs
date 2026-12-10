@@ -158,6 +158,22 @@ async fn root_command_and_dispatch_by_hand() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn config_example_names_the_program_a_user_runs() {
+    // the root command's name (the binary), not the jam's
+    let (loaf, _) = Jam::new("app")
+        .slice(CliSlice::with_command(Command::new("app-server")))
+        .load()
+        .await
+        .unwrap();
+    let cli = loaf.get::<CliSlice>().unwrap();
+    assert_eq!(cli.program(&loaf), "app-server");
+    // without one, the jam's
+    let (bare, _) = Jam::new("app").slice(CliSlice::new()).load().await.unwrap();
+    let cli = bare.get::<CliSlice>().unwrap();
+    assert_eq!(cli.program(&bare), "app");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_slice_that_fails_to_load_is_an_error() {
     // the greeter needs CliSlice
     let e = run(Jam::new("app").slice(Greeter::default()), ["app"])

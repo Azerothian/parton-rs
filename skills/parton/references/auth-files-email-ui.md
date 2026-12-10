@@ -97,7 +97,7 @@ Built-in introspection commands (answered after parsing and **before `INITIALIZE
 - `events [EVENT] [--json]`: Every event's handlers in execution order.
 - `config show [SECTION] [--json]`: Every section's variables, values (secrets masked as `***`, URL credentials redacted), and source (default, `.env`, env, code, deprecated alias).
 - `config check`: Lists every section error, load failure, production check refusal/warning for `PARTON_ENV`, deprecated aliases in use, and unknown `PARTON_*` variables (with closest-name suggestions); exits 1 on error or refusal.
-- `config example`: Generates `.env.example` from section field metadata (commit `.env.example` and test it stays in sync).
+- `config example`: Generates `.env.example` from section field metadata (commit `.env.example` and test it stays in sync). Its header names the program to rerun: the root command's name from `CliSlice::with_command` (the binary), else the jam's (`CliSlice::program`).
 
 Use `CliSlice::section::<T>()` / `sections(..)` to list sections of optional slices your app may leave off, `KnownSection::of::<T>().process_only()` for process-only sections like `DdlConfig`, and `example_note` / `check_warning` for app notes. Only load `.env` (`Jam::dotenv_optional(".env")`) when the process sets `PARTON_ENV` to a non-production value (`local`, `staging`, `testing`).
 
