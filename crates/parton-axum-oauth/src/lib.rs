@@ -1331,7 +1331,7 @@ impl OAuthSlice {
     pub(crate) fn format_route_error(&self, err: OAuthError) -> Response {
         match &self.error_formatter {
             Some(formatter) => formatter(err),
-            None => HttpError::new(err.status, err.message).into_response(),
+            None => HttpError::from(err).into_response(),
         }
     }
 

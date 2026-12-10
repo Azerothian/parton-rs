@@ -29,7 +29,7 @@ change to check when you move the `rev` forward.
 | [`parton-items`](crates/parton-items) | The TS `items` module: the item tree as rows under RLS (folder grants in SpiceDB, inherited through `ancestor_ids`), the import (subtree globs only), private values, `getPage` (with dynamic paths) and a cache keyed by the caller's set memberships and the grants' version, and subtree moves under RLS (`moveItem`; SpiceDB's parent follows through a workflow). |
 | [`parton-event-log`](crates/parton-event-log) | Append-only `<table>_log` per listed table, written by triggers with the request's `app.user_id`. |
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE` (from `ConnectOptions`, or your own sqlx pool or connector), emits `DB_CONNECTED` and `DB_MIGRATE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema (or runs a `sea_orm_migration` migrator with the `migration` feature), then emits `DB_READY`. Handlers take a `Db` parameter (`db.pool::<sqlx::PgPool>()`). Closes the pool on `SHUTDOWN`. Settings from the environment through config sections: `DbConfig` (`PARTON_DATABASE_URL`, or the old `DATABASE_URL`, as a `Secret`, read from the jam at `LOAD` by `SeaOrmSlice::from_env`; `PARTON_DB_CONNECT_TIMEOUT`) and `DdlConfig` (`PARTON_DDL_DEADLINE`, `PARTON_DDL_ALLOW_STALE`, `PARTON_DDL_ALLOW_DOWNGRADE`; a bad value fails the slice at load, and the startup DDL reads them from the process environment only, never a jam's). |
-| [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down; requests still running at `shutdown_timeout` are answered `503`. At most 8,192 connections at once (`max_connections`, `PARTON_HTTP_MAX_CONNECTIONS`), and a connection with no request in flight for 75 s is closed (`idle_timeout`, `PARTON_HTTP_IDLE_TIMEOUT`; never a running request, an event stream or a websocket). Every request carries its `ClientIp`: the peer, or behind `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, or `TRUSTED_PROXIES`) the rightmost `X-Forwarded-For` entry that is not a proxy. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature; `sessions_from_env` reads `PARTON_REDIS_URL`, or `REDIS_URL`). The settings are the `AxumConfig` config section (a bad value fails the load); in production it refuses a session cookie that is not `Secure` and a `/0` trusted proxy block. |
+| [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls (plus `HTTP_PRE_ROUTING`, and `HTTP_OPENAPI` with the `utoipa` feature) and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down; requests still running at `shutdown_timeout` are answered `503`. At most 8,192 connections at once (`max_connections`, `PARTON_HTTP_MAX_CONNECTIONS`), and a connection with no request in flight for 75 s is closed (`idle_timeout`, `PARTON_HTTP_IDLE_TIMEOUT`; never a running request, an event stream or a websocket). Every request carries its `ClientIp`: the peer, or behind `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, or `TRUSTED_PROXIES`) the rightmost `X-Forwarded-For` entry that is not a proxy. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature; `sessions_from_env` reads `PARTON_REDIS_URL`, or `REDIS_URL`), peer addresses (`ConnectInfo`), pluggable error formatting, and more than one server per app (`AxumInstance`). The settings are the `AxumConfig` config section (a bad value fails the load); in production it refuses a session cookie that is not `Secure` and a `/0` trusted proxy block. |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. `OAuthSlice::from_env` reads the provider from `PARTON_OIDC_ISSUER`, `PARTON_OIDC_CLIENT_ID`, `PARTON_OIDC_CLIENT_SECRET` and `PARTON_OIDC_REDIRECT` (the `OIDC_*` names are aliases); in production a plain `http` issuer or redirect off this machine is refused. |
 | [`parton-gqlize`](crates/parton-gqlize) | Serves [gqlize-rs](https://github.com/Azerothian/gqlize-rs) (a wire-compatible Rust port of [gqlize](https://github.com/Azerothian/gqlize), over its model layer [ormize-rs](https://github.com/Azerothian/ormize-rs)) as a slice: `DB_SCHEMA` registers the models' entities, `DB_READY` builds the schema, `HTTP_ROUTES` serves `POST`/`GET`, multipart uploads, GraphiQL and `graphql-transport-ws` subscriptions. Re-exports the `gqlize` crate. |
 | [`parton-static`](crates/parton-static) | A built web app (a folder, such as a `@parton/ui` app's `dist/`) behind every route: files with cache headers (`/assets` immutable), and the folder's `index.html` for page paths (single-page app), never for API paths (`*.api`, `/healthz`, `/metrics`). |
@@ -100,21 +100,22 @@ loaf.shutdown().await?;
 
 | Key | Kind | Owner | Use |
 | --- | --- | --- | --- |
-<<<<<<< HEAD
 | `CONTEXT_CREATE` | `Event<PartonContext, ContextRequest>` | core | fill in a request's site, role and site role |
 | `ROLES` | `Event<Vec<RoleRef>>` | core | append the roles you know (data: the database's) |
 | `DATA_MODELS` | `Event<Models>` | data | add your gqlize models and global hooks |
 | `DATA_MODEL_EXTENSIONS` | `Event<ModelExtensions>` | data | extend any registered model (core or domain) with extra columns, relationships, hooks, methods, or field flags |
 | `TEMPORALIZE_REQUEST` | `Event<Request, RequestInfo>` | temporalize | validate, rewrite or refuse a temporalize request (with the rebuilt `PartonContext` and its origin) |
 | `DB_CONNECTED` | `Signal` | sea-orm | connected, before the schema step (what it needs first: a database extension; `MigrateSlice::before_schema`) |
-=======
 | `DB_MIGRATE` | `Signal` | sea-orm | right after connecting, before `DB_SCHEMA`: run your own migrations (raw SQL, a `MigratorTrait` under an advisory lock) with a `Db` |
->>>>>>> origin/sea-orm-port-gaps
 | `DB_SCHEMA` | `Event<SchemaBuilder>` | sea-orm | `b.register(Entity)`; order doesn't matter (SeaORM sorts foreign keys) |
 | `DB_READY` | `Signal` | sea-orm | seed data after the schema exists |
 | `HTTP_ROUTES` | `Event<Router<Loaf>>` | axum | add routes |
-| `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached) |
+| `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached; runs after route matching) |
+| `HTTP_PRE_ROUTING` | `Event<Router>` | axum | wrap the whole app in middleware that runs *before* route matching (rewrite the URI) |
 | `HTTP_SERVING` | `Signal<SocketAddr>` | axum | the server is accepting connections |
+| `HTTP_OPENAPI` | `Event<OpenApiRouter<Loaf>>` | axum (`utoipa`) | add documented utoipa-axum routes or specs |
+| `HTTP_OPENAPI_DOC` | `Event<OpenApi>` | axum (`utoipa`) | adjust or refuse the merged OpenAPI document |
+| `I::ROUTES`, `I::LAYERS`, `I::PRE_ROUTING`, `I::SERVING` | as above | `AxumSlice<I>` | the same, for an instance declared with `axum_instance!` |
 | `OAUTH_LOGIN` | `Event<AuthUser>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
 | `OAUTH_AUTHENTICATE` | `Event<AuthUser>` | axum-oauth | on every authenticated request (bearer or session): live authz/enrichment, or return an error (`403`) |
 | `TEMPORAL_CONNECTED` | `Signal` | temporal | the client is connected |
@@ -145,6 +146,80 @@ during `INITIALIZE` (so an unreachable Redis fails `start()`) and closes on
 compresses responses the client accepts gzip or brotli for, except
 already-compressed media, archives (`application/zip`), binary streams and
 event streams (`.compression_skip(prefix)` adds more).
+
+### Server options
+
+```rust
+AxumSlice::bind("0.0.0.0:3000")
+    .with_connect_info()                                     // handlers can take ConnectInfo<SocketAddr>
+    .pre_routing(|app| app.layer(from_fn(strip_tenant)))     // runs before route matching
+```
+
+`with_connect_info()` serves with
+`into_make_service_with_connect_info::<SocketAddr>()` (for `bind` and
+`from_listener`), so rate limiters and loggers can read the peer address.
+`build_router` doesn't know the peer: add axum's `MockConnectInfo` layer in
+`oneshot` tests.
+
+In axum, `Router::layer` middleware (`HTTP_LAYERS`) runs after a route has
+been picked, so it can't change which route a request reaches.
+`pre_routing(..)` and the `HTTP_PRE_ROUTING` waterfall wrap an empty router
+whose fallback is the whole app (routes, `HTTP_LAYERS`, sessions); their
+layers run first and can rewrite the URI (strip `/o/<slug>`, say). The
+builder's function is innermost, then each `HTTP_PRE_ROUTING` handler.
+
+### Several servers in one app
+
+`AxumSlice` is the primary instance (slice `axum`, `HTTP_ROUTES`, …). For a
+second port, such as health checks next to the API, declare an instance and
+turn a slice into it with `.instance::<I>()`:
+
+```rust
+axum_instance!(pub struct Health = "health");   // slice "health", events "health:routes", …
+
+Jam::new("app")
+    .slice(AxumSlice::bind("0.0.0.0:8080").with_connect_info())
+    .slice(AxumSlice::bind("0.0.0.0:9000").instance::<Health>())
+    .slice(Probes)
+
+#[slice(name = "probes", depends(AxumSlice::<Health>))]
+impl Probes {
+    #[on(Health::ROUTES)]
+    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> { .. }
+}
+```
+
+Each instance is its own slice type (`AxumSlice<Health>`, found with
+`loaf.get::<AxumSlice<Health>>()` or `Dep<AxumSlice<Health>>`) with its own
+events (`Health::ROUTES`, `LAYERS`, `PRE_ROUTING`, `SERVING`), sessions and
+options, and each drains at the front of `SHUTDOWN`.
+`build_router_for::<Health>(&loaf)` builds its app.
+parton-axum-oauth works with the primary instance.
+
+### OpenAPI (`utoipa` feature)
+
+```rust
+#[on(HTTP_OPENAPI)]   // in any slice
+async fn openapi(self: Arc<Self>, r: OpenApiRouter<Loaf>) -> Result<OpenApiRouter<Loaf>, Error> {
+    Ok(r.routes(routes!(list_todos, create_todo))                       // documented routes
+        .merge(OpenApiRouter::with_openapi(PluginSpec::openapi())))     // or a spec alone
+}
+
+AxumSlice::bind("0.0.0.0:3000")
+    .openapi(ApiDoc::openapi())                 // base document: info, servers, ...
+    .serve_openapi("/api/v1/openapi.json")
+```
+
+With the `utoipa` feature, `HTTP_OPENAPI` (`Event<OpenApiRouter<Loaf>>`)
+lets slices add utoipa-axum routes next to `HTTP_ROUTES`; their routes join
+the app and their paths and schemas are merged into one document, which
+`HTTP_OPENAPI_DOC` (`Event<OpenApi>`) can then adjust or refuse (security
+schemes, duplicate checks). `serve_openapi(path)` serves it as JSON,
+`AxumSlice::openapi_doc()` returns the last one built, and
+`openapi_document(&loaf)` builds it without the app (to write
+`openapi.json` in CI). Clashing routes fail `start()` instead of panicking.
+`parton_axum::{utoipa, utoipa_axum}` are re-exported; instances get
+`I::OPENAPI` / `I::OPENAPI_DOC`.
 
 ### Authentication
 
@@ -263,6 +338,15 @@ are safe, patch markers, versioned workflow types and re-recording with
 - **Errors.** `HttpError: From<sandwich::Error>`: a missing or not-ready
   slice gives `503`, anything else `500`. 5xx bodies are just the status text
   (the details are logged with `tracing`); 4xx bodies carry your message.
+  Responses are plain text unless you set
+  `AxumSlice::error_formatter(|e: ErrorInfo| ..)`, which renders every
+  `HttpError`, `Inject<T>` rejection and parton-axum-oauth rejection
+  (`ErrorInfo { status, code, message, details }`) — for example as a JSON
+  `{code, message, fields?}` envelope. `HttpError::with_code`,
+  `with_details` and `with_header` (kept through formatting, e.g.
+  `Retry-After`) fill it in; your own error types can respond with an
+  `ErrorInfo` to opt in. `OAuthSlice::error_formatter` still overrides it
+  for OAuth errors only.
 - **Schema modes.** `SchemaMode::Apply` (default: create tables, for fresh
   databases), `Sync` (`schema-sync` feature: diff against an existing DB),
   `Migrate` (`migration` feature: `SchemaMode::migrate::<Migrator>()` runs a
@@ -321,15 +405,12 @@ cargo test --workspace                       # Temporal server tests are skipped
 cargo test -p parton-sea-orm --features migration            # SchemaMode::Migrate tests (sqlite)
 TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
   cargo test -p parton-temporal              # with `temporal server start-dev`
-<<<<<<< HEAD
 TEMPORAL_ADDRESS=... TEMPORAL_NAMESPACE=... MAILHOG_SMTP=127.0.0.1:1025 \
   MAILHOG_API=http://127.0.0.1:8025 cargo test -p parton-email   # your own MailHog
-=======
 POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/postgres \
   cargo test -p parton-sea-orm --features postgres,migration   # makes and drops its own databases and roles
 MYSQL_URL=mysql://root:pw@127.0.0.1:3306/mysql \
   cargo test -p parton-sea-orm --features mysql,migration      # makes and drops its own databases
->>>>>>> origin/sea-orm-port-gaps
 REDIS_URL=redis://127.0.0.1:6379/0 \
   cargo test -p parton-axum -p parton-axum-oauth --features parton-axum/redis,parton-axum-oauth/redis
 cargo clippy --workspace --all-targets -- -D warnings

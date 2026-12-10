@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # Server-side sessions in Redis (`AxumSlice::redis_sessions`).
 redis = ["dep:tower-sessions-redis-store"]
+# OpenAPI composition with utoipa-axum (`HTTP_OPENAPI`, `AxumSlice::serve_openapi`).
+utoipa = ["dep:utoipa", "dep:utoipa-axum"]
 
 [dependencies]
 sandwich = { workspace = true }
@@ -18,6 +20,7 @@ parton-config = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
+serde_json = { workspace = true }
 tower-sessions = "0.15"
 tower-http = { version = "0.6", features = ["compression-gzip", "compression-br"] }
 tower-sessions-redis-store = { version = "0.17", optional = true }
@@ -26,15 +29,18 @@ hyper = { version = "1", features = ["server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio", "http1", "http2"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+utoipa = { version = "5", default-features = false, optional = true }
+utoipa-axum = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "io-util", "signal"] }
 flate2 = "1"
 serde_json = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
 axum = { workspace = true, features = ["ws"] }
 tokio-tungstenite = "0.29"
 futures = { workspace = true }
+utoipa = { version = "5", default-features = false, features = ["macros"] }
 
 [lints]
 workspace = true

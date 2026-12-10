@@ -2317,3 +2317,66 @@ async fn other_login_slices_sessions_are_timed_on_the_app_clock() {
     assert_eq!(app.get("/private", &headers).await.status(), 401);
     app.loaf.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn the_axum_slice_error_formatter_renders_oauth_errors() {
+    // No OAuthSlice::error_formatter: the axum slice's formatter renders
+    // OAuth rejections and route errors like every other error.
+    let app = app_with(
+        Idp::start().await,
+        |a| {
+            a.sessions(MemoryStore::default())
+                .error_formatter(|e: parton_axum::ErrorInfo| {
+                    (
+                        e.status,
+                        Json(json!({ "code": e.code, "message": e.message })),
+                    )
+                        .into_response()
+                })
+        },
+        with_login,
+    )
+    .await;
+
+    let missing = app.get("/private", &[]).await;
+    assert_eq!(missing.status(), 401);
+    assert_eq!(missing.headers()[WWW_AUTHENTICATE], "Bearer");
+    let body: Value = missing.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({ "code": "unauthenticated", "message": "authentication required" })
+    );
+
+    let forged = SigningKey::generate().sign(&json!({
+        "iss": app.idp.issuer, "sub": "x", "aud": "my-app", "exp": now() + 300,
+    }));
+    let bad = app
+        .get(
+            "/private",
+            &[("authorization", &format!("Bearer {forged}"))],
+        )
+        .await;
+    assert_eq!(bad.status(), 401);
+    assert_eq!(
+        bad.headers()[WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
+    );
+    let body: Value = bad.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({ "code": "invalid_token", "message": "invalid token" })
+    );
+
+    let user = app.idp.access_token("my-app", 300, &["user"]);
+    let refused = app
+        .get("/admin", &[("authorization", &format!("Bearer {user}"))])
+        .await;
+    assert_eq!(refused.status(), 403);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["code"], "forbidden");
+
+    let bad_cb = app.get("/auth/callback?code=x&state=y", &[]).await;
+    assert_eq!(bad_cb.status(), 400);
+    let body: Value = bad_cb.json().await.unwrap();
+    assert_eq!(body["code"], "bad_request");
+}

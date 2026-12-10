@@ -38,6 +38,8 @@ pub(crate) struct Limits {
     pub max_connections: usize,
     pub idle_timeout: Option<Duration>,
     pub shutdown_timeout: Duration,
+    /// Expose `ConnectInfo<SocketAddr>` to handlers/middleware (`AxumSlice::with_connect_info`).
+    pub connect_info: bool,
 }
 
 /// Serve `app` on `listener` until `stop` fires (or its sender is
@@ -100,6 +102,7 @@ pub(crate) async fn serve(
             peer,
             app.clone(),
             limits.idle_timeout,
+            limits.connect_info,
             closing_rx.clone(),
             deadline_rx.clone(),
         ));
@@ -143,6 +146,7 @@ async fn connection(
     peer: SocketAddr,
     app: Router,
     idle_timeout: Option<Duration>,
+    connect_info: bool,
     mut closing: watch::Receiver<bool>,
     deadline: watch::Receiver<bool>,
 ) {
@@ -155,7 +159,10 @@ async fn connection(
             let mut deadline = deadline.clone();
             async move {
                 let mut req = req.map(Body::new);
-                req.extensions_mut().insert(ConnectInfo(peer));
+                req.extensions_mut().insert(crate::client::PeerAddr(peer));
+                if connect_info {
+                    req.extensions_mut().insert(ConnectInfo(peer));
+                }
                 let res = tokio::select! {
                     res = app.oneshot(req) => match res {
                         Ok(res) => res,

@@ -250,6 +250,12 @@ impl std::fmt::Display for ClientIp {
     }
 }
 
+/// Internal peer-address extension attached by `server::serve` so [`ClientIp`]
+/// always knows the connection's peer even when `AxumSlice::with_connect_info`
+/// is off (and `ConnectInfo<SocketAddr>` is not exposed to handlers).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerAddr(pub(crate) SocketAddr);
+
 impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = Infallible;
 
@@ -257,10 +263,12 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
         if let Some(c) = parts.extensions.get::<ClientIp>() {
             return Ok(c.clone());
         }
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0);
+        let peer = parts.extensions.get::<PeerAddr>().map(|p| p.0).or_else(|| {
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0)
+        });
         Ok(ClientIp(client_address(&[], peer, &parts.headers)))
     }
 }
@@ -271,10 +279,11 @@ pub(crate) fn layer(app: Router, trusted: Arc<[Cidr]>) -> Router {
         move |mut req: Request, next: Next| {
             let trusted = trusted.clone();
             async move {
-                let peer = req
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|c| c.0);
+                let peer = req.extensions().get::<PeerAddr>().map(|p| p.0).or_else(|| {
+                    req.extensions()
+                        .get::<ConnectInfo<SocketAddr>>()
+                        .map(|c| c.0)
+                });
                 let ip = client_address(&trusted, peer, req.headers());
                 req.extensions_mut().insert(ClientIp(ip));
                 let res: Response = next.run(req).await;

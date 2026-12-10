@@ -10,7 +10,9 @@
 //!   runs two waterfalls:
 //!   1. [`HTTP_ROUTES`]: each slice adds routes to a `Router<Loaf>`;
 //!   2. [`HTTP_LAYERS`]: after the `Loaf` is attached as state, each slice can
-//!      wrap the whole app in middleware.
+//!      wrap the whole app in middleware;
+//!   3. [`HTTP_PRE_ROUTING`]: middleware that runs *before* route matching,
+//!      so it can rewrite the request's URI.
 //!
 //!   Then [`HTTP_SERVING`] is emitted with the bound address.
 //! - **`SHUTDOWN`**: the server stops accepting connections and drains
@@ -78,6 +80,14 @@
 //! `PARTON_ENV` fails the load. Set `PARTON_ENV=local` for development (and
 //! `testing` in tests).
 //!
+//! **OpenAPI** (`utoipa` feature): slices add utoipa-axum routes through
+//! `HTTP_OPENAPI`; the app gets one merged document
+//! (`AxumSlice::serve_openapi`, `openapi_document`).
+//!
+//! **More than one server:** [`axum_instance!`] declares another instance
+//! (a health port next to the API); `AxumSlice::bind(..).instance::<I>()`
+//! is its slice, with its own events.
+//!
 //! **Sessions:** [`AxumSlice::sessions`] (any tower-sessions store, such as
 //! [`MemoryStore`]) or, with the `redis` feature,
 //! [`AxumSlice::redis_sessions`]; [`AxumSlice::sessions_from_env`] picks
@@ -136,9 +146,13 @@ mod compression;
 mod config;
 mod error;
 mod extract;
+mod instance;
+#[cfg(feature = "utoipa")]
+mod openapi;
 mod server;
 mod sessions;
 
+use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -156,8 +170,13 @@ pub use config::{
     AxumConfig, DEFAULT_ADDR, ENV_ADDR, ENV_ADDR_FALLBACK, ENV_IDLE_TIMEOUT, ENV_MAX_CONNECTIONS,
     ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK, ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK,
 };
-pub use error::HttpError;
+pub use error::{default_code, format_errors, ErrorFormatter, ErrorInfo, HttpError};
 pub use extract::{Inject, InjectRejection};
+#[doc(hidden)]
+pub use instance::__private;
+pub use instance::{AxumInstance, Primary};
+#[cfg(feature = "utoipa")]
+pub use openapi::{openapi_document, openapi_document_for, HTTP_OPENAPI, HTTP_OPENAPI_DOC};
 pub use sandwich::FromCall;
 pub use server::DRAIN_GRACE;
 #[cfg(feature = "redis")]
@@ -168,8 +187,12 @@ pub use tower_sessions::{self, Expiry, MemoryStore, Session, SessionManagerLayer
 /// The Redis session store and its client (`fred`), with the `redis` feature.
 #[cfg(feature = "redis")]
 pub use tower_sessions_redis_store as redis_store;
+/// utoipa and utoipa-axum, re-exported (`utoipa` feature) so apps and
+/// slices use the same versions.
+#[cfg(feature = "utoipa")]
+pub use {utoipa, utoipa_axum};
 
-/// The slice name.
+/// The slice name (of the [`Primary`] instance).
 pub const NAME: &str = "axum";
 
 /// Waterfall: each slice adds its routes and returns the router. The router
@@ -182,6 +205,18 @@ pub const HTTP_ROUTES: Event<Router<Loaf>> = Event::new("axum:routes");
 /// route, whichever slice added it. The first slice in the chain is the
 /// innermost layer.
 pub const HTTP_LAYERS: Event<Router> = Event::new("axum:layers");
+
+/// Waterfall, last: wrap the whole app in middleware that runs **before**
+/// route matching (`router.layer(..)`), so it can rewrite the URI, for
+/// example to strip a `/o/<tenant>` prefix. The router each handler gets has
+/// no routes of its own: the app (routes, [`HTTP_LAYERS`], sessions) is its
+/// fallback service, which matches routes against the URI as these layers
+/// left it. [`AxumSlice::pre_routing`] runs first, then the slices in order:
+/// the last slice in the chain is the outermost layer.
+///
+/// [`HTTP_LAYERS`] middleware can't do this: in axum, `Router::layer` runs
+/// after the route has been picked.
+pub const HTTP_PRE_ROUTING: Event<Router> = Event::new("axum:pre-routing");
 
 /// Emitted once the server is accepting connections, with its address.
 pub const HTTP_SERVING: Signal<SocketAddr> = Signal::new("axum:serving");
@@ -225,7 +260,13 @@ struct Running {
 
 /// The slice. Build it with [`AxumSlice::bind`] or
 /// [`AxumSlice::from_listener`] and add it to the `Jam`.
-pub struct AxumSlice {
+///
+/// `AxumSlice` is the [`Primary`] instance: slice `axum`, [`HTTP_ROUTES`] and
+/// friends. For a second server in the same app (a health port next to the
+/// API), declare an instance with [`axum_instance!`] and add
+/// `AxumSlice::bind(..).instance::<Health>()`: it is a different slice type,
+/// named after the instance, with its own events, sessions and options.
+pub struct AxumSlice<I = Primary> {
     bind: Bind,
     shutdown_timeout: Duration,
     listener: Mutex<Option<TcpListener>>,
@@ -241,13 +282,15 @@ pub struct AxumSlice {
     /// The session cookie's `Secure`, when the slice knows it (`None`: a
     /// `configure` function the app wrote, or no sessions).
     cookie_secure: Option<bool>,
+    connect_info: bool,
+    pre_routing: Option<WrapRouter>,
+    error_formatter: Option<ErrorFormatter>,
+    #[cfg(feature = "utoipa")]
+    openapi: openapi::OpenApiOptions,
+    _instance: PhantomData<fn() -> I>,
 }
 
-#[slice(
-    name = NAME,
-    sections(AxumConfig),
-    allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_SERVING)
-)]
+type WrapRouter = Arc<dyn Fn(Router) -> Router + Send + Sync>;
 impl AxumSlice {
     /// Serve on `addr` (`"0.0.0.0:8080"`, `"localhost:3000"`; port `0` picks
     /// a free port, see [`AxumSlice::local_addr`]). The address is bound
@@ -269,7 +312,14 @@ impl AxumSlice {
     pub fn from_listener(listener: std::net::TcpListener) -> Self {
         Self::with(Bind::Std(Mutex::new(Some(listener))))
     }
+}
 
+#[slice(
+    name = I::NAME,
+    sections(AxumConfig),
+    allow(I::ROUTES, I::LAYERS, I::PRE_ROUTING, I::SERVING)
+)]
+impl<I: AxumInstance> AxumSlice<I> {
     fn with(bind: Bind) -> Self {
         AxumSlice {
             bind,
@@ -285,7 +335,102 @@ impl AxumSlice {
             idle_timeout: None,
             settings: Mutex::new(None),
             cookie_secure: None,
+            connect_info: false,
+            pre_routing: None,
+            error_formatter: None,
+            #[cfg(feature = "utoipa")]
+            openapi: Default::default(),
+            _instance: PhantomData,
         }
+    }
+
+    /// Declares this instance's OpenAPI events (`utoipa` feature).
+    #[register]
+    fn register_openapi(&self, r: &mut sandwich::Registrar<Self>) {
+        #[cfg(feature = "utoipa")]
+        r.allow(I::OPENAPI).allow(I::OPENAPI_DOC);
+        #[cfg(not(feature = "utoipa"))]
+        let _ = r;
+    }
+
+    /// The document [`HTTP_OPENAPI`] starts from (`utoipa` feature): its
+    /// `info`, `servers`, components and paths are kept, and the slices'
+    /// routes are merged into it. Without it, the document starts empty.
+    ///
+    /// ```no_run
+    /// # use parton_axum::AxumSlice;
+    /// use parton_axum::utoipa::OpenApi;
+    ///
+    /// #[derive(OpenApi)]
+    /// #[openapi(info(title = "My API", version = "1.0.0"))]
+    /// struct ApiDoc;
+    ///
+    /// let axum = AxumSlice::bind("0.0.0.0:3000")
+    ///     .openapi(ApiDoc::openapi())
+    ///     .serve_openapi("/api/v1/openapi.json");
+    /// ```
+    #[cfg(feature = "utoipa")]
+    pub fn openapi(mut self, base: utoipa::openapi::OpenApi) -> Self {
+        self.openapi.base = Some(base);
+        self
+    }
+
+    /// Serve the merged OpenAPI document as JSON at `path` (`utoipa`
+    /// feature).
+    #[cfg(feature = "utoipa")]
+    pub fn serve_openapi(mut self, path: impl Into<String>) -> Self {
+        self.openapi.serve_at = Some(path.into());
+        self
+    }
+
+    /// The OpenAPI document of the app last built (by `READY` or
+    /// [`build_router_for`]), `None` before (`utoipa` feature).
+    #[cfg(feature = "utoipa")]
+    pub fn openapi_doc(&self) -> Option<utoipa::openapi::OpenApi> {
+        lock(&self.openapi.last).clone()
+    }
+
+    /// Make this the server of instance `J` (declared with
+    /// [`axum_instance!`]), keeping every option set so far. The slice is
+    /// then named `J::NAME`, builds its app from `J::ROUTES`, `J::LAYERS` and
+    /// `J::PRE_ROUTING`, and is found with `loaf.get::<AxumSlice<J>>()` or
+    /// `Dep<AxumSlice<J>>`.
+    ///
+    /// ```no_run
+    /// use parton_axum::{axum_instance, AxumSlice};
+    ///
+    /// axum_instance!(pub struct Health = "health");
+    ///
+    /// let api = AxumSlice::bind("0.0.0.0:8080");
+    /// let health = AxumSlice::bind("0.0.0.0:9000").instance::<Health>();
+    /// ```
+    pub fn instance<J: AxumInstance>(self) -> AxumSlice<J> {
+        AxumSlice {
+            bind: self.bind,
+            shutdown_timeout: self.shutdown_timeout,
+            listener: self.listener,
+            local_addr: self.local_addr,
+            running: self.running,
+            drain_registered: self.drain_registered,
+            sessions: self.sessions,
+            compression: self.compression,
+            trusted_proxies: self.trusted_proxies,
+            max_connections: self.max_connections,
+            idle_timeout: self.idle_timeout,
+            settings: self.settings,
+            cookie_secure: self.cookie_secure,
+            connect_info: self.connect_info,
+            pre_routing: self.pre_routing,
+            error_formatter: self.error_formatter,
+            #[cfg(feature = "utoipa")]
+            openapi: self.openapi,
+            _instance: PhantomData,
+        }
+    }
+
+    /// The instance's slice name (`"axum"` for [`Primary`]).
+    pub fn instance_name(&self) -> &'static str {
+        I::NAME
     }
 
     /// The proxies (address blocks: only the proxies' own, since a client
@@ -441,6 +586,73 @@ impl AxumSlice {
         me
     }
 
+    /// Render errors with `formatter` instead of as plain text: every
+    /// [`HttpError`], [`InjectRejection`], parton-axum-oauth rejection and
+    /// other [`ErrorInfo`] response, from any route or middleware. Headers
+    /// such as `WWW-Authenticate` or `Retry-After` are kept.
+    ///
+    /// ```no_run
+    /// # use parton_axum::{AxumSlice, ErrorInfo};
+    /// use axum::{response::IntoResponse, Json};
+    ///
+    /// let axum = AxumSlice::bind("0.0.0.0:3000").error_formatter(|e: ErrorInfo| {
+    ///     let mut body = serde_json::json!({ "code": e.code, "message": e.message });
+    ///     if let Some(fields) = e.details {
+    ///         body["fields"] = fields;
+    ///     }
+    ///     (e.status, Json(body)).into_response()
+    /// });
+    /// ```
+    pub fn error_formatter<F>(mut self, formatter: F) -> Self
+    where
+        F: Fn(ErrorInfo) -> axum::response::Response + Send + Sync + 'static,
+    {
+        self.error_formatter = Some(Arc::new(formatter));
+        self
+    }
+
+    /// Wrap the app in middleware that runs before route matching, like an
+    /// [`HTTP_PRE_ROUTING`] handler that runs first (innermost). Calling it
+    /// again replaces the earlier function.
+    ///
+    /// ```no_run
+    /// # use parton_axum::AxumSlice;
+    /// use axum::{extract::Request, middleware::{self, Next}};
+    ///
+    /// async fn strip_tenant(mut req: Request, next: Next) -> axum::response::Response {
+    ///     // rewrite req.uri_mut() here; the routes see the new path
+    ///     next.run(req).await
+    /// }
+    ///
+    /// let axum = AxumSlice::bind("0.0.0.0:3000")
+    ///     .pre_routing(|app| app.layer(middleware::from_fn(strip_tenant)));
+    /// ```
+    pub fn pre_routing<F>(mut self, wrap: F) -> Self
+    where
+        F: Fn(Router) -> Router + Send + Sync + 'static,
+    {
+        self.pre_routing = Some(Arc::new(wrap));
+        self
+    }
+
+    /// Serve with the peer's address, so handlers and middleware can take
+    /// [`ConnectInfo<SocketAddr>`](axum::extract::ConnectInfo) (for rate
+    /// limits or logging). Works with [`AxumSlice::bind`] and
+    /// [`AxumSlice::from_listener`]. Off by default.
+    ///
+    /// [`build_router`] doesn't know the peer; in tests that call the router
+    /// directly, add [`MockConnectInfo`](axum::extract::connect_info::MockConnectInfo)
+    /// as a layer.
+    pub fn with_connect_info(mut self) -> Self {
+        self.connect_info = true;
+        self
+    }
+
+    /// Whether [`AxumSlice::with_connect_info`] is on.
+    pub fn connect_info_enabled(&self) -> bool {
+        self.connect_info
+    }
+
     /// Server-side sessions in `store`: handlers take a [`Session`]
     /// extractor. The layer wraps every route and every [`HTTP_LAYERS`]
     /// middleware. The cookie defaults are [`default_session_layer`]'s.
@@ -537,9 +749,16 @@ impl AxumSlice {
         match tokio::time::timeout(backstop, &mut task).await {
             Ok(Ok(result)) => result.handler_err(),
             Ok(Err(join)) if join.is_cancelled() => Ok(()),
-            Ok(Err(join)) => Err(Error::msg(format!("the axum server task failed: {join}"))),
+            Ok(Err(join)) => Err(Error::msg(format!(
+                "the {} server task failed: {join}",
+                I::NAME
+            ))),
             Err(_elapsed) => {
-                tracing::warn!("axum: the server did not stop in time; aborting it");
+                tracing::warn!(
+                    instance = I::NAME,
+                    timeout = ?self.shutdown_timeout,
+                    "axum: the server did not stop in time; aborting it"
+                );
                 task.abort();
                 Ok(())
             }
@@ -581,7 +800,7 @@ impl AxumSlice {
             .collect();
         let insecure_cookie = self.cookie_secure == Some(false);
         let memory_sessions = from_env && config.redis_url.is_none();
-        parton_config::check(&loaf, NAME, move |c| {
+        parton_config::check(&loaf, I::NAME, move |c| {
             if insecure_cookie {
                 c.refuse(
                     "SessionCookie::secure",
@@ -625,9 +844,9 @@ impl AxumSlice {
                 TcpListener::bind(addr).await.handler_err()?
             }
             Bind::Std(std) => {
-                let std = lock(std)
-                    .take()
-                    .ok_or_else(|| Error::NotReady("the axum listener (already used)".into()))?;
+                let std = lock(std).take().ok_or_else(|| {
+                    Error::NotReady(format!("the {} listener (already used)", I::NAME))
+                })?;
                 std.set_nonblocking(true).handler_err()?;
                 TcpListener::from_std(std).handler_err()?
             }
@@ -644,7 +863,8 @@ impl AxumSlice {
         // the chain runs before all of them.
         if !self.drain_registered.swap(true, Ordering::SeqCst) {
             let me = Arc::downgrade(&self);
-            loaf.unshift_signal(events::SHUTDOWN, "axum:drain", move |_cx| {
+            let label = format!("{}:drain", I::NAME);
+            loaf.unshift_signal(events::SHUTDOWN, &label, move |_cx| {
                 let me = me.upgrade();
                 async move {
                     match me {
@@ -659,10 +879,10 @@ impl AxumSlice {
 
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let app = build_router(&loaf).await?;
+        let app = build_router_for::<I>(&loaf).await?;
         let listener = lock(&self.listener)
             .take()
-            .ok_or_else(|| Error::NotReady("the axum listener".into()))?;
+            .ok_or_else(|| Error::NotReady(format!("the {} listener", I::NAME)))?;
         let addr = listener.local_addr().handler_err()?;
 
         let settings = self.settings();
@@ -670,19 +890,20 @@ impl AxumSlice {
             max_connections: settings.max_connections,
             idle_timeout: settings.idle_timeout,
             shutdown_timeout: self.shutdown_timeout,
+            connect_info: self.connect_info,
         };
         let (stop, stopped) = oneshot::channel::<()>();
-        // the peer address is a request extension (`ConnectInfo<SocketAddr>`)
         let task = tokio::spawn(server::serve(listener, app, limits, stopped));
         *lock(&self.running) = Some(Running { stop, task });
         tracing::info!(
+            instance = I::NAME,
             %addr,
             max_connections = limits.max_connections,
             idle_timeout = ?limits.idle_timeout,
             trusted_proxies = settings.trusted_proxies.len(),
             "axum: serving"
         );
-        loaf.emit(HTTP_SERVING, addr).await
+        loaf.emit(I::SERVING, addr).await
     }
 
     /// Stops the server if the drain handler was removed (`loaf.clear`),
@@ -697,33 +918,57 @@ impl AxumSlice {
 }
 
 /// Build the app the way `READY` does, without serving it: run
-/// [`HTTP_ROUTES`], attach the `Loaf` as state, run [`HTTP_LAYERS`], then
-/// wrap everything in the session layer if sessions are configured (a Redis
-/// store only after `INITIALIZE` has connected it), and that in the
-/// compression layer if [`AxumSlice::compression`] is on, and that in the
-/// layer that gives every request its [`ClientIp`].
+/// [`HTTP_ROUTES`] (and with the `utoipa` feature, `HTTP_OPENAPI` and
+/// `HTTP_OPENAPI_DOC`, merging the documented routes), attach the `Loaf` as
+/// state, run [`HTTP_LAYERS`], wrap everything in the session layer if
+/// sessions are configured (a Redis store only after `INITIALIZE` has
+/// connected it) and the compression layer if [`AxumSlice::compression`] is
+/// on, then make that the fallback of an empty router and run
+/// [`AxumSlice::pre_routing`] and [`HTTP_PRE_ROUTING`] on it. Next, the
+/// [`AxumSlice::error_formatter`] (if any) renders errors from every layer,
+/// and the outermost layer attaches [`ClientIp`].
 ///
 /// Useful in tests (`tower::ServiceExt::oneshot`) or to serve the app
-/// yourself.
+/// yourself. For another instance, use [`build_router_for`].
 pub async fn build_router(loaf: &Loaf) -> Result<Router, Error> {
-    let routes = loaf.execute(HTTP_ROUTES, Router::new(), ()).await?;
+    build_router_for::<Primary>(loaf).await
+}
+
+/// [`build_router`] for the server of instance `I`: its own events
+/// (`I::ROUTES`, `I::LAYERS`, `I::PRE_ROUTING`) and the options of the
+/// loaded `AxumSlice<I>`.
+pub async fn build_router_for<I: AxumInstance>(loaf: &Loaf) -> Result<Router, Error> {
+    let routes = loaf.execute(I::ROUTES, Router::new(), ()).await?;
+    #[cfg(feature = "utoipa")]
+    let routes = openapi::merge::<I>(loaf, routes).await?;
     let app = routes.with_state(loaf.clone());
-    let app = loaf.execute(HTTP_LAYERS, app, ()).await?;
-    let me = loaf.get::<AxumSlice>();
-    let sessions = me.as_ref().and_then(|a| a.sessions.current());
-    let app = match sessions {
+    let app = loaf.execute(I::LAYERS, app, ()).await?;
+    let slice = loaf.get::<AxumSlice<I>>();
+    let app = match slice.as_ref().and_then(|a| a.sessions.current()) {
         Some(apply) => apply(app),
         None => app,
     };
-    let app = match me.as_ref().and_then(|a| a.compression.as_ref()) {
+    let app = match slice.as_ref().and_then(|a| a.compression.as_ref()) {
         Some(c) => c.apply(app),
         None => app,
     };
-    let trusted = me
+    // An empty router with the app as its fallback: layers on it run before
+    // the app matches a route, so they can rewrite the URI.
+    let outer = Router::new().fallback_service(app);
+    let outer = match slice.as_ref().and_then(|a| a.pre_routing.clone()) {
+        Some(wrap) => wrap(outer),
+        None => outer,
+    };
+    let outer = loaf.execute(I::PRE_ROUTING, outer, ()).await?;
+    let outer = match slice.as_ref().and_then(|a| a.error_formatter.clone()) {
+        Some(formatter) => format_errors(outer, formatter),
+        None => outer,
+    };
+    let trusted = slice
         .as_ref()
         .map(|a| a.settings().trusted_proxies)
         .unwrap_or_else(|| Vec::new().into());
-    Ok(client::layer(app, trusted))
+    Ok(client::layer(outer, trusted))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

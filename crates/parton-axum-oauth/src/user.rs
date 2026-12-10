@@ -317,8 +317,10 @@ impl IntoResponse for AuthRejection {
         match self.into_oauth_error() {
             Err(response) => response,
             Ok(err) => {
-                let mut res = (err.status, err.message).into_response();
-                if let Some(c) = err.www_authenticate {
+                let www_authenticate = err.www_authenticate;
+                // tagged, so the axum slice's error formatter can render it
+                let mut res = parton_axum::ErrorInfo::from(err).into_response();
+                if let Some(c) = www_authenticate {
                     res.headers_mut()
                         .insert(WWW_AUTHENTICATE, HeaderValue::from_static(c));
                 }
