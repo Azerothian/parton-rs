@@ -234,7 +234,7 @@ type ConnectFn = dyn Fn() -> ConnectFuture + Send + Sync;
 
 enum Source {
     /// Explicit [`ConnectOptions`] (`SeaOrmSlice::new` / `from_url`).
-    Options(ConnectOptions),
+    Options(Box<ConnectOptions>),
     /// [`SeaOrmSlice::from_env`]: resolved at `LOAD` into `resolved`.
     Env,
     /// Caller-supplied connector (`SeaOrmSlice::from_connector` / `from_pool`).
@@ -274,7 +274,7 @@ impl SeaOrmSlice {
     /// A slice that connects with `opts` during `INITIALIZE`.
     pub fn new(opts: impl Into<ConnectOptions>) -> Self {
         SeaOrmSlice {
-            source: Source::Options(opts.into()),
+            source: Source::Options(Box::new(opts.into())),
             resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
@@ -462,7 +462,7 @@ impl SeaOrmSlice {
     /// `LOAD`.
     fn options(&self) -> Result<ConnectOptions, Error> {
         if let Source::Options(o) = &self.source {
-            return Ok(o.clone());
+            return Ok((**o).clone());
         }
         self.resolved
             .lock()
