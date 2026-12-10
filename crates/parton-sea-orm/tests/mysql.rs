@@ -1,9 +1,10 @@
 //! `from_connector` / `from_pool` and the raw pool with MySQL, and the
 //! migrations on MySQL.
 //!
-//! Needs the `mysql` feature (and `migration` for the migrate tests) and
-//! `MYSQL_URL` (a login that may create databases); skipped without them.
-//! Each test makes its own database and drops it at the end.
+//! Needs the `mysql` feature (and `migration`, on by default, for the
+//! migrate tests) and `MYSQL_URL` (a login that may create databases);
+//! skipped without them. Each test makes its own database and drops it at
+//! the end.
 #![cfg(feature = "mysql")]
 
 use std::sync::Arc;
