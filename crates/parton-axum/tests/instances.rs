@@ -29,7 +29,7 @@ struct Probes {
     stopped_at_shutdown: Mutex<Option<(bool, bool)>>,
 }
 
-#[slice(name = "probes", depends(AxumSlice, AxumSlice::<Health>))]
+#[slice(name = "probes", depends(AxumSlice, AxumSlice<Health>))]
 impl Probes {
     #[on(HTTP_ROUTES)]
     async fn api(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {

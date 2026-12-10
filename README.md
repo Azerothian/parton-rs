@@ -40,8 +40,9 @@ change to check when you move the `rev` forward.
 | [`library-graphql`](examples/library-graphql) | Example: a gqlize GraphQL API (authors and books) with GraphiQL and a row scope from a request header. |
 | [`@parton/ui`](packages/ui) | The React client (TypeScript): the caller's role's JTD from `/gqljdt.api`, pages from `getPage` rendered with the app's layouts and sublayouts, GraphQL at `/graphql.api`, the signed-in user from `getCurrentUser`, login / logout and forgot / reset password at `/auth.api`. Both sides of the wire live in this repository. |
 
-sandwich is pinned to commit `c179d64` (tokio-based handlers, typed config sections, `.env`
-files, aliases, field metadata and the `testing` harness) in the workspace `Cargo.toml`; crates' tests take `features = ["testing"]`
+sandwich is pinned to commit `bbce342` (tokio-based handlers, typed config sections, `.env`
+files, aliases, field metadata, the `testing` harness, health checks, degraded starts and
+shutdown deadlines) in the workspace `Cargo.toml`; crates' tests take `features = ["testing"]`
 as a dev-dependency only.
 temporalize-rs is pinned by `rev` there too, on the same ormize rev as gqlize.
 gqlize-rs (`1183772`), ormize-rs (`760ad2c`, through gqlize) and
@@ -182,7 +183,7 @@ Jam::new("app")
     .slice(AxumSlice::bind("0.0.0.0:9000").instance::<Health>())
     .slice(Probes)
 
-#[slice(name = "probes", depends(AxumSlice::<Health>))]
+#[slice(name = "probes", depends(AxumSlice<Health>))]
 impl Probes {
     #[on(Health::ROUTES)]
     async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> { .. }

@@ -52,8 +52,8 @@ impl AxumInstance for Primary {
 /// `<name>:serving` (and with the `utoipa` feature `<name>:openapi` and
 /// `<name>:openapi-doc`). The events are also inherent constants
 /// (`Health::ROUTES`), so `#[on(Health::ROUTES)]` works without importing
-/// [`AxumInstance`]. In `#[slice(depends(..))]`, write the slice type with a
-/// turbofish: `AxumSlice::<Health>`.
+/// [`AxumInstance`]. In `#[slice(depends(..))]`, write the slice type as
+/// usual: `AxumSlice<Health>`.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -68,7 +68,7 @@ impl AxumInstance for Primary {
 ///
 /// struct Probes;
 ///
-/// #[slice(name = "probes", depends(AxumSlice::<Health>))]
+/// #[slice(name = "probes", depends(AxumSlice<Health>))]
 /// impl Probes {
 ///     #[on(Health::ROUTES)]
 ///     async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {

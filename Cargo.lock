@@ -4995,7 +4995,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "sandwich"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/sandwich-rs?rev=c179d64b14b7b5d086c3796f385ef58e56957ec2#c179d64b14b7b5d086c3796f385ef58e56957ec2"
+source = "git+https://github.com/Azerothian/sandwich-rs?rev=bbce342983a0f3fd948a287742802125b824edad#bbce342983a0f3fd948a287742802125b824edad"
 dependencies = [
  "dotenvy",
  "sandwich-macros",
@@ -5005,7 +5005,7 @@ dependencies = [
 [[package]]
 name = "sandwich-macros"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/sandwich-rs?rev=c179d64b14b7b5d086c3796f385ef58e56957ec2#c179d64b14b7b5d086c3796f385ef58e56957ec2"
+source = "git+https://github.com/Azerothian/sandwich-rs?rev=bbce342983a0f3fd948a287742802125b824edad#bbce342983a0f3fd948a287742802125b824edad"
 dependencies = [
  "proc-macro2",
  "quote",

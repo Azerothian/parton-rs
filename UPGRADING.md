@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [sandwich `bbce342`: generic `depends`, health checks, degraded starts, shutdown deadlines (bump-sandwich-bbce342)](#sandwich-bbce342-generic-depends-health-checks-degraded-starts-shutdown-deadlines-bump-sandwich-bbce342)
 - [parton-temporal: runtime options retry, poll tracking, health check with lazy_connect (temporal-readiness-polls)](#parton-temporal-runtime-options-retry-poll-tracking-health-check-with-lazy_connect-temporal-readiness-polls)
 - [`config example` names the program (cli-example-name)](#config-example-names-the-program-cli-example-name)
 - [Startup DDL: parts by their own SQL, held workers, backoff (snp-support)](#startup-ddl-parts-by-their-own-sql-held-workers-backoff-snp-support)
@@ -26,6 +27,33 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## sandwich `bbce342`: generic `depends`, health checks, degraded starts, shutdown deadlines (bump-sandwich-bbce342)
+
+Pull request: see `main` (branch `bump-sandwich-bbce342`).
+
+**What changed.** The workspace pins sandwich at `bbce342` (was `c179d64`).
+Everything new in sandwich is additive and opt-in:
+
+- `#[slice(depends(AxumSlice<Health>))]` now parses, so the turbofish
+  (`AxumSlice::<Health>`) is no longer needed. The turbofish still works.
+- Slices can declare readiness / liveness checks (`r.readiness(..)`), and
+  `loaf.readiness()` / `liveness()` / `probe_within(..)` evaluate them.
+- `#[slice(degradable)]` or `Error::degraded(reason)` lets `start()` go on
+  without a slice; `loaf.degraded()` and `loaf.load_failures()` say why.
+- `loaf.shutdown_with_timeout(grace)`, `shutdown_until(stop)`,
+  `abort_shutdown()` and `loaf.phase()`.
+- `sandwich::Error` has a new variant, `Degraded(String)`. The enum is
+  `#[non_exhaustive]`, so matches already need a `_` arm.
+
+**Who is affected.** Apps that pin sandwich themselves should move to the
+same `rev`, or Cargo will build two copies. Nothing else changes for
+existing code.
+
+**What to do.** Bump your own sandwich `rev` to `bbce342` if you pin it, and
+optionally drop the turbofish in `depends(..)`.
 
 ---
 
