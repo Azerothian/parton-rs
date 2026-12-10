@@ -17,6 +17,7 @@ replay = []
 sandwich = { workspace = true }
 temporalio-sdk = { workspace = true }
 temporalio-client = { workspace = true }
+# TelemetryOptions, for RuntimeOptions
 temporalio-common = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
@@ -32,7 +33,6 @@ parton-temporal = { path = ".", features = ["replay"] }
 # `#[workflow]` / `#[activities]` expand to paths in these crates
 temporalio-macros = { workspace = true }
 temporalio-workflow = { workspace = true }
-temporalio-common = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
