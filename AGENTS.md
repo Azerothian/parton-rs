@@ -52,6 +52,10 @@ The parton development skill lives under `skills/parton/`.
 - The pin has since moved to `c179d64` (`.env` files through the `dotenv`
   feature, variable aliases, field metadata and the `Loaf::sections`
   registry the `parton-cli config` commands read).
+- Then to `bbce342`: generic types in `#[slice(depends(..))]` (write
+  `AxumSlice<Health>`, not `AxumSlice::<Health>`), readiness and liveness
+  checks, opt-in degraded starts, `shutdown_with_timeout` /
+  `abort_shutdown` and `Loaf::phase`.
 - A slice's `from_env()` reads its section from the jam at `LOAD` (the
   process, a `.env` file, `Jam::with_env`), and a missing required value
   fails that slice's load naming the `PARTON_*` variable; `new(..)` never
