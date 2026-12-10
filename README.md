@@ -205,6 +205,8 @@ TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
   cargo test -p parton-temporal              # with `temporal server start-dev`
 POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/postgres \
   cargo test -p parton-sea-orm --features postgres,migration   # makes and drops its own databases and roles
+MYSQL_URL=mysql://root:pw@127.0.0.1:3306/mysql \
+  cargo test -p parton-sea-orm --features mysql,migration      # makes and drops its own databases
 REDIS_URL=redis://127.0.0.1:6379/0 \
   cargo test -p parton-axum -p parton-axum-oauth --features parton-axum/redis,parton-axum-oauth/redis
 cargo clippy --workspace --all-targets -- -D warnings
