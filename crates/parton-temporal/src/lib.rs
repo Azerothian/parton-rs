@@ -62,6 +62,19 @@
 //! Temporal workflows are `!Send` (the SDK runs them on a `LocalSet`), so
 //! each worker runs on a tokio blocking thread that drives it with the
 //! current runtime's handle. Use a **multi-thread** tokio runtime.
+//!
+//! The workers share one SDK [`Runtime`], made on the current tokio runtime
+//! when the first worker starts. Give it [`RuntimeOptions`] with
+//! [`TemporalSlice::runtime_options`], for example to feed the SDK's worker
+//! metrics to your own meter:
+//!
+//! ```ignore
+//! let options = RuntimeOptions::builder()
+//!     .telemetry_options(TelemetryOptions::builder().metrics(meter).build())
+//!     .build()
+//!     .map_err(Error::msg)?;
+//! TemporalSlice::from_env()?.worker("orders").runtime_options(options)
+//! ```
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +88,8 @@ use tokio::task::JoinHandle;
 pub use temporalio_client::{
     self as client, Client, ClientOptions, Connection, ConnectionOptions, Url,
 };
+pub use temporalio_common::telemetry::TelemetryOptions;
+pub use temporalio_sdk::runtime::RuntimeOptions;
 pub use temporalio_sdk::{self as sdk, Runtime, Worker, WorkerOptions};
 
 /// The slice name.
@@ -111,6 +126,8 @@ pub struct TemporalSlice {
     client_options: ClientOptions,
     task_queues: Vec<String>,
     shutdown_timeout: Duration,
+    /// Taken when the runtime is made (`RuntimeOptions` isn't `Clone`).
+    runtime_options: Mutex<Option<RuntimeOptions>>,
     client: Mutex<Option<Client>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     workers: Mutex<Vec<RunningWorker>>,
@@ -126,6 +143,7 @@ impl TemporalSlice {
             client_options,
             task_queues: Vec::new(),
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            runtime_options: Mutex::new(None),
             client: Mutex::new(None),
             runtime: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
@@ -175,6 +193,18 @@ impl TemporalSlice {
     /// finish in the background, and a warning is logged.
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = timeout;
+        self
+    }
+
+    /// Options for the SDK [`Runtime`] the workers share, for example
+    /// [`TelemetryOptions`] with your metrics meter. The default is
+    /// `RuntimeOptions::default()`. The runtime is made once, when the first
+    /// worker starts, and kept across restarts.
+    ///
+    /// The client's own request metrics are set on the [`ConnectionOptions`]
+    /// (`metrics_meter`) given to [`TemporalSlice::new`].
+    pub fn runtime_options(self, options: RuntimeOptions) -> Self {
+        *lock(&self.runtime_options) = Some(options);
         self
     }
 
@@ -321,7 +351,8 @@ impl TemporalSlice {
         if let Some(rt) = &*rt {
             return Ok(rt.clone());
         }
-        let created = Arc::new(Runtime::from_current_tokio(Default::default()).handler_err()?);
+        let options = lock(&self.runtime_options).take().unwrap_or_default();
+        let created = Arc::new(Runtime::from_current_tokio(options).handler_err()?);
         *rt = Some(created.clone());
         Ok(created)
     }

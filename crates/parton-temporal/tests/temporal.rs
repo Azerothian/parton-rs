@@ -14,11 +14,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use parton_temporal::{
-    TemporalClient, TemporalConnection, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED,
-    TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
+    RuntimeOptions, TelemetryOptions, TemporalClient, TemporalConnection, TemporalSlice,
+    WorkerOptions, TEMPORAL_CONNECTED, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
 };
 use sandwich::{events, slice, Dep, Error, Jam, LoadError, Loaf, ResultExt};
 use temporalio_client::{NamespacedClient, WorkflowGetResultOptions, WorkflowStartOptions};
+use temporalio_common::telemetry::metrics::{
+    CoreMeter, Counter, Gauge, GaugeF64, Histogram, HistogramDuration, HistogramF64,
+    MetricAttributes, MetricParameters, NewAttributes, NoOpCoreMeter, UpDownCounter,
+};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::{ActivityOptions, WorkflowContext, WorkflowContextView, WorkflowResult};
@@ -392,4 +396,120 @@ async fn client_parameter_is_not_ready_before_start() {
         <TemporalConnection as sandwich::FromCall<()>>::from_call(&loaf, &Arc::new(())),
         Err(Error::NotReady(_))
     ));
+}
+
+// ----- runtime options ------------------------------------------------------------
+
+/// A meter that records the names of the instruments the SDK makes, and
+/// otherwise discards everything.
+#[derive(Debug, Default)]
+struct RecordingMeter {
+    names: Mutex<Vec<String>>,
+}
+
+impl RecordingMeter {
+    fn saw(&self, p: &MetricParameters) {
+        self.names.lock().unwrap().push(p.name.to_string());
+    }
+}
+
+impl CoreMeter for RecordingMeter {
+    fn new_attributes(&self, attribs: NewAttributes) -> MetricAttributes {
+        NoOpCoreMeter.new_attributes(attribs)
+    }
+    fn extend_attributes(
+        &self,
+        existing: MetricAttributes,
+        attribs: NewAttributes,
+    ) -> MetricAttributes {
+        NoOpCoreMeter.extend_attributes(existing, attribs)
+    }
+    fn counter(&self, p: MetricParameters) -> Counter {
+        self.saw(&p);
+        NoOpCoreMeter.counter(p)
+    }
+    fn histogram(&self, p: MetricParameters) -> Histogram {
+        self.saw(&p);
+        NoOpCoreMeter.histogram(p)
+    }
+    fn histogram_f64(&self, p: MetricParameters) -> HistogramF64 {
+        self.saw(&p);
+        NoOpCoreMeter.histogram_f64(p)
+    }
+    fn histogram_duration(&self, p: MetricParameters) -> HistogramDuration {
+        self.saw(&p);
+        NoOpCoreMeter.histogram_duration(p)
+    }
+    fn gauge(&self, p: MetricParameters) -> Gauge {
+        self.saw(&p);
+        NoOpCoreMeter.gauge(p)
+    }
+    fn gauge_f64(&self, p: MetricParameters) -> GaugeF64 {
+        self.saw(&p);
+        NoOpCoreMeter.gauge_f64(p)
+    }
+    fn up_down_counter(&self, p: MetricParameters) -> UpDownCounter {
+        self.saw(&p);
+        NoOpCoreMeter.up_down_counter(p)
+    }
+}
+
+fn runtime_options_with(meter: Arc<RecordingMeter>) -> RuntimeOptions {
+    RuntimeOptions::builder()
+        .telemetry_options(
+            TelemetryOptions::builder()
+                .metrics(meter as Arc<dyn CoreMeter>)
+                .build(),
+        )
+        .build()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_options_feed_worker_metrics_to_the_apps_meter() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let meter = Arc::new(RecordingMeter::default());
+    let queue = unique("parton-metrics");
+    let (loaf, _) = Jam::new("t")
+        .slice(Greeter::new(&queue))
+        .slice(
+            TemporalSlice::connect(&address, &namespace)
+                .unwrap()
+                .worker(&queue)
+                .runtime_options(runtime_options_with(meter.clone())),
+        )
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let names = meter.names.lock().unwrap().clone();
+    assert!(
+        names.iter().any(|n| n.contains("poll")),
+        "the worker's poll metrics went to our meter: {names:?}"
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_options_are_validated_and_unused_without_workers() {
+    // the SDK validates on build; the slice takes only valid options
+    assert!(RuntimeOptions::builder()
+        .heartbeat_interval(Some(Duration::from_secs(600)))
+        .build()
+        .is_err());
+    // a client-only slice never makes a runtime, so its options are unused
+    let meter = Arc::new(RecordingMeter::default());
+    let (loaf, _) = Jam::new("t")
+        .slice(
+            TemporalSlice::connect("localhost:7233", "default")
+                .unwrap()
+                .runtime_options(runtime_options_with(meter.clone())),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(loaf.get::<TemporalSlice>().is_some());
+    assert!(meter.names.lock().unwrap().is_empty());
 }

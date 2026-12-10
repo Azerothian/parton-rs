@@ -12,6 +12,8 @@ publish.workspace = true
 sandwich = { workspace = true }
 temporalio-sdk = { workspace = true }
 temporalio-client = { workspace = true }
+# TelemetryOptions, for RuntimeOptions
+temporalio-common = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true }
 
@@ -19,7 +21,6 @@ tracing = { workspace = true }
 # `#[workflow]` / `#[activities]` expand to paths in these crates
 temporalio-macros = { workspace = true }
 temporalio-workflow = { workspace = true }
-temporalio-common = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }

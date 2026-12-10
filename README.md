@@ -160,6 +160,22 @@ namespaced clients) takes a `TemporalConnection` handler parameter
 with the same lifetime: `Error::NotReady` before connecting and after
 `SHUTDOWN`.
 
+**Runtime options.** The workers share one SDK `Runtime`, made when the first
+worker starts. `.runtime_options(RuntimeOptions)` sets its options, for
+example `TelemetryOptions::metrics(meter)` to feed the SDK's worker and poll
+metrics to your Prometheus or OpenTelemetry meter:
+
+```rust
+let options = RuntimeOptions::builder()
+    .telemetry_options(TelemetryOptions::builder().metrics(meter).build())
+    .build()
+    .map_err(Error::msg)?;
+TemporalSlice::from_env()?.worker("orders").runtime_options(options)
+```
+
+The client's own request metrics go on `ConnectionOptions::metrics_meter`
+(pass it to `TemporalSlice::new`).
+
 ### Behaviour worth knowing
 
 - **Shutdown order.** sandwich runs `SHUTDOWN` in reverse dependency order,
