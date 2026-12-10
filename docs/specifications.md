@@ -3108,7 +3108,7 @@ everything else is builder configuration.
 | `PARTON_TEMPORAL_CONNECT_TIMEOUT`, `PARTON_SPICEDB_CONNECT_TIMEOUT`, `PARTON_DB_CONNECT_TIMEOUT` | `TemporalSlice`, `SpiceDbSlice`, `SeaOrmSlice` at `INITIALIZE`, unless set on the builder | how long start retries a transient connection failure (default 30 s each; `30`, `30s`, `500ms`, `2m`) |
 | `PARTON_TEMPORAL_QUEUES`, `PARTON_TEMPORAL_WORKER_THREADS`, `PARTON_TEMPORAL_CALL_TIMEOUT` | `parton-server` (`TemporalSlice::poll_from_env`) | which queues this process polls (default all; e.g. `parton.workflows`, `parton.*,!parton.email`; `none`: API-only); worker threads (default 1); how long a request waits for a worker (default 30 s) |
 | `REDIS_URL` | session tests | Redis session tests (feature `redis`) |
-| `FOUNDATION`, `CARGO_WRAPPER`, `SPICEDB_IMAGE`, `RUSTFS_IMAGE` | `test-support/spicedb-stack.sh` | foundation scripts (default `~/dev/billing/test-support/foundation`), cargo runner (default `/var/tmp/parton-cargo.sh`), images |
+| `PARTON_LOCAL_STACK`, `PARTON_OWN_TEMPORAL`, `PARTON_STACK_IN_DOCKER`, `FOUNDATION`, `CARGO_WRAPPER`, `POSTGRES_IMAGE`, `SPICEDB_IMAGE`, `RUSTFS_IMAGE`, `TEMPORAL_IMAGE` | `test-support/spicedb-stack.sh` | repo-local stack vs established foundation, per-run Temporal dev server, Docker cargo runner (`test-support/cargo-docker.sh`), images |
 
 Notable defaults: app role `parton_app`; workflow queue `parton.workflows`;
 model queues `parton.<Model>`, functions `parton.functions`; core queue
@@ -3135,8 +3135,9 @@ that also enables `aws_lc_rs` must install a `CryptoProvider`.
 
 `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D
 warnings`, again with `--features parton-axum/redis,parton-axum-oauth/redis`;
-`cargo test --workspace`; and the stack runs below. Locally cargo runs
-through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
+`cargo test --workspace`; and the stack runs below. `test-support/spicedb-stack.sh`
+runs `cargo test` natively on the host when `cargo` is available (auto-detecting
+`protoc`), or through `test-support/cargo-docker.sh` / `$CARGO_WRAPPER`.
 
 ### 27.2 Tests that need no services
 
@@ -3188,22 +3189,35 @@ through `/var/tmp/parton-cargo.sh` (a container with `protoc`).
 
 ### 27.4 Stack tests (`test-support/spicedb-stack.sh`)
 
-The script brings up the machine's test foundation (`$FOUNDATION/up.sh`),
-allocates a run (`run-env.sh --task parton-spicedb --own-pg --no-realm`: an
-own PostgreSQL, since roles are cluster-wide, and a Temporal namespace),
-starts an in-memory SpiceDB (random preshared key) and a RustFS container
-(random keys, tmpfs) labelled with the run, waits for SpiceDB, and runs
-`cargo test <args> -- --nocapture` through `$CARGO_WRAPPER` with
-`DATABASE_URL`, `SPICEDB_*`, `TEMPORAL_*` and `S3_*` (bucket
-`parton-files`) passed in `PARTON_DOCKER_ARGS`. On exit it tears down only
-the run; the foundation stays up. With no arguments it runs `-p
-parton-spicedb --test stack --test connection --test copy_ddl --test
-watch`. A run of `parton-spicedb`
-also starts a second SpiceDB of its own (`$RUN_ID-spicedb-restart`) and
-gives the cargo container the Docker socket (`--group-add` its group) with
-`SPICEDB_RESTART_ENDPOINT` / `SPICEDB_RESTART_CONTAINER`, so
-`tests/connection.rs` can pause and restart it through the Engine API
-(curl); other runs get no socket.
+The script is self-contained inside `test-support/` while reusing established
+setups when present:
+
+- If `FOUNDATION` is set (or `~/dev/billing/test-support/foundation` exists
+  alongside `CARGO_WRAPPER` or `/var/tmp/parton-cargo.sh`) and
+  `PARTON_LOCAL_STACK` is not `1`, it delegates to that foundation (`up.sh` /
+  `run-env.sh` / `teardown.sh`).
+- Otherwise (the repo-local default), it reuses any service already supplied
+  via environment variables (`DATABASE_URL`, `SPICEDB_ENDPOINT` +
+  `SPICEDB_PRESHARED_KEY`, `S3_ENDPOINT` + `S3_ACCESS_KEY_ID` +
+  `S3_SECRET_ACCESS_KEY`, `TEMPORAL_ADDRESS`) or an established local Temporal
+  server on `127.0.0.1:7233` (allocating an isolated per-run namespace deleted
+  on exit, unless `PARTON_OWN_TEMPORAL=1`), and starts throwaway per-run Docker
+  containers for anything missing: PostgreSQL (`postgres:18` on tmpfs, since
+  roles are cluster-wide), in-memory SpiceDB (`authzed/spicedb:v1.57.1`, random
+  preshared key), RustFS (`rustfs/rustfs`, random keys, tmpfs), and a Temporal
+  dev server (`temporalio/admin-tools:1.32.2`) if no Temporal is available.
+  On exit it removes every container, temporary namespace and network it
+  created.
+
+With no arguments it runs `-p parton-spicedb --test stack --test connection
+--test copy_ddl --test watch`. Runs of `parton-spicedb` and `parton-authz` also
+start a second SpiceDB of their own (`$RUN_ID-spicedb-restart`, pinned to a
+fixed local port on host runs so `docker restart` preserves the endpoint) with
+`SPICEDB_RESTART_ENDPOINT` / `SPICEDB_RESTART_CONTAINER`, so `tests/connection.rs`
+and `tests/objects.rs` can pause and restart it through the Docker Engine API
+(curl). Cargo runs natively on the host when `cargo` is present (or inside
+Docker via `test-support/cargo-docker.sh` / `$CARGO_WRAPPER` when
+`PARTON_STACK_IN_DOCKER=1`).
 
 AGENTS.md requires a run for each of: default (`parton-spicedb`),
 `-p parton-workflows`, `-p parton-graphql`, `-p parton-items`,

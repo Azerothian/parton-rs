@@ -303,7 +303,7 @@ function MainLayout() {
   ```sh
   pnpm build && pnpm type-check && pnpm lint && pnpm format:check && pnpm test
   ```
-- **Full-stack integration tests** (Postgres + SpiceDB + Temporal + RustFS in `parton-rs`):
+- **Full-stack integration tests** (Postgres + SpiceDB + Temporal + RustFS in `parton-rs`; reuses established services/foundation when present or starts throwaway local Docker containers automatically):
   `test-support/spicedb-stack.sh [-p <crate>]`
 
 ## Detailed References

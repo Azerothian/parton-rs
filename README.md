@@ -56,8 +56,10 @@ and the RLS goldens live in ormize-rs.
 
 The TS [parton](https://github.com/Azerothian/parton) modules are ported to
 slice crates here; see [docs/porting-plan.md](docs/porting-plan.md). Tests that
-need Postgres, SpiceDB and Temporal run on the machine's test foundation with
-`test-support/spicedb-stack.sh [-p <crate>]`; they skip without those services.
+need Postgres, SpiceDB, Temporal and RustFS run with
+`test-support/spicedb-stack.sh [-p <crate>]` (reusing established services/foundations
+when present, or starting throwaway local Docker containers torn down on exit);
+they skip without those services.
 
 ## Writing a slice that uses both
 
@@ -308,6 +310,5 @@ The UI (`packages/ui`, node >= 24, pnpm 9; run inside that directory):
 ```sh
 pnpm install && pnpm build && pnpm type-check && pnpm lint && pnpm test
 # the UI's data layer against a real server, on the stack:
-PARTON_DOCKER_EXTRA="-v $(command -v node):/usr/local/bin/node:ro" \
-  test-support/spicedb-stack.sh -p parton-server --test ui_live
+test-support/spicedb-stack.sh -p parton-server --test ui_live
 ```
