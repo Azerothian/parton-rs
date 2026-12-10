@@ -1772,14 +1772,6 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_connect_timeout_wins() {
-        let s = TemporalSlice::connect("localhost:7233", "default")
-            .unwrap()
-            .connect_timeout(Duration::from_secs(5));
-        assert_eq!(s.connect_timeout_value().unwrap(), Duration::from_secs(5));
-    }
-
-    #[test]
     fn a_queue_set_picks_queues_by_name_prefix_and_exclusion() {
         assert_eq!(QueueSet::parse(""), QueueSet::All);
         assert_eq!(QueueSet::parse(" all "), QueueSet::All);

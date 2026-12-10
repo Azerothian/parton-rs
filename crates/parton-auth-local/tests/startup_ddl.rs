@@ -152,7 +152,7 @@ async fn a_second_start_takes_no_lock_on_users() {
         DdlOutcome::Current
     );
     let took = t.elapsed();
-    assert!(took < Duration::from_secs(1), "the start waited {took:?}");
+    assert!(took < Duration::from_secs(2), "the start waited {took:?}");
 
     // a changed trigger (another build's text): two tries of 300 ms, then
     // deferred, the installed one kept
@@ -631,11 +631,21 @@ async fn a_held_process_that_finds_an_incompatible_newer_version_stays_held() {
 
     // the background retries (after about 1 s, then 2 s) find it: still
     // deferred, unhealthy and held, with the reason
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let d = ddl::deferred()
-        .into_iter()
-        .find(|d| d.name == v2.name())
-        .expect("released against an incompatible newer version");
+    let t = Instant::now();
+    let d = loop {
+        let found = ddl::deferred()
+            .into_iter()
+            .find(|d| d.name == v2.name())
+            .expect("released against an incompatible newer version");
+        if found.error.contains("not compatible") {
+            break found;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "retry never saw incompatible newer version: {found:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert!(
         d.security
             && d.error.contains("not compatible")

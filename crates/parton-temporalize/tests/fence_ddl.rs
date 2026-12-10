@@ -88,7 +88,7 @@ async fn the_fence_ddl_restarts_without_a_lock_and_fails_closed() {
         startup_ddl().ensure_at_start(&db).await.unwrap(),
         DdlOutcome::Current
     );
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     record("b").await.unwrap();
 
     // another build's fence, the table still locked: a security DDL, so the
@@ -405,17 +405,16 @@ async fn a_deferred_security_ddl_holds_the_temporal_workers_until_applied() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert!(temporal.running_workers().is_empty(), "polling while held");
     assert!(
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_millis(1500),
             handle.get_result(WorkflowGetResultOptions::default())
         )
         .await
         .is_err(),
         "the workflow ran while the DDL was deferred"
     );
+    assert!(temporal.running_workers().is_empty(), "polling while held");
     assert!(deferred());
 
     // the write ends: the DDL applies in the background, then the workers

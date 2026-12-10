@@ -138,16 +138,16 @@ async fn the_jams_queue_settings_apply_only_through_poll_from_config() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn initialize_uses_the_jams_connect_timeout() {
-    let jam = jam().with_env("PARTON_TEMPORAL_CONNECT_TIMEOUT", "1500ms");
+    let jam = jam().with_env("PARTON_TEMPORAL_CONNECT_TIMEOUT", "400ms");
     let t0 = Instant::now();
     let e = testing::start_fails(jam).await;
     let took = t0.elapsed();
     assert!(
-        took >= Duration::from_millis(1400) && took < Duration::from_secs(10),
+        took >= Duration::from_millis(300) && took < Duration::from_secs(10),
         "{took:?}"
     );
     assert!(
-        format!("{e:?}").contains("still failing after 1.5s"),
+        format!("{e:?}").contains("still failing after 400ms"),
         "{e:?}"
     );
 }

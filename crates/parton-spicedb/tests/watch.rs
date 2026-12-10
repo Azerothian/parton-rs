@@ -75,6 +75,13 @@ impl Schema {
         // written only by `a_change_watcher_reprobes_until_answered`, so
         // nothing else's changes reach its watcher
         .definition(Definition::new("reprobe").relation("viewer", &["user"]))
+        // written only by `a_failed_refresh_leaves_the_gap_to_the_probe`
+        .definition(Definition::new("reprobe2").relation("viewer", &["user"]))
+        // written only by `a_change_watcher_on_a_quiet_system` (one per trial,
+        // so trials start genuinely quiet with no 6 s quantization waits)
+        .definition(Definition::new("quiet0").relation("viewer", &["user"]))
+        .definition(Definition::new("quiet1").relation("viewer", &["user"]))
+        .definition(Definition::new("quiet2").relation("viewer", &["user"]))
         .definition(
             Definition::new("item")
                 .relation("site", &["site"])
@@ -737,19 +744,21 @@ async fn a_quiet_start_probes_and_sweeps() {
     let m = loaf.get::<MaterializerSlice>().unwrap();
     // the lease the first run held expires, then the probe (half the
     // bound) and a sweep (every third of the lease)
-    let bound = lease + liveness + Duration::from_secs(2);
+    let bound = lease + liveness + Duration::from_secs(4);
     within("the sweep on a quiet start", bound, || async {
         count(&db, "SELECT 1 FROM authz_fence WHERE id = '1-quiet'").await == 0
     })
     .await;
     within(
         "a probe on a quiet start",
-        bound.saturating_sub(t.elapsed()),
+        bound
+            .saturating_sub(t.elapsed())
+            .max(Duration::from_secs(2)),
         || async { m.watch_stats().probes >= 1 },
     )
     .await;
     // the probe came back through the stream: a batch moved the checkpoint
-    within("the probe's batch", liveness, || async {
+    within("the probe's batch", liveness * 2, || async {
         checkpoint(&db).await != resumed
     })
     .await;
@@ -843,34 +852,40 @@ async fn a_change_watcher_on_a_quiet_system() {
     w.stop().await;
 
     // a first change, at several moments after a quiet start (no period
-    // to fall back on): each is followed at once. A watch from now starts
-    // at SpiceDB's quantized revision (up to 5 s old), so each trial waits
-    // that out after the last write, the first trial too (the test before
-    // this one may have written to `site` just now): a quiet start again
-    let mut written = Vec::new();
-    for i in 0..5u64 {
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        let (changes, refresh) = counter();
-        let w = ChangeWatcher::spawn(
-            quick().await.unwrap(),
-            &["site"],
-            Duration::from_secs(3600),
-            refresh,
-        );
-        tokio::time::sleep(Duration::from_millis(1200 + 400 * i)).await;
-        assert_eq!(changes.load(Ordering::SeqCst), 0, "nothing changed yet");
-        let r = format!("site:{}#viewer@user:{}", 9700 + i, 9700 + i);
-        direct.write(&[rel(&r)]).await.unwrap();
-        written.push(r);
-        let took = within(
-            &format!("the first change after {} ms", 1200 + 400 * i),
-            Duration::from_secs(2),
-            || async { changes.load(Ordering::SeqCst) >= 1 },
-        )
-        .await;
-        eprintln!("quiet watcher {i}: followed in {took:?}");
-        w.stop().await;
-    }
+    // to fall back on): each is followed at once. Each trial watches its own
+    // never-written resource type (`quiet0`/`quiet1`/`quiet2`) concurrently,
+    // so there is nothing in SpiceDB's 5 s quantization window to wait out.
+    let trial = |ty: &'static str, i: u64| {
+        let direct = direct.clone();
+        let endpoint = endpoint.clone();
+        let key = key.clone();
+        async move {
+            let (changes, refresh) = counter();
+            let client = Authz::connect_with(
+                &endpoint,
+                &key,
+                AuthzOptions::default().request_timeout(Some(Duration::from_secs(1))),
+            )
+            .await
+            .unwrap();
+            let w = ChangeWatcher::spawn(client, &[ty], Duration::from_secs(3600), refresh);
+            tokio::time::sleep(Duration::from_millis(1200 + 400 * i)).await;
+            assert_eq!(changes.load(Ordering::SeqCst), 0, "nothing changed yet");
+            let r = format!("{ty}:{}#viewer@user:{}", 9700 + i, 9700 + i);
+            direct.write(&[rel(&r)]).await.unwrap();
+            let took = within(
+                &format!("the first change after {} ms", 1200 + 400 * i),
+                Duration::from_secs(4),
+                || async { changes.load(Ordering::SeqCst) >= 1 },
+            )
+            .await;
+            eprintln!("quiet watcher {i}: followed in {took:?}");
+            w.stop().await;
+            r
+        }
+    };
+    let (r0, r1, r2) = tokio::join!(trial("quiet0", 0), trial("quiet1", 1), trial("quiet2", 2));
+    let written = [r0, r1, r2];
 
     let gone: Vec<Update> = written.iter().map(|r| unrel(r)).collect();
     direct.write(&gone).await.unwrap();
@@ -976,27 +991,26 @@ async fn a_change_watcher_through_an_outage() {
         runs.load(Ordering::SeqCst) >= 1,
         "the first change: not followed"
     );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let before = runs.load(Ordering::SeqCst);
 
-    // SpiceDB unreachable for 10 s; a relationship written meanwhile
+    // SpiceDB unreachable for 5 s; a relationship written meanwhile
     proxy.set(Mode::Refuse);
     proxy.kill();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     direct
         .write(&[rel("site:9800#viewer@user:9800")])
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     let during = runs.load(Ordering::SeqCst) - before;
-    eprintln!("outage watcher: {during} refreshes in the 10 s outage");
+    eprintln!("outage watcher: {during} refreshes in the 5 s outage");
     assert!(
         during <= 2,
         "{during} refreshes while SpiceDB was down (a storm)"
     );
 
-    // back: one refresh, which sees the change made meanwhile (the reopen
-    // waits out its backoff: at most 16 s after a 10 s outage)
+    // back: one refresh, which sees the change made meanwhile
     proxy.set(Mode::Forward);
     let took = within(
         "the refresh after the recovery",
@@ -1006,7 +1020,7 @@ async fn a_change_watcher_through_an_outage() {
     .await;
     eprintln!("outage watcher: recovered, refreshed in {took:?}");
     let at_recovery = runs.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let after = runs.load(Ordering::SeqCst);
     assert!(
         after - before - during <= 2,
@@ -1115,7 +1129,7 @@ async fn a_change_watcher_reprobes_until_answered() {
     // past SpiceDB's revision quantization (5 s by default): a watch
     // reopened from now starts at the quantized revision and would replay
     // these writes (a change, refreshed for: not what this test is about)
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     let before = runs.load(Ordering::SeqCst);
 
     // the probe fails; the stream drops and reconnects (its proxy forwards)
@@ -1129,7 +1143,7 @@ async fn a_change_watcher_reprobes_until_answered() {
         || async { watched.accepted.load(Ordering::SeqCst) > accepted },
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
         runs.load(Ordering::SeqCst),
         before,
@@ -1146,7 +1160,7 @@ async fn a_change_watcher_reprobes_until_answered() {
     )
     .await;
     eprintln!("reprobe watcher: refreshed {took:?} after the probe recovered");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         runs.load(Ordering::SeqCst),
         before + 1,
@@ -1225,7 +1239,7 @@ async fn a_failed_refresh_leaves_the_gap_to_the_probe() {
     let w = ChangeWatcher::spawn_probed(
         through,
         probe,
-        &["reprobe"],
+        &["reprobe2"],
         Duration::from_secs(3600),
         move || {
             let (r, o, f) = (r.clone(), o.clone(), f.clone());
@@ -1241,7 +1255,7 @@ async fn a_failed_refresh_leaves_the_gap_to_the_probe() {
     );
     let mut written = Vec::new();
     for n in 0..20u32 {
-        let r = format!("reprobe:1#viewer@user:{}", 9840 + n);
+        let r = format!("reprobe2:1#viewer@user:{}", 9840 + n);
         direct.write(&[rel(&r)]).await.unwrap();
         written.push(r);
         let t = Instant::now();
@@ -1254,7 +1268,7 @@ async fn a_failed_refresh_leaves_the_gap_to_the_probe() {
     }
     assert!(runs.load(Ordering::SeqCst) > 0, "no change was followed");
     // past SpiceDB's revision quantization (see the test above)
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
 
     // the outage: the probe refused, the stream dropped (and reopened
     // through its proxy), refreshes failing
@@ -1288,7 +1302,7 @@ async fn a_failed_refresh_leaves_the_gap_to_the_probe() {
     )
     .await;
     eprintln!("failed refresh: the gap refreshed {took:?} after the probe recovered");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         ok.load(Ordering::SeqCst),
         succeeded + 1,

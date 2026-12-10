@@ -6,6 +6,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,22 +21,43 @@ use parton_axum::{AxumSlice, Cidr, ClientIp, HTTP_ROUTES};
 use sandwich::{events, slice, Dep, Error, Jam, Loaf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 #[derive(Default)]
 struct Routes {
     /// At this slice's `SHUTDOWN`: whether the server had stopped.
     server_stopped_at_shutdown: Mutex<Option<bool>>,
+    /// Number of `/sleep/{ms}` requests that have entered their handler.
+    sleep_started: AtomicUsize,
+    sleep_notify: Notify,
+    /// Set when `/raw`'s reader saw its socket end.
+    raw_reader_ended: AtomicBool,
+    raw_reader_notify: Notify,
 }
 
 #[slice(name = "routes", depends(AxumSlice))]
 impl Routes {
     #[on(HTTP_ROUTES)]
     async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
+        let for_sleep = self.clone();
+        let for_raw = self.clone();
         Ok(r.route("/ip", get(ip))
-            .route("/sleep/{ms}", get(sleep))
+            .route(
+                "/sleep/{ms}",
+                get(move |path: Path<u64>| {
+                    let routes = for_sleep.clone();
+                    async move { sleep(routes, path).await }
+                }),
+            )
             .route("/sse", get(sse))
             .route("/ws", get(ws))
-            .route("/raw", get(raw)))
+            .route(
+                "/raw",
+                get(move |req: axum::extract::Request| {
+                    let routes = for_raw.clone();
+                    async move { raw(routes, req).await }
+                }),
+            ))
     }
 
     #[on(events::SHUTDOWN)]
@@ -49,16 +71,18 @@ async fn ip(c: ClientIp) -> String {
     c.0
 }
 
-async fn sleep(Path(ms): Path<u64>) -> &'static str {
+async fn sleep(routes: Arc<Routes>, Path(ms): Path<u64>) -> &'static str {
+    routes.sleep_started.fetch_add(1, Ordering::SeqCst);
+    routes.sleep_notify.notify_waiters();
     tokio::time::sleep(Duration::from_millis(ms)).await;
     "slept"
 }
 
-/// Three events, 500 ms apart.
+/// Three events, 200 ms apart (longer than the test's 120 ms idle timeout).
 async fn sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
     Sse::new(futures::stream::iter(0..3).then(|i| async move {
         if i > 0 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         Ok(Event::default().data(format!("tick {i}")))
     }))
@@ -76,30 +100,32 @@ async fn ws(up: WebSocketUpgrade) -> Response {
     })
 }
 
-/// Set when `/raw`'s reader saw its socket end.
-static RAW_READER_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// A raw upgrade, read and written from two tasks (`tokio::io::split`):
 /// the reader parks first, the writer polls the socket last.
-async fn raw(mut req: axum::extract::Request) -> Response {
+async fn raw(routes: Arc<Routes>, mut req: axum::extract::Request) -> Response {
     let on = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let Ok(up) = on.await else { return };
         let (mut r, mut w) = tokio::io::split(hyper_util::rt::TokioIo::new(up));
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
+        let parked = Arc::new(Notify::new());
+        let parked_tx = parked.clone();
         let reader = tokio::spawn(async move {
             let mut b = [0u8; 16];
+            parked_tx.notify_one();
             // the client never sends: parked here until the socket ends
             while let Ok(n) = r.read(&mut b).await {
                 if n == 0 {
                     break;
                 }
             }
-            RAW_READER_ENDED.store(true, std::sync::atomic::Ordering::SeqCst);
+            routes.raw_reader_ended.store(true, Ordering::SeqCst);
+            routes.raw_reader_notify.notify_waiters();
             let _ = ended_tx.send(());
             r
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        parked.notified().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
         let _ = w.write_all(b"hi").await;
         let _ = w.flush().await;
         // hold the write half (not polling it) until the reader is done
@@ -270,7 +296,7 @@ async fn at_the_connection_limit_new_connections_wait() {
     // the second connection is not served while the first is open
     let mut second = TcpStream::connect(addr).await.unwrap();
     send(&mut second, "/ip", "", true).await;
-    let waited = tokio::time::timeout(Duration::from_millis(500), read_response(&mut second)).await;
+    let waited = tokio::time::timeout(Duration::from_millis(200), read_response(&mut second)).await;
     assert!(waited.is_err(), "served past the limit: {waited:?}");
 
     // the first closes: the second is served
@@ -285,76 +311,88 @@ async fn at_the_connection_limit_new_connections_wait() {
 
 #[tokio::test]
 async fn idle_connections_close_but_requests_streams_and_websockets_do_not() {
-    let idle = Duration::from_millis(300);
+    let idle = Duration::from_millis(120);
     let (loaf, addr, _) = start(axum().idle_timeout(idle)).await;
 
-    // a kept-alive connection with nothing in flight is closed
-    let mut s = TcpStream::connect(addr).await.unwrap();
-    send(&mut s, "/ip", "", false).await;
-    assert_eq!(read_response(&mut s).await.unwrap().0, 200);
-    let started = Instant::now();
-    assert!(
-        closed_within(&mut s, Duration::from_secs(3)).await,
-        "the idle connection stayed open"
-    );
-    assert!(started.elapsed() >= idle / 2, "closed too soon");
+    // Run all five independent checks concurrently.
+    let kept_alive = async {
+        // a kept-alive connection with nothing in flight is closed
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        send(&mut s, "/ip", "", false).await;
+        assert_eq!(read_response(&mut s).await.unwrap().0, 200);
+        let started = Instant::now();
+        assert!(
+            closed_within(&mut s, Duration::from_secs(3)).await,
+            "the idle connection stayed open"
+        );
+        assert!(started.elapsed() >= idle / 2, "closed too soon");
+    };
 
-    // so is one that never sends a request
-    let mut silent = TcpStream::connect(addr).await.unwrap();
-    assert!(closed_within(&mut silent, Duration::from_secs(3)).await);
+    let silent = async {
+        // so is one that never sends a request
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        assert!(closed_within(&mut silent, Duration::from_secs(3)).await);
+    };
 
-    // a request running longer than the idle timeout is not idle: it is
-    // answered, and the connection stays open for the next one (hyper would
-    // finish the first even when closing, but not take a second)
-    let mut s = TcpStream::connect(addr).await.unwrap();
-    send(&mut s, "/sleep/900", "", false).await;
-    assert_eq!(
-        read_response(&mut s).await.unwrap(),
-        (200, "slept".into()),
-        "an active request was cut"
-    );
-    send(&mut s, "/ip", "", false).await;
-    assert_eq!(
-        read_response(&mut s).await.unwrap().0,
-        200,
-        "the connection was closing during the request"
-    );
+    let long_request = async {
+        // a request running longer than the idle timeout is not idle: it is
+        // answered, and the connection stays open for the next one (hyper would
+        // finish the first even when closing, but not take a second)
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        send(&mut s, "/sleep/350", "", false).await;
+        assert_eq!(
+            read_response(&mut s).await.unwrap(),
+            (200, "slept".into()),
+            "an active request was cut"
+        );
+        send(&mut s, "/ip", "", false).await;
+        assert_eq!(
+            read_response(&mut s).await.unwrap().0,
+            200,
+            "the connection was closing during the request"
+        );
+    };
 
-    // an event stream with gaps longer than the idle timeout is not idle:
-    // it runs to its end, and the connection stays open
-    let mut s = TcpStream::connect(addr).await.unwrap();
-    send(&mut s, "/sse", "", false).await;
-    let (head, body) = read_chunked(&mut s).await;
-    assert!(
-        !head.to_ascii_lowercase().contains("connection: close"),
-        "{head}"
-    );
-    for i in 0..3 {
-        assert!(body.contains(&format!("data: tick {i}")), "{body}");
-    }
-    send(&mut s, "/ip", "", false).await;
-    assert_eq!(
-        read_response(&mut s).await.unwrap().0,
-        200,
-        "the connection was closing during the stream"
-    );
+    let event_stream = async {
+        // an event stream with gaps longer than the idle timeout is not idle:
+        // it runs to its end, and the connection stays open
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        send(&mut s, "/sse", "", false).await;
+        let (head, body) = read_chunked(&mut s).await;
+        assert!(
+            !head.to_ascii_lowercase().contains("connection: close"),
+            "{head}"
+        );
+        for i in 0..3 {
+            assert!(body.contains(&format!("data: tick {i}")), "{body}");
+        }
+        send(&mut s, "/ip", "", false).await;
+        assert_eq!(
+            read_response(&mut s).await.unwrap().0,
+            200,
+            "the connection was closing during the stream"
+        );
+    };
 
-    // a websocket quiet for longer than the idle timeout stays open
-    let (mut sock, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-        .await
-        .unwrap();
-    tokio::time::sleep(idle * 3).await;
-    sock.send(tokio_tungstenite::tungstenite::Message::text("still here"))
-        .await
-        .expect("the websocket was closed");
-    let echo = tokio::time::timeout(Duration::from_secs(3), sock.next())
-        .await
-        .expect("no echo")
-        .expect("the websocket ended")
-        .unwrap();
-    assert_eq!(echo.to_text().unwrap(), "still here");
-    sock.close(None).await.ok();
+    let websocket = async {
+        // a websocket quiet for longer than the idle timeout stays open
+        let (mut sock, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        tokio::time::sleep(idle * 3).await;
+        sock.send(tokio_tungstenite::tungstenite::Message::text("still here"))
+            .await
+            .expect("the websocket was closed");
+        let echo = tokio::time::timeout(Duration::from_secs(3), sock.next())
+            .await
+            .expect("no echo")
+            .expect("the websocket ended")
+            .unwrap();
+        assert_eq!(echo.to_text().unwrap(), "still here");
+        sock.close(None).await.ok();
+    };
 
+    tokio::join!(kept_alive, silent, long_request, event_stream, websocket);
     loaf.shutdown().await.unwrap();
 }
 
@@ -365,7 +403,9 @@ async fn a_request_still_running_at_the_drain_deadline_gets_503() {
 
     let slow = tokio::spawn(async move { fetch(addr, "/sleep/10000", "").await });
     let quick = tokio::spawn(async move { fetch(addr, "/sleep/100", "").await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    while routes.sleep_started.load(Ordering::SeqCst) < 2 {
+        routes.sleep_notify.notified().await;
+    }
 
     let started = Instant::now();
     loaf.shutdown().await.unwrap();
@@ -401,7 +441,7 @@ async fn a_websocket_keeps_its_slot_and_closes_when_the_drain_ends() {
         .unwrap();
     let mut second = TcpStream::connect(addr).await.unwrap();
     send(&mut second, "/ip", "", true).await;
-    let waited = tokio::time::timeout(Duration::from_millis(500), read_response(&mut second)).await;
+    let waited = tokio::time::timeout(Duration::from_millis(200), read_response(&mut second)).await;
     assert!(waited.is_err(), "served past the limit: {waited:?}");
 
     // it closes: the waiting connection is served
@@ -451,36 +491,9 @@ async fn limits_out_of_range_fail_start() {
     }
 }
 
-/// A limit out of range in the environment fails the load (the slice's
-/// config section), naming the variable.
-#[tokio::test]
-async fn limits_out_of_range_in_the_environment_fail_load() {
-    let too_many = (parton_axum::MAX_CONNECTIONS_LIMIT + 1).to_string();
-    let too_long = u64::MAX.to_string();
-    for (k, v) in [
-        ("PARTON_HTTP_MAX_CONNECTIONS", too_many.as_str()),
-        ("PARTON_HTTP_IDLE_TIMEOUT", too_long.as_str()),
-    ] {
-        let (_, report) = Jam::new("t")
-            .isolated_env()
-            .with_env(k, v)
-            .slice(AxumSlice::bind("127.0.0.1:0"))
-            .load()
-            .await
-            .unwrap();
-        let failure = report.failures.first().expect("the slice fails its load");
-        assert!(
-            matches!(failure.error, sandwich::LoadError::Section { .. }),
-            "{:?}",
-            failure.error
-        );
-        assert!(failure.error.to_string().contains(k), "{}", failure.error);
-    }
-}
-
 #[tokio::test]
 async fn an_upgraded_socket_split_across_tasks_is_closed_in_both_directions() {
-    let (loaf, addr, _) = start(axum().shutdown_timeout(Duration::from_secs(5))).await;
+    let (loaf, addr, routes) = start(axum().shutdown_timeout(Duration::from_secs(5))).await;
 
     let mut s = TcpStream::connect(addr).await.unwrap();
     s.write_all(b"GET /raw HTTP/1.1\r\nHost: t\r\nConnection: upgrade\r\nUpgrade: raw\r\n\r\n")
@@ -502,14 +515,14 @@ async fn an_upgraded_socket_split_across_tasks_is_closed_in_both_directions() {
         "{}",
         String::from_utf8_lossy(&buf)
     );
-    assert!(!RAW_READER_ENDED.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!routes.raw_reader_ended.load(Ordering::SeqCst));
 
     // the drain ends at once (no request in flight): the parked reader is
     // woken although the writer was the last to poll
     loaf.shutdown().await.unwrap();
     let woke = tokio::time::timeout(Duration::from_secs(3), async {
-        while !RAW_READER_ENDED.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        while !routes.raw_reader_ended.load(Ordering::SeqCst) {
+            routes.raw_reader_notify.notified().await;
         }
     })
     .await;

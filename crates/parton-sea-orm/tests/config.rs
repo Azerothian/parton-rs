@@ -148,13 +148,17 @@ async fn bad_values_fail_the_slice_at_load() {
 #[tokio::test]
 async fn whitespace_only_values_are_unset() {
     let jam = jam().with_envs([
+        ("DATABASE_URL", " \t "),
         ("PARTON_DB_CONNECT_TIMEOUT", "  "),
         ("PARTON_DDL_DEADLINE", " "),
         ("PARTON_DDL_ALLOW_STALE", "\t"),
+        ("PARTON_DDL_ALLOW_DOWNGRADE", " \t "),
     ]);
     let (loaf, report) = jam.load().await.unwrap();
     assert!(report.failures.is_empty(), "{:?}", report.failures);
-    assert_eq!(loaf.section::<DbConfig>().unwrap().connect_timeout, None);
+    let db = loaf.section::<DbConfig>().unwrap();
+    assert!(db.url.is_none());
+    assert_eq!(db.connect_timeout, None);
     assert_eq!(*loaf.section::<DdlConfig>().unwrap(), DdlConfig::default());
 }
 

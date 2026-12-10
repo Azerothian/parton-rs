@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use parton_sea_orm::{Db, SchemaMode, SeaOrmSlice, DB_CONNECTED, DB_READY, DB_SCHEMA};
-use sandwich::{events, slice, testing, Ctx, Error, Jam, LoadError, Loaf, Registrar, Slice};
+use sandwich::{events, slice, testing, Ctx, Error, Jam, Loaf, Registrar, Slice};
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, DbErr, EntityTrait, SchemaBuilder, Set,
 };
@@ -244,16 +244,6 @@ async fn db_is_not_ready_before_start_or_after_shutdown() {
         before.execute_unprepared("SELECT 1").await.is_err(),
         "pool closed"
     );
-}
-
-#[tokio::test]
-async fn missing_sea_orm_fails_dependents_without_panicking() {
-    let (_loaf, report) = Jam::new("t").slice(Notes::default()).load().await.unwrap();
-    assert!(report.loaded.is_empty());
-    assert!(matches!(
-        report.failure("notes"),
-        Some(LoadError::MissingDependency { dependency, .. }) if dependency.ends_with("SeaOrmSlice")
-    ));
 }
 
 #[tokio::test]

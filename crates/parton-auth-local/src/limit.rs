@@ -160,7 +160,8 @@ mod tests {
         db.execute(&schema.create_table_from_entity(auth_rate_limit::Entity))
             .await
             .unwrap();
-        let l = Limiter::default();
+        let fake = parton_clock::FakeClock::frozen_now();
+        let l = Limiter::new(SliceClock::fixed(fake.clock()));
         let lim = RateLimit::new(2, Duration::from_millis(150));
         assert!(l.blocked(&db, "a").await.unwrap().is_none());
         l.hit(&db, "a", lim).await.unwrap();
@@ -169,9 +170,9 @@ mod tests {
         assert!(l.blocked(&db, "a").await.unwrap().is_some());
         assert!(l.blocked(&db, "b").await.unwrap().is_none());
         // another process (a replica, or after a restart) sees the same count
-        let other = Limiter::default();
+        let other = Limiter::new(SliceClock::fixed(fake.clock()));
         assert!(other.blocked(&db, "a").await.unwrap().is_some());
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        fake.travel(Duration::from_millis(200));
         assert!(l.blocked(&db, "a").await.unwrap().is_none());
         assert_eq!(
             l.hit(&db, "a", lim).await.unwrap(),

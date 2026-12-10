@@ -116,10 +116,10 @@ async fn the_slice_retries_a_server_that_refuses_then_drops_connections() {
         .map_or(endpoint.as_str(), |(_, a)| a)
         .trim_end_matches('/')
         .to_string();
-    // refused for 1 s (a connect used to fail at once), then one
+    // refused for 300 ms (a connect used to fail at once), then one
     // connection dropped. The schema is not written: SpiceDB's is the
     // other stack tests' (WriteSchema replaces all of it).
-    let proxy = flaky_proxy(upstream, Duration::from_secs(1), 1).await;
+    let proxy = flaky_proxy(upstream, Duration::from_millis(300), 1).await;
     let (loaf, report) = Jam::new("t")
         .slice(
             SpiceDbSlice::new(proxy, key)
@@ -133,7 +133,7 @@ async fn the_slice_retries_a_server_that_refuses_then_drops_connections() {
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     let started = Instant::now();
     loaf.start().await.unwrap();
-    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert!(started.elapsed() >= Duration::from_millis(200));
     let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
     // the connection works (a call on a dropped connection is retried):
     // SpiceDB answers, with its schema or that it has none yet
@@ -153,7 +153,7 @@ async fn the_slice_fails_start_after_the_connect_timeout() {
         .slice(
             SpiceDbSlice::new(format!("http://{addr}"), "key")
                 .options(quick())
-                .connect_timeout(Duration::from_millis(1500)),
+                .connect_timeout(Duration::from_millis(400)),
         )
         .load()
         .await
@@ -162,12 +162,12 @@ async fn the_slice_fails_start_after_the_connect_timeout() {
     let e = loaf.start().await.unwrap_err();
     let took = started.elapsed();
     assert!(
-        took >= Duration::from_millis(1400) && took < Duration::from_secs(10),
+        took >= Duration::from_millis(300) && took < Duration::from_secs(10),
         "{took:?}"
     );
     let msg = format!("{e:?}");
     assert!(
-        msg.contains("still failing after 1.5s")
+        msg.contains("still failing after 400ms")
             && msg.contains(&format!("cannot connect to `http://{addr}`"))
             && msg.contains("PARTON_SPICEDB_CONNECT_TIMEOUT"),
         "{msg}"
@@ -225,14 +225,34 @@ async fn calls_recover_after_a_restart_and_time_out_while_hung() {
     authz.write_schema("definition user {}").await.unwrap();
     assert!(authz.read_schema().await.unwrap().contains("user"));
 
-    // hung: paused, the call times out instead of waiting forever
+    // hung: paused, the call times out instead of waiting forever.
+    // Drop guard ensures the container is always unpaused even on panic.
+    struct UnpauseGuard(Option<String>);
+    impl Drop for UnpauseGuard {
+        fn drop(&mut self) {
+            if let Some(c) = self.0.take() {
+                let _ = Command::new("curl")
+                    .args([
+                        "-sf",
+                        "--unix-socket",
+                        "/var/run/docker.sock",
+                        "-X",
+                        "POST",
+                        &format!("http://localhost/containers/{c}/unpause"),
+                    ])
+                    .output();
+            }
+        }
+    }
     docker(&format!("/containers/{container}/pause"));
+    let mut unpause = UnpauseGuard(Some(container.clone()));
     let started = Instant::now();
     let err = authz.read_schema().await.unwrap_err();
+    unpause.0 = None;
     docker(&format!("/containers/{container}/unpause"));
     assert_eq!(err.code, Some(tonic::Code::DeadlineExceeded), "{err}");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(8),
         "{:?}",
         started.elapsed()
     );

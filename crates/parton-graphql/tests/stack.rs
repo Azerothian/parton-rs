@@ -969,11 +969,13 @@ async fn pump(
 /// rolled back, so a refused record counts too), `test_fence_taken` by a
 /// caller taking the key (the system connection).
 const SLOW_CONFIG_HOOKS: &str = r#"
+CREATE SEQUENCE IF NOT EXISTS test_write_entered;
 CREATE SEQUENCE IF NOT EXISTS test_fence_reached;
 CREATE SEQUENCE IF NOT EXISTS test_fence_taken;
 CREATE OR REPLACE FUNCTION test_slow_config_write() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.kind LIKE 'slow-write-%' THEN
+    PERFORM nextval('test_write_entered');
     PERFORM pg_sleep(split_part(NEW.kind, '-', 3)::float);
   END IF;
   RETURN NEW;
@@ -1062,6 +1064,29 @@ async fn create_config(base: &str, kind: &str) -> (Value, Duration) {
     (r, t0.elapsed())
 }
 
+/// How many `slow-write-*` inserts have entered their `BEFORE INSERT` trigger.
+async fn write_entered(db: &sea_orm::DatabaseConnection) -> i64 {
+    scalar(
+        db,
+        "SELECT to_jsonb(CASE WHEN is_called THEN last_value ELSE 0 END) AS v FROM test_write_entered",
+    )
+    .await
+    .as_i64()
+    .unwrap()
+}
+
+/// Wait (up to `within`) until `test_write_entered` advances past `before`.
+async fn wait_write_entered(db: &sea_orm::DatabaseConnection, before: i64, within: Duration) {
+    let until = std::time::Instant::now() + within;
+    while write_entered(db).await <= before {
+        assert!(
+            std::time::Instant::now() < until,
+            "the slow write never entered its insert trigger"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Wait (up to `within`) until a write's own fence record was reached more
 /// than `before.reached` times: its activity got to its commit.
 async fn wait_reached(
@@ -1075,7 +1100,7 @@ async fn wait_reached(
         if now.reached > before.reached || std::time::Instant::now() > until {
             return now;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1175,38 +1200,40 @@ async fn a_commit_in_flight_is_waited_for_and_answered_done(
     assert_eq!(after.abandoned, before.abandoned, "{before:?} {after:?}");
 }
 
-/// The write commits (1 s at `COMMIT`), but the caller never hears it: the
-/// proxy stalls its connection to Temporal (and refuses new ones) while it
-/// waits. Its wait runs out (or the transport fails) and the fence answers
-/// done, with the rows.
+/// The write commits (2 s at `COMMIT`), but the caller never hears it: the
+/// proxy stalls its connection to Temporal (and refuses new ones) once the
+/// write has reached its commit fence. Its wait runs out (or the transport
+/// fails) and the fence answers done, with the rows.
 async fn committed_then_the_caller_times_out_is_answered_done(
     base: &str,
     db: &sea_orm::DatabaseConnection,
     proxy: &Proxy,
     timeout: Duration,
 ) {
-    let kind = "slow-commit-1-stalled";
+    let kind = "slow-commit-2-stalled";
     let before = fences(db).await;
     let call = tokio::spawn({
         let base = base.to_string();
         async move { create_config(&base, kind).await }
     });
-    // the workflow has started (the start's answer takes milliseconds);
-    // the result's long poll is open
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    proxy.set(Mode::Refuse);
-    proxy.stall();
-    let committed = wait_reached(db, before, Duration::from_secs(8)).await;
+    // Wait deterministically until the write recorded its fence and is inside
+    // its 2 s deferred COMMIT sleep, so the workflow is guaranteed started and
+    // the result long-poll is open before stalling the proxy.
+    let committed = wait_reached(db, before, Duration::from_secs(10)).await;
     assert!(
         committed.reached > before.reached,
         "the write got to its commit"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        stored(db, kind).await,
-        1,
-        "committed while the caller waits"
-    );
+    proxy.set(Mode::Refuse);
+    proxy.stall();
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while stored(db, kind).await != 1 {
+        assert!(
+            std::time::Instant::now() < until,
+            "committed while the caller waits"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let (r, took) = call.await.unwrap();
     proxy.set(Mode::Forward);
     proxy.kill();
@@ -1277,22 +1304,27 @@ async fn a_late_commit_is_refused_once_the_caller_took_the_key(
     );
 }
 
-/// Drop the API process's connection to Temporal (and refuse new ones)
-/// half a second into a call creating `kind`: its client loses track of
-/// the workflow (a transport error while it waits, within the 2 s retry).
-/// The answer, how long it took, and the fences before.
-async fn create_and_drop(
+/// Drop the API process's connection to Temporal (and refuse new ones) once
+/// `wait_ready` confirms the activity is at the intended point: its client
+/// loses track of the workflow (a transport error while it waits, within the
+/// 2 s retry). Returns the answer, how long it took, and the fences before.
+async fn create_and_drop<F, Fut>(
     base: &str,
     db: &sea_orm::DatabaseConnection,
     proxy: &Proxy,
     kind: &'static str,
-) -> (Value, Duration, Fences) {
+    wait_ready: F,
+) -> (Value, Duration, Fences)
+where
+    F: FnOnce(Fences) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let before = fences(db).await;
     let call = tokio::spawn({
         let base = base.to_string();
         async move { create_config(&base, kind).await }
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_ready(before).await;
     proxy.set(Mode::Refuse);
     proxy.kill();
     let (r, took) = call.await.unwrap();
@@ -1301,7 +1333,7 @@ async fn create_and_drop(
     (r, took, before)
 }
 
-/// The connection drops while the write is still in its insert (6 s): the
+/// The connection drops while the write is still in its insert (5 s): the
 /// client loses track of the workflow well before the call timeout and
 /// takes the key first, so the answer is `NO_WORKER`; when the write gets
 /// to its commit, the engine's fence refuses its record and it rolls back:
@@ -1312,8 +1344,12 @@ async fn a_connection_lost_before_the_commit_is_no_worker_and_refused(
     proxy: &Proxy,
     timeout: Duration,
 ) {
-    let kind = "slow-write-6-dropped";
-    let (r, took, before) = create_and_drop(base, db, proxy, kind).await;
+    let kind = "slow-write-5-dropped";
+    let entered_before = write_entered(db).await;
+    let (r, took, before) = create_and_drop(base, db, proxy, kind, |_| async {
+        wait_write_entered(db, entered_before, Duration::from_secs(10)).await;
+    })
+    .await;
     assert_eq!(
         r["errors"][0]["message"],
         json!(parton_temporal::NO_WORKER),
@@ -1338,7 +1374,7 @@ async fn a_connection_lost_before_the_commit_is_no_worker_and_refused(
         before.reached + 1,
         "the write got to its commit"
     );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let after = fences(db).await;
     assert_eq!(stored(db, kind).await, 0, "refused: nothing stored");
     assert_eq!(after.committed, before.committed, "{before:?} {after:?}");
@@ -1350,7 +1386,7 @@ async fn a_connection_lost_before_the_commit_is_no_worker_and_refused(
 }
 
 /// The connection drops after the write's record and while its commit is
-/// in flight (1 s): the client loses track of the workflow, takes the key
+/// in flight (2 s): the client loses track of the workflow, takes the key
 /// (waiting on the record if the commit is still running) and is answered
 /// done, with the rows, before the call timeout.
 async fn a_connection_lost_after_the_commit_is_done(
@@ -1359,8 +1395,12 @@ async fn a_connection_lost_after_the_commit_is_done(
     proxy: &Proxy,
     timeout: Duration,
 ) {
-    let kind = "slow-commit-1-dropped";
-    let (r, took, before) = create_and_drop(base, db, proxy, kind).await;
+    let kind = "slow-commit-2-dropped";
+    let (r, took, before) = create_and_drop(base, db, proxy, kind, |before| async move {
+        let reached = wait_reached(db, before, Duration::from_secs(10)).await;
+        assert!(reached.reached > before.reached, "never reached commit");
+    })
+    .await;
     assert_eq!(
         r["data"]["models"]["Config"],
         json!([{ "kind": kind }]),
@@ -1405,7 +1445,7 @@ async fn a_lost_start_is_answered_truthfully(
         before.abandoned + 1,
         "{before:?} {after:?}"
     );
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(stored(db, kind).await, 0, "never stored");
     assert_eq!(fences(db).await.reached, before.reached, "never ran");
 }

@@ -486,7 +486,25 @@ async fn hide_lock_and_move_revoke_members_at_commit() {
     // SpiceDB down: the same, revoked at commit; nothing comes back until
     // SpiceDB is up and the reverse change has synced
     if let Some((_, container)) = &restart {
+        struct UnpauseGuard(Option<String>);
+        impl Drop for UnpauseGuard {
+            fn drop(&mut self) {
+                if let Some(c) = self.0.take() {
+                    let _ = std::process::Command::new("curl")
+                        .args([
+                            "-sf",
+                            "--unix-socket",
+                            "/var/run/docker.sock",
+                            "-X",
+                            "POST",
+                            &format!("http://localhost/containers/{c}/unpause"),
+                        ])
+                        .output();
+                }
+            }
+        }
         docker(&format!("/containers/{container}/pause"));
+        let mut unpause = UnpauseGuard(Some(container.clone()));
         sql(
             &fx.db,
             "UPDATE locations SET state = 'Hidden' WHERE id = 10",
@@ -509,13 +527,14 @@ async fn hide_lock_and_move_revoke_members_at_commit() {
             "UPDATE documents SET released = true WHERE id = 200",
         )
         .await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
         assert_eq!(fx.view("7", &docs).await, (vec![], vec![], vec![]), "down");
         assert_eq!(
             fx.view("9", &docs).await,
             (vec![20], vec![200], vec![]),
             "down"
         );
+        unpause.0 = None;
         docker(&format!("/containers/{container}/unpause"));
         fx.sync().await;
         eventually("back once SpiceDB is up and synced", || async {
@@ -568,7 +587,7 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let mut n = 0;
-    while let Some(b) = gate.hold(Duration::from_secs(3)).await {
+    while let Some(b) = gate.hold(Duration::from_millis(800)).await {
         b.release().await;
         check().await;
         n += 1;

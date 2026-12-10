@@ -1009,7 +1009,7 @@ mod tests {
 
     /// A store at a server that takes connections and then answers with
     /// `reply` (if anything) and never another byte.
-    async fn stalled(reply: &'static [u8], read: Duration) -> Store {
+    async fn stalled(reply: &'static [u8], read: Duration, request: Duration) -> Store {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1031,7 +1031,7 @@ mod tests {
             timeouts: StoreTimeouts {
                 connect: Duration::from_secs(1),
                 read,
-                request: Duration::from_secs(2),
+                request,
             },
         })
         .unwrap()
@@ -1046,36 +1046,35 @@ mod tests {
             let took = t0.elapsed();
             assert!(took < Duration::from_secs(d), "took {took:?}");
         };
-        let s = stalled(b"", Duration::from_secs(1)).await;
+        let s = stalled(b"", Duration::from_millis(150), Duration::from_millis(300)).await;
         let t0 = std::time::Instant::now();
-        assert!(s.get_stream("a").await.is_err());
-        within(t0, 4);
-        let t0 = std::time::Instant::now();
-        assert!(s.get("a").await.is_err());
-        within(t0, 4);
-        let t0 = std::time::Instant::now();
-        assert!(s.put("a", "text/plain", b"x".to_vec()).await.is_err());
-        within(t0, 4);
-        let t0 = std::time::Instant::now();
-        assert!(s.delete("a").await.is_err());
-        within(t0, 4);
-        let t0 = std::time::Instant::now();
-        assert!(s.list("a").await.is_err());
-        within(t0, 4);
-        let t0 = std::time::Instant::now();
-        assert!(s.ensure_bucket().await.is_err());
-        within(t0, 4);
+        let (r_stream, r_get, r_put, r_del, r_list, r_bucket) = tokio::join!(
+            s.get_stream("a"),
+            s.get("a"),
+            s.put("a", "text/plain", b"x".to_vec()),
+            s.delete("a"),
+            s.list("a"),
+            s.ensure_bucket(),
+        );
+        assert!(r_stream.is_err());
+        assert!(r_get.is_err());
+        assert!(r_put.is_err());
+        assert!(r_del.is_err());
+        assert!(r_list.is_err());
+        assert!(r_bucket.is_err());
+        within(t0, 3);
         // headers and part of the body, then nothing: the stream fails at
         // the next chunk's timeout, not after a total
         let s = stalled(
             b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 100\r\n\r\nhalf",
-            Duration::from_secs(1),
+            Duration::from_millis(150),
+            Duration::from_millis(300),
         )
         .await;
         let t0 = std::time::Instant::now();
         let o = s.get_stream("a").await.unwrap().expect("found");
         assert!(o.collect().await.is_err(), "the stalled body fails");
-        within(t0, 4);
+        within(t0, 3);
         assert!(parse_timeout("0").is_err() && parse_timeout("x").is_err());
         assert_eq!(parse_timeout("500ms"), Ok(Duration::from_millis(500)));
         assert_eq!(parse_timeout("2m"), Ok(Duration::from_secs(120)));

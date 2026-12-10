@@ -304,7 +304,12 @@ async fn held_removals_cost_what_the_batch_touches_not_their_number() {
     let scratch = Scratch::new(&url, "authz_held").await;
     let app = start(&scratch.url, &endpoint, &key, FILE).await;
     let mut untouched_statements = Vec::new();
-    for (c, n, base) in [(9001, 1001, 100_000), (9002, 10_000, 200_000)] {
+    let large_tier = if std::env::var_os("PARTON_HELD_STRESS").is_some() {
+        10_000
+    } else {
+        2_500
+    };
+    for (c, n, base) in [(9001, 1001, 100_000), (9002, large_tier, 200_000)] {
         let users = format!(
             "(SELECT g::text FROM generate_series({base}, {}) g)",
             base + n - 1

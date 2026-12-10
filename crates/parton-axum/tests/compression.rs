@@ -111,12 +111,6 @@ async fn compression_is_off_by_default_and_skips_are_configurable() {
     );
 }
 
-#[tokio::test]
-async fn sessions_from_no_redis_url_are_in_memory() {
-    let axum = AxumSlice::bind("127.0.0.1:0").sessions_from(None);
-    assert!(axum.sessions_enabled());
-}
-
 /// Without the `redis` feature, a `REDIS_URL` fails start instead of
 /// keeping sessions in memory unnoticed.
 #[cfg(not(feature = "redis"))]

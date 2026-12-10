@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -618,22 +618,23 @@ async fn rate_limits_hold_across_replicas_and_restarts() {
     let _ = std::fs::remove_file(&path);
 }
 
+async fn drain_forgot(loaf: &Loaf) {
+    loaf.get::<AuthLocalSlice>()
+        .unwrap()
+        .drain_background()
+        .await;
+}
+
 async fn reset_mail(loaf: &Loaf, user_id: i32, after: i32) -> email::Model {
+    drain_forgot(loaf).await;
     let db = SeaOrmSlice::from_loaf(loaf).unwrap();
-    let start = Instant::now();
-    loop {
-        let found = email::Entity::find()
-            .filter(email::Column::UserId.eq(user_id))
-            .filter(email::Column::Id.gt(after))
-            .one(&db)
-            .await
-            .unwrap();
-        if let Some(e) = found {
-            return e;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10), "no reset mail");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    email::Entity::find()
+        .filter(email::Column::UserId.eq(user_id))
+        .filter(email::Column::Id.gt(after))
+        .one(&db)
+        .await
+        .unwrap()
+        .expect("no reset mail")
 }
 
 fn token_of(mail: &email::Model) -> String {
@@ -698,7 +699,7 @@ async fn reset_tokens_are_single_use_and_expire() {
         format!("https://app.example.test/reset-password?token={token}")
     );
     // only alice (enabled, with a password and an email) gets a mail
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    drain_forgot(&loaf).await;
     let all = email::Entity::find().all(&db).await.unwrap();
     assert_eq!(all.len(), 1, "{all:?}");
     // the token itself is not stored
@@ -1186,7 +1187,7 @@ async fn a_first_password_by_mail_unless_the_user_signs_in_with_sso() {
     assert!(links.is_empty(), "{links:?}");
     assert!(!has_password(&loaf, sam).await);
     // nothing else was mailed (nobody)
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    drain_forgot(&loaf).await;
     assert_eq!(email::Entity::find().all(&db).await.unwrap().len(), 2);
 
     // a link mailed before the user was linked to SSO sets nothing now
@@ -1253,7 +1254,7 @@ async fn first_password_exclusions_get_no_link() {
     // carl (not excluded): a first-password link; dave: nothing
     let mail = reset_mail(&loaf, carl.id, 0).await;
     assert_eq!(mail.data["firstPassword"], json!(true));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    drain_forgot(&loaf).await;
     let all = email::Entity::find().all(&db).await.unwrap();
     assert_eq!(all.len(), 1, "{all:?}");
     let links = password_reset::Entity::find()
@@ -1323,7 +1324,7 @@ async fn a_first_password_exclusion_that_errs_excludes() {
     // errs): no mail, no link
     let mail = reset_mail(&loaf, carl.id, 0).await;
     assert_eq!(mail.data["firstPassword"], json!(true));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    drain_forgot(&loaf).await;
     let all = email::Entity::find().all(&db).await.unwrap();
     assert_eq!(all.len(), 1, "{all:?}");
     let links = password_reset::Entity::find()
@@ -1363,7 +1364,7 @@ async fn no_first_password_by_default() {
         forgot_from(&app, name, "10.7.0.1").await;
     }
     reset_mail(&loaf, 1, 0).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    drain_forgot(&loaf).await;
     let all = email::Entity::find().all(&db).await.unwrap();
     assert_eq!(all.len(), 1, "{all:?}");
     assert!(!has_password(&loaf, 4).await && !has_password(&loaf, sam).await);
@@ -1425,7 +1426,7 @@ async fn forgot_password_is_rate_limited_per_address_and_per_account() {
     assert_eq!((row.count, row.max_count), (3, 3));
     let r = forgot_from(&app, "alice", "10.8.1.9").await;
     assert_eq!((r.status, r.body), (StatusCode::OK, json!({"ok": true})));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    drain_forgot(&loaf).await;
     let mails = email::Entity::find()
         .filter(email::Column::UserId.eq(1))
         .all(&db)

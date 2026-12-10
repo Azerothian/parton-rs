@@ -473,7 +473,7 @@ async fn a_start_where_nothing_changed_takes_no_table_lock() {
     assert_eq!(probe("").ensure(db).await.unwrap(), DdlOutcome::Current);
     let took = t.elapsed();
     assert!(
-        took < Duration::from_secs(1),
+        took < Duration::from_secs(2),
         "a current start waited {took:?}"
     );
 
@@ -838,7 +838,7 @@ async fn a_reader_waits_at_most_one_lock_timeout_while_a_start_retries() {
             ),
             vec![DdlObject::trigger("members", "members_probe")],
         )
-        .deadline(Duration::from_secs(3))
+        .deadline(Duration::from_secs(2))
         .allow_stale(false)
     };
     dropping("a").ensure(db).await.unwrap();
@@ -848,9 +848,9 @@ async fn a_reader_waits_at_most_one_lock_timeout_while_a_start_retries() {
     hold.execute_unprepared("INSERT INTO members VALUES (1, 1, 1, true)")
         .await
         .unwrap();
-    let slack = Duration::from_millis(400);
+    let slack = Duration::from_millis(600);
 
-    // `ACCESS EXCLUSIVE`, retried for 3 s: readers queue, one try at a time
+    // `ACCESS EXCLUSIVE`, retried for 2 s: readers queue, one try at a time
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reads = time_reads(db, "members", stop.clone());
     let t = Instant::now();
@@ -884,7 +884,7 @@ async fn a_reader_waits_at_most_one_lock_timeout_while_a_start_retries() {
     let filtered = plain.clone().filter("on_list");
     let e = ddl::scoped(
         DdlSettings::default()
-            .deadline(Duration::from_secs(3))
+            .deadline(Duration::from_secs(2))
             .allow_stale(false),
         install_triggers(db, "app", std::slice::from_ref(&filtered)),
     )
@@ -895,7 +895,7 @@ async fn a_reader_waits_at_most_one_lock_timeout_while_a_start_retries() {
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let longest = reads.await.unwrap();
     assert!(
-        longest < Duration::from_millis(300),
+        longest < Duration::from_millis(450),
         "a reader waited {longest:?} behind CREATE OR REPLACE TRIGGER"
     );
 

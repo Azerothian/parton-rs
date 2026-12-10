@@ -38,7 +38,7 @@ async fn a_server_that_drops_every_connection_fails_start_after_the_timeout() {
     let (loaf, _) = Jam::new("t")
         .slice(
             SeaOrmSlice::from_url(format!("postgres://u:p@{proxy}/db"))
-                .connect_timeout(Duration::from_millis(1500)),
+                .connect_timeout(Duration::from_millis(400)),
         )
         .load()
         .await
@@ -47,12 +47,12 @@ async fn a_server_that_drops_every_connection_fails_start_after_the_timeout() {
     let e = loaf.start().await.unwrap_err();
     let took = started.elapsed();
     assert!(
-        took >= Duration::from_millis(1400) && took < Duration::from_secs(10),
+        took >= Duration::from_millis(300) && took < Duration::from_secs(10),
         "{took:?}"
     );
     let msg = format!("{e:?}");
     assert!(
-        msg.contains("cannot connect to the database: still failing after 1.5s")
+        msg.contains("cannot connect to the database: still failing after 400ms")
             && msg.contains("PARTON_DB_CONNECT_TIMEOUT"),
         "{msg}"
     );

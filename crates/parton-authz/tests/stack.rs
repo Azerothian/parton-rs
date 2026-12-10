@@ -953,7 +953,7 @@ async fn the_file_applies_idempotently_and_rls_follows_it() {
     batch.release().await;
     // every later batch, one at a time: removed at each
     let mut batches = 0;
-    while let Some(b) = gate.hold(Duration::from_secs(5)).await {
+    while let Some(b) = gate.hold(Duration::from_millis(1200)).await {
         b.release().await;
         batches += 1;
         assert!(

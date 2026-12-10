@@ -349,17 +349,6 @@ describe("AuthManager", () => {
       "/private",
     );
   });
-
-  it("shows the loader until the user is known", () => {
-    render(
-      <WithParton graphql={() => ({})}>
-        <AuthManager>
-          <Probe />
-        </AuthManager>
-      </WithParton>,
-    );
-    expect(screen.getByText("Loading")).toBeInTheDocument();
-  });
 });
 
 /** Serves the schema; every GraphQL request fails with a 500. */

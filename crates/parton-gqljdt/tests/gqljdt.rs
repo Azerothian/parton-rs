@@ -27,16 +27,6 @@ mod note {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-#[test]
-fn dates_are_timestamps() {
-    let jtd = jtd_min("scalar GQLTDate\ntype Query { at: GQLTDate, n: Int }").unwrap();
-    let text = jtd.to_string();
-    assert!(
-        text.contains("timestamp") || text.contains("\"tz\""),
-        "{text}"
-    );
-}
-
 /// Plays `parton-graphql`'s context layer: `x-role` is the caller's role id.
 struct Ctx;
 

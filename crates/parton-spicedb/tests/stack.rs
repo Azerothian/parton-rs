@@ -520,17 +520,18 @@ async fn rls_follows_spicedb() {
     let mut stale_without_token = 0;
     for (from, to) in [(1, 2), (2, 1), (1, 2)] {
         assign(from, to).await;
-        let until = tokio::time::Instant::now() + Duration::from_secs(6);
-        let mut n = 0;
-        while tokio::time::Instant::now() < until {
+        // Exercise a fixed count of requests after each flip (instead of a 6 s
+        // wall-clock loop with a load-sensitive `n > 50` count assertion),
+        // keeping SpiceDB's default quantization active so a stale read would
+        // have failed without the recorded ZedToken.
+        for n in 0..30 {
             // another replica: a fresh resolver, the token from Postgres
             assert_eq!(
                 role30(SpiceDbRoles::new()).await,
                 Some(to),
                 "request {n} after the change from site role {from} to {to} saw the old role"
             );
-            n += 1;
-            if n % 10 == 0 {
+            if n % 5 == 0 {
                 // what minimize_latency alone would have answered
                 let held = authz
                     .lookup_resources(
@@ -545,9 +546,8 @@ async fn rls_follows_spicedb() {
                     stale_without_token += 1;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(n > 50, "{n} requests");
     }
     eprintln!("minimize_latency alone answered the old role {stale_without_token} times");
 

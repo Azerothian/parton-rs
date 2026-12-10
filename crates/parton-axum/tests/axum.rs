@@ -25,6 +25,7 @@ struct Counter {
     hits: Mutex<u32>,
     shut_down: AtomicBool,
     server_stopped_at_shutdown: Mutex<Option<bool>>,
+    slow_entered: tokio::sync::Notify,
 }
 
 #[slice(name = "counter", depends(AxumSlice))]
@@ -61,7 +62,8 @@ async fn greet(Inject(g): Inject<Context<Greeting>>) -> String {
 }
 
 async fn slow(Inject(c): Inject<Dep<Counter>>) -> Result<&'static str, HttpError> {
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.slow_entered.notify_one();
+    tokio::time::sleep(Duration::from_millis(150)).await;
     if c.shut_down.load(Ordering::SeqCst) {
         return Err(HttpError::internal("counter shut down mid-request"));
     }
@@ -158,7 +160,7 @@ async fn shutdown_drains_the_server_before_dependents_shut_down() {
     // a request in flight when shutdown starts still completes, and the
     // counter slice is still up while it runs
     let slow = tokio::spawn(get_raw(addr, "/slow"));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    counter.slow_entered.notified().await;
     loaf.shutdown().await.unwrap();
     let (status, body) = slow.await.unwrap().unwrap();
     assert_eq!(status, 200, "{body}");

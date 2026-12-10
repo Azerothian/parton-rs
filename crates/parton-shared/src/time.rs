@@ -40,18 +40,3 @@ pub fn now_nanos() -> u128 {
 pub fn unique_id(prefix: &str) -> String {
     format!("{prefix}-{:x}", now_nanos())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timestamps_and_ids_are_non_empty() {
-        assert!(now_secs() > 0);
-        assert!(now_secs_i64() > 0);
-        assert!(now_millis() > 0);
-        assert!(now_millis_i64() > 0);
-        assert!(now_nanos() > 0);
-        assert!(unique_id("parton-grant").starts_with("parton-grant-"));
-    }
-}

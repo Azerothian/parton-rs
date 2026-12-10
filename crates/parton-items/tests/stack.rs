@@ -262,6 +262,7 @@ async fn pages_follow_folder_grants() {
 
     // the editor (granted on the root) sees everything, private values too;
     // the cache does not hand the reader's page to the editor
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let as_editor = loop {
         let p = items.page(&loaf, &editor, "/news", 1).await.unwrap();
         if p["children"][0]["values"].get("secret").is_some() {
@@ -553,13 +554,14 @@ async fn pages_follow_folder_grants() {
     assert!(parents(&authz, shop_id).await.is_empty());
     assert!(has(manual).await);
     items.invalidate();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let news = loop {
         let p = items.page(&loaf, &reader, "/news", 1).await.unwrap();
         if names(&p) == ["a", "b", "c"] {
             break p;
         }
         assert!(
-            tokio::time::Instant::now() < deadline + Duration::from_secs(20),
+            tokio::time::Instant::now() < deadline,
             "the reader never saw the synced /news: {p}"
         );
         items.invalidate();

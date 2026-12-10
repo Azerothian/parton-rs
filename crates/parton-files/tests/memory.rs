@@ -13,7 +13,8 @@ fn hdr(k: &str, v: &str) -> (String, String) {
 
 #[tokio::test]
 async fn presigns_lists_streams_and_deletes_by_prefix() {
-    let store = Store::memory();
+    let fake = parton_clock::FakeClock::frozen_now();
+    let store = Store::memory().clock(fake.clock());
     assert!(store.is_memory());
     store.ensure_bucket().await.unwrap();
     store.check_bucket().await.unwrap();
@@ -151,31 +152,9 @@ async fn presigns_lists_streams_and_deletes_by_prefix() {
             .status,
         404
     );
-    // it expires
-    let short = store
-        .presign_get(
-            &format!("{a}1.txt"),
-            Duration::from_secs(1),
-            &GetOptions::default(),
-        )
-        .unwrap();
-    assert_eq!(
-        store
-            .resolve_presigned("GET", &short.url, &[], Vec::new())
-            .unwrap()
-            .status,
-        200
-    );
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(
-        store
-            .resolve_presigned("GET", &short.url, &[], Vec::new())
-            .unwrap()
-            .status,
-        403
-    );
-
     // stable presigning: the same URL within a time bucket
+    // (presigned URL expiry is covered deterministically in
+    // `presigned_urls_expire_on_the_stores_clock` via FakeClock)
     let stable = store
         .presign_get_stable(&format!("{a}1.txt"), &GetOptions::default())
         .unwrap();
@@ -190,10 +169,7 @@ async fn presigns_lists_streams_and_deletes_by_prefix() {
         .unwrap();
     assert_eq!(r.status, 200, "a URL signed at the bucket's start works");
     assert_eq!(r.body.as_ref(), b"one");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = fake.clock().unix_secs();
     let old = store
         .presign_get_stable_at(&format!("{a}1.txt"), &GetOptions::default(), now - 14 * 60)
         .unwrap();

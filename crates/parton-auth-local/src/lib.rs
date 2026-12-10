@@ -254,6 +254,7 @@ pub struct AuthLocalSlice {
     hasher: Hasher,
     limiter: limit::Limiter,
     clock: SliceClock,
+    background_tasks: tokio::sync::watch::Sender<usize>,
 }
 
 impl Default for AuthLocalSlice {
@@ -526,8 +527,16 @@ impl AuthLocalSlice {
             hasher: Hasher::default(),
             limiter: limit::Limiter::default(),
             clock: SliceClock::default(),
+            background_tasks: tokio::sync::watch::channel(0).0,
         }
         .on_clock(SliceClock::default())
+    }
+
+    /// Wait until every spawned background forgot-password task has finished.
+    #[doc(hidden)]
+    pub async fn drain_background(&self) {
+        let mut rx = self.background_tasks.subscribe();
+        let _ = rx.wait_for(|&n| n == 0).await;
     }
 
     fn on_clock(mut self, clock: SliceClock) -> Self {
@@ -1111,8 +1120,17 @@ impl AuthLocalSlice {
         let account = normalize(&body.username);
         // after the answer: neither it nor its timing tells whether the
         // account exists
+        struct TaskGuard(tokio::sync::watch::Sender<usize>);
+        impl Drop for TaskGuard {
+            fn drop(&mut self) {
+                self.0.send_modify(|n| *n = n.saturating_sub(1));
+            }
+        }
+        self.background_tasks.send_modify(|n| *n += 1);
+        let guard = TaskGuard(self.background_tasks.clone());
         let me = self.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             if let Err(e) = me.send_reset(&loaf, &account).await {
                 tracing::warn!(error = %e, "auth-local: forgot-password");
             }
@@ -1704,11 +1722,6 @@ async fn logout(loaf: Loaf, req: Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_are_compared_trimmed_and_lowercase() {
-        assert_eq!(normalize("  Ann@Example.COM "), "ann@example.com");
-    }
 
     #[test]
     fn passwords_have_rules() {

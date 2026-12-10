@@ -289,18 +289,4 @@ mod tests {
         assert_eq!(p("soon"), None);
         assert_eq!(p("5 minutes"), None);
     }
-
-    #[test]
-    fn whitespace_is_unset() {
-        let mut env = Env::isolated();
-        env.set("PARTON_DB_CONNECT_TIMEOUT", "   ")
-            .set("DATABASE_URL", " \t ")
-            .set("PARTON_DDL_DEADLINE", "  ")
-            .set("PARTON_DDL_ALLOW_STALE", " ")
-            .set("PARTON_DDL_ALLOW_DOWNGRADE", "\t");
-        let db = DbConfig::from_env(&env).unwrap();
-        assert!(db.url.is_none());
-        assert_eq!(db.connect_timeout, None);
-        assert_eq!(DdlConfig::from_env(&env).unwrap(), DdlConfig::default());
-    }
 }

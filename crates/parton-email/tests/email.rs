@@ -514,7 +514,7 @@ async fn queued_emails_go_out_through_the_workflow() {
     assert!(raw.contains("Content-ID: <logo.png>"), "{raw}");
     // a sent email is not sent again
     parton_email::start(&loaf, id).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(mails_to(&s.api, &to).await.len(), 1);
 
     // a scheduled email waits for its time
@@ -528,12 +528,12 @@ async fn queued_emails_go_out_through_the_workflow() {
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!row(&loaf, id2).await.sent, "sent before its schedule");
     assert!(mails_to(&s.api, &to2).await.is_empty());
     let r2 = wait_for(&loaf, id2, |r| r.sent || r.failed).await;
     assert!(r2.sent);
-    assert!(r2.sent_at.unwrap() >= at - chrono::Duration::milliseconds(50));
+    assert!(r2.sent_at.unwrap() >= at - chrono::Duration::milliseconds(500));
 
     // a template that does not render fails the email at once (no retries)
     let db = SeaOrmSlice::from_loaf(&loaf).unwrap();

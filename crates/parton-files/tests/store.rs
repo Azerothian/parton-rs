@@ -101,28 +101,25 @@ async fn presigns_lists_streams_and_deletes_by_prefix() {
     // tampering with the overrides breaks the signature
     let forged = p.url.replace("one.txt", "evil.txt");
     assert_eq!(http.get(&forged).send().await.unwrap().status(), 403);
-    // it expires
-    let short = store
-        .presign_get(
-            &format!("{a}1.txt"),
-            Duration::from_secs(1),
-            &GetOptions::default(),
-        )
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(http.get(&short.url).send().await.unwrap().status(), 403);
-
     // stable presigning: the same URL within a time bucket (signed at its
-    // start, in the past), and S3 takes it
-    let stable = store
+    // start, in the past), and S3 takes it; retry once if the first pair
+    // happened to straddle a 15-minute bucket boundary. (Expiry rejection by
+    // S3 is verified immediately below with `presign_get_stable_at`.)
+    let mut stable = store
         .presign_get_stable(&format!("{a}1.txt"), &GetOptions::default())
         .unwrap();
-    assert_eq!(
-        stable,
-        store
-            .presign_get_stable(&format!("{a}1.txt"), &GetOptions::default())
-            .unwrap()
-    );
+    let again = store
+        .presign_get_stable(&format!("{a}1.txt"), &GetOptions::default())
+        .unwrap();
+    if stable != again {
+        stable = again;
+        assert_eq!(
+            stable,
+            store
+                .presign_get_stable(&format!("{a}1.txt"), &GetOptions::default())
+                .unwrap()
+        );
+    }
     let r = http.get(&stable.url).send().await.unwrap();
     assert_eq!(r.status(), 200, "a URL signed at the bucket's start works");
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"one");

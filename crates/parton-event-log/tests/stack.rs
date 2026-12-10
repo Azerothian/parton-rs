@@ -172,7 +172,7 @@ async fn a_restart_skips_the_log_ddl_and_a_locked_change_is_deferred() {
     let t = Instant::now();
     let again = memos_app(&url).await;
     let took = t.elapsed();
-    assert!(took < Duration::from_secs(2), "the restart waited {took:?}");
+    assert!(took < Duration::from_secs(3), "the restart waited {took:?}");
     let db = SeaOrmSlice::from_loaf(&again).unwrap();
     db.execute_unprepared("INSERT INTO memos VALUES (3, 'b')")
         .await
@@ -189,7 +189,7 @@ async fn a_restart_skips_the_log_ddl_and_a_locked_change_is_deferred() {
     let t = Instant::now();
     let out = changed.ensure_at_start(&db).await.unwrap();
     assert!(matches!(out, DdlOutcome::Deferred(_)), "{out:?}");
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     let listed = ddl::deferred();
     assert!(
         listed

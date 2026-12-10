@@ -129,6 +129,9 @@ struct Idp {
     auth_time_override: Mutex<Option<u64>>,
     /// Override `acr` in issued ID tokens (for testing wrong step-up acr).
     acr_override: Mutex<Option<String>>,
+    /// While true, discovery returns 503 (simulates provider unavailable without
+    /// dropping and rebinding the port).
+    discovery_down: std::sync::atomic::AtomicBool,
 }
 
 impl Idp {
@@ -138,6 +141,15 @@ impl Idp {
     }
 
     async fn start_on(listener: tokio::net::TcpListener) -> Arc<Idp> {
+        Self::start_on_with(listener, false).await
+    }
+
+    async fn start_down() -> Arc<Idp> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on_with(listener, true).await
+    }
+
+    async fn start_on_with(listener: tokio::net::TcpListener, down: bool) -> Arc<Idp> {
         let issuer = format!("http://{}/realms/test", listener.local_addr().unwrap());
         let idp = Arc::new(Idp {
             issuer,
@@ -159,6 +171,7 @@ impl Idp {
             discovery_count: Mutex::new(0),
             auth_time_override: Mutex::new(None),
             acr_override: Mutex::new(None),
+            discovery_down: std::sync::atomic::AtomicBool::new(down),
         });
         let app = Router::new()
             .route(
@@ -198,10 +211,13 @@ impl Idp {
     }
 }
 
-async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
+async fn discovery(State(idp): State<Arc<Idp>>) -> Result<Json<Value>, StatusCode> {
+    if idp.discovery_down.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     *idp.discovery_count.lock().unwrap() += 1;
     let i = &idp.issuer;
-    Json(json!({
+    Ok(Json(json!({
         "issuer": i,
         "authorization_endpoint": format!("{i}/authorize"),
         "token_endpoint": format!("{i}/token"),
@@ -209,7 +225,7 @@ async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
         "end_session_endpoint": format!("{i}/logout"),
         "revocation_endpoint": format!("{i}/revoke"),
         "userinfo_endpoint": format!("{i}/userinfo"),
-    }))
+    })))
 }
 
 async fn revoke(State(idp): State<Arc<Idp>>, Form(f): Form<HashMap<String, String>>) -> StatusCode {
@@ -1208,10 +1224,21 @@ async fn a_redis_session_survives_an_app_restart() {
 
 #[tokio::test]
 async fn discovery_problems_fail_start() {
-    // nothing listens
+    // peer accepts and immediately closes (fails discovery immediately without
+    // relying on port 1 returning RST or drop-and-rebind port races)
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = dead.accept().await {
+            drop(sock);
+        }
+    });
     let (loaf, _) = Jam::new("t")
         .slice(AxumSlice::bind("127.0.0.1:0"))
-        .slice(OAuthSlice::new("http://127.0.0.1:1/realms/x", "my-app"))
+        .slice(OAuthSlice::new(
+            format!("http://{dead_addr}/realms/x"),
+            "my-app",
+        ))
         .load()
         .await
         .unwrap();
@@ -1343,24 +1370,6 @@ async fn token_refresh_single_flight_revocation_and_backchannel_logout() {
     app.loaf.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn idle_timeout_expires_inactive_sessions() {
-    let app = app(|o, a| with_login(o, a).idle_timeout(Duration::from_secs(1))).await;
-    let (_, done) = app.login("/").await;
-    let cookie = cookie_pairs(&done);
-    assert_eq!(
-        app.get("/private", &[("cookie", &cookie)]).await.status(),
-        200
-    );
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(
-        app.get("/private", &[("cookie", &cookie)]).await.status(),
-        401,
-        "session should expire after idle timeout"
-    );
-    app.loaf.shutdown().await.unwrap();
-}
-
 /// The idle timeout on the slice's clock: activity keeps the session, a
 /// whole timeout without any logs it out, with no sleeping.
 #[tokio::test]
@@ -1435,18 +1444,16 @@ async fn a_login_flow_expires_on_the_slices_clock() {
 
 #[tokio::test]
 async fn lazy_discovery_recovers_when_provider_appears_and_refreshes_metadata() {
-    // Pick an unbound port, then drop the listener so initial discovery fails.
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let idp_addr = probe.local_addr().unwrap();
-    drop(probe);
-    let issuer = format!("http://{idp_addr}/realms/test");
+    // Keep the IDP listener bound the whole time (no drop-and-rebind port race),
+    // answering 503 until we enable it.
+    let idp = Idp::start_down().await;
 
     let app_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let app_addr = app_listener.local_addr().unwrap();
     let (loaf, _) = Jam::new("t")
         .slice(AxumSlice::from_listener(app_listener))
         .slice(
-            OAuthSlice::new(&issuer, "my-app")
+            OAuthSlice::new(&idp.issuer, "my-app")
                 .lazy_discovery(true)
                 .metadata_ttl(Some(Duration::from_millis(50))),
         )
@@ -1463,9 +1470,9 @@ async fn lazy_discovery_recovers_when_provider_appears_and_refreshes_metadata() 
         .unwrap();
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // Bring up the IDP on that exact port: lazy discovery now succeeds.
-    let idp_listener = tokio::net::TcpListener::bind(idp_addr).await.unwrap();
-    let idp = Idp::start_on(idp_listener).await;
+    // Bring up the IDP: lazy discovery now succeeds.
+    idp.discovery_down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let tok = idp.access_token("my-app", 300, &["admin"]);
     let http = reqwest::Client::new();
     let ok = http
@@ -2307,24 +2314,6 @@ async fn other_login_slices_sessions_are_timed_on_the_app_clock() {
     assert_eq!(user().await, "local:7");
     fake.travel(Duration::from_secs(600));
     assert_eq!(user().await, "none", "idle for the whole timeout");
-    app.loaf.shutdown().await.unwrap();
-}
-
-/// The idle timeout holds for another login slice's session too, read the
-/// way `parton-auth-local`'s layer reads it.
-#[tokio::test]
-async fn the_idle_timeout_ends_other_login_slices_sessions() {
-    let app = app(|o, a| with_login(o, a).idle_timeout(Duration::from_secs(1))).await;
-    let res = app.post_json("/local-login", &[]).await;
-    let cookie = cookie_pairs(&res);
-    let user = app.get("/local-user", &[("cookie", &cookie)]).await;
-    assert_eq!(user.text().await.unwrap(), "local:7");
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let user = app.get("/local-user", &[("cookie", &cookie)]).await;
-    assert_eq!(user.text().await.unwrap(), "none");
-    assert_eq!(
-        app.get("/private", &[("cookie", &cookie)]).await.status(),
-        401
-    );
+    assert_eq!(app.get("/private", &headers).await.status(), 401);
     app.loaf.shutdown().await.unwrap();
 }

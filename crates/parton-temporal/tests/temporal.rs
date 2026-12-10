@@ -71,7 +71,7 @@ impl GreetActivities {
             .ok_or_else(|| Error::missing("greeter"))?;
         greeter.started.notify_one();
         if name == "slow" {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
         if greeter.shut_down.load(Ordering::SeqCst) {
             return Err(Error::msg("greeter already shut down").into());
@@ -195,15 +195,21 @@ async fn start(address: &str, namespace: &str, queue: &str) -> (Loaf, Arc<Greete
 
 /// Holds the workers while its flag is set, as `parton-sea-orm` does while
 /// a security startup DDL is deferred (`PARTON_DDL_ALLOW_STALE`).
-struct Hold(AtomicBool);
+struct Hold {
+    held: AtomicBool,
+    checks: std::sync::atomic::AtomicUsize,
+    checked: Notify,
+}
 
 #[slice(name = "hold", depends(TemporalSlice))]
 impl Hold {
     #[on(TEMPORAL_HOLD)]
     async fn hold(self: Arc<Self>, mut why: Vec<String>) -> Result<Vec<String>, Error> {
-        if self.0.load(Ordering::SeqCst) {
+        if self.held.load(Ordering::SeqCst) {
             why.push("held by the test".into());
         }
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        self.checked.notify_waiters();
         Ok(why)
     }
 }
@@ -218,7 +224,11 @@ async fn held_workers_start_only_once_nothing_holds_them() {
     };
     let queue = unique("parton-held");
     let greeter = Arc::new(Greeter::new(&queue));
-    let hold = Arc::new(Hold(AtomicBool::new(true)));
+    let hold = Arc::new(Hold {
+        held: AtomicBool::new(true),
+        checks: std::sync::atomic::AtomicUsize::new(0),
+        checked: Notify::new(),
+    });
     let (loaf, report) = Jam::new("t")
         .slice_arc(greeter.clone())
         .slice_arc(hold.clone())
@@ -234,7 +244,16 @@ async fn held_workers_start_only_once_nothing_holds_them() {
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     loaf.start().await.unwrap();
     let temporal = loaf.get::<TemporalSlice>().unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // Wait for at least two hold checks (initial + background poll) instead of
+    // a blind 2.5 s sleep.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while hold.checks.load(Ordering::SeqCst) < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hold check never repeated"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(500), hold.checked.notified()).await;
+    }
     assert!(temporal.running_workers().is_empty(), "polling while held");
     assert!(
         !greeter
@@ -247,7 +266,7 @@ async fn held_workers_start_only_once_nothing_holds_them() {
         greeter.events.lock().unwrap()
     );
 
-    hold.0.store(false, Ordering::SeqCst);
+    hold.held.store(false, Ordering::SeqCst);
     let t = std::time::Instant::now();
     while temporal.running_workers().is_empty() {
         assert!(t.elapsed() < Duration::from_secs(15), "never started");
@@ -301,7 +320,11 @@ async fn held_workers_that_fail_to_start_exit_the_process() {
     };
     if std::env::var(CHILD_ENV).is_ok() {
         let queue = unique("parton-held-broken");
-        let hold = Arc::new(Hold(AtomicBool::new(true)));
+        let hold = Arc::new(Hold {
+            held: AtomicBool::new(true),
+            checks: std::sync::atomic::AtomicUsize::new(0),
+            checked: Notify::new(),
+        });
         let (loaf, report) = Jam::new("t")
             .slice_arc(hold.clone())
             .slice(Broken)
@@ -318,7 +341,7 @@ async fn held_workers_that_fail_to_start_exit_the_process() {
         // held: the start succeeds, the workers wait
         loaf.start().await.unwrap();
         println!("child: started, workers held");
-        hold.0.store(false, Ordering::SeqCst);
+        hold.held.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(60)).await;
         panic!("the process did not exit");
     }
@@ -487,8 +510,8 @@ async fn start_retries_a_server_that_refuses_then_drops_connections() {
         .map_or(address.as_str(), |(_, a)| a)
         .trim_end_matches('/')
         .to_string();
-    // refused for 1 s, then the first three connections dropped
-    let proxy = flaky_proxy(upstream, Duration::from_secs(1), 3).await;
+    // refused for 300 ms, then the first three connections dropped
+    let proxy = flaky_proxy(upstream, Duration::from_millis(300), 3).await;
     let queue = unique("parton-flaky");
     let greeter = Arc::new(Greeter::new(&queue));
     let (loaf, report) = Jam::new("t")
@@ -507,7 +530,7 @@ async fn start_retries_a_server_that_refuses_then_drops_connections() {
     let t0 = std::time::Instant::now();
     loaf.start().await.unwrap();
     assert!(
-        t0.elapsed() >= Duration::from_millis(900),
+        t0.elapsed() >= Duration::from_millis(200),
         "{:?}",
         t0.elapsed()
     );
@@ -542,7 +565,7 @@ async fn unreachable_server_fails_start() {
     let temporal = Arc::new(
         TemporalSlice::connect("127.0.0.1:1", "default")
             .unwrap()
-            .connect_timeout(Duration::from_millis(1500))
+            .connect_timeout(Duration::from_millis(400))
             .worker("q"),
     );
     let t0 = std::time::Instant::now();
@@ -553,13 +576,13 @@ async fn unreachable_server_fails_start() {
         "{e}"
     );
     assert!(
-        took >= Duration::from_millis(1400) && took < Duration::from_secs(10),
+        took >= Duration::from_millis(300) && took < Duration::from_secs(10),
         "{took:?}"
     );
     let msg = format!("{e:?}");
     assert!(
         msg.contains("cannot connect to http://127.0.0.1:1/")
-            && msg.contains("still failing after 1.5s")
+            && msg.contains("still failing after 400ms")
             && msg.contains("PARTON_TEMPORAL_CONNECT_TIMEOUT"),
         "{msg}"
     );
@@ -883,7 +906,7 @@ async fn a_process_polls_only_its_subset_of_queues() {
     // no one polls the activity's queue: the workflow waits
     assert!(
         tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(1),
             handle.get_result(WorkflowGetResultOptions::default())
         )
         .await

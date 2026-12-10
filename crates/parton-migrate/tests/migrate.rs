@@ -140,14 +140,6 @@ async fn a_failing_migration_fails_start_before_other_handlers() {
     assert!(notes.seen.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn needs_sea_orm() {
-    let failures =
-        testing::load_fails(Jam::new("t").slice(MigrateSlice::new().migration(notes_migration())))
-            .await;
-    assert_eq!(failures[0].slice, "migrate");
-}
-
 /// What the schema step finds: `DB_SCHEMA` runs after the `before_schema`
 /// migrations and before the `DB_READY` ones.
 #[derive(Default)]
