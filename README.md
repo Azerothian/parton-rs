@@ -349,6 +349,13 @@ let options = RuntimeOptions::builder()
 TemporalSlice::from_env()?.worker("orders").runtime_options(options)
 ```
 
+`RuntimeOptions` can be used only once, so prefer
+`.runtime_options_with(|| RuntimeOptions::builder()...build())`: it builds
+the options for each attempt, so a start that failed (the error shows in
+`status()` as each worker's `Stopped { error }`) is retried with the same
+options after a restart. A failed `.runtime_options(..)` never falls back
+to the defaults: the next attempt fails, saying so.
+
 The client's own request metrics go on `ConnectionOptions::metrics_meter`
 (pass it to `TemporalSlice::new`).
 
@@ -371,7 +378,20 @@ Temporal last answered, the last failure reason, and each task queue's
 connected and every worker polling. Add `.health_check(HealthCheck::default())`
 to call the frontend (`DescribeNamespace`) every 5 s and also require an
 answer within the last 15 s; that also catches a missing namespace, which
-connecting doesn't. Reasons never contain the address or credentials.
+connecting doesn't. With `lazy_connect` the health check is **on by
+default** (a slice that tolerates Temporal being down should also notice it
+going down later); `.no_health_check()` turns it off. Reasons never contain
+the address or credentials.
+
+**Polls succeeding.** `.track_polls(window)` also requires the workers'
+polls to be active: a poll in flight, one finished within `window`, or every
+task slot busy. The SDK keeps its last successful poll time to itself (it
+only sends it to the server in worker heartbeats), so the slice reads the
+SDK's poll metrics through its `poll_meter`, the runtime's meter by default.
+With your own runtime options, wrap your meter:
+`slice.poll_meter(Some(meter))` in their `TelemetryOptions`; otherwise
+`readiness()` says the meter isn't wired. `poll_tracker()` gives
+`last_poll()`, `polls_finished()` and `polls_in_flight()`.
 
 ```rust
 async fn readyz(State(loaf): State<Loaf>) -> (StatusCode, String) {
@@ -384,7 +404,7 @@ async fn readyz(State(loaf): State<Loaf>) -> (StatusCode, String) {
 ```
 
 `WorkerState::Polling` means the worker is built and its polling loop runs;
-for poll *success* use the SDK's poll metrics via `runtime_options`.
+`track_polls` adds whether its polls get answered.
 
 ### Behaviour worth knowing
 

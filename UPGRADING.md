@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [parton-temporal: runtime options retry, poll tracking, health check with lazy_connect (temporal-readiness-polls)](#parton-temporal-runtime-options-retry-poll-tracking-health-check-with-lazy_connect-temporal-readiness-polls)
 - [`config example` names the program (cli-example-name)](#config-example-names-the-program-cli-example-name)
 - [Startup DDL: parts by their own SQL, held workers, backoff (snp-support)](#startup-ddl-parts-by-their-own-sql-held-workers-backoff-snp-support)
 - [Config round: `.env`, `PARTON_*` names, `parton-cli config` (#14)](#config-round-env-parton_-names-parton-cli-config-14)
@@ -25,6 +26,36 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## parton-temporal: runtime options retry, poll tracking, health check with lazy_connect (temporal-readiness-polls)
+
+Branch `temporal-readiness-polls`, merged into `main` (merge commit: see `main`).
+
+**What changed.**
+- `TemporalSlice::lazy_connect` now turns on the frontend health check by
+  default (`HealthCheck::default()`: `DescribeNamespace` every 5 s, not
+  ready without an answer for 15 s). Opt out with `.no_health_check()`; an
+  explicit `.health_check(..)` still wins.
+- `TemporalSlice::runtime_options(RuntimeOptions)` no longer falls back to
+  `RuntimeOptions::default()` when an earlier attempt to make the runtime
+  failed: the next attempt fails, saying so. New
+  `runtime_options_with(|| ..)` builds the options for each attempt.
+- A worker start that fails marks the queues not yet started
+  `WorkerState::Stopped { error }` in `status()` (they stayed `Starting`).
+- New: `track_polls(window)`, `poll_meter(..)`, `poll_tracker()`
+  (`PollTracker`, `PollMeter`), `health_check_value()`.
+
+**Who is affected.** Apps using `lazy_connect` without `health_check`:
+`/readyz` now also fails when Temporal stops answering, or the namespace
+doesn't exist.
+
+**What to do.** Nothing, unless you want the old behaviour
+(`.no_health_check()`). Prefer `runtime_options_with` over
+`runtime_options`.
+
+**What to search for:** `lazy_connect(`, `runtime_options(`.
 
 ---
 

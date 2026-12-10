@@ -59,9 +59,13 @@
 //! [`TemporalSlice::subscribe_status`]) says whether the client is connected,
 //! when Temporal last answered, and what each task queue's worker is doing
 //! ([`WorkerState`]). [`TemporalSlice::readiness`] turns it into an answer
-//! for `/readyz`: connected, every worker polling, and, with
-//! [`TemporalSlice::health_check`], a call to the frontend that succeeded
-//! within the window. The reasons never contain the address or credentials.
+//! for `/readyz`: connected, every worker polling, with
+//! [`TemporalSlice::health_check`] (on by default with
+//! [`TemporalSlice::lazy_connect`]) a call to the frontend that succeeded
+//! within the window, and with [`TemporalSlice::track_polls`] the workers'
+//! polls active within theirs (read from the SDK's poll metrics through
+//! [`TemporalSlice::poll_meter`]: the SDK keeps its last successful poll time
+//! to itself). The reasons never contain the address or credentials.
 //!
 //! ```ignore
 //! // a parton-axum route; the router's state is the Loaf
@@ -207,6 +211,9 @@
 //!     .map_err(Error::msg)?;
 //! TemporalSlice::from_env()?.worker("orders").runtime_options(options)
 //! ```
+//!
+//! [`TemporalSlice::runtime_options_with`] takes a closure instead, so a
+//! failed attempt can be retried with the same options.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -234,9 +241,11 @@ pub use temporalio_sdk::runtime::RuntimeOptions;
 pub use temporalio_sdk::{self as sdk, Runtime, Worker, WorkerOptions};
 
 mod config;
+mod polls;
 pub use config::{
     PositiveDuration, TemporalConfig, ADDRESS_ALIAS, ADDRESS_ENV, NAMESPACE_ALIAS, NAMESPACE_ENV,
 };
+pub use polls::{PollMeter, PollTracker};
 
 #[cfg(feature = "replay")]
 pub mod replay;
@@ -948,11 +957,14 @@ pub struct TemporalSlice {
     set_by_builder: [bool; 3],
     resolved: std::sync::OnceLock<Resolved>,
     lazy: Option<ConnectRetry>,
-    health_check: Option<HealthCheck>,
+    /// `None`: the default (on with `lazy_connect`, else off).
+    health_check: Option<Option<HealthCheck>>,
+    /// [`TemporalSlice::track_polls`]'s window.
+    poll_window: Option<Duration>,
+    polls: PollTracker,
     status: Arc<watch::Sender<TemporalStatus>>,
     checker: Mutex<Option<JoinHandle<()>>>,
-    /// Taken when the runtime is made (`RuntimeOptions` isn't `Clone`).
-    runtime_options: Mutex<Option<RuntimeOptions>>,
+    runtime_options: RuntimeSource,
     client: Mutex<Option<Client>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     workers: Mutex<Vec<RunningWorker>>,
@@ -1003,9 +1015,11 @@ impl TemporalSlice {
             resolved: std::sync::OnceLock::new(),
             lazy: None,
             health_check: None,
+            poll_window: None,
+            polls: PollTracker::default(),
             status: Arc::new(watch::channel(TemporalStatus::default()).0),
             checker: Mutex::new(None),
-            runtime_options: Mutex::new(None),
+            runtime_options: RuntimeSource::Default,
             client: Mutex::new(None),
             runtime: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
@@ -1213,10 +1227,58 @@ impl TemporalSlice {
 
     /// Call the Temporal frontend periodically while connected, and count
     /// it in [`TemporalSlice::readiness`]: not ready when no call succeeded
-    /// within `check.window`. Off by default.
+    /// within `check.window`. By default it is on with
+    /// [`TemporalSlice::lazy_connect`] (with [`HealthCheck::default`]: a
+    /// slice that tolerates Temporal being down should also notice when it
+    /// goes down later) and off otherwise.
     pub fn health_check(mut self, check: HealthCheck) -> Self {
-        self.health_check = Some(check);
+        self.health_check = Some(Some(check));
         self
+    }
+
+    /// No health check, even with [`TemporalSlice::lazy_connect`].
+    pub fn no_health_check(mut self) -> Self {
+        self.health_check = Some(None);
+        self
+    }
+
+    /// The health check in effect (see [`TemporalSlice::health_check`]).
+    pub fn health_check_value(&self) -> Option<HealthCheck> {
+        match self.health_check {
+            Some(explicit) => explicit,
+            None if self.lazy.is_some() => Some(HealthCheck::default()),
+            None => None,
+        }
+    }
+
+    /// Count the workers' polls in [`TemporalSlice::readiness`]: not ready
+    /// while workers run but no poll is in flight and none finished within
+    /// `window` (every task slot busy counts as active). The slice reads the
+    /// polls from the SDK's metrics (the SDK keeps its last successful poll
+    /// time to itself), so the runtime's meter must be the slice's
+    /// [`TemporalSlice::poll_meter`]: it is without
+    /// [`TemporalSlice::runtime_options`]; with them, put
+    /// `poll_meter(Some(your_meter))` in their `TelemetryOptions`, or
+    /// readiness says it isn't.
+    pub fn track_polls(mut self, window: Duration) -> Self {
+        self.poll_window = Some(window);
+        self
+    }
+
+    /// A meter for the SDK runtime's `TelemetryOptions::metrics` that passes
+    /// everything to `inner` (none: discards it) and feeds
+    /// [`TemporalSlice::poll_tracker`].
+    pub fn poll_meter(
+        &self,
+        inner: Option<Arc<dyn temporalio_common::telemetry::metrics::CoreMeter>>,
+    ) -> Arc<dyn temporalio_common::telemetry::metrics::CoreMeter> {
+        Arc::new(PollMeter::new(inner, self.polls.clone()))
+    }
+
+    /// The workers' polls as the SDK's metrics report them (fed by
+    /// [`TemporalSlice::poll_meter`]).
+    pub fn poll_tracker(&self) -> PollTracker {
+        self.polls.clone()
     }
 
     /// The connection and workers now.
@@ -1229,13 +1291,23 @@ impl TemporalSlice {
         self.status.subscribe()
     }
 
-    /// `Ok` when connected, every worker is polling, and (with
+    /// `Ok` when connected, every worker is polling, (with
     /// [`TemporalSlice::health_check`]) the frontend answered within the
-    /// window; otherwise why not, for `/readyz`.
+    /// window, and (with [`TemporalSlice::track_polls`]) the workers' polls
+    /// were active within theirs; otherwise why not, for `/readyz`.
     pub fn readiness(&self) -> Result<(), String> {
-        self.status
-            .borrow()
-            .ready(self.health_check.map(|c| c.window))
+        let any_polling = {
+            let status = self.status.borrow();
+            status.ready(self.health_check_value().map(|c| c.window))?;
+            status
+                .workers
+                .values()
+                .any(|w| matches!(w, WorkerState::Polling))
+        };
+        match self.poll_window {
+            Some(window) if any_polling => self.polls.active_within(window),
+            _ => Ok(()),
+        }
     }
 
     /// `readiness().is_ok()`.
@@ -1248,10 +1320,30 @@ impl TemporalSlice {
     /// `RuntimeOptions::default()`. The runtime is made once, when the first
     /// worker starts, and kept across restarts.
     ///
+    /// `RuntimeOptions` can be used only once, so if making the runtime
+    /// fails, a later start (after a restart) fails too, saying so; it never
+    /// falls back to the defaults. Prefer
+    /// [`TemporalSlice::runtime_options_with`], which builds them for each
+    /// attempt.
+    ///
     /// The client's own request metrics are set on the [`ConnectionOptions`]
     /// (`metrics_meter`) given to [`TemporalSlice::new`].
-    pub fn runtime_options(self, options: RuntimeOptions) -> Self {
-        *lock(&self.runtime_options) = Some(options);
+    pub fn runtime_options(mut self, options: RuntimeOptions) -> Self {
+        self.runtime_options = RuntimeSource::Once(Mutex::new(Some(options)));
+        self
+    }
+
+    /// Like [`TemporalSlice::runtime_options`], but `build` makes the
+    /// options for each attempt to make the runtime, so a failed attempt
+    /// can be retried with the same options. An `Err` (for example from
+    /// `RuntimeOptions::builder().build()`) fails the workers' start, and
+    /// shows in [`TemporalSlice::status`] as each worker's
+    /// [`WorkerState::Stopped`] error.
+    pub fn runtime_options_with<F>(mut self, build: F) -> Self
+    where
+        F: Fn() -> Result<RuntimeOptions, String> + Send + Sync + 'static,
+    {
+        self.runtime_options = RuntimeSource::Builder(Box::new(build));
         self
     }
 
@@ -1583,7 +1675,7 @@ impl TemporalSlice {
             s.last_contact = Some(Instant::now());
             s.last_error = None;
         });
-        if let Some(check) = self.health_check {
+        if let Some(check) = self.health_check_value() {
             let task = tokio::spawn(run_health_check(
                 connection,
                 namespace,
@@ -1744,7 +1836,23 @@ impl TemporalSlice {
     async fn start_workers_once(&self, loaf: &Loaf) -> Result<(), Error> {
         let outcome = {
             let _starting = self.start_lock.lock().await;
-            self.start_workers_locked(loaf).await?
+            match self.start_workers_locked(loaf).await {
+                Ok(o) => o,
+                Err(e) => {
+                    // the workers that never started say why, for status()
+                    let why = e.to_string();
+                    self.status.send_modify(|s| {
+                        for state in s.workers.values_mut() {
+                            if *state == WorkerState::Starting {
+                                *state = WorkerState::Stopped {
+                                    error: Some(why.clone()),
+                                };
+                            }
+                        }
+                    });
+                    return Err(e);
+                }
+            }
         };
         let Some((candidates, started, threads)) = outcome else {
             return Ok(());
@@ -1832,8 +1940,28 @@ impl TemporalSlice {
         if let Some(rt) = &*rt {
             return Ok(rt.clone());
         }
-        let options = lock(&self.runtime_options).take().unwrap_or_default();
-        let created = Arc::new(Runtime::from_current_tokio(options).handler_err()?);
+        let options = match &self.runtime_options {
+            // poll tracking with the default options: the slice's meter
+            RuntimeSource::Default if self.poll_window.is_some() => RuntimeOptions::builder()
+                .telemetry_options(
+                    TelemetryOptions::builder()
+                        .metrics(self.poll_meter(None))
+                        .build(),
+                )
+                .build(),
+            RuntimeSource::Default => Ok(RuntimeOptions::default()),
+            RuntimeSource::Once(once) => lock(once).take().ok_or_else(|| {
+                "the RuntimeOptions were used by an earlier attempt that failed; \
+                 use runtime_options_with to retry with the same options"
+                    .to_string()
+            }),
+            RuntimeSource::Builder(build) => build(),
+        }
+        .map_err(|e| Error::msg(format!("the temporal runtime's options: {e}")))?;
+        let created = Arc::new(
+            Runtime::from_current_tokio(options)
+                .map_err(|e| Error::msg(format!("could not make the temporal runtime: {e}")))?,
+        );
         *rt = Some(created.clone());
         Ok(created)
     }
@@ -2088,6 +2216,15 @@ impl prometheus::core::Collector for WorkersCollector {
         self.gauge.set(i64::try_from(n).unwrap_or(i64::MAX));
         self.gauge.collect()
     }
+}
+
+/// Where the SDK runtime's options come from.
+enum RuntimeSource {
+    Default,
+    /// [`TemporalSlice::runtime_options`]: taken by the first attempt.
+    Once(Mutex<Option<RuntimeOptions>>),
+    /// [`TemporalSlice::runtime_options_with`].
+    Builder(Box<dyn Fn() -> Result<RuntimeOptions, String> + Send + Sync>),
 }
 
 const CONNECT_FAILED: &str = "cannot connect to the Temporal frontend";

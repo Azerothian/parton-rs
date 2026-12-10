@@ -1511,3 +1511,200 @@ async fn a_process_polls_only_its_subset_of_queues() {
     b.shutdown().await.unwrap();
     a.shutdown().await.unwrap();
 }
+
+// ----- runtime retries, poll tracking, the default health check ---------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_runtime_build_shows_in_status_and_is_retried_with_the_same_builder() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let queue = unique("parton-rt-retry");
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a = attempts.clone();
+    let (loaf, _) = Jam::new("t")
+        .slice(Greeter::new(&queue))
+        .slice(
+            TemporalSlice::connect(&address, &namespace)
+                .unwrap()
+                .worker(&queue)
+                .runtime_options_with(move || {
+                    // the first attempt fails (an invalid heartbeat interval),
+                    // the next ones build valid options
+                    let interval = if a.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Duration::from_secs(600)
+                    } else {
+                        Duration::from_secs(30)
+                    };
+                    RuntimeOptions::builder()
+                        .heartbeat_interval(Some(interval))
+                        .build()
+                }),
+        )
+        .load()
+        .await
+        .unwrap();
+    let e = loaf.start().await.unwrap_err();
+    assert!(e.to_string().contains("runtime's options"), "{e}");
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    let Some(WorkerState::Stopped { error: Some(why) }) =
+        temporal.status().workers.get(&queue).cloned()
+    else {
+        panic!("{:?}", temporal.status());
+    };
+    assert!(why.contains("heartbeat_interval"), "{why}");
+    assert!(temporal
+        .readiness()
+        .unwrap_err()
+        .contains("heartbeat_interval"));
+
+    // a restart builds the options again; no silent fallback to the defaults
+    loaf.shutdown().await.unwrap();
+    loaf.start().await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        temporal.status().workers.get(&queue),
+        Some(&WorkerState::Polling)
+    );
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn track_polls_counts_the_workers_polls_in_readiness() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let queue = unique("parton-polls");
+    let (loaf, _) = Jam::new("t")
+        .slice(Greeter::new(&queue))
+        .slice(
+            TemporalSlice::connect(&address, &namespace)
+                .unwrap()
+                .worker(&queue)
+                .track_polls(Duration::from_secs(60)),
+        )
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    let polls = temporal.poll_tracker();
+    assert!(
+        polls.is_wired(),
+        "the default runtime uses the slice's poll meter"
+    );
+    eventually("a poll is in flight", || polls.polls_in_flight() > 0).await;
+    assert_eq!(temporal.readiness(), Ok(()));
+
+    // a poll finishes when a task arrives
+    let client = temporal.client().unwrap();
+    let handle = client
+        .start_workflow(
+            GreetWorkflow::run,
+            "Polly".to_string(),
+            WorkflowStartOptions::new(queue.as_str(), unique("wf").as_str()).build(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.get_result(WorkflowGetResultOptions::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(polls.polls_finished() > 0);
+    assert!(polls.last_poll().is_some());
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn track_polls_with_custom_runtime_options_needs_the_poll_meter() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    // options without the slice's meter: readiness says so
+    let queue = unique("parton-polls-unwired");
+    let meter = Arc::new(RecordingMeter::default());
+    let (loaf, _) = Jam::new("t")
+        .slice(Greeter::new(&queue))
+        .slice(
+            TemporalSlice::connect(&address, &namespace)
+                .unwrap()
+                .worker(&queue)
+                .track_polls(Duration::from_secs(60))
+                .runtime_options(runtime_options_with(meter.clone())),
+        )
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    let why = temporal.readiness().unwrap_err();
+    assert!(why.contains("poll_meter"), "{why}");
+    loaf.shutdown().await.unwrap();
+
+    // with poll_meter wrapping the app's meter: both see the metrics
+    let queue = unique("parton-polls-wired");
+    let meter = Arc::new(RecordingMeter::default());
+    let slice = TemporalSlice::connect(&address, &namespace)
+        .unwrap()
+        .worker(&queue)
+        .track_polls(Duration::from_secs(60));
+    let poll_meter = slice.poll_meter(Some(meter.clone() as Arc<dyn CoreMeter>));
+    let slice = slice.runtime_options_with(move || {
+        RuntimeOptions::builder()
+            .telemetry_options(
+                TelemetryOptions::builder()
+                    .metrics(poll_meter.clone())
+                    .build(),
+            )
+            .build()
+    });
+    let (loaf, _) = Jam::new("t")
+        .slice(Greeter::new(&queue))
+        .slice(slice)
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    let polls = temporal.poll_tracker();
+    eventually("a poll is in flight", || polls.polls_in_flight() > 0).await;
+    assert_eq!(temporal.readiness(), Ok(()));
+    assert!(meter
+        .names
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|n| n.contains("poll")));
+    loaf.shutdown().await.unwrap();
+}
+
+#[test]
+fn the_health_check_is_on_by_default_with_lazy_connect() {
+    let s = || TemporalSlice::connect("localhost:7233", "default").unwrap();
+    assert_eq!(s().health_check_value(), None);
+    assert_eq!(
+        s().lazy_connect(ConnectRetry::default())
+            .health_check_value(),
+        Some(HealthCheck::default())
+    );
+    assert_eq!(
+        s().lazy_connect(ConnectRetry::default())
+            .no_health_check()
+            .health_check_value(),
+        None
+    );
+    let custom = HealthCheck {
+        window: Duration::from_secs(60),
+        ..HealthCheck::default()
+    };
+    assert_eq!(
+        s().health_check(custom)
+            .lazy_connect(ConnectRetry::default())
+            .health_check_value(),
+        Some(custom)
+    );
+    assert_eq!(s().health_check(custom).health_check_value(), Some(custom));
+}
