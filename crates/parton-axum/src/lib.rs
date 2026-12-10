@@ -19,6 +19,10 @@
 //!   in-flight requests (up to [`AxumSlice::shutdown_timeout`]) **before any
 //!   slice's `SHUTDOWN` handler runs**, so no request sees a half-stopped app.
 //!
+//! **OpenAPI** (`utoipa` feature): slices add utoipa-axum routes through
+//! `HTTP_OPENAPI`; the app gets one merged document
+//! (`AxumSlice::serve_openapi`, `openapi_document`).
+//!
 //! **More than one server:** [`axum_instance!`] declares another instance
 //! (a health port next to the API); `AxumSlice::bind(..).instance::<I>()`
 //! is its slice, with its own events.
@@ -70,6 +74,8 @@
 mod error;
 mod extract;
 mod instance;
+#[cfg(feature = "utoipa")]
+mod openapi;
 mod sessions;
 
 use std::marker::PhantomData;
@@ -89,6 +95,8 @@ pub use extract::{Inject, InjectRejection};
 #[doc(hidden)]
 pub use instance::__private;
 pub use instance::{AxumInstance, Primary};
+#[cfg(feature = "utoipa")]
+pub use openapi::{openapi_document, openapi_document_for, HTTP_OPENAPI, HTTP_OPENAPI_DOC};
 pub use sandwich::FromCall;
 #[cfg(feature = "redis")]
 pub use sessions::redis::RedisSessionLayer;
@@ -98,6 +106,10 @@ pub use tower_sessions::{self, Expiry, MemoryStore, Session, SessionManagerLayer
 /// The Redis session store and its client (`fred`), with the `redis` feature.
 #[cfg(feature = "redis")]
 pub use tower_sessions_redis_store as redis_store;
+/// utoipa and utoipa-axum, re-exported (`utoipa` feature) so apps and
+/// slices use the same versions.
+#[cfg(feature = "utoipa")]
+pub use {utoipa, utoipa_axum};
 
 /// The slice name (of the [`Primary`] instance).
 pub const NAME: &str = "axum";
@@ -160,6 +172,8 @@ pub struct AxumSlice<I = Primary> {
     connect_info: bool,
     pre_routing: Option<WrapRouter>,
     error_formatter: Option<ErrorFormatter>,
+    #[cfg(feature = "utoipa")]
+    openapi: openapi::OpenApiOptions,
     _instance: PhantomData<fn() -> I>,
 }
 
@@ -194,8 +208,56 @@ impl<I: AxumInstance> AxumSlice<I> {
             connect_info: false,
             pre_routing: None,
             error_formatter: None,
+            #[cfg(feature = "utoipa")]
+            openapi: Default::default(),
             _instance: PhantomData,
         }
+    }
+
+    /// Declares this instance's OpenAPI events (`utoipa` feature).
+    #[register]
+    fn register_openapi(&self, r: &mut sandwich::Registrar<Self>) {
+        #[cfg(feature = "utoipa")]
+        r.allow(I::OPENAPI).allow(I::OPENAPI_DOC);
+        #[cfg(not(feature = "utoipa"))]
+        let _ = r;
+    }
+
+    /// The document [`HTTP_OPENAPI`] starts from (`utoipa` feature): its
+    /// `info`, `servers`, components and paths are kept, and the slices'
+    /// routes are merged into it. Without it, the document starts empty.
+    ///
+    /// ```no_run
+    /// # use parton_axum::AxumSlice;
+    /// use parton_axum::utoipa::OpenApi;
+    ///
+    /// #[derive(OpenApi)]
+    /// #[openapi(info(title = "My API", version = "1.0.0"))]
+    /// struct ApiDoc;
+    ///
+    /// let axum = AxumSlice::bind("0.0.0.0:3000")
+    ///     .openapi(ApiDoc::openapi())
+    ///     .serve_openapi("/api/v1/openapi.json");
+    /// ```
+    #[cfg(feature = "utoipa")]
+    pub fn openapi(mut self, base: utoipa::openapi::OpenApi) -> Self {
+        self.openapi.base = Some(base);
+        self
+    }
+
+    /// Serve the merged OpenAPI document as JSON at `path` (`utoipa`
+    /// feature).
+    #[cfg(feature = "utoipa")]
+    pub fn serve_openapi(mut self, path: impl Into<String>) -> Self {
+        self.openapi.serve_at = Some(path.into());
+        self
+    }
+
+    /// The OpenAPI document of the app last built (by `READY` or
+    /// [`build_router_for`]), `None` before (`utoipa` feature).
+    #[cfg(feature = "utoipa")]
+    pub fn openapi_doc(&self) -> Option<utoipa::openapi::OpenApi> {
+        lock(&self.openapi.last).clone()
     }
 
     /// Make this the server of instance `J` (declared with
@@ -224,6 +286,8 @@ impl<I: AxumInstance> AxumSlice<I> {
             connect_info: self.connect_info,
             pre_routing: self.pre_routing,
             error_formatter: self.error_formatter,
+            #[cfg(feature = "utoipa")]
+            openapi: self.openapi,
             _instance: PhantomData,
         }
     }
@@ -480,7 +544,8 @@ impl<I: AxumInstance> AxumSlice<I> {
 }
 
 /// Build the app the way `READY` does, without serving it: run
-/// [`HTTP_ROUTES`], attach the `Loaf` as state, run [`HTTP_LAYERS`], wrap
+/// [`HTTP_ROUTES`] (and with the `utoipa` feature, `HTTP_OPENAPI` and
+/// `HTTP_OPENAPI_DOC`, merging the documented routes), attach the `Loaf` as state, run [`HTTP_LAYERS`], wrap
 /// everything in the session layer if sessions are configured (a Redis
 /// store only after `INITIALIZE` has connected it), then make that the
 /// fallback of an empty router and run [`AxumSlice::pre_routing`] and
@@ -498,6 +563,8 @@ pub async fn build_router(loaf: &Loaf) -> Result<Router, Error> {
 /// loaded `AxumSlice<I>`.
 pub async fn build_router_for<I: AxumInstance>(loaf: &Loaf) -> Result<Router, Error> {
     let routes = loaf.execute(I::ROUTES, Router::new(), ()).await?;
+    #[cfg(feature = "utoipa")]
+    let routes = openapi::merge::<I>(loaf, routes).await?;
     let app = routes.with_state(loaf.clone());
     let app = loaf.execute(I::LAYERS, app, ()).await?;
     let slice = loaf.get::<AxumSlice<I>>();

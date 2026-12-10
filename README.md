@@ -8,7 +8,7 @@ through events.
 | Crate | What it does |
 | --- | --- |
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
-| [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature). |
+| [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls (plus `HTTP_PRE_ROUTING`, and `HTTP_OPENAPI` with the `utoipa` feature) and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature), peer addresses (`ConnectInfo`), pluggable error formatting, and more than one server per app. |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. |
 | [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` parameter. |
 | [`todo-api`](examples/todo-api) | Example: a CRUD REST API built on SeaORM and axum. |
@@ -61,6 +61,8 @@ loaf.shutdown().await?;
 | `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached; runs after route matching) |
 | `HTTP_PRE_ROUTING` | `Event<Router>` | axum | wrap the whole app in middleware that runs *before* route matching (rewrite the URI) |
 | `HTTP_SERVING` | `Signal<SocketAddr>` | axum | the server is accepting connections |
+| `HTTP_OPENAPI` | `Event<OpenApiRouter<Loaf>>` | axum (`utoipa`) | add documented utoipa-axum routes or specs |
+| `HTTP_OPENAPI_DOC` | `Event<OpenApi>` | axum (`utoipa`) | adjust or refuse the merged OpenAPI document |
 | `I::ROUTES`, `I::LAYERS`, `I::PRE_ROUTING`, `I::SERVING` | as above | `AxumSlice<I>` | the same, for an instance declared with `axum_instance!` |
 | `OAUTH_LOGIN` | `Event<AuthUser>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
 | `OAUTH_AUTHENTICATE` | `Event<AuthUser>` | axum-oauth | on every authenticated request (bearer or session): live authz/enrichment, or return an error (`403`) |
@@ -133,6 +135,31 @@ events (`Health::ROUTES`, `LAYERS`, `PRE_ROUTING`, `SERVING`), sessions and
 options, and each drains at the front of `SHUTDOWN`.
 `build_router_for::<Health>(&loaf)` builds its app.
 parton-axum-oauth works with the primary instance.
+
+### OpenAPI (`utoipa` feature)
+
+```rust
+#[on(HTTP_OPENAPI)]   // in any slice
+async fn openapi(self: Arc<Self>, r: OpenApiRouter<Loaf>) -> Result<OpenApiRouter<Loaf>, Error> {
+    Ok(r.routes(routes!(list_todos, create_todo))                       // documented routes
+        .merge(OpenApiRouter::with_openapi(PluginSpec::openapi())))     // or a spec alone
+}
+
+AxumSlice::bind("0.0.0.0:3000")
+    .openapi(ApiDoc::openapi())                 // base document: info, servers, ...
+    .serve_openapi("/api/v1/openapi.json")
+```
+
+With the `utoipa` feature, `HTTP_OPENAPI` (`Event<OpenApiRouter<Loaf>>`)
+lets slices add utoipa-axum routes next to `HTTP_ROUTES`; their routes join
+the app and their paths and schemas are merged into one document, which
+`HTTP_OPENAPI_DOC` (`Event<OpenApi>`) can then adjust or refuse (security
+schemes, duplicate checks). `serve_openapi(path)` serves it as JSON,
+`AxumSlice::openapi_doc()` returns the last one built, and
+`openapi_document(&loaf)` builds it without the app (to write
+`openapi.json` in CI). Clashing routes fail `start()` instead of panicking.
+`parton_axum::{utoipa, utoipa_axum}` are re-exported; instances get
+`I::OPENAPI` / `I::OPENAPI_DOC`.
 
 ### Authentication
 

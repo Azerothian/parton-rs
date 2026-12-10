@@ -22,6 +22,12 @@ pub trait AxumInstance: Send + Sync + 'static {
     const PRE_ROUTING: Event<Router>;
     /// Like [`crate::HTTP_SERVING`], for this server.
     const SERVING: Signal<SocketAddr>;
+    /// Like `HTTP_OPENAPI`, for this server (`utoipa` feature).
+    #[cfg(feature = "utoipa")]
+    const OPENAPI: Event<utoipa_axum::router::OpenApiRouter<Loaf>>;
+    /// Like `HTTP_OPENAPI_DOC`, for this server (`utoipa` feature).
+    #[cfg(feature = "utoipa")]
+    const OPENAPI_DOC: Event<utoipa::openapi::OpenApi>;
 }
 
 /// The default instance: slice `axum`, with [`crate::HTTP_ROUTES`],
@@ -35,11 +41,16 @@ impl AxumInstance for Primary {
     const LAYERS: Event<Router> = crate::HTTP_LAYERS;
     const PRE_ROUTING: Event<Router> = crate::HTTP_PRE_ROUTING;
     const SERVING: Signal<SocketAddr> = crate::HTTP_SERVING;
+    #[cfg(feature = "utoipa")]
+    const OPENAPI: Event<utoipa_axum::router::OpenApiRouter<Loaf>> = crate::HTTP_OPENAPI;
+    #[cfg(feature = "utoipa")]
+    const OPENAPI_DOC: Event<utoipa::openapi::OpenApi> = crate::HTTP_OPENAPI_DOC;
 }
 
 /// Declare an axum server instance: a unit struct, its slice name, and its
 /// events `<name>:routes`, `<name>:layers`, `<name>:pre-routing` and
-/// `<name>:serving`. The events are also inherent constants
+/// `<name>:serving` (and with the `utoipa` feature `<name>:openapi` and
+/// `<name>:openapi-doc`). The events are also inherent constants
 /// (`Health::ROUTES`), so `#[on(Health::ROUTES)]` works without importing
 /// [`AxumInstance`]. In `#[slice(depends(..))]`, write the slice type with a
 /// turbofish: `AxumSlice::<Health>`.
@@ -90,6 +101,7 @@ macro_rules! axum_instance {
             /// Emitted once this server is accepting connections.
             pub const SERVING: $crate::__private::Signal<::std::net::SocketAddr> =
                 $crate::__private::Signal::new(::core::concat!($name, ":serving"));
+            $crate::__axum_instance_openapi_consts!($name);
         }
 
         impl $crate::AxumInstance for $ty {
@@ -101,12 +113,32 @@ macro_rules! axum_instance {
             const PRE_ROUTING: $crate::__private::Event<$crate::__private::Router> =
                 $ty::PRE_ROUTING;
             const SERVING: $crate::__private::Signal<::std::net::SocketAddr> = $ty::SERVING;
+            $crate::__axum_instance_openapi_impl!($ty);
         }
     };
+}
+
+// Without the `utoipa` feature, instances have no OpenAPI events.
+#[cfg(not(feature = "utoipa"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __axum_instance_openapi_consts {
+    ($name:literal) => {};
+}
+
+#[cfg(not(feature = "utoipa"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __axum_instance_openapi_impl {
+    ($ty:ident) => {};
 }
 
 #[doc(hidden)]
 pub mod __private {
     pub use axum::Router;
     pub use sandwich::{Event, Loaf, Signal};
+    #[cfg(feature = "utoipa")]
+    pub use utoipa::openapi::OpenApi;
+    #[cfg(feature = "utoipa")]
+    pub use utoipa_axum::router::OpenApiRouter;
 }
