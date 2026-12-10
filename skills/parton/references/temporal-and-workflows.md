@@ -1,0 +1,246 @@
+# Temporal, Temporalize & Workflows
+
+## Queue Topology
+
+parton separates workflow orchestration from activity execution so processes can scale independently:
+
+| Queue | Constant / Helper | What runs on it |
+| --- | --- | --- |
+| `parton.workflows` | `parton_temporal::workflow_queue(&loaf)` | **All** parton workflows (temporalize generic workflows, `functionWorkflow`, `parton-workflows`, `sendEmail`, and your app's workflows) |
+| `parton.<Model>` | `parton_temporalize::model_queue("Model")` | Per-model temporalize activities (`<model-service>.<op>`, e.g. `user.count`, `note.mutate`) |
+| `parton.functions` | `parton_temporalize::FUNCTION_QUEUE` | Named temporalize functions (unless a `Function` specifies its own queue) |
+| `parton.core` | `parton_workflows::CORE_QUEUE` | Core system activities (`grant`, `assignRole`, `provisionUser`, `syncStructure`, `setPassword`) |
+| `parton.email` | `parton_email::EMAIL_QUEUE` | Email rendering & SMTP delivery activities |
+
+- **Splitting workers across processes**: `TemporalSlice::from_env()?` reads `TemporalConfig` from the jam at `LOAD` (preserving Temporal SDK TLS / API key config without downgrading TLS) and applies `PARTON_TEMPORAL_QUEUES` automatically (unset / `*` polls **every** queue registered via `TEMPORAL_QUEUES` + `parton.workflows`; pass `.poll(QueueSet::Listed)` to poll only explicitly listed queues; `none` = API-only process; `parton.workflows,parton.User` = matching queues, `!pattern` excludes). For slices not built with `from_env()`, call `.poll_from_env()?` or `.poll_from_config(&cfg)`.
+- **Bounded request calls**: Any workflow an HTTP request waits for should start with `parton_temporal::bounded_start` (bounded by `PARTON_TEMPORAL_CALL_TIMEOUT`, default 30s) so an unpolled queue fails with `NO_WORKER` instead of hanging or executing later. Declare waited-on queues in `TEMPORAL_AWAITED`.
+- **Single-thread worker pool**: Workers share one Temporal client connection and `PARTON_TEMPORAL_WORKER_THREADS` blocking threads (default 1).
+
+## Signed Contexts (`TemporalizeSlice` & `parton-clock`)
+
+Use `TemporalizeSlice::from_env()` to read `PARTON_SIGNING_KEY` from `AppConfig` at `LOAD` (empty/whitespace keys fail load in every environment; keys < 32 bytes or with leading/trailing whitespace are refused in production). Never pass an unsigned user or role JSON into Temporal workflow inputs:
+
+```rust
+let temporalize = loaf.get::<TemporalizeSlice>().ok_or_else(|| Error::msg("no temporalize"))?;
+
+// For an HTTP caller (signs user_id, site_id, iat, exp on the slice's Clock — never the role)
+let signed_caller = temporalize.sign(&ctx, None);
+
+// For system-only workflows (e.g. GrantWorkflow, AssignRoleWorkflow, background jobs)
+let signed_system = temporalize.sign(&PartonContext::system(), None);
+```
+
+On the worker, `parton-temporalize` automatically:
+1. Verifies the HMAC signature and expiry against the slice's `Clock` (default 24h; set via `.clock(..)` or `Jam::context(clock)` for deterministic `FakeClock` tests); never reads Temporal headers for context.
+2. Reloads the user from Postgres (missing or disabled -> refused generically as `TemporalizeForbidden`).
+3. Rebuilds site, role, and site role via `CONTEXT_CREATE`.
+4. Runs `TEMPORALIZE_REQUEST` hooks so slices can inspect, rewrite, or refuse the call.
+
+## Named Transactional Functions (`TEMPORALIZE_FUNCTIONS`)
+
+Use a named function when you need multi-step transactional domain logic executed as the caller under Postgres RLS and gated by SpiceDB:
+
+```rust
+use parton_temporalize::{handler, Function, Op, Request, TEMPORALIZE_FUNCTIONS};
+use serde_json::{json, Value};
+
+#[slice(name = "notes-fn", depends(TemporalizeSlice))]
+impl NotesFunctionsSlice {
+    #[on(TEMPORALIZE_FUNCTIONS)]
+    async fn functions(self: Arc<Self>, mut fns: Vec<Function>) -> Result<Vec<Function>, Error> {
+        fns.push(Function::write(
+            "notes.archive",
+            handler(move |cx, input| {
+                Box::pin(async move {
+                    cx.run(
+                        Op::Update,
+                        Request::new("Note", Value::Null)
+                            .where_(json!({ "id": { "eq": input["id"] } }))
+                            .input(json!({ "archived": true })),
+                    )
+                    .await
+                })
+            }),
+        ));
+        Ok(fns)
+    }
+}
+```
+
+- Grant access in `authz.yaml` under `roles.<role>.functions: [notes.archive]`. (Unauthorized callers receive the same error as an unknown function; the system can call any function.)
+- Call from a request handler with `temporalize.call_function(&loaf, &ctx.to_json(), "notes.archive", input, None).await` (or `call_function_as` with a deterministic workflow ID).
+
+## Request Guard & After-Call Audit Hooks
+
+```rust
+use parton_temporalize::{CallRecord, Op, Request, RequestInfo, TEMPORALIZE_AFTER, TEMPORALIZE_REQUEST};
+
+#[on(TEMPORALIZE_REQUEST)]
+async fn guard(self: Arc<Self>, info: Arc<RequestInfo>, req: Request) -> Result<Request, Error> {
+    if info.op == Op::Destroy && !info.context.override_ {
+        return Err(Error::msg("only the system deletes"));
+    }
+    Ok(req)
+}
+
+#[on(TEMPORALIZE_AFTER)]
+async fn audit(self: Arc<Self>, record: Arc<CallRecord>) -> Result<(), Error> {
+    // Runs after commit/rollback (and for refused calls). Errors are logged, never fail the call.
+    tracing::info!(model = %record.model, op = ?record.op, user = ?record.user_id, "temporalize call");
+    Ok(())
+}
+```
+
+## Workflow-Backed Model Writes (`WorkflowMutationsSlice`)
+
+To route all writes (and CSV uploads) of selected models through Temporal's `mutateWorkflow` / `csvWorkflow` automatically (from GraphQL or any ormize writer):
+
+```rust
+Jam::new("app")
+    .slice(WorkflowMutationsSlice::new(["Site", "SiteRole", "User", "Role", "Config", "Order"]))
+```
+
+Temporalize itself executes writes with `ScopeCx::direct`, so activities never re-dispatch into an infinite workflow loop.
+
+## Custom Temporal Workflows & Activities
+
+Crates using `#[workflow]` / `#[activities]` must declare `temporalio-macros`, `temporalio-workflow`, `temporalio-common`, and `futures` as direct dependencies in `Cargo.toml`.
+
+Keep deterministic `#[workflow]` definitions in `src/workflows/` (one file per workflow) and side-effecting `#[activities]` implementations in `src/activities/` (one file per activity group/queue). Register workflows on the workflow queue and activities on your own activity queue (which you also add to `TEMPORAL_QUEUES`):
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use parton_sea_orm::SeaOrmSlice;
+use parton_temporal::{
+    workflow_queue, TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_WORKER,
+};
+use sandwich::{slice, Error, Loaf, ResultExt};
+use serde::{Deserialize, Serialize};
+use temporalio_macros::{activities, workflow, workflow_methods};
+use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use temporalio_sdk::{ActivityOptions, WorkflowContext, WorkflowContextView, WorkflowResult};
+
+pub const BILLING_QUEUE: &str = "app.billing";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InvoiceInput {
+    pub invoice_id: i64,
+}
+
+#[workflow]
+pub struct SendInvoiceWorkflow {
+    input: InvoiceInput,
+}
+
+#[workflow_methods]
+impl SendInvoiceWorkflow {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: InvoiceInput) -> Self {
+        Self { input }
+    }
+
+    #[run]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        let input = ctx.state(|s| s.input.clone());
+        let mut opts = ActivityOptions::start_to_close_timeout(Duration::from_secs(30));
+        opts.task_queue = Some(BILLING_QUEUE.into());
+        ctx.execute_activity(BillingActivities::deliver, input, opts).await?;
+        Ok(())
+    }
+}
+
+pub struct BillingActivities {
+    loaf: Loaf,
+}
+
+#[activities]
+impl BillingActivities {
+    #[activity]
+    pub async fn deliver(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: InvoiceInput,
+    ) -> Result<(), ActivityError> {
+        let _db = SeaOrmSlice::from_loaf(&self.loaf)?;
+        // Perform side effect...
+        Ok(())
+    }
+}
+
+pub struct BillingSlice;
+
+#[slice(name = "billing", depends(TemporalSlice))]
+impl BillingSlice {
+    #[on(TEMPORAL_QUEUES)]
+    async fn queues(self: Arc<Self>, mut q: Vec<String>) -> Result<Vec<String>, Error> {
+        q.push(BILLING_QUEUE.into());
+        Ok(q)
+    }
+
+    #[on(TEMPORAL_WORKER)]
+    async fn worker(
+        self: Arc<Self>,
+        loaf: Loaf,
+        mut opts: WorkerOptions,
+    ) -> Result<WorkerOptions, Error> {
+        if opts.task_queue == workflow_queue(&loaf) {
+            register_workflows(&mut opts).handler_err()?;
+        }
+        if opts.task_queue == BILLING_QUEUE {
+            opts.register_activities(BillingActivities { loaf });
+        }
+        Ok(opts)
+    }
+}
+
+/// Shared by both `TEMPORAL_WORKER` and `tests/replay.rs` so replay tests never drift.
+pub fn register_workflows<R: parton_temporal::WorkflowRegistry>(r: &mut R) -> Result<(), String> {
+    r.register_workflow::<SendInvoiceWorkflow>()
+}
+```
+
+## Workflow Replay Testing (`WorkflowRegistry` & `tests/replay.rs`)
+
+Workflows already running in Temporal must survive a deploy without non-determinism errors:
+
+1. **Always register workflows through a shared generic `register_workflows<R: WorkflowRegistry>`** called from both your `TEMPORAL_WORKER` handler and your replay test (never call `opts.register_workflow::<W>()` directly inside the handler, which would bypass the drift check).
+2. **Add an offline replay test (`tests/replay.rs`)** using `parton-temporal` with `features = ["replay"]` as a dev-dependency:
+   ```rust
+   #[tokio::test]
+   async fn replay_histories() {
+       parton_temporal::replay::Replay::new(my_slice::register_workflows)
+           .replay_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/histories"))
+           .await
+           .unwrap();
+   }
+   ```
+3. **Commit a history JSON (`tests/histories/<workflow>.json`)** whenever you add a workflow. Record histories during a live Temporal test run with `PARTON_RECORD_HISTORIES=<dir>` (requires an explicit `TEMPORAL_NAMESPACE`; records only the test's own task queues).
+4. **Never re-record histories to silence a failing replay**: use `ctx.patched("change-id")` or introduce a new workflow type (`SendInvoiceV2Workflow`) while keeping the old workflow registered until all in-flight runs complete. Only re-record for a deliberate, incompatible break.
+
+## Cron Jobs (`TEMPORAL_SCHEDULES`)
+
+parton maps cron jobs to Temporal Schedules with overlap policy **Skip**:
+
+```rust
+use parton_temporal::{workflow_queue, ScheduleSpec, TEMPORAL_SCHEDULES};
+
+#[on(TEMPORAL_SCHEDULES)]
+async fn schedules(
+    self: Arc<Self>,
+    loaf: Loaf,
+    mut specs: Vec<ScheduleSpec>,
+) -> Result<Vec<ScheduleSpec>, Error> {
+    let wf_queue = workflow_queue(&loaf);
+    specs.push(ScheduleSpec::new(
+        "nightly-billing",
+        "0 2 * * *",
+        "SendInvoiceWorkflow",
+        &wf_queue,
+    ));
+    // IMPORTANT: To turn off or retire a schedule, keep returning it disabled or removed.
+    // Simply omitting it leaves the existing schedule running on Temporal!
+    specs.push(ScheduleSpec::removed("legacy-cleanup"));
+    Ok(specs)
+}
+```

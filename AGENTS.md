@@ -30,6 +30,16 @@ Downstream apps pinning parton-rs by `rev`: see `UPGRADING.md`.
 `crates/parton-config` (not a slice) is the app-level config any crate may
 use: the environment, the `PARTON_*` naming policy and the startup checks.
 
+The parton development skill lives under `skills/parton/`.
+
+- When adding features or making changes to this repo (slices, entities,
+  migrations, authorization, workflows, HTTP/GraphQL routes, or `@parton/ui`),
+  read and follow `skills/parton/SKILL.md` and the relevant guides under
+  `skills/parton/references/` (`project-layout.md`, `slices-and-events.md`,
+  `database-and-entities.md`, `authz-and-rls.md`, `temporal-and-workflows.md`,
+  `auth-files-email-ui.md`). Update the skill and its references in the same
+  commit whenever public APIs, events, wire contracts, configuration, or
+  conventions change.
 - sandwich is a git dependency pinned by `rev` in the workspace `Cargo.toml`
   (`7042a22`: typed config sections and the `testing` harness). Bump it on
   purpose and re-run every test. Tests take sandwich's `testing` feature as a
