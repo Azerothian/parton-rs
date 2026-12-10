@@ -168,6 +168,18 @@ tokio blocking thread: use a multi-thread runtime.
   `None` (migrations live elsewhere).
 - **Database drivers.** Features `sqlite` (default), `postgres`, `mysql` on
   `parton-sea-orm`.
+- **Your own pool.** `SeaOrmSlice::from_connector(|| async { .. })` builds
+  the connection on every `INITIALIZE`, so the app controls things
+  `ConnectOptions` can't, such as sqlx's `after_connect` / `after_release`
+  hooks (`SET ROLE`, resetting session settings between checkouts).
+  `SeaOrmSlice::from_pool(pool)` takes a `PgPool` / `SqlitePool` /
+  `MySqlPool` you already built; the slice closes it on `SHUTDOWN`, so it
+  can't start again (use `from_connector` for that). Schema modes work the
+  same with either.
+- **The raw sqlx pool.** `db.pool::<sqlx::PgPool>()` on a `Db`, or
+  `slice.pool::<sqlx::PgPool>()`, gives the pool back for code on plain sqlx
+  (`None` / an error, never a panic, if the connection is another kind).
+  `parton_sea_orm::sqlx` is the sqlx SeaORM was built with.
 - `parton_axum::build_router(&loaf)` builds the app without serving it, for
   `tower::ServiceExt::oneshot` tests.
 
@@ -180,6 +192,8 @@ Building `parton-temporal` needs `protoc` and the protobuf includes
 cargo test --workspace                       # Temporal server tests are skipped
 TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
   cargo test -p parton-temporal              # with `temporal server start-dev`
+POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/postgres \
+  cargo test -p parton-sea-orm --features postgres   # makes and drops its own database and role
 REDIS_URL=redis://127.0.0.1:6379/0 \
   cargo test -p parton-axum -p parton-axum-oauth --features parton-axum/redis,parton-axum-oauth/redis
 cargo clippy --workspace --all-targets -- -D warnings
