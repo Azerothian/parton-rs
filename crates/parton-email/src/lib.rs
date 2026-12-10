@@ -74,7 +74,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gqlize::ormize::describe;
@@ -91,23 +90,20 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, SchemaBuilder, Set,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use temporalio_client::errors::WorkflowStartError;
 use temporalio_client::WorkflowStartOptions;
-use temporalio_common::error::ApplicationFailure;
-use temporalio_common::RetryPolicy;
-use temporalio_macros::{activities, workflow, workflow_methods};
-use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use temporalio_sdk::{ActivityOptions, WorkflowContext, WorkflowContextView, WorkflowResult};
 
+pub mod activities;
 mod config;
 pub mod entities;
 pub mod render;
 mod seed;
 mod smtp;
 mod transport;
+pub mod workflows;
 
+pub use activities::{EmailActivities, FailInput, SendInput, SweepInput};
 pub use config::{
     EmailConfig, EMAIL_FROM_VAR, EMAIL_TEMPLATES_VAR, SMTP_HOST_VAR, SMTP_PASSWORD_VAR,
     SMTP_PORT_VAR, SMTP_SECURITY_VAR, SMTP_USERNAME_VAR,
@@ -116,6 +112,7 @@ pub use entities::{email, email_template, email_template_attachment};
 pub use seed::{seed_templates, SeedReport};
 pub use smtp::{SmtpConfig, SmtpSecurity};
 pub use transport::{RecordingMailer, SentAttachment, SentEmail, Transport};
+pub use workflows::{register_workflows, SendEmailWorkflow, SweepEmailsWorkflow};
 
 /// The slice name.
 pub const NAME: &str = "email";
@@ -578,7 +575,7 @@ impl EmailSlice {
                 )));
             };
             sender.sender()?;
-            opts.register_activities(EmailActivities { loaf: loaf.clone() });
+            opts.register_activities(EmailActivities::new(loaf.clone()));
         }
         if opts.task_queue == parton_temporal::workflow_queue(&loaf) {
             register_workflows(&mut opts).handler_err()?;
@@ -613,130 +610,6 @@ impl EmailSlice {
             );
         }
         Ok(specs)
-    }
-}
-
-/// [`SendEmailWorkflow`]'s input.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SendInput {
-    pub email_id: i64,
-    /// Unix milliseconds: wait until then.
-    #[serde(default)]
-    pub schedule_ms: Option<i64>,
-    #[serde(default = "default_attempts")]
-    pub max_attempts: u32,
-    /// The queue the activities run on; absent: the workflow's own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity_queue: Option<String>,
-}
-
-fn default_attempts() -> u32 {
-    DEFAULT_ATTEMPTS
-}
-
-/// [`EmailActivities::mark_failed`]'s input.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FailInput {
-    pub email_id: i64,
-    pub reason: String,
-}
-
-/// The sweep's input: the queue its activity runs on (absent: the
-/// workflow's own).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SweepInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity_queue: Option<String>,
-}
-
-fn permanent(kind: &str, message: impl Into<String>) -> ActivityError {
-    ActivityError::from(
-        ApplicationFailure::builder(anyhow::anyhow!(message.into()))
-            .type_name(kind.to_owned())
-            .non_retryable(true)
-            .build(),
-    )
-}
-
-fn transient(e: impl std::fmt::Display) -> ActivityError {
-    ActivityError::from(ApplicationFailure::builder(anyhow::anyhow!(e.to_string())).build())
-}
-
-/// The email activities.
-pub struct EmailActivities {
-    loaf: Loaf,
-}
-
-impl EmailActivities {
-    pub fn new(loaf: Loaf) -> Self {
-        EmailActivities { loaf }
-    }
-
-    fn db(&self) -> Result<sea_orm::DatabaseConnection, ActivityError> {
-        SeaOrmSlice::from_loaf(&self.loaf).map_err(transient)
-    }
-}
-
-#[activities]
-impl EmailActivities {
-    /// Render and send one email, then mark it sent. Returns `sent`, or
-    /// `skipped` for an email already sent or failed.
-    #[activity(name = "parton.email.send")]
-    pub async fn send(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        email_id: i64,
-    ) -> Result<String, ActivityError> {
-        deliver(&self.loaf, email_id)
-            .await
-            .map(|d| d.as_str().to_string())
-            .map_err(activity_error)
-    }
-
-    /// Mark an email failed (and drop its secret data).
-    #[activity(name = "parton.email.markFailed")]
-    pub async fn mark_failed(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: FailInput,
-    ) -> Result<(), ActivityError> {
-        fail(&self.loaf, input.email_id, input.reason)
-            .await
-            .map_err(activity_error)
-    }
-
-    /// Start the workflow of every email neither sent nor failed that was
-    /// queued over a minute ago. Returns how many were started (or already
-    /// running).
-    #[activity(name = "parton.email.sweep")]
-    pub async fn sweep(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        _input: SweepInput,
-    ) -> Result<usize, ActivityError> {
-        let db = self.db()?;
-        let before = Utc::now() - chrono::Duration::minutes(1);
-        let ids: Vec<i32> = email::Entity::find()
-            .select_only()
-            .column(email::Column::Id)
-            .filter(email::Column::Sent.eq(false))
-            .filter(email::Column::Failed.eq(false))
-            .filter(email::Column::CreatedAt.lt(before))
-            .order_by_asc(email::Column::Id)
-            .limit(500)
-            .into_tuple()
-            .all(&db)
-            .await
-            .map_err(transient)?;
-        let mut n = 0;
-        for id in ids {
-            match start(&self.loaf, id.into()).await {
-                Ok(true) => n += 1,
-                Ok(false) => return Err(transient("Temporal is not available")),
-                Err(e) => tracing::warn!(email = id, error = %e, "email: sweep could not start it"),
-            }
-        }
-        Ok(n)
     }
 }
 
@@ -809,14 +682,6 @@ impl std::fmt::Display for DeliveryError {
 }
 
 impl std::error::Error for DeliveryError {}
-
-/// The activity's failure for `e`: permanent ones are not retried.
-fn activity_error(e: DeliveryError) -> ActivityError {
-    match e.kind {
-        Some(kind) if e.permanent => permanent(kind, e.message),
-        _ => transient(e.message),
-    }
-}
 
 fn id32(id: i64) -> Result<i32, DeliveryError> {
     i32::try_from(id).map_err(|_| DeliveryError::permanent(INVALID, "bad email id"))
@@ -990,106 +855,6 @@ pub async fn send_queued(loaf: &Loaf) -> Result<Vec<(i64, QueuedOutcome)>, Error
         out.push((id, outcome));
     }
     Ok(out)
-}
-
-fn step(queue: &Option<String>) -> ActivityOptions {
-    let mut o = ActivityOptions::start_to_close_timeout(Duration::from_secs(60));
-    o.task_queue = queue.clone();
-    o
-}
-
-/// Register the email workflows (`sendEmail`, `sweepEmails`): on the
-/// workflow queue's worker, and on the replayer of the replay test
-/// (`tests/replay.rs`), so both see the same set.
-pub fn register_workflows<R: parton_temporal::WorkflowRegistry>(
-    r: &mut R,
-) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
-    r.workflow::<SendEmailWorkflow>()?
-        .workflow::<SweepEmailsWorkflow>()?;
-    Ok(())
-}
-
-/// Send one email: wait for its schedule, send with retries, or mark it
-/// failed.
-#[workflow]
-pub struct SendEmailWorkflow {
-    input: SendInput,
-}
-
-#[workflow_methods]
-impl SendEmailWorkflow {
-    #[init]
-    fn new(_ctx: &WorkflowContextView, input: SendInput) -> Self {
-        Self { input }
-    }
-
-    #[run(name = "sendEmail")]
-    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
-        let input = ctx.state(|s| s.input.clone());
-        if let (Some(at), Some(now)) = (input.schedule_ms, ctx.workflow_time()) {
-            let now_ms = now
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or_default();
-            if at > now_ms {
-                ctx.timer(Duration::from_millis((at - now_ms) as u64)).await;
-            }
-        }
-        let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
-            .retry_policy(
-                RetryPolicy::builder()
-                    .initial_interval(Duration::from_secs(10))
-                    .backoff_coefficient(2.0)
-                    .maximum_interval(Duration::from_secs(600))
-                    .maximum_attempts(input.max_attempts.max(1))
-                    .build(),
-            )
-            .maybe_task_queue(input.activity_queue.clone())
-            .build();
-        match ctx
-            .execute_activity(EmailActivities::send, input.email_id, opts)
-            .await
-        {
-            Ok(outcome) => Ok(outcome),
-            Err(e) => {
-                let reason = format!("{e}");
-                ctx.execute_activity(
-                    EmailActivities::mark_failed,
-                    FailInput {
-                        email_id: input.email_id,
-                        reason,
-                    },
-                    step(&input.activity_queue),
-                )
-                .await?;
-                Ok("failed".into())
-            }
-        }
-    }
-}
-
-/// Start the workflow of every email left unsent.
-#[workflow]
-pub struct SweepEmailsWorkflow {
-    input: SweepInput,
-}
-
-#[workflow_methods]
-impl SweepEmailsWorkflow {
-    #[init]
-    fn new(_ctx: &WorkflowContextView, input: SweepInput) -> Self {
-        Self { input }
-    }
-
-    #[run(name = "sweepEmails")]
-    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<usize> {
-        let input = ctx.state(|s| s.input.clone());
-        let q = input.activity_queue.clone();
-        let n = ctx
-            .execute_activity(EmailActivities::sweep, input, step(&q))
-            .await?;
-        Ok(n)
-    }
 }
 
 /// The path a seed file's `template` points to, relative to the file.

@@ -48,34 +48,31 @@
 //! from `TemporalizeSlice::sign(&PartonContext::system(), None)`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
+pub mod activities;
 mod mutations;
+pub mod workflows;
 
+pub use activities::CoreActivities;
 pub use mutations::{
     write_activity_options, WorkflowMutations, WorkflowMutationsSlice, WRITE_ATTEMPTS,
+};
+pub use workflows::{
+    register_workflows, AssignRoleInput, AssignRoleWorkflow, GrantInput, GrantWorkflow,
+    ProvisionInput, ProvisionUserWorkflow, SyncInput, SyncStructureWorkflow,
 };
 
 use parton_axum_oauth::{AuthUser, OAUTH_LOGIN};
 use parton_core::PartonContext;
-use parton_data::{site_role, user};
-use parton_sea_orm::SeaOrmSlice;
-use parton_spicedb::{
-    MaterializerSlice, Object, Rel, SpiceDbSlice, StructureSpec, Subject, SyncError, Update,
-};
+use parton_spicedb::{Rel, SpiceDbSlice, StructureSpec, Subject, Update};
 use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_QUEUES, TEMPORAL_WORKER};
 use parton_temporalize::TemporalizeSlice;
 use sandwich::{slice, Error, Loaf, ResultExt};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, SqlErr, TransactionTrait,
-};
+use sea_orm::SqlErr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
-use temporalio_common::error::ApplicationFailure;
-use temporalio_macros::{activities, workflow, workflow_methods};
-use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use temporalio_sdk::{ActivityOptions, WorkflowContext, WorkflowContextView, WorkflowResult};
+use temporalio_sdk::activities::ActivityError;
 
 /// The task queue the core activities run on (the workflows run on the
 /// workflow queue).
@@ -84,8 +81,6 @@ pub const CORE_QUEUE: &str = "parton.core";
 /// The claim [`WorkflowsSlice`] adds to an `OAUTH_LOGIN` user: the parton
 /// user id.
 pub const PARTON_USER_ID_CLAIM: &str = "parton:user_id";
-
-const STEP: Duration = Duration::from_secs(30);
 
 /// Relationship changes, as `type:id#relation@type:id[#relation]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,10 +92,10 @@ pub struct Changes {
 }
 
 impl Changes {
-    fn updates(&self) -> Result<Vec<Update>, ActivityError> {
+    pub(crate) fn updates(&self) -> Result<Vec<Update>, ActivityError> {
         let parse = |s: &String| {
             s.parse::<Rel>()
-                .map_err(|e| caller("Parton.Validation", e.to_string()))
+                .map_err(|e| activities::core::caller("Parton.Validation", e.to_string()))
         };
         let mut out = Vec::new();
         for s in &self.touch {
@@ -111,54 +106,6 @@ impl Changes {
         }
         Ok(out)
     }
-}
-
-/// [`GrantWorkflow`]'s input.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GrantInput {
-    /// A signed system context.
-    pub context: Value,
-    pub changes: Changes,
-    /// The queue the workflow runs its activities on ([`Workflows`] sets
-    /// it); absent: the workflow's own queue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity_queue: Option<String>,
-}
-
-/// [`AssignRoleWorkflow`]'s input.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AssignRoleInput {
-    pub context: Value,
-    pub user_id: i64,
-    pub site_id: i64,
-    /// `None`: no role on the site (its default applies).
-    pub role_id: Option<i64>,
-    /// The queue the workflow runs its activities on ([`Workflows`] sets
-    /// it); absent: the workflow's own queue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity_queue: Option<String>,
-}
-
-/// [`ProvisionUserWorkflow`]'s input.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProvisionInput {
-    pub context: Value,
-    pub subject: String,
-    pub user_name: String,
-    pub email: Option<String>,
-    pub first_name: Option<String>,
-    pub last_name: Option<String>,
-    /// The queue the workflow runs its activities on ([`Workflows`] sets
-    /// it); absent: the workflow's own queue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity_queue: Option<String>,
-    /// The provider asserted the email verified (`email_verified: true`).
-    #[serde(default)]
-    pub email_verified: bool,
-    /// Link a new subject to an existing user by verified email (see
-    /// [`EmailLinking`]); absent: never.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<EmailLinking>,
 }
 
 /// Linking a new OIDC subject to an existing user (one with no subject: a
@@ -264,17 +211,15 @@ impl EmailLinking {
 }
 
 /// A plain SQL identifier (`[a-z_][a-z0-9_]*`).
-fn plain_ident(t: &str) -> bool {
-    !t.is_empty()
-        && t.len() <= 63
-        && !t.starts_with(|c: char| c.is_ascii_digit())
-        && t.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+pub(crate) fn plain_ident(t: &str) -> bool {
+    let mut chars = t.chars();
+    matches!(chars.next(), Some('a'..='z' | '_'))
+        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
 }
 
 /// Whether user `id` holds one of `roles` (by name): `users.role_id`, or a
 /// row of `membership` (if that table exists) on any site.
-async fn holds_role<C: sea_orm::ConnectionTrait>(
+pub(crate) async fn holds_role<C: sea_orm::ConnectionTrait>(
     db: &C,
     id: i32,
     roles: &[String],
@@ -331,7 +276,8 @@ async fn holds_role<C: sea_orm::ConnectionTrait>(
 
 /// Whether user `id` can `manage` any `site` (SpiceDB, fully consistent),
 /// when the schema has that permission.
-async fn manages_a_site(spicedb: &SpiceDbSlice, id: i32) -> Result<bool, ActivityError> {
+pub(crate) async fn manages_a_site(spicedb: &SpiceDbSlice, id: i32) -> Result<bool, ActivityError> {
+    use activities::core::transient;
     let Ok(schema) = spicedb.schema() else {
         return Err(transient("the SpiceDB schema is not ready"));
     };
@@ -395,7 +341,7 @@ pub async fn link_subject(
     id: i32,
     subject: &str,
 ) -> Result<(), LinkError> {
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
     let subject = subject.trim();
     if subject.is_empty() {
         return Err(LinkError::Invalid);
@@ -453,543 +399,7 @@ pub async fn link_subject(
 
 /// A provisioning the email-linking rules refuse (non-retryable, saying
 /// nothing of why).
-const REFUSED: &str = "the login was refused";
-
-/// [`SyncStructureWorkflow`]'s input.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncInput {
-    pub context: Value,
-    pub spec: StructureSpec,
-    /// The row's id.
-    pub id: i64,
-    /// The queue the workflow runs its activities on ([`Workflows`] sets
-    /// it); absent: the workflow's own queue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity_queue: Option<String>,
-}
-
-/// A caller error: never retried.
-fn caller(kind: &str, message: impl Into<String>) -> ActivityError {
-    ActivityError::from(
-        ApplicationFailure::builder(anyhow::anyhow!(message.into()))
-            .type_name(kind.to_owned())
-            .non_retryable(true)
-            .build(),
-    )
-}
-
-/// A transient error: retried.
-fn transient(e: impl std::fmt::Display) -> ActivityError {
-    ActivityError::from(ApplicationFailure::builder(anyhow::anyhow!(e.to_string())).build())
-}
-
-/// Insert a user for a new subject (the subject arriving meanwhile is used;
-/// a user name another user has is refused at once).
-async fn insert_user(
-    db: &sea_orm::DatabaseConnection,
-    input: ProvisionInput,
-) -> Result<i32, ActivityError> {
-    let inserted = user::ActiveModel {
-        user_name: Set(input.user_name),
-        subject: Set(Some(input.subject.clone())),
-        email: Set(input.email),
-        first_name: Set(input.first_name),
-        last_name: Set(input.last_name),
-        disabled: Set(false),
-        ..Default::default()
-    }
-    .insert(db)
-    .await;
-    match inserted {
-        Ok(u) => Ok(u.id),
-        Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-            // the subject arrived meanwhile (use it), or the user name is
-            // another user's: retrying cannot help
-            let found = user::Entity::find()
-                .filter(user::Column::Subject.eq(input.subject.as_str()))
-                .one(db)
-                .await
-                .map_err(transient)?;
-            match found {
-                Some(u) => Ok(u.id),
-                None => {
-                    tracing::warn!(subject = %input.subject, "parton-workflows: the user name is taken");
-                    Err(caller("Parton.Conflict", "the user name is already taken"))
-                }
-            }
-        }
-        Err(e) => Err(transient(e)),
-    }
-}
-
-/// What linking a new subject by email came to.
-enum Linked {
-    /// Linked to this user.
-    User(i32),
-    /// No user has the email: a new user is made.
-    NoMatch,
-    /// Some user has it but may not be linked (the reason, for the log).
-    Refused(&'static str),
-}
-
-/// Link `input.subject` to the one user whose email is `input.email`
-/// (trimmed, case-insensitive), under [`EmailLinking`]'s rules, in one
-/// transaction (the user's row locked; its subject set only while still
-/// empty).
-async fn link_by_email(
-    db: &sea_orm::DatabaseConnection,
-    spicedb: Option<&SpiceDbSlice>,
-    input: &ProvisionInput,
-) -> Result<Linked, ActivityError> {
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-    let Some(policy) = &input.link else {
-        return Ok(Linked::NoMatch);
-    };
-    let email = input
-        .email
-        .as_deref()
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
-    let pg = |sql: &str, v: Vec<sea_orm::Value>| {
-        Statement::from_sql_and_values(DbBackend::Postgres, sql, v)
-    };
-    let txn = db.begin().await.map_err(transient)?;
-    let rows = txn
-        .query_all_raw(pg(
-            "SELECT id, disabled, subject IS NOT NULL AS linked FROM users \
-             WHERE lower(btrim(email)) = $1 ORDER BY id FOR UPDATE",
-            vec![email.into()],
-        ))
-        .await
-        .map_err(transient)?;
-    let refused = |why| Ok(Linked::Refused(why));
-    let (id, disabled, linked): (i32, bool, bool) = match rows.as_slice() {
-        [] => return Ok(Linked::NoMatch),
-        [r] => (
-            r.try_get("", "id").map_err(transient)?,
-            r.try_get("", "disabled").map_err(transient)?,
-            r.try_get("", "linked").map_err(transient)?,
-        ),
-        _ => return refused("the email is more than one user's"),
-    };
-    if !input.email_verified {
-        return refused("the provider did not verify the email");
-    }
-    if linked {
-        return refused("the user is linked to another subject");
-    }
-    if disabled {
-        return refused("the user is disabled");
-    }
-    if holds_role(&txn, id, &policy.exclude_roles, &policy.membership_table)
-        .await
-        .map_err(transient)?
-    {
-        return refused(
-            "the user holds a role excluded from automatic linking (link it explicitly)",
-        );
-    }
-    if policy.exclude_site_managers {
-        if let Some(spicedb) = spicedb {
-            if manages_a_site(spicedb, id).await? {
-                return refused("the user manages a site (link it explicitly)");
-            }
-        }
-    }
-    if !policy.with_password {
-        let t = &policy.password_table;
-        let plain = !t.is_empty()
-            && t.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        if !plain {
-            return refused("the password table is not a plain identifier");
-        }
-        let exists = txn
-            .query_one_raw(pg(
-                "SELECT to_regclass($1) IS NOT NULL AS e",
-                vec![format!("public.{t}").into()],
-            ))
-            .await
-            .map_err(transient)?
-            .and_then(|r| r.try_get::<bool>("", "e").ok())
-            .unwrap_or(false);
-        if exists {
-            let has = txn
-                .query_one_raw(pg(
-                    &format!("SELECT EXISTS (SELECT 1 FROM \"{t}\" WHERE user_id = $1) AS e"),
-                    vec![id.into()],
-                ))
-                .await
-                .map_err(transient)?
-                .and_then(|r| r.try_get::<bool>("", "e").ok())
-                .unwrap_or(true);
-            if has {
-                return refused("the user has a local password");
-            }
-        }
-    }
-    let n = txn
-        .execute_raw(pg(
-            "UPDATE users SET subject = $2 WHERE id = $1 AND subject IS NULL",
-            vec![id.into(), input.subject.clone().into()],
-        ))
-        .await
-        .map_err(transient)?
-        .rows_affected();
-    if n != 1 {
-        return refused("the user was linked meanwhile");
-    }
-    txn.commit().await.map_err(transient)?;
-    tracing::info!(subject = %input.subject, user = id, "parton-workflows: linked a login to an existing user by verified email");
-    Ok(Linked::User(id))
-}
-
-/// The core activities.
-pub struct CoreActivities {
-    loaf: Loaf,
-}
-
-impl CoreActivities {
-    pub fn new(loaf: Loaf) -> Self {
-        CoreActivities { loaf }
-    }
-}
-
-#[activities]
-impl CoreActivities {
-    /// Refuse anything but a context signed for the system.
-    #[activity(name = "parton.authorize")]
-    pub async fn authorize(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        context: Value,
-    ) -> Result<(), ActivityError> {
-        let slice = self
-            .loaf
-            .get::<TemporalizeSlice>()
-            .ok_or_else(|| transient("the temporalize slice is not loaded"))?;
-        match slice.signer().verify(&context) {
-            Ok(c) if c.system => Ok(()),
-            Ok(_) => Err(caller("Parton.Forbidden", "core mutations are system-only")),
-            Err(e) => {
-                tracing::warn!(reason = %e, "parton-workflows: refused an untrusted context");
-                Err(caller(
-                    "Parton.Forbidden",
-                    "the caller's context is not trusted",
-                ))
-            }
-        }
-    }
-
-    /// The rows the changes imply, ahead of SpiceDB (none without a
-    /// materializer).
-    #[activity(name = "parton.provisional")]
-    pub async fn provisional(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        changes: Changes,
-    ) -> Result<(), ActivityError> {
-        let updates = changes.updates()?;
-        let Some(m) = self.loaf.get::<MaterializerSlice>() else {
-            return Ok(());
-        };
-        let db = SeaOrmSlice::from_loaf(&self.loaf).map_err(transient)?;
-        let txn = db.begin().await.map_err(transient)?;
-        m.provisional(&txn, &updates).await.map_err(transient)?;
-        txn.commit().await.map_err(transient)
-    }
-
-    /// Write the changes to SpiceDB; returns the revision.
-    #[activity(name = "parton.spicedbWrite")]
-    pub async fn spicedb_write(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        changes: Changes,
-    ) -> Result<String, ActivityError> {
-        let updates = changes.updates()?;
-        if updates.is_empty() {
-            // nothing for SpiceDB (a row-owned role was written as a row)
-            return Ok(String::new());
-        }
-        let authz = self
-            .loaf
-            .get::<SpiceDbSlice>()
-            .ok_or_else(|| transient("the spicedb slice is not loaded"))?
-            .authz()
-            .map_err(transient)?;
-        let token = authz.write(&updates).await.map_err(transient)?;
-        // a role change applies to the user's next request, on every replica
-        let db = SeaOrmSlice::from_loaf(&self.loaf).map_err(transient)?;
-        parton_spicedb::record_role_writes(&db, &updates, &token)
-            .await
-            .map_err(transient)?;
-        Ok(token)
-    }
-
-    /// The changes that give `user` exactly `role` on `site`.
-    #[activity(name = "parton.planRole")]
-    pub async fn plan_role(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: AssignRoleInput,
-    ) -> Result<Changes, ActivityError> {
-        let db = SeaOrmSlice::from_loaf(&self.loaf).map_err(transient)?;
-        let site_id =
-            i32::try_from(input.site_id).map_err(|_| caller("Parton.Validation", "bad site id"))?;
-        let rows = site_role::Entity::find()
-            .filter(site_role::Column::SiteId.eq(site_id))
-            .all(&db)
-            .await
-            .map_err(transient)?;
-        let target = match input.role_id {
-            Some(r) => Some(
-                rows.iter()
-                    .find(|sr| i64::from(sr.role_id) == r)
-                    .ok_or_else(|| {
-                        caller(
-                            "Parton.Validation",
-                            format!("role {r} is not mapped to site {}", input.site_id),
-                        )
-                    })?
-                    .id,
-            ),
-            None => None,
-        };
-        // row-owned membership (parton_spicedb::membership): the row, as
-        // the system, in one transaction; its copy follows it to SpiceDB
-        if let Some(m) = parton_spicedb::membership::row_membership(&self.loaf) {
-            let txn = db.begin().await.map_err(transient)?;
-            m.assign(&txn, input.user_id, input.site_id, target.map(i64::from))
-                .await
-                .map_err(transient)?;
-            txn.commit().await.map_err(transient)?;
-            return Ok(Changes::default());
-        }
-        let user = Subject::user(input.user_id);
-        let rel =
-            |sr: i32| Rel::new(Object::new("site_role", sr), "member", user.clone()).to_string();
-        let mut changes = Changes::default();
-        for sr in &rows {
-            if Some(sr.id) == target {
-                changes.touch.push(rel(sr.id));
-            } else {
-                changes.delete.push(rel(sr.id));
-            }
-        }
-        Ok(changes)
-    }
-
-    /// Create or update a user by subject; returns the user id.
-    #[activity(name = "parton.provisionUser")]
-    pub async fn provision_user(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: ProvisionInput,
-    ) -> Result<i64, ActivityError> {
-        if input.subject.is_empty() || input.user_name.is_empty() {
-            return Err(caller(
-                "Parton.Validation",
-                "a subject and a user name are required",
-            ));
-        }
-        let db = SeaOrmSlice::from_loaf(&self.loaf).map_err(transient)?;
-        let found = user::Entity::find()
-            .filter(user::Column::Subject.eq(input.subject.as_str()))
-            .one(&db)
-            .await
-            .map_err(transient)?;
-        let id = match found {
-            Some(u) => {
-                let id = u.id;
-                let mut am: user::ActiveModel = u.into();
-                am.email = Set(input.email);
-                am.first_name = Set(input.first_name);
-                am.last_name = Set(input.last_name);
-                am.update(&db).await.map_err(transient)?;
-                id
-            }
-            None if input.link.is_some()
-                && input.email.as_deref().is_some_and(|e| !e.trim().is_empty()) =>
-            {
-                let spicedb = self.loaf.get::<SpiceDbSlice>();
-                match link_by_email(&db, spicedb.as_deref(), &input).await? {
-                    Linked::User(id) => id,
-                    Linked::Refused(why) => {
-                        tracing::warn!(subject = %input.subject, reason = why, "parton-workflows: refused to provision a login");
-                        return Err(caller("Parton.Refused", REFUSED));
-                    }
-                    Linked::NoMatch => insert_user(&db, input).await?,
-                }
-            }
-            None => insert_user(&db, input).await?,
-        };
-        Ok(id.into())
-    }
-
-    /// Copy a row's structural relationship to SpiceDB; returns how many
-    /// relationships changed.
-    #[activity(name = "parton.syncStructure")]
-    pub async fn sync_structure(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: SyncInput,
-    ) -> Result<usize, ActivityError> {
-        let db = SeaOrmSlice::from_loaf(&self.loaf).map_err(transient)?;
-        let authz = self
-            .loaf
-            .get::<SpiceDbSlice>()
-            .ok_or_else(|| transient("the spicedb slice is not loaded"))?
-            .authz()
-            .map_err(transient)?;
-        let materializer = self.loaf.get::<MaterializerSlice>();
-        match parton_spicedb::structure::sync(
-            &db,
-            &authz,
-            materializer.as_deref(),
-            &input.spec,
-            input.id,
-        )
-        .await
-        {
-            Ok(updates) => Ok(updates.len()),
-            Err(SyncError::Invalid(m)) => Err(caller("Parton.Validation", m)),
-            Err(e) => Err(transient(e)),
-        }
-    }
-}
-
-/// One step's options: on `queue` (the input's activity queue), else the
-/// workflow's own.
-fn step(queue: &Option<String>) -> ActivityOptions {
-    let mut o = ActivityOptions::start_to_close_timeout(STEP);
-    o.task_queue = queue.clone();
-    o
-}
-
-/// Register the core workflows (grant, assignRole, provisioning,
-/// syncStructure): on the workflow queue's worker, and on the replayer of
-/// the replay test (`tests/replay.rs`), so both see the same set.
-pub fn register_workflows<R: parton_temporal::WorkflowRegistry>(
-    r: &mut R,
-) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
-    r.workflow::<GrantWorkflow>()?
-        .workflow::<AssignRoleWorkflow>()?
-        .workflow::<ProvisionUserWorkflow>()?
-        .workflow::<SyncStructureWorkflow>()?;
-    Ok(())
-}
-
-/// Touch / delete relationships: provisional rows, then SpiceDB.
-#[workflow]
-pub struct GrantWorkflow {
-    input: GrantInput,
-}
-
-#[workflow_methods]
-impl GrantWorkflow {
-    #[init]
-    fn new(_ctx: &WorkflowContextView, input: GrantInput) -> Self {
-        Self { input }
-    }
-
-    #[run(name = "grantWorkflow")]
-    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
-        let input = ctx.state(|s| s.input.clone());
-        let q = input.activity_queue.clone();
-        ctx.execute_activity(CoreActivities::authorize, input.context, step(&q))
-            .await?;
-        ctx.execute_activity(CoreActivities::provisional, input.changes.clone(), step(&q))
-            .await?;
-        let token = ctx
-            .execute_activity(CoreActivities::spicedb_write, input.changes, step(&q))
-            .await?;
-        Ok(token)
-    }
-}
-
-/// One role per user per site.
-#[workflow]
-pub struct AssignRoleWorkflow {
-    input: AssignRoleInput,
-}
-
-#[workflow_methods]
-impl AssignRoleWorkflow {
-    #[init]
-    fn new(_ctx: &WorkflowContextView, input: AssignRoleInput) -> Self {
-        Self { input }
-    }
-
-    #[run(name = "assignRoleWorkflow")]
-    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
-        let input = ctx.state(|s| s.input.clone());
-        let q = input.activity_queue.clone();
-        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step(&q))
-            .await?;
-        let changes = ctx
-            .execute_activity(CoreActivities::plan_role, input, step(&q))
-            .await?;
-        ctx.execute_activity(CoreActivities::provisional, changes.clone(), step(&q))
-            .await?;
-        let token = ctx
-            .execute_activity(CoreActivities::spicedb_write, changes, step(&q))
-            .await?;
-        Ok(token)
-    }
-}
-
-/// Create or update a user from an OIDC login.
-#[workflow]
-pub struct ProvisionUserWorkflow {
-    input: ProvisionInput,
-}
-
-#[workflow_methods]
-impl ProvisionUserWorkflow {
-    #[init]
-    fn new(_ctx: &WorkflowContextView, input: ProvisionInput) -> Self {
-        Self { input }
-    }
-
-    #[run(name = "provisionUserWorkflow")]
-    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<i64> {
-        let input = ctx.state(|s| s.input.clone());
-        let q = input.activity_queue.clone();
-        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step(&q))
-            .await?;
-        let id = ctx
-            .execute_activity(CoreActivities::provision_user, input, step(&q))
-            .await?;
-        Ok(id)
-    }
-}
-
-/// Copy a row's structural relationship to SpiceDB.
-#[workflow]
-pub struct SyncStructureWorkflow {
-    input: SyncInput,
-}
-
-#[workflow_methods]
-impl SyncStructureWorkflow {
-    #[init]
-    fn new(_ctx: &WorkflowContextView, input: SyncInput) -> Self {
-        Self { input }
-    }
-
-    #[run(name = "syncStructureWorkflow")]
-    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<usize> {
-        let input = ctx.state(|s| s.input.clone());
-        let q = input.activity_queue.clone();
-        ctx.execute_activity(CoreActivities::authorize, input.context.clone(), step(&q))
-            .await?;
-        let n = ctx
-            .execute_activity(CoreActivities::sync_structure, input, step(&q))
-            .await?;
-        Ok(n)
-    }
-}
+pub(crate) const REFUSED: &str = "the login was refused";
 
 /// Starts the core workflows (on the workflow queue, their activities on
 /// [`CORE_QUEUE`]) and waits for them.
@@ -1027,11 +437,14 @@ fn waited_error(e: temporalio_client::errors::WorkflowGetResultError) -> Error {
 }
 
 fn unique(kind: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    format!("parton-{kind}-{nanos:x}")
+        .unwrap_or(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("parton-{kind}-{nanos:x}-{n:x}")
 }
 
 impl Workflows {

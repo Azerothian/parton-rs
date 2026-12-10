@@ -141,11 +141,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub mod activities;
 mod config;
 pub mod entities;
 pub mod hash;
 mod limit;
-pub mod workflow;
+pub mod workflows;
+pub use workflows as workflow;
 
 /// The trusted proxies' types, which now live in `parton-axum` (kept here
 /// so `parton_auth_local::proxy::Cidr` still names them).
@@ -153,13 +155,14 @@ pub mod proxy {
     pub use parton_axum::{Cidr, CidrError};
 }
 
+pub use activities::{AuthLocalActivities, SetPasswordInput};
 pub use config::{redact_url, AuthLocalConfig, RESET_URL_VAR};
 pub use entities::{password_reset, user_password};
 pub use hash::{HashParams, Hasher, Scheme, Verified};
 pub use limit::RateLimit;
 
 pub use parton_axum::{Cidr, CidrError, ClientIp};
-pub use workflow::{AuthLocalActivities, SetPasswordInput, SetPasswordWorkflow};
+pub use workflows::{register_workflows, SetPasswordWorkflow};
 
 /// The slice name.
 pub const NAME: &str = "auth-local";

@@ -63,28 +63,8 @@ use sandwich::{events, slice, Dep, Error, Loaf};
 use sea_orm::{ConnectionTrait, DbBackend, SchemaBuilder, Statement};
 use serde_json::json;
 
-/// A stored file.
-pub mod file {
-    use sea_orm::entity::prelude::*;
-
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "files")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        pub item_id: i32,
-        /// The item's ancestors, then the item: what RLS checks.
-        pub ancestor_ids: Vec<i32>,
-        /// The object's key in the bucket.
-        pub key: String,
-        pub name: String,
-        pub content_type: String,
-        pub size: i64,
-    }
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
+pub mod entities;
+pub use entities::file;
 
 /// The RLS policies for `files` (add them to the app's `RlsPolicies`): a
 /// file is its item's (`view` to read, `edit` to add or remove).

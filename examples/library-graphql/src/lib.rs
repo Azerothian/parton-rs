@@ -7,63 +7,14 @@
 
 use std::sync::Arc;
 
-use gqlize::ormize::describe;
 use gqlize::ormize::permission::{Permission, RoleBased, RoleBasedOptions};
-use gqlize::{Models, SchemaOptions};
+use gqlize::SchemaOptions;
 use parton_gqlize::GqlizeSlice;
 use serde_json::{json, Value};
 
-pub mod author {
-    use sea_orm::entity::prelude::*;
+pub mod entities;
 
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "authors")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        pub name: String,
-        #[sea_orm(has_many)]
-        pub books: HasMany<super::book::Entity>,
-    }
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-pub mod book {
-    use sea_orm::entity::prelude::*;
-
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "books")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        pub title: String,
-        pub year: i32,
-        pub owner_id: Option<i32>,
-        pub author_id: Option<i32>,
-        #[sea_orm(belongs_to, from = "author_id", to = "id", on_delete = "SetNull")]
-        pub author: HasOne<super::author::Entity>,
-    }
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-/// The gqlize models, described from the SeaORM entities.
-pub fn models() -> Models {
-    Models::new()
-        .model(
-            describe::<author::Entity>("Author")
-                .comment("Someone who writes books")
-                .has_many("books", author::Relation::Book),
-        )
-        .model(
-            describe::<book::Entity>("Book")
-                .belongs_to("author", book::Relation::Author)
-                .ignore("ownerId"),
-        )
-}
+pub use entities::{author, book, models};
 
 /// Everyone may read; a user writes only their own books.
 pub fn permission() -> Arc<dyn Permission> {

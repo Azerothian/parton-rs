@@ -61,48 +61,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-/// One item.
-pub mod item {
-    use sea_orm::entity::prelude::*;
-
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "items")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        pub site_id: i32,
-        pub parent_id: Option<i32>,
-        /// Root first.
-        pub ancestor_ids: Vec<i32>,
-        /// `/news/a`; unique per site.
-        pub path: String,
-        pub name: String,
-        pub item_type: String,
-        pub template_id: Option<i32>,
-        pub index: i32,
-        pub values: Json,
-    }
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-/// An item's private template values (their own policy).
-pub mod item_private {
-    use sea_orm::entity::prelude::*;
-
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "item_private_values")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub item_id: i32,
-        pub ancestor_ids: Vec<i32>,
-        pub values: Json,
-    }
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
+pub mod entities;
+pub use entities::{item, item_private};
 
 /// Waterfall over each item a page returns (its JSON), with the request's
 /// context JSON.

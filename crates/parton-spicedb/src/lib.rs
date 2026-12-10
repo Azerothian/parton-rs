@@ -24,9 +24,10 @@ pub use client::{
     Authz, AuthzError, AuthzOptions, Changes, Consistency, Filter, Object, Rel, Subject, Update,
 };
 pub use model::{AuthzSchema, Decomposition, Definition, SchemaError};
+pub mod entities;
 pub mod materialize;
 pub mod slice;
-pub mod store;
+pub use entities as store;
 
 pub use materialize::{authz_version, subject_set, MaterializerSlice, EVERYONE};
 pub use slice::{
