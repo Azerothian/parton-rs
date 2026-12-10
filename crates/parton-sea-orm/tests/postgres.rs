@@ -1,10 +1,10 @@
 //! `from_connector` with a Postgres pool whose hooks keep session state from
 //! leaking between checkouts, the way manageware's store does.
 //!
-//! Needs the `postgres` feature (and `migration` for the migrate tests) and
-//! `POSTGRES_URL` (a login that may create databases and roles); skipped
-//! without them. Each test makes its own database and role, and drops both
-//! at the end.
+//! Needs the `postgres` feature (and `migration`, on by default, for the
+//! migrate tests) and `POSTGRES_URL` (a login that may create databases and
+//! roles); skipped without them. Each test makes its own database and role,
+//! and drops both at the end.
 #![cfg(feature = "postgres")]
 
 use std::sync::Arc;

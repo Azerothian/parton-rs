@@ -408,9 +408,9 @@ for poll *success* use the SDK's poll metrics via `runtime_options`.
   for OAuth errors only.
 - **Schema modes.** `SchemaMode::Apply` (default: create tables, for fresh
   databases), `Sync` (`schema-sync` feature: diff against an existing DB),
-  `Migrate` (`migration` feature: `SchemaMode::migrate::<Migrator>()` runs a
-  `sea_orm_migration::MigratorTrait`'s pending migrations instead of the
-  entities), `None` (migrations live elsewhere, or in `DB_MIGRATE`).
+  `Migrate` (`migration` feature, on by default:
+  `SchemaMode::migrate::<Migrator>()` runs a `sea_orm_migration::MigratorTrait`'s
+  pending migrations instead of the entities), `None` (migrations live elsewhere, or in `DB_MIGRATE`).
 - **Migrations.** `DB_MIGRATE` handlers run before the schema step, with the
   connection already available as `Db`. Use it when migrating takes more than
   `Migrator::up`: an advisory lock so instances starting together take turns
@@ -461,15 +461,14 @@ Building `parton-temporal` needs `protoc` and the protobuf includes
 
 ```sh
 cargo test --workspace                       # Temporal server tests are skipped
-cargo test -p parton-sea-orm --features migration            # SchemaMode::Migrate tests (sqlite)
 TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
   cargo test -p parton-temporal              # with `temporal server start-dev`
 TEMPORAL_ADDRESS=... TEMPORAL_NAMESPACE=... MAILHOG_SMTP=127.0.0.1:1025 \
   MAILHOG_API=http://127.0.0.1:8025 cargo test -p parton-email   # your own MailHog
 POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/postgres \
-  cargo test -p parton-sea-orm --features postgres,migration   # makes and drops its own databases and roles
+  cargo test -p parton-sea-orm --features postgres   # makes and drops its own databases and roles
 MYSQL_URL=mysql://root:pw@127.0.0.1:3306/mysql \
-  cargo test -p parton-sea-orm --features mysql,migration      # makes and drops its own databases
+  cargo test -p parton-sea-orm --features mysql      # makes and drops its own databases
 REDIS_URL=redis://127.0.0.1:6379/0 \
   cargo test -p parton-axum -p parton-axum-oauth --features parton-axum/redis,parton-axum-oauth/redis
 cargo clippy --workspace --all-targets -- -D warnings

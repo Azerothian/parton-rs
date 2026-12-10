@@ -8,7 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-default = ["sqlite"]
+default = ["sqlite", "migration"]
 sqlite = ["sea-orm/sqlx-sqlite", "sea-orm-migration?/sqlx-sqlite"]
 postgres = [
     "sea-orm/sqlx-postgres",
@@ -22,7 +22,8 @@ mysql = [
 ]
 # `SchemaMode::Sync` (diff the entities against an existing database).
 schema-sync = ["sea-orm/schema-sync"]
-# `SchemaMode::Migrate` (run a `sea_orm_migration::MigratorTrait`).
+# `SchemaMode::Migrate` (run a `sea_orm_migration::MigratorTrait`). On by
+# default; `default-features = false` drops sea-orm-migration and sea-schema.
 migration = ["dep:sea-orm-migration", "sea-orm-migration/runtime-tokio"]
 
 [dependencies]
