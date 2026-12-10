@@ -10,7 +10,9 @@
 //!   runs two waterfalls:
 //!   1. [`HTTP_ROUTES`]: each slice adds routes to a `Router<Loaf>`;
 //!   2. [`HTTP_LAYERS`]: after the `Loaf` is attached as state, each slice can
-//!      wrap the whole app in middleware.
+//!      wrap the whole app in middleware;
+//!   3. [`HTTP_PRE_ROUTING`]: middleware that runs *before* route matching,
+//!      so it can rewrite the request's URI.
 //!
 //!   Then [`HTTP_SERVING`] is emitted with the bound address.
 //! - **`SHUTDOWN`**: the server stops accepting connections and drains
@@ -102,6 +104,18 @@ pub const HTTP_ROUTES: Event<Router<Loaf>> = Event::new("axum:routes");
 /// innermost layer.
 pub const HTTP_LAYERS: Event<Router> = Event::new("axum:layers");
 
+/// Waterfall, last: wrap the whole app in middleware that runs **before**
+/// route matching (`router.layer(..)`), so it can rewrite the URI, for
+/// example to strip a `/o/<tenant>` prefix. The router each handler gets has
+/// no routes of its own: the app (routes, [`HTTP_LAYERS`], sessions) is its
+/// fallback service, which matches routes against the URI as these layers
+/// left it. [`AxumSlice::pre_routing`] runs first, then the slices in order:
+/// the last slice in the chain is the outermost layer.
+///
+/// [`HTTP_LAYERS`] middleware can't do this: in axum, `Router::layer` runs
+/// after the route has been picked.
+pub const HTTP_PRE_ROUTING: Event<Router> = Event::new("axum:pre-routing");
+
 /// Emitted once the server is accepting connections, with its address.
 pub const HTTP_SERVING: Signal<SocketAddr> = Signal::new("axum:serving");
 
@@ -129,9 +143,12 @@ pub struct AxumSlice {
     drain_registered: AtomicBool,
     sessions: sessions::Sessions,
     connect_info: bool,
+    pre_routing: Option<WrapRouter>,
 }
 
-#[slice(name = NAME, allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_SERVING))]
+type WrapRouter = Arc<dyn Fn(Router) -> Router + Send + Sync>;
+
+#[slice(name = NAME, allow(HTTP_ROUTES, HTTP_LAYERS, HTTP_PRE_ROUTING, HTTP_SERVING))]
 impl AxumSlice {
     /// Serve on `addr` (`"0.0.0.0:8080"`, `"localhost:3000"`; port `0` picks
     /// a free port, see [`AxumSlice::local_addr`]). The address is bound
@@ -156,7 +173,32 @@ impl AxumSlice {
             drain_registered: AtomicBool::new(false),
             sessions: sessions::Sessions::Off,
             connect_info: false,
+            pre_routing: None,
         }
+    }
+
+    /// Wrap the app in middleware that runs before route matching, like an
+    /// [`HTTP_PRE_ROUTING`] handler that runs first (innermost). Calling it
+    /// again replaces the earlier function.
+    ///
+    /// ```no_run
+    /// # use parton_axum::AxumSlice;
+    /// use axum::{extract::Request, middleware::{self, Next}};
+    ///
+    /// async fn strip_tenant(mut req: Request, next: Next) -> axum::response::Response {
+    ///     // rewrite req.uri_mut() here; the routes see the new path
+    ///     next.run(req).await
+    /// }
+    ///
+    /// let axum = AxumSlice::bind("0.0.0.0:3000")
+    ///     .pre_routing(|app| app.layer(middleware::from_fn(strip_tenant)));
+    /// ```
+    pub fn pre_routing<F>(mut self, wrap: F) -> Self
+    where
+        F: Fn(Router) -> Router + Send + Sync + 'static,
+    {
+        self.pre_routing = Some(Arc::new(wrap));
+        self
     }
 
     /// Serve with the peer's address, so handlers and middleware can take
@@ -352,9 +394,11 @@ impl AxumSlice {
 }
 
 /// Build the app the way `READY` does, without serving it: run
-/// [`HTTP_ROUTES`], attach the `Loaf` as state, run [`HTTP_LAYERS`], then
-/// wrap everything in the session layer if sessions are configured (a Redis
-/// store only after `INITIALIZE` has connected it).
+/// [`HTTP_ROUTES`], attach the `Loaf` as state, run [`HTTP_LAYERS`], wrap
+/// everything in the session layer if sessions are configured (a Redis
+/// store only after `INITIALIZE` has connected it), then make that the
+/// fallback of an empty router and run [`AxumSlice::pre_routing`] and
+/// [`HTTP_PRE_ROUTING`] on it.
 ///
 /// Useful in tests (`tower::ServiceExt::oneshot`) or to serve the app
 /// yourself.
@@ -362,11 +406,19 @@ pub async fn build_router(loaf: &Loaf) -> Result<Router, Error> {
     let routes = loaf.execute(HTTP_ROUTES, Router::new(), ()).await?;
     let app = routes.with_state(loaf.clone());
     let app = loaf.execute(HTTP_LAYERS, app, ()).await?;
-    let sessions = loaf.get::<AxumSlice>().and_then(|a| a.sessions.current());
-    Ok(match sessions {
+    let slice = loaf.get::<AxumSlice>();
+    let app = match slice.as_ref().and_then(|a| a.sessions.current()) {
         Some(apply) => apply(app),
         None => app,
-    })
+    };
+    // An empty router with the app as its fallback: layers on it run before
+    // the app matches a route, so they can rewrite the URI.
+    let outer = Router::new().fallback_service(app);
+    let outer = match slice.as_ref().and_then(|a| a.pre_routing.clone()) {
+        Some(wrap) => wrap(outer),
+        None => outer,
+    };
+    loaf.execute(HTTP_PRE_ROUTING, outer, ()).await
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

@@ -58,7 +58,8 @@ loaf.shutdown().await?;
 | `DB_SCHEMA` | `Event<SchemaBuilder>` | sea-orm | `b.register(Entity)`; order doesn't matter (SeaORM sorts foreign keys) |
 | `DB_READY` | `Signal` | sea-orm | seed data after the schema exists |
 | `HTTP_ROUTES` | `Event<Router<Loaf>>` | axum | add routes |
-| `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached) |
+| `HTTP_LAYERS` | `Event<Router>` | axum | wrap the whole app in middleware (after state is attached; runs after route matching) |
+| `HTTP_PRE_ROUTING` | `Event<Router>` | axum | wrap the whole app in middleware that runs *before* route matching (rewrite the URI) |
 | `HTTP_SERVING` | `Signal<SocketAddr>` | axum | the server is accepting connections |
 | `OAUTH_LOGIN` | `Event<AuthUser>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
 | `OAUTH_AUTHENTICATE` | `Event<AuthUser>` | axum-oauth | on every authenticated request (bearer or session): live authz/enrichment, or return an error (`403`) |
@@ -86,7 +87,9 @@ during `INITIALIZE` (so an unreachable Redis fails `start()`) and closes on
 ### Server options
 
 ```rust
-AxumSlice::bind("0.0.0.0:3000").with_connect_info()  // handlers can take ConnectInfo<SocketAddr>
+AxumSlice::bind("0.0.0.0:3000")
+    .with_connect_info()                                     // handlers can take ConnectInfo<SocketAddr>
+    .pre_routing(|app| app.layer(from_fn(strip_tenant)))     // runs before route matching
 ```
 
 `with_connect_info()` serves with
@@ -94,6 +97,13 @@ AxumSlice::bind("0.0.0.0:3000").with_connect_info()  // handlers can take Connec
 `from_listener`), so rate limiters and loggers can read the peer address.
 `build_router` doesn't know the peer: add axum's `MockConnectInfo` layer in
 `oneshot` tests.
+
+In axum, `Router::layer` middleware (`HTTP_LAYERS`) runs after a route has
+been picked, so it can't change which route a request reaches.
+`pre_routing(..)` and the `HTTP_PRE_ROUTING` waterfall wrap an empty router
+whose fallback is the whole app (routes, `HTTP_LAYERS`, sessions); their
+layers run first and can rewrite the URI (strip `/o/<slug>`, say). The
+builder's function is innermost, then each `HTTP_PRE_ROUTING` handler.
 
 ### Authentication
 
