@@ -211,10 +211,8 @@ impl EmailLinking {
 }
 
 /// A plain SQL identifier (`[a-z_][a-z0-9_]*`).
-pub(crate) fn plain_ident(t: &str) -> bool {
-    let mut chars = t.chars();
-    matches!(chars.next(), Some('a'..='z' | '_'))
-        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
+fn plain_ident(t: &str) -> bool {
+    parton_shared::is_plain_ident(t)
 }
 
 /// Whether user `id` holds one of `roles` (by name): `users.role_id`, or a
@@ -437,14 +435,7 @@ fn waited_error(e: temporalio_client::errors::WorkflowGetResultError) -> Error {
 }
 
 fn unique(kind: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("parton-{kind}-{nanos:x}-{n:x}")
+    parton_shared::unique_id(&format!("parton-{kind}"))
 }
 
 impl Workflows {

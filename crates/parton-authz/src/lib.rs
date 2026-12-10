@@ -199,11 +199,7 @@ const MODEL_GRANTS: [&str; 2] = ["query", "mutate"];
 const FIELD_RULES: [&str; 2] = ["hide", "readonly"];
 
 fn is_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 63
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && s.starts_with(|c: char| c.is_ascii_lowercase())
+    s.len() <= parton_shared::MAX_IDENT_LEN && parton_shared::is_spicedb_ident(s)
 }
 
 /// Role and site names appear in object ids (`site_role:<site>/<role>`).

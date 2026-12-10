@@ -12,6 +12,7 @@ sandwich = { workspace = true }
 parton-core = { workspace = true }
 parton-data = { workspace = true }
 parton-sea-orm = { workspace = true }
+parton-shared = { workspace = true }
 # ormize's permission trait (re-exported as `gqlize::ormize`)
 gqlize = { workspace = true }
 serde = { workspace = true }

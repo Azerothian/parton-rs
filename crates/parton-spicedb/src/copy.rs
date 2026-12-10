@@ -76,12 +76,7 @@ pub struct RelationCopy {
 const CHUNK: usize = 500;
 
 fn plain(s: &str) -> Result<(), SyncError> {
-    let ok = !s.is_empty()
-        && s.len() <= 63
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !s.starts_with(|c: char| c.is_ascii_digit());
-    if ok {
+    if parton_shared::is_plain_ident(s) {
         Ok(())
     } else {
         Err(SyncError::Invalid(format!(

@@ -29,11 +29,7 @@ use serde_json::Value;
 pub const APP_ROLE: &str = "parton_app";
 
 fn plain(role: &str) -> bool {
-    !role.is_empty()
-        && role
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !role.starts_with(|c: char| c.is_ascii_digit())
+    parton_shared::is_plain_ident(role)
 }
 
 fn id_text(v: Option<&Value>) -> String {

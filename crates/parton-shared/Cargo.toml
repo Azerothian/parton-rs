@@ -1,0 +1,22 @@
+[package]
+name = "parton-shared"
+description = "Shared low-level utilities across parton-rs crates: duration parsing, SQL/SpiceDB identifier validation, unix timestamps and unique ids, hex/SHA-256 helpers, and optional Temporal activity error helpers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Temporal activity failure helpers (`permanent` / `transient`).
+temporal = ["dep:anyhow", "dep:temporalio-common", "dep:temporalio-sdk"]
+
+[dependencies]
+sha2 = "0.10"
+anyhow = { version = "1", optional = true }
+temporalio-common = { workspace = true, optional = true }
+temporalio-sdk = { workspace = true, optional = true }
+
+[lints]
+workspace = true

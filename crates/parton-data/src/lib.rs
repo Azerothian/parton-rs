@@ -49,7 +49,6 @@ use sea_orm::{
     Set,
 };
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 pub mod current_user;
 pub mod entities;
@@ -206,10 +205,7 @@ pub fn doc_hash(doc: &Value) -> String {
     }
     let mut s = String::new();
     canonical(doc, &mut s);
-    Sha256::digest(s.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    parton_shared::sha256_hex(s)
 }
 
 /// What the context waterfall reads, loaded together and cached.

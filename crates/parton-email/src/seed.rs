@@ -6,7 +6,6 @@ use sandwich::{Error, ResultExt};
 use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::entities::{email_template, email_template_attachment};
 use crate::relative;
@@ -116,10 +115,6 @@ fn canonical(v: &Value) -> Value {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 impl Content {
     /// SHA-256 of everything seeding writes.
     fn hash(&self) -> String {
@@ -132,7 +127,7 @@ impl Content {
                     a.kind,
                     a.content_type,
                     a.contents,
-                    a.data.as_deref().map(|d| hex(&Sha256::digest(d)))
+                    a.data.as_deref().map(parton_shared::sha256_hex)
                 ])
             })
             .collect();
@@ -144,7 +139,7 @@ impl Content {
             canonical(&self.fields),
             atts
         ]);
-        hex(&Sha256::digest(doc.to_string().as_bytes()))
+        parton_shared::sha256_hex(doc.to_string())
     }
 
     async fn load<C: ConnectionTrait>(db: &C, t: &email_template::Model) -> Result<Self, Error> {

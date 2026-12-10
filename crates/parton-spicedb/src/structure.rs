@@ -43,13 +43,6 @@ impl StructureSpec {
     }
 
     fn check(&self) -> Result<(), String> {
-        let plain = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 63
-                && s.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                && !s.starts_with(|c: char| c.is_ascii_digit())
-        };
         for s in [
             &self.table,
             &self.id_column,
@@ -58,7 +51,7 @@ impl StructureSpec {
             &self.relation,
             &self.subject_type,
         ] {
-            if !plain(s) {
+            if !parton_shared::is_plain_ident(s) {
                 return Err(format!("`{s}` is not a plain identifier"));
             }
         }

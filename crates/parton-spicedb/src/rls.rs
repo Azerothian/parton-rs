@@ -239,12 +239,7 @@ impl std::fmt::Display for RlsError {
 impl std::error::Error for RlsError {}
 
 fn ident(s: &str) -> Result<&str, RlsError> {
-    let ok = !s.is_empty()
-        && s.len() <= 63
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !s.starts_with(|c: char| c.is_ascii_digit());
-    if ok {
+    if parton_shared::is_plain_ident(s) {
         Ok(s)
     } else {
         Err(RlsError(format!("`{s}` is not a plain identifier")))
@@ -253,11 +248,7 @@ fn ident(s: &str) -> Result<&str, RlsError> {
 
 /// A model name in a policy (a SQL string literal): `[A-Za-z_][A-Za-z0-9_]*`.
 fn model_name(s: &str) -> Result<&str, RlsError> {
-    let ok = !s.is_empty()
-        && s.len() <= 63
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !s.starts_with(|c: char| c.is_ascii_digit());
-    if ok {
+    if parton_shared::is_model_name(s) {
         Ok(s)
     } else {
         Err(RlsError(format!("`{s}` is not a plain model name")))

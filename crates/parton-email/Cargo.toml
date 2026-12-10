@@ -12,6 +12,7 @@ publish.workspace = true
 parton-core = { workspace = true }
 parton-data = { workspace = true }
 parton-sea-orm = { workspace = true }
+parton-shared = { workspace = true, features = ["temporal"] }
 parton-temporal = { workspace = true }
 gqlize = { workspace = true }
 parton-config = { workspace = true }
@@ -22,7 +23,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 anyhow = "1"
-sha2 = "0.11"
 futures = { workspace = true }
 mrml = { version = "7", default-features = false, features = ["parse", "render"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }

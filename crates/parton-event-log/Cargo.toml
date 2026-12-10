@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 parton-sea-orm = { workspace = true }
+parton-shared = { workspace = true }
 sandwich = { workspace = true }
 sea-orm = { workspace = true }
 tracing = { workspace = true }

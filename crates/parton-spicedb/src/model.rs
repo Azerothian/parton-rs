@@ -101,11 +101,7 @@ impl std::fmt::Display for SchemaError {
 impl std::error::Error for SchemaError {}
 
 fn ident(s: &str) -> Result<String, SchemaError> {
-    let ok = !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && s.chars().next().is_some_and(|c| c.is_ascii_lowercase());
-    if ok {
+    if parton_shared::is_spicedb_ident(s) {
         Ok(s.to_string())
     } else {
         Err(SchemaError(format!(

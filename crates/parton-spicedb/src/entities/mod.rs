@@ -7,8 +7,5 @@ pub mod authz_member;
 pub mod authz_role_token;
 
 pub(crate) fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    parton_shared::now_secs_i64()
 }

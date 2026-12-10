@@ -8,7 +8,6 @@ use parton_sea_orm::SeaOrmSlice;
 use sandwich::Loaf;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
-use temporalio_common::error::ApplicationFailure;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
@@ -49,16 +48,11 @@ pub struct SweepInput {
 }
 
 fn permanent(kind: &str, message: impl Into<String>) -> ActivityError {
-    ActivityError::from(
-        ApplicationFailure::builder(anyhow::anyhow!(message.into()))
-            .type_name(kind.to_owned())
-            .non_retryable(true)
-            .build(),
-    )
+    parton_shared::temporal::permanent(kind, message)
 }
 
 fn transient(e: impl std::fmt::Display) -> ActivityError {
-    ActivityError::from(ApplicationFailure::builder(anyhow::anyhow!(e.to_string())).build())
+    parton_shared::temporal::transient(e)
 }
 
 /// The activity's failure for `e`: permanent ones are not retried.

@@ -55,14 +55,13 @@ impl RoleMembership {
     /// `table` must be a plain identifier (`[a-z_][a-z0-9_]*`); anything
     /// else falls back to `user_site_roles`.
     pub fn new(table: &str) -> Self {
-        let plain = !table.is_empty()
-            && table.len() <= 63
-            && table
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            && !table.starts_with(|c: char| c.is_ascii_digit());
         RoleMembership {
-            table: if plain { table } else { "user_site_roles" }.to_string(),
+            table: if parton_shared::is_plain_ident(table) {
+                table
+            } else {
+                "user_site_roles"
+            }
+            .to_string(),
         }
     }
 

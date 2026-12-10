@@ -16,6 +16,7 @@ mysql = ["sea-orm/sqlx-mysql", "sea-orm/runtime-tokio-rustls"]
 schema-sync = ["sea-orm/schema-sync"]
 
 [dependencies]
+parton-shared = { workspace = true }
 sandwich = { workspace = true }
 sea-orm = { workspace = true }
 tokio = { workspace = true, features = ["time", "rt"] }

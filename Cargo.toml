@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/parton-shared",
     "crates/parton-core",
     "crates/parton-clock",
     "crates/parton-config",
@@ -43,6 +44,7 @@ publish = false
 [workspace.dependencies]
 # The engine. Pinned to a commit: sandwich-rs is not on crates.io.
 sandwich = { git = "https://github.com/Azerothian/sandwich-rs", rev = "c179d64b14b7b5d086c3796f385ef58e56957ec2", features = ["macros"] }
+parton-shared = { path = "crates/parton-shared" }
 parton-core = { path = "crates/parton-core" }
 parton-clock = { path = "crates/parton-clock" }
 parton-config = { path = "crates/parton-config" }

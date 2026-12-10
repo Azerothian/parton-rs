@@ -13,6 +13,7 @@ parton-clock = { workspace = true, features = ["chrono"] }
 parton-core = { workspace = true, features = ["axum"] }
 parton-data = { workspace = true }
 parton-sea-orm = { workspace = true }
+parton-shared = { workspace = true, features = ["temporal"] }
 parton-axum = { workspace = true }
 parton-axum-oauth = { workspace = true }
 parton-temporal = { workspace = true }
@@ -35,7 +36,6 @@ futures = { workspace = true }
 argon2 = { version = "0.5", features = ["std"] }
 bcrypt = "0.17"
 rand = "0.10"
-sha2 = "0.11"
 base64 = "0.22"
 url = "2"
 temporalio-sdk = { workspace = true }

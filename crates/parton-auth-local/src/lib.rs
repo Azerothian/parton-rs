@@ -139,7 +139,6 @@ use sea_orm::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 pub mod activities;
 mod config;
@@ -367,10 +366,7 @@ BEGIN
 END;";
 
 fn sha256_hex(s: &str) -> String {
-    Sha256::digest(s.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    parton_shared::sha256_hex(s)
 }
 
 /// `lower(trim(<col>))`: how a stored user name / email is compared with a

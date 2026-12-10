@@ -1583,12 +1583,7 @@ fn is_closed(e: &DbErr) -> bool {
 
 /// The first `n` hex digits of the sha256 of `s`.
 pub fn sha256_hex(s: &str, n: usize) -> String {
-    let mut out: String = Sha256::digest(s.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    out.truncate(n);
-    out
+    parton_shared::sha256_hex_prefix(s, n)
 }
 
 #[cfg(test)]

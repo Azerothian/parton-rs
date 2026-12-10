@@ -11,26 +11,20 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, SqlErr, TransactionTrait,
 };
 use serde_json::Value;
-use temporalio_common::error::ApplicationFailure;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
 use crate::workflows::{AssignRoleInput, ProvisionInput, SyncInput};
-use crate::{holds_role, manages_a_site, plain_ident, Changes, REFUSED};
+use crate::{holds_role, manages_a_site, Changes, REFUSED};
 
 /// A caller error: never retried.
 pub(crate) fn caller(kind: &str, message: impl Into<String>) -> ActivityError {
-    ActivityError::from(
-        ApplicationFailure::builder(anyhow::anyhow!(message.into()))
-            .type_name(kind.to_owned())
-            .non_retryable(true)
-            .build(),
-    )
+    parton_shared::temporal::permanent(kind, message)
 }
 
 /// A transient error: retried.
 pub(crate) fn transient(e: impl std::fmt::Display) -> ActivityError {
-    ActivityError::from(ApplicationFailure::builder(anyhow::anyhow!(e.to_string())).build())
+    parton_shared::temporal::transient(e)
 }
 
 /// Insert a user for a new subject (the subject arriving meanwhile is used;
@@ -149,7 +143,7 @@ async fn link_by_email(
     }
     if !policy.with_password {
         let t = &policy.password_table;
-        if !plain_ident(t) {
+        if !parton_shared::is_plain_ident(t) {
             return refused("the password table is not a plain identifier");
         }
         let exists = txn

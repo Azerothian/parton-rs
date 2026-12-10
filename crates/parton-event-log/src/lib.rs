@@ -29,12 +29,7 @@ pub struct EventLogSlice {
 }
 
 fn ident(s: &str) -> Result<&str, Error> {
-    let ok = !s.is_empty()
-        && s.len() <= 59
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !s.starts_with(|c: char| c.is_ascii_digit());
-    if ok {
+    if parton_shared::is_plain_ident_max(s, 59) {
         Ok(s)
     } else {
         Err(Error::msg(format!(

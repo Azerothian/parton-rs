@@ -60,10 +60,7 @@ pub async fn run_set_password(
     input: SetPasswordInput,
     timeout: Duration,
 ) -> Result<(), Error> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
+    let nanos = parton_shared::now_nanos();
     let id = format!("parton-set-password-{}-{nanos:x}", input.user_id);
     let run = async {
         let h = client

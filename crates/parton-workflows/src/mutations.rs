@@ -253,10 +253,7 @@ const WAIT_GRACE: Duration = Duration::from_secs(5);
 fn fenced_id(model: &str, op: Op) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
+    let nanos = parton_shared::now_nanos();
     format!(
         "{WRITE_FENCE_PREFIX}{model}-{}-{nanos:x}-{:x}-{:x}",
         op.as_str(),

@@ -30,6 +30,10 @@ Downstream apps pinning parton-rs by `rev`: see `UPGRADING.md`.
 `crates/parton-config` (not a slice) is the app-level config any crate may
 use: the environment, the `PARTON_*` naming policy and the startup checks.
 
+`crates/parton-shared` (not a slice) holds pure low-level utilities with no
+slice dependencies (identifier checks, SHA-256/hex, duration parsing, unique
+IDs, and Temporal `ActivityError` helpers) that any crate may use.
+
 The parton development skill lives under `skills/parton/`.
 
 - When adding features or making changes to this repo (slices, entities,

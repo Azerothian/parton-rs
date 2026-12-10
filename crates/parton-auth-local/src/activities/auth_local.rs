@@ -9,7 +9,6 @@ use sandwich::Loaf;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use temporalio_common::error::ApplicationFailure;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
@@ -30,16 +29,11 @@ pub struct SetPasswordInput {
 }
 
 fn caller(kind: &str, message: impl Into<String>) -> ActivityError {
-    ActivityError::from(
-        ApplicationFailure::builder(anyhow::anyhow!(message.into()))
-            .type_name(kind.to_owned())
-            .non_retryable(true)
-            .build(),
-    )
+    parton_shared::temporal::permanent(kind, message)
 }
 
 fn transient(e: impl std::fmt::Display) -> ActivityError {
-    ActivityError::from(ApplicationFailure::builder(anyhow::anyhow!(e.to_string())).build())
+    parton_shared::temporal::transient(e)
 }
 
 /// The activities of [`crate::workflows::SetPasswordWorkflow`].
