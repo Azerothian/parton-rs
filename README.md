@@ -10,7 +10,7 @@ through events.
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
 | [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature). |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. |
-| [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` parameter. |
+| [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` (or `TemporalConnection`) parameter. |
 | [`todo-api`](examples/todo-api) | Example: a CRUD REST API built on SeaORM and axum. |
 | [`greetings`](examples/greetings) | Example: `POST /greetings` runs a Temporal workflow whose activity writes to the database. Uses all three slices. |
 
@@ -151,6 +151,14 @@ Crates that use `#[workflow]` / `#[activities]` need `temporalio-macros`,
 dependencies (the macros expand to paths in them). See
 [`examples/greetings`](examples/greetings) for a complete app. Temporal workflows are `!Send`, so each worker runs on a
 tokio blocking thread: use a multi-thread runtime.
+
+**The raw connection.** Code that builds on `temporalio_client::Connection`
+rather than `Client` (raw gRPC calls through `workflow_service()`, its own
+namespaced clients) takes a `TemporalConnection` handler parameter
+(`Inject<TemporalConnection>` over HTTP), or calls
+`TemporalSlice::connection_from_loaf(&loaf)`. It is the client's connection,
+with the same lifetime: `Error::NotReady` before connecting and after
+`SHUTDOWN`.
 
 ### Behaviour worth knowing
 

@@ -18,7 +18,10 @@
 //!
 //! Slices and HTTP handlers reach the client with a [`TemporalClient`]
 //! handler parameter (`Inject<TemporalClient>` with `parton-axum`), or with
-//! [`TemporalSlice::client_from_loaf`].
+//! [`TemporalSlice::client_from_loaf`]. Code that builds on the lower-level
+//! [`Connection`] (raw gRPC services, its own namespaced clients) takes a
+//! [`TemporalConnection`] instead, or calls
+//! [`TemporalSlice::connection_from_loaf`]; it is the client's connection.
 //!
 //! ## Activities that use other slices
 //!
@@ -193,6 +196,23 @@ impl TemporalSlice {
         loaf.get::<TemporalSlice>()
             .ok_or_else(|| Error::missing(NAME))?
             .client()
+    }
+
+    /// The connection the client uses (cheap to clone; clones share the
+    /// channel). Same lifetime as [`TemporalSlice::client`]: `Error::NotReady`
+    /// before `INITIALIZE` has connected and after `SHUTDOWN`.
+    pub fn connection(&self) -> Result<Connection, Error> {
+        lock(&self.client)
+            .as_ref()
+            .map(|c| c.connection().clone())
+            .ok_or_else(|| Error::NotReady("the temporal connection".into()))
+    }
+
+    /// Shorthand for `loaf.get::<TemporalSlice>()?.connection()`.
+    pub fn connection_from_loaf(loaf: &Loaf) -> Result<Connection, Error> {
+        loaf.get::<TemporalSlice>()
+            .ok_or_else(|| Error::missing(NAME))?
+            .connection()
     }
 
     /// The task queues whose workers are running now. A worker that stopped
@@ -384,6 +404,34 @@ impl std::ops::Deref for TemporalClient {
 impl<A: Send + Sync + 'static> FromCall<A> for TemporalClient {
     fn from_call(loaf: &Loaf, _args: &Arc<A>) -> Result<Self, Error> {
         TemporalSlice::client_from_loaf(loaf).map(TemporalClient)
+    }
+}
+
+/// A handler parameter holding the client's [`Connection`]:
+/// `async fn h(self: Arc<Self>, temporal: TemporalConnection) -> Result<(), Error>`.
+/// With `parton-axum`, HTTP handlers take `Inject<TemporalConnection>`.
+///
+/// Like [`TemporalClient`], the call fails (and the handler doesn't run) when
+/// there is no connection.
+#[derive(Clone, Debug)]
+pub struct TemporalConnection(Connection);
+
+impl TemporalConnection {
+    pub fn into_inner(self) -> Connection {
+        self.0
+    }
+}
+
+impl std::ops::Deref for TemporalConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl<A: Send + Sync + 'static> FromCall<A> for TemporalConnection {
+    fn from_call(loaf: &Loaf, _args: &Arc<A>) -> Result<Self, Error> {
+        TemporalSlice::connection_from_loaf(loaf).map(TemporalConnection)
     }
 }
 

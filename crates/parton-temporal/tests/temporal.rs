@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use parton_temporal::{
-    TemporalClient, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED, TEMPORAL_WORKER,
-    TEMPORAL_WORKERS_STARTED,
+    TemporalClient, TemporalConnection, TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED,
+    TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
 };
 use sandwich::{events, slice, Dep, Error, Jam, LoadError, Loaf, ResultExt};
 use temporalio_client::{NamespacedClient, WorkflowGetResultOptions, WorkflowStartOptions};
@@ -111,10 +111,24 @@ impl Greeter {
 
 #[slice(name = "greeter", depends(TemporalSlice))]
 impl Greeter {
+    /// A handler can take the client, the raw connection, or both.
     #[on(TEMPORAL_CONNECTED)]
-    async fn connected(self: Arc<Self>, client: TemporalClient) -> Result<(), Error> {
+    async fn connected(
+        self: Arc<Self>,
+        client: TemporalClient,
+        connection: TemporalConnection,
+    ) -> Result<(), Error> {
         let ns = client.namespace();
         self.events.lock().unwrap().push(format!("connected:{ns}"));
+        // a namespaced client of our own, built on the slice's connection
+        let own_ns = format!("{}-own", self.queue);
+        let own = temporalio_client::Client::new(
+            connection.into_inner(),
+            temporalio_client::ClientOptions::new(own_ns.clone()).build(),
+        )
+        .handler_err()?;
+        assert_eq!(own.namespace(), own_ns);
+        self.events.lock().unwrap().push("connection".into());
         Ok(())
     }
 
@@ -202,7 +216,11 @@ async fn runs_a_workflow_whose_activity_uses_a_slice() {
     let (loaf, greeter) = start(&address, &namespace, &queue).await;
     assert_eq!(
         *greeter.events.lock().unwrap(),
-        [format!("connected:{namespace}"), format!("workers:{queue}")]
+        [
+            format!("connected:{namespace}"),
+            "connection".to_string(),
+            format!("workers:{queue}")
+        ]
     );
     let temporal = loaf.get::<TemporalSlice>().unwrap();
     assert_eq!(temporal.running_workers(), std::slice::from_ref(&queue));
@@ -293,7 +311,18 @@ async fn client_only_without_task_queues() {
     let temporal = loaf.get::<TemporalSlice>().unwrap();
     assert!(temporal.running_workers().is_empty());
     assert_eq!(temporal.client().unwrap().namespace(), namespace);
+
+    // the connection is the client's, and answers raw gRPC calls
+    let connection = TemporalSlice::connection_from_loaf(&loaf).unwrap();
+    let info = connection
+        .workflow_service()
+        .get_system_info(temporalio_client::tonic::Request::new(Default::default()))
+        .await
+        .unwrap();
+    assert!(info.into_inner().capabilities.is_some());
+
     loaf.shutdown().await.unwrap();
+    assert!(matches!(temporal.connection(), Err(Error::NotReady(_))));
 }
 
 // ----- tests without a server -----------------------------------------------------
@@ -352,6 +381,15 @@ async fn client_parameter_is_not_ready_before_start() {
         .unwrap();
     assert!(matches!(
         TemporalSlice::client_from_loaf(&loaf),
+        Err(Error::NotReady(_))
+    ));
+    assert!(matches!(
+        TemporalSlice::connection_from_loaf(&loaf),
+        Err(Error::NotReady(_))
+    ));
+    // so a handler taking a TemporalConnection doesn't run
+    assert!(matches!(
+        <TemporalConnection as sandwich::FromCall<()>>::from_call(&loaf, &Arc::new(())),
         Err(Error::NotReady(_))
     ));
 }
