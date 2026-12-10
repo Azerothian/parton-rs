@@ -9,13 +9,15 @@
 //! TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default cargo test -p parton-temporal
 //! ```
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parton_temporal::{
-    ConnectRetry, RuntimeOptions, TelemetryOptions, TemporalClient, TemporalConnection,
-    TemporalSlice, WorkerOptions, TEMPORAL_CONNECTED, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
+    ConnectRetry, HealthCheck, RuntimeOptions, TelemetryOptions, TemporalClient,
+    TemporalConnection, TemporalSlice, TemporalStatus, WorkerOptions, WorkerState,
+    TEMPORAL_CONNECTED, TEMPORAL_WORKER, TEMPORAL_WORKERS_STARTED,
 };
 use sandwich::{events, slice, Dep, Error, Jam, LoadError, Loaf, ResultExt};
 use temporalio_client::{NamespacedClient, WorkflowGetResultOptions, WorkflowStartOptions};
@@ -720,5 +722,209 @@ async fn lazy_connect_with_temporal_up_behaves_like_connect() {
         temporal.running_workers() == std::slice::from_ref(&queue)
     })
     .await;
+    loaf.shutdown().await.unwrap();
+}
+
+// ----- readiness ------------------------------------------------------------------
+
+#[test]
+fn status_ready_explains_why_not() {
+    let polling = || BTreeMap::from([("q".to_string(), WorkerState::Polling)]);
+    let mut s = TemporalStatus::default();
+    assert_eq!(s.ready(None).unwrap_err(), "not connected to Temporal");
+    s.last_error = Some("cannot connect to the Temporal frontend".into());
+    assert_eq!(
+        s.ready(None).unwrap_err(),
+        "not connected to Temporal: cannot connect to the Temporal frontend"
+    );
+
+    let s = TemporalStatus {
+        connected: true,
+        last_contact: Some(Instant::now()),
+        last_error: None,
+        workers: polling(),
+    };
+    assert_eq!(s.ready(None), Ok(()));
+    assert_eq!(s.ready(Some(Duration::from_secs(15))), Ok(()));
+
+    // stale contact only matters with a window
+    let stale = TemporalStatus {
+        last_contact: Some(Instant::now() - Duration::from_secs(20)),
+        last_error: Some("namespace not found".into()),
+        ..s.clone()
+    };
+    assert_eq!(stale.ready(None), Ok(()));
+    assert_eq!(
+        stale.ready(Some(Duration::from_secs(15))).unwrap_err(),
+        "Temporal has not answered for 15s: namespace not found"
+    );
+
+    for (state, why) in [
+        (WorkerState::Starting, "worker `q` is not polling yet"),
+        (WorkerState::Stopped { error: None }, "worker `q` stopped"),
+        (
+            WorkerState::Stopped {
+                error: Some("boom".into()),
+            },
+            "worker `q` failed: boom",
+        ),
+    ] {
+        let s = TemporalStatus {
+            workers: BTreeMap::from([("q".to_string(), state)]),
+            ..s.clone()
+        };
+        assert_eq!(s.ready(None).unwrap_err(), why);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_while_temporal_is_down() {
+    // eager: the failed connect is recorded
+    let (loaf, _) = Jam::new("t")
+        .slice(
+            TemporalSlice::connect("127.0.0.1:1", "default")
+                .unwrap()
+                .worker("q"),
+        )
+        .load()
+        .await
+        .unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    assert!(!temporal.is_ready(), "not ready before start");
+    loaf.start().await.unwrap_err();
+    let s = temporal.status();
+    assert!(!s.connected);
+    assert_eq!(
+        s.last_error.as_deref(),
+        Some("cannot connect to the Temporal frontend")
+    );
+
+    // lazy: not ready, workers waiting, and no address in the reason
+    let (loaf, _) = Jam::new("t")
+        .slice(
+            TemporalSlice::connect("127.0.0.1:1", "default")
+                .unwrap()
+                .worker("q")
+                .lazy_connect(quick_retry())
+                .health_check(HealthCheck::default()),
+        )
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    let mut rx = temporal.subscribe_status();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        rx.wait_for(|s| s.last_error.is_some()),
+    )
+    .await
+    .expect("a failed attempt is recorded")
+    .unwrap();
+    let s = temporal.status();
+    assert!(!s.connected);
+    assert_eq!(
+        s.workers,
+        BTreeMap::from([("q".to_string(), WorkerState::Starting)])
+    );
+    let why = temporal.readiness().unwrap_err();
+    assert!(why.starts_with("not connected to Temporal"), "{why}");
+    assert!(!why.contains("127.0.0.1"), "{why}");
+    loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_reports_polling_workers_and_recent_contact() {
+    let Some((address, namespace)) = server() else {
+        return;
+    };
+    let queue = unique("parton-ready");
+    let check = HealthCheck {
+        interval: Duration::from_millis(100),
+        timeout: Duration::from_secs(3),
+        window: Duration::from_secs(5),
+    };
+    let (loaf, _) = Jam::new("t")
+        .slice(Greeter::new(&queue))
+        .slice(
+            TemporalSlice::connect(&address, &namespace)
+                .unwrap()
+                .worker(&queue)
+                .health_check(check),
+        )
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    assert_eq!(temporal.readiness(), Ok(()));
+    let s = temporal.status();
+    assert!(s.connected);
+    assert_eq!(
+        s.workers,
+        BTreeMap::from([(queue.clone(), WorkerState::Polling)])
+    );
+
+    // the health check keeps the contact fresh
+    let first = s.last_contact.unwrap();
+    let mut rx = temporal.subscribe_status();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| s.last_contact.is_some_and(|t| t > first)),
+    )
+    .await
+    .expect("a health check succeeded")
+    .unwrap();
+    assert!(temporal.status().last_error.is_none());
+
+    loaf.shutdown().await.unwrap();
+    let s = temporal.status();
+    assert!(!s.connected);
+    assert_eq!(
+        s.workers,
+        BTreeMap::from([(queue.clone(), WorkerState::Stopped { error: None })])
+    );
+    assert!(!temporal.is_ready());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_check_reports_a_missing_namespace() {
+    let Some((address, _)) = server() else {
+        return;
+    };
+    // connecting doesn't look at the namespace; the health check does
+    let check = HealthCheck {
+        interval: Duration::from_millis(100),
+        timeout: Duration::from_secs(3),
+        window: Duration::from_millis(300),
+    };
+    let (loaf, _) = Jam::new("t")
+        .slice(
+            TemporalSlice::connect(&address, unique("parton-missing"))
+                .unwrap()
+                .health_check(check),
+        )
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let temporal = loaf.get::<TemporalSlice>().unwrap();
+    let mut rx = temporal.subscribe_status();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| s.last_error.is_some()),
+    )
+    .await
+    .expect("the check failed")
+    .unwrap();
+    assert_eq!(
+        temporal.status().last_error.as_deref(),
+        Some("namespace not found")
+    );
+    eventually("the window passed", || !temporal.is_ready()).await;
+    assert_eq!(
+        temporal.readiness().unwrap_err(),
+        "Temporal has not answered for 300ms: namespace not found"
+    );
     loaf.shutdown().await.unwrap();
 }

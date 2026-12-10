@@ -38,6 +38,27 @@
 //! worker that can't be built) are logged, since there is no caller to return
 //! them to.
 //!
+//! ## Readiness
+//!
+//! [`TemporalSlice::status`] (or a [`watch`] receiver from
+//! [`TemporalSlice::subscribe_status`]) says whether the client is connected,
+//! when Temporal last answered, and what each task queue's worker is doing
+//! ([`WorkerState`]). [`TemporalSlice::readiness`] turns it into an answer
+//! for `/readyz`: connected, every worker polling, and, with
+//! [`TemporalSlice::health_check`], a call to the frontend that succeeded
+//! within the window. The reasons never contain the address or credentials.
+//!
+//! ```ignore
+//! // a parton-axum route; the router's state is the Loaf
+//! async fn readyz(State(loaf): State<Loaf>) -> (StatusCode, String) {
+//!     let temporal = loaf.get::<TemporalSlice>().expect("in the jam");
+//!     match temporal.readiness() {
+//!         Ok(()) => (StatusCode::OK, "ok".into()),
+//!         Err(why) => (StatusCode::SERVICE_UNAVAILABLE, why),
+//!     }
+//! }
+//! ```
+//!
 //! ## Activities that use other slices
 //!
 //! Activities are registered by instance, so give the instance what it
@@ -91,18 +112,21 @@
 //! TemporalSlice::from_env()?.worker("orders").runtime_options(options)
 //! ```
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sandwich::{events, slice, Error, Event, FromCall, Loaf, ResultExt, Signal};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
+use temporalio_client::tonic::Code;
 pub use temporalio_client::{
     self as client, Client, ClientOptions, Connection, ConnectionOptions, Url,
 };
+use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeNamespaceRequest;
 pub use temporalio_common::telemetry::TelemetryOptions;
 pub use temporalio_sdk::runtime::RuntimeOptions;
 pub use temporalio_sdk::{self as sdk, Runtime, Worker, WorkerOptions};
@@ -149,6 +173,97 @@ impl ConnectRetry {
     }
 }
 
+/// A periodic call to the Temporal frontend (`DescribeNamespace` for the
+/// client's namespace), for [`TemporalSlice::readiness`]. The defaults
+/// (every 5 s, 3 s timeout, 15 s window) match a typical `/readyz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HealthCheck {
+    /// How often to call.
+    pub interval: Duration,
+    /// How long one call may take.
+    pub timeout: Duration,
+    /// Not ready when no call succeeded for this long.
+    pub window: Duration,
+}
+
+impl Default for HealthCheck {
+    fn default() -> Self {
+        HealthCheck {
+            interval: Duration::from_secs(5),
+            timeout: Duration::from_secs(3),
+            window: Duration::from_secs(15),
+        }
+    }
+}
+
+/// What a task queue's worker is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerState {
+    /// Waiting to start: not connected yet, `READY` hasn't run, or the
+    /// worker is being built.
+    Starting,
+    /// The worker is built and its polling loop is running.
+    Polling,
+    /// The worker stopped: shut down (`error: None`) or failed.
+    Stopped { error: Option<String> },
+}
+
+/// A snapshot of the slice's connection and workers. See
+/// [`TemporalSlice::status`].
+#[derive(Clone, Debug, Default)]
+pub struct TemporalStatus {
+    /// The client is connected (it may still fail calls; see `last_contact`).
+    pub connected: bool,
+    /// When a call to the frontend last succeeded: the connect, or a
+    /// [`HealthCheck`] call.
+    pub last_contact: Option<Instant>,
+    /// Why the last connect attempt or health check failed, if it did. No
+    /// address or credentials in it.
+    pub last_error: Option<String>,
+    /// Each task queue's worker.
+    pub workers: BTreeMap<String, WorkerState>,
+}
+
+impl TemporalStatus {
+    /// `Ok` when connected, every worker is polling, and (if `window` is
+    /// given) the frontend answered within `window`. Otherwise the first
+    /// reason it isn't.
+    pub fn ready(&self, window: Option<Duration>) -> Result<(), String> {
+        if !self.connected {
+            return Err(match &self.last_error {
+                Some(e) => format!("not connected to Temporal: {e}"),
+                None => "not connected to Temporal".into(),
+            });
+        }
+        if let Some(window) = window {
+            match self.last_contact {
+                Some(t) if t.elapsed() <= window => {}
+                _ => {
+                    return Err(match &self.last_error {
+                        Some(e) => {
+                            format!("Temporal has not answered for {window:?}: {e}")
+                        }
+                        None => format!("Temporal has not answered for {window:?}"),
+                    })
+                }
+            }
+        }
+        for (q, state) in &self.workers {
+            match state {
+                WorkerState::Polling => {}
+                WorkerState::Starting => return Err(format!("worker `{q}` is not polling yet")),
+                WorkerState::Stopped { error: None } => {
+                    return Err(format!("worker `{q}` stopped"))
+                }
+                WorkerState::Stopped { error: Some(e) } => {
+                    return Err(format!("worker `{q}` failed: {e}"))
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How long `SHUTDOWN` waits for each worker's in-flight tasks by default.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -170,6 +285,9 @@ pub struct TemporalSlice {
     task_queues: Vec<String>,
     shutdown_timeout: Duration,
     lazy: Option<ConnectRetry>,
+    health_check: Option<HealthCheck>,
+    status: Arc<watch::Sender<TemporalStatus>>,
+    checker: Mutex<Option<JoinHandle<()>>>,
     /// Taken when the runtime is made (`RuntimeOptions` isn't `Clone`).
     runtime_options: Mutex<Option<RuntimeOptions>>,
     client: Mutex<Option<Client>>,
@@ -198,6 +316,9 @@ impl TemporalSlice {
             task_queues: Vec::new(),
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             lazy: None,
+            health_check: None,
+            status: Arc::new(watch::channel(TemporalStatus::default()).0),
+            checker: Mutex::new(None),
             runtime_options: Mutex::new(None),
             client: Mutex::new(None),
             runtime: Mutex::new(None),
@@ -263,6 +384,38 @@ impl TemporalSlice {
     pub fn lazy_connect(mut self, retry: ConnectRetry) -> Self {
         self.lazy = Some(retry);
         self
+    }
+
+    /// Call the Temporal frontend periodically while connected, and count
+    /// it in [`TemporalSlice::readiness`]: not ready when no call succeeded
+    /// within `check.window`. Off by default.
+    pub fn health_check(mut self, check: HealthCheck) -> Self {
+        self.health_check = Some(check);
+        self
+    }
+
+    /// The connection and workers now.
+    pub fn status(&self) -> TemporalStatus {
+        self.status.borrow().clone()
+    }
+
+    /// A receiver that sees every change to [`TemporalSlice::status`].
+    pub fn subscribe_status(&self) -> watch::Receiver<TemporalStatus> {
+        self.status.subscribe()
+    }
+
+    /// `Ok` when connected, every worker is polling, and (with
+    /// [`TemporalSlice::health_check`]) the frontend answered within the
+    /// window; otherwise why not, for `/readyz`.
+    pub fn readiness(&self) -> Result<(), String> {
+        self.status
+            .borrow()
+            .ready(self.health_check.map(|c| c.window))
+    }
+
+    /// `readiness().is_ok()`.
+    pub fn is_ready(&self) -> bool {
+        self.readiness().is_ok()
     }
 
     /// Options for the SDK [`Runtime`] the workers share, for example
@@ -368,6 +521,8 @@ impl TemporalSlice {
                     Ok(())
                 }
             };
+            let error = result.as_ref().err().cloned();
+            set_worker(&self.status, &task_queue, WorkerState::Stopped { error });
             if let Err(e) = result {
                 tracing::error!("{e}");
                 first_err.get_or_insert(Error::msg(e));
@@ -381,14 +536,27 @@ impl TemporalSlice {
         self.stopping.send_replace(false);
         self.ready_reached.store(false, Ordering::SeqCst);
         self.workers_started.store(false, Ordering::SeqCst);
+        self.status.send_replace(TemporalStatus {
+            workers: self
+                .task_queues
+                .iter()
+                .map(|q| (q.clone(), WorkerState::Starting))
+                .collect(),
+            ..TemporalStatus::default()
+        });
         self.register_drain(&loaf)?;
         match self.lazy {
             None => {
-                let connection = Connection::connect(self.connection.clone())
-                    .await
-                    .handler_err()?;
+                let connection = match Connection::connect(self.connection.clone()).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.status
+                            .send_modify(|s| s.last_error = Some(CONNECT_FAILED.into()));
+                        return Err(e).handler_err();
+                    }
+                };
                 let client = Client::new(connection, self.client_options.clone()).handler_err()?;
-                *lock(&self.client) = Some(client);
+                self.set_connected(client);
                 loaf.emit(TEMPORAL_CONNECTED, ()).await
             }
             Some(retry) => {
@@ -433,6 +601,8 @@ impl TemporalSlice {
             match attempt {
                 Ok(c) => break c,
                 Err(e) => {
+                    self.status
+                        .send_modify(|s| s.last_error = Some(CONNECT_FAILED.into()));
                     let delay = delays.next().unwrap_or(retry.max_delay);
                     tracing::warn!(
                         error = %e,
@@ -453,13 +623,36 @@ impl TemporalSlice {
                 return;
             }
         };
-        *lock(&self.client) = Some(client);
+        self.set_connected(client);
         tracing::info!("temporal: connected");
         if let Err(e) = loaf.emit(TEMPORAL_CONNECTED, ()).await {
             tracing::error!(error = %e, "temporal: a TEMPORAL_CONNECTED handler failed");
         }
         if let Err(e) = self.start_workers_once(&loaf).await {
             tracing::error!(error = %e, "temporal: could not start the workers");
+        }
+    }
+
+    /// Keep the client, record the contact, and start the health check.
+    fn set_connected(&self, client: Client) {
+        let connection = client.connection().clone();
+        let namespace = temporalio_client::NamespacedClient::namespace(&client);
+        *lock(&self.client) = Some(client);
+        self.status.send_modify(|s| {
+            s.connected = true;
+            s.last_contact = Some(Instant::now());
+            s.last_error = None;
+        });
+        if let Some(check) = self.health_check {
+            let task = tokio::spawn(run_health_check(
+                connection,
+                namespace,
+                check,
+                self.status.clone(),
+            ));
+            if let Some(old) = lock(&self.checker).replace(task) {
+                old.abort();
+            }
         }
     }
 
@@ -508,7 +701,8 @@ impl TemporalSlice {
             let opts = loaf
                 .execute(TEMPORAL_WORKER, WorkerOptions::new(q.as_str()).build(), ())
                 .await?;
-            let worker = spawn_worker(runtime.clone(), client.clone(), opts).await?;
+            let worker =
+                spawn_worker(runtime.clone(), client.clone(), opts, self.status.clone()).await?;
             lock(&self.workers).push(worker);
             started.push(q.clone());
         }
@@ -520,6 +714,10 @@ impl TemporalSlice {
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
         let result = self.stop_workers().await;
         lock(&self.client).take();
+        if let Some(checker) = lock(&self.checker).take() {
+            checker.abort();
+        }
+        self.status.send_modify(|s| s.connected = false);
         result
     }
 
@@ -544,6 +742,7 @@ async fn spawn_worker(
     runtime: Arc<Runtime>,
     client: Client,
     opts: WorkerOptions,
+    status: Arc<watch::Sender<TemporalStatus>>,
 ) -> Result<RunningWorker, Error> {
     let task_queue = opts.task_queue.clone();
     let (created_tx, created_rx) = oneshot::channel::<WorkerResult>();
@@ -554,10 +753,13 @@ async fn spawn_worker(
         handle.block_on(async move {
             let worker = match Worker::new(&runtime, client, opts) {
                 Ok(w) => {
+                    set_worker(&status, &q, WorkerState::Polling);
                     let _ = created_tx.send(Ok(()));
                     w
                 }
                 Err(e) => {
+                    let error = Some(e.to_string());
+                    set_worker(&status, &q, WorkerState::Stopped { error });
                     let _ = created_tx.send(Err(e.to_string()));
                     return Err(e.to_string());
                 }
@@ -571,6 +773,8 @@ async fn spawn_worker(
             if let Err(e) = &result {
                 tracing::error!(task_queue = %q, error = %e, "temporal: worker stopped with an error");
             }
+            let error = result.as_ref().err().cloned();
+            set_worker(&status, &q, WorkerState::Stopped { error });
             result
         })
     });
@@ -586,6 +790,63 @@ async fn spawn_worker(
         Err(_) => Err(Error::msg(format!(
             "the temporal worker thread for `{task_queue}` ended before starting"
         ))),
+    }
+}
+
+const CONNECT_FAILED: &str = "cannot connect to the Temporal frontend";
+
+fn set_worker(status: &watch::Sender<TemporalStatus>, task_queue: &str, state: WorkerState) {
+    status.send_modify(|s| {
+        s.workers.insert(task_queue.to_string(), state);
+    });
+}
+
+/// Call `DescribeNamespace` every `check.interval` and record the result.
+async fn run_health_check(
+    connection: Connection,
+    namespace: String,
+    check: HealthCheck,
+    status: Arc<watch::Sender<TemporalStatus>>,
+) {
+    let mut tick = tokio::time::interval(check.interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let mut svc = connection.workflow_service();
+        let req = DescribeNamespaceRequest {
+            namespace: namespace.clone(),
+            ..Default::default()
+        };
+        let call = svc.describe_namespace(temporalio_client::tonic::Request::new(req));
+        let outcome = match tokio::time::timeout(check.timeout, call).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(status)) => {
+                tracing::warn!(code = ?status.code(), message = %status.message(), "temporal: health check failed");
+                Err(describe_code(status.code()))
+            }
+            Err(_) => {
+                tracing::warn!("temporal: health check timed out");
+                Err(format!("call timed out after {:?}", check.timeout))
+            }
+        };
+        status.send_modify(|s| match outcome {
+            Ok(()) => {
+                s.last_contact = Some(Instant::now());
+                s.last_error = None;
+            }
+            Err(e) => s.last_error = Some(e),
+        });
+    }
+}
+
+/// A reason with no address or credential in it.
+fn describe_code(code: Code) -> String {
+    match code {
+        Code::Unavailable => "Temporal frontend unavailable".into(),
+        Code::NotFound => "namespace not found".into(),
+        Code::PermissionDenied | Code::Unauthenticated => "not allowed by Temporal".into(),
+        Code::DeadlineExceeded => "call timed out".into(),
+        other => format!("Temporal call failed ({other:?})"),
     }
 }
 

@@ -10,7 +10,7 @@ through events.
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema, then emits `DB_READY`. Handlers take a `Db` parameter. Closes the pool on `SHUTDOWN`. |
 | [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature). |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. |
-| [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` (or `TemporalConnection`) parameter. |
+| [`parton-temporal`](crates/parton-temporal) | Connects a Temporal client on `INITIALIZE`. On `READY` it builds one worker per task queue from the `TEMPORAL_WORKER` waterfall and starts it. On `SHUTDOWN` the workers finish in-flight tasks *before* any slice shuts down. Handlers take a `TemporalClient` (or `TemporalConnection`) parameter. Optional: background connect with back-off, `RuntimeOptions`, and readiness status for `/readyz`. |
 | [`todo-api`](examples/todo-api) | Example: a CRUD REST API built on SeaORM and axum. |
 | [`greetings`](examples/greetings) | Example: `POST /greetings` runs a Temporal workflow whose activity writes to the database. Uses all three slices. |
 
@@ -186,6 +186,29 @@ happened. Until then `client()` / `TemporalClient` / `TemporalConnection`
 are `Error::NotReady` ("the temporal client (not connected) is not ready",
 a `503` over HTTP). Errors after `start()` has returned (a failing
 `TEMPORAL_CONNECTED` handler, a worker that can't be built) are logged.
+
+**Readiness.** `temporal.status()` (or `subscribe_status()`, a
+`tokio::sync::watch` receiver) reports whether the client is connected, when
+Temporal last answered, the last failure reason, and each task queue's
+`WorkerState` (`Starting`, `Polling`, `Stopped { error }`).
+`temporal.readiness()` turns that into `Ok(())` or a reason for `/readyz`:
+connected and every worker polling. Add `.health_check(HealthCheck::default())`
+to call the frontend (`DescribeNamespace`) every 5 s and also require an
+answer within the last 15 s; that also catches a missing namespace, which
+connecting doesn't. Reasons never contain the address or credentials.
+
+```rust
+async fn readyz(State(loaf): State<Loaf>) -> (StatusCode, String) {
+    match loaf.get::<TemporalSlice>().map(|t| t.readiness()) {
+        Some(Ok(())) => (StatusCode::OK, "ok".into()),
+        Some(Err(why)) => (StatusCode::SERVICE_UNAVAILABLE, why),
+        None => (StatusCode::SERVICE_UNAVAILABLE, "no temporal slice".into()),
+    }
+}
+```
+
+`WorkerState::Polling` means the worker is built and its polling loop runs;
+for poll *success* use the SDK's poll metrics via `runtime_options`.
 
 ### Behaviour worth knowing
 
