@@ -29,7 +29,7 @@ let oauth = OAuthSlice::new("https://auth.example/realms/main", "my-app")
 - Extensibility: multi-tenant `OAuthSlice::with_resolver(..)` (`ProviderResolver`), pluggable opaque-token `BearerVerifier` (never sees `HS*`/`none` JWTs), custom `SessionBackend`, `ErrorFormatter`, `.refresh_tokens(true)` (server-side refresh + back-channel logout revocation), `.idle_timeout(..)`, `.fetch_userinfo(true)`, `.role_extractor(..)`, `.lazy_discovery(true)`, and `OAUTH_AUTHENTICATE` (per-request live authz/enrichment).
 - Security invariants: rejects `HS*` and `none` JWTs, only redirects to on-site paths, replaces session ID at login (`begin_session_in` so login & idle timestamps share `session_clock`), flushes session on `POST` logout (`end_session`), never exposes failure reasons to clients. Production refuses plain-`http` issuer/redirect URLs off-machine.
 - `WorkflowsSlice` hooks `OAUTH_LOGIN` to provision/update users via `ProvisionUserWorkflow` and attaches `parton:user_id` to session claims.
-- Defaults to jsonwebtoken's `aws-lc-rs` backend (pass `--no-default-features --features rust-crypto` for pure Rust).
+- Defaults to jsonwebtoken's `aws-lc-rs` backend. `--no-default-features --features ring` uses the crate's own `RING_PROVIDER` (a jsonwebtoken `CryptoProvider` on `ring`: no `aws-lc-*`, no `rsa`); `--features rust-crypto` is pure Rust (pulls `rsa`). With several on, `aws-lc-rs` then `ring` wins; under `ring` call `install_crypto_provider()` before any other jsonwebtoken use that precedes the slice's start.
 
 ### Local Passwords (`parton-auth-local`)
 ```rust

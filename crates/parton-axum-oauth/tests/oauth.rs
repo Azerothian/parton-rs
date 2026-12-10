@@ -58,13 +58,7 @@ impl SigningKey {
     }
 
     fn sign(&self, claims: &Value) -> String {
-        #[cfg(all(feature = "aws-lc-rs", feature = "rust-crypto"))]
-        {
-            static INIT: std::sync::Once = std::sync::Once::new();
-            INIT.call_once(|| {
-                let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
-            });
-        }
+        parton_axum_oauth::install_crypto_provider();
         let mut h = Header::new(Algorithm::ES256);
         h.kid = Some(self.kid.clone());
         jsonwebtoken::encode(&h, claims, &self.encoding).unwrap()

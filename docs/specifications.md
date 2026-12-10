@@ -3124,8 +3124,11 @@ Cargo features: `parton-sea-orm` `sqlite` (default) / `postgres` / `mysql`
 / `schema-sync`; `parton-axum` `redis`; `parton-axum-oauth` `redis`
 (→ `parton-axum/redis`); `parton-core` `axum`; `parton-data`, `parton-gqlize`
 `postgres` (`parton-gqlize` also `mysql`); `parton-spicedb` `postgres`.
-`parton-axum-oauth` enables jsonwebtoken's `rust_crypto` backend; an app
-that also enables `aws_lc_rs` must install a `CryptoProvider`.
+`parton-axum-oauth` `aws-lc-rs` (default; jsonwebtoken's `aws_lc_rs`),
+`ring` (its own jsonwebtoken `CryptoProvider` on `ring`,
+`RING_PROVIDER`: no `aws-lc-*`, no `rsa`) or `rust-crypto` (jsonwebtoken's
+`rust_crypto`); with several on, `aws-lc-rs` then `ring` is installed
+(`install_crypto_provider`).
 
 ---
 

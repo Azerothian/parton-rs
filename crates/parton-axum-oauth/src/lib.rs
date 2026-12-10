@@ -106,10 +106,18 @@
 //!   gets the same generic [`OAuthError`].
 //! - **Algorithms.** `HS*` and `none` tokens are refused before anything
 //!   else looks at them, a [`BearerVerifier`] included.
+//! - **Crypto backend.** JWT signatures are checked by jsonwebtoken on
+//!   `aws-lc-rs` (feature `aws-lc-rs`, the default), on `ring` (feature
+//!   `ring`, through this crate's own [`RING_PROVIDER`]; no `aws-lc-*`
+//!   and no `rsa` crate) or on RustCrypto (feature `rust-crypto`).
+//!   [`install_crypto_provider`] installs the chosen one; the slice calls it
+//!   itself.
 
 mod config;
 mod ext;
 mod provider;
+#[cfg(feature = "ring")]
+mod ring_crypto;
 mod routes;
 mod session;
 mod user;
@@ -138,11 +146,23 @@ pub use ext::{
     SessionBackend, SessionHandle,
 };
 pub use provider::{ProviderMetadata, TokenError};
+#[cfg(feature = "ring")]
+pub use ring_crypto::RING_PROVIDER;
 pub use routes::{end_session, end_session_with, is_preflighted_post};
 pub use session::{is_safe_return_to, safe_return_to, SessionUser, USER_KEY as SESSION_USER_KEY};
 pub use user::{
     default_roles, AuthRejection, AuthSource, AuthUser, MaybeAuthUser, PublicUser, RoleExtractor,
 };
+
+/// Install jsonwebtoken's process-wide crypto provider for this crate's
+/// features, once: `aws-lc-rs` first, then `ring` ([`RING_PROVIDER`]), then
+/// `rust-crypto`. The slice calls it at `INITIALIZE` and before every
+/// verification; call it yourself before using jsonwebtoken elsewhere in the
+/// process with the `ring` feature (jsonwebtoken cannot pick ring on its
+/// own). A provider installed before it is kept.
+pub fn install_crypto_provider() {
+    provider::ensure_crypto_provider();
+}
 
 /// Log `user` into `session` until `expires` (unix seconds), as the OIDC
 /// callback does: a new session id first (an id planted before the login is

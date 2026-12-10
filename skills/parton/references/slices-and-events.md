@@ -98,7 +98,7 @@
 - `parton-sea-orm`: `sqlite` (default), `postgres`, `mysql`, `schema-sync`
 - `parton-core`: `axum` (enables `PartonContext` Axum extractor)
 - `parton-axum`: `redis`
-- `parton-axum-oauth`: `aws-lc-rs` (default), `rust-crypto` (pure Rust JWT backend; pass `--no-default-features --features rust-crypto`), `redis` (enables `parton-axum/redis`)
+- `parton-axum-oauth`: `aws-lc-rs` (default), `ring` (JWTs on `ring` through the crate's own `RING_PROVIDER`; no `aws-lc-*` or `rsa`; pass `--no-default-features --features ring`), `rust-crypto` (pure Rust JWT backend, pulls `rsa`; pass `--no-default-features --features rust-crypto`), `redis` (enables `parton-axum/redis`)
 - `parton-temporal`: `replay` (offline workflow history replay via `parton_temporal::replay`, dev-dependency in `tests/replay.rs`)
 - `parton-data`, `parton-spicedb`: `postgres`
 - `parton-gqlize`: `postgres`, `mysql`
