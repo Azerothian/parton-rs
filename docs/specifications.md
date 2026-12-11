@@ -491,6 +491,7 @@ logout goes on.
 | `.fetch_userinfo(true)` | off | at login, fill missing `name` / `email` / `preferred_username` from `userinfo_endpoint`; its `sub` must match (else `401 login failed`) |
 | `.role_extractor(f)` | `default_roles` | `f(claims, access_claims, client_id) -> Vec<String>` |
 | `.step_up_acrs([..])` | none | serves `GET {prefix}/step-up?acr=&return_to=` for these `acr` values (§5.5) |
+| `.backchannel_end_session(true)` | off | back-channel logout (at logout, and for a refused login) posts the refresh token to the `end_session_endpoint` (ending the provider's whole session, as Keycloak's does) instead of the `revocation_endpoint`; the revocation endpoint when there is no end-session one |
 | `.step_up_failure_returns(true)` | off | a step-up the person gave up on at the provider, or that comes back at another `acr` or without a fresh `auth_time`, redirects to its `return_to` with the session unchanged instead of `401 login failed`; another subject or session is refused either way |
 | `.bearer_verifier(v)` | none | a `BearerVerifier` tried before JWT verification: `Ok(Some(user))` accepts, `Ok(None)` falls through, `Err` refuses; **never sees an `HS*` / `none` JWT** (§5.3) |
 | `.disable_jwt_bearer()` | — | only the verifier accepts bearer tokens |

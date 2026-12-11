@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [axum-oauth: back-channel logout at the end-session endpoint (oauth-end-session-logout)](#axum-oauth-back-channel-logout-at-the-end-session-endpoint-oauth-end-session-logout)
 - [axum-oauth: request context on its events, session allowance, logout signal, step-up hardening (oauth-request-context)](#axum-oauth-request-context-on-its-events-session-allowance-logout-signal-step-up-hardening-oauth-request-context)
 - [sandwich `bbce342`: generic `depends`, health checks, degraded starts, shutdown deadlines (bump-sandwich-bbce342)](#sandwich-bbce342-generic-depends-health-checks-degraded-starts-shutdown-deadlines-bump-sandwich-bbce342)
 - [parton-temporal: runtime options retry, poll tracking, health check with lazy_connect (temporal-readiness-polls)](#parton-temporal-runtime-options-retry-poll-tracking-health-check-with-lazy_connect-temporal-readiness-polls)
@@ -28,6 +29,18 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## axum-oauth: back-channel logout at the end-session endpoint (oauth-end-session-logout)
+
+Pull request: see `main` (branch `oauth-end-session-logout`).
+
+**What changed.** `OAuthSlice::backchannel_end_session(true)` (off by
+default) makes back-channel logout post the refresh token to the provider's
+end-session endpoint, ending its whole session, instead of revoking only that
+token. **Who is affected.** Nobody unless they turn it on. **What to do.**
+Nothing.
 
 ---
 

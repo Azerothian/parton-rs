@@ -213,14 +213,23 @@ impl Provider {
         }
     }
 
-    /// Best-effort back-channel logout / token revocation when a user signs out.
+    /// Best-effort back-channel logout / token revocation when a user signs out:
+    /// the revocation endpoint, else the end-session endpoint; the end-session
+    /// endpoint first with `end_session_first` (it ends the provider's whole
+    /// session, as Keycloak's does).
     pub(crate) async fn backchannel_logout(
         &self,
         client_id: &str,
         client_secret: Option<&str>,
         refresh_token: &str,
+        end_session_first: bool,
     ) {
-        let req = if let Some(endpoint) = self.metadata.revocation_endpoint.as_deref() {
+        let end_session = self.metadata.end_session_endpoint.as_deref();
+        let req = if let Some(endpoint) = end_session.filter(|_| end_session_first) {
+            self.http
+                .post(endpoint)
+                .form(&[("refresh_token", refresh_token), ("client_id", client_id)])
+        } else if let Some(endpoint) = self.metadata.revocation_endpoint.as_deref() {
             self.http.post(endpoint).form(&[
                 ("token", refresh_token),
                 ("token_type_hint", "refresh_token"),

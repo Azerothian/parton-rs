@@ -349,6 +349,7 @@ pub struct OAuthSlice {
     role_extractor: Option<RoleExtractor>,
     step_up_acrs: Vec<String>,
     step_up_failure_returns: bool,
+    backchannel_end_session: bool,
     bearer_verifier: Option<Arc<dyn BearerVerifier>>,
     jwt_bearer_enabled: bool,
     session_backend: Option<Arc<dyn SessionBackend>>,
@@ -437,6 +438,7 @@ impl OAuthSlice {
             role_extractor: None,
             step_up_acrs: Vec::new(),
             step_up_failure_returns: false,
+            backchannel_end_session: false,
             bearer_verifier: None,
             jwt_bearer_enabled: true,
             session_backend: None,
@@ -721,6 +723,17 @@ impl OAuthSlice {
     /// allowlisted `acr` values (for example `["mfa", "urn:mace:incommon:iap:silver"]`).
     pub fn step_up_acrs<I: IntoIterator<Item = S>, S: Into<String>>(mut self, acrs: I) -> Self {
         self.step_up_acrs = acrs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Back-channel logout (at logout with [`RefreshConfig::backchannel_logout`],
+    /// and for a login [`OAUTH_LOGIN`] refused) posts the refresh token to the
+    /// provider's `end_session_endpoint` rather than its
+    /// `revocation_endpoint`: the provider's whole session ends (Keycloak),
+    /// not only that token. Off by default; without an end-session endpoint
+    /// the revocation endpoint is used.
+    pub fn backchannel_end_session(mut self, enable: bool) -> Self {
+        self.backchannel_end_session = enable;
         self
     }
 
