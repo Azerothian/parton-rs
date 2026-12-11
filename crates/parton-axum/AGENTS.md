@@ -57,6 +57,13 @@ workflow replay, checks before handing back): read that file too.
   the builder winning, bad values failing the load, whitespace as unset,
   the Redis URL never printed, each check refused in production and only a
   warning in `local`).
+- Two opt-outs for an app that configures the server itself:
+  `config_checks(false)` contributes no `parton_config::check` (values that
+  don't parse still fail the load), and `parton_names_only()` declares
+  `AxumPartonConfig` instead of `AxumConfig`, so `ADDR`, `TRUSTED_PROXIES`
+  and `REDIS_URL` are neither read nor checked. Defaults are unchanged.
+  Keep `tests/config.rs`'s `config_checks_off_contributes_none_and_starts_in_production`
+  and `parton_names_only_ignores_the_generic_names`.
 - The trusted-proxy check refuses blocks that *together* cover every IPv4
   or IPv6 address (not only a `/0`: two `/1`s too) and warns on any block
   broader than a `/8` (IPv4) or `/16` (IPv6). Every app using `AxumSlice`

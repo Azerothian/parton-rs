@@ -10,7 +10,8 @@ use std::time::Duration;
 use axum::routing::get;
 use axum::Router;
 use parton_axum::{
-    AxumConfig, AxumSlice, Cidr, ClientIp, SessionCookie, HTTP_ROUTES, MAX_CONNECTIONS_LIMIT,
+    AxumConfig, AxumPartonConfig, AxumSlice, Cidr, ClientIp, SessionCookie, HTTP_ROUTES,
+    MAX_CONNECTIONS_LIMIT,
 };
 use sandwich::{slice, Error, Jam, LoadError, Loaf};
 
@@ -453,4 +454,114 @@ async fn the_jams_report_never_shows_the_redis_url() {
         "{:?}",
         axum.fields
     );
+}
+
+#[tokio::test]
+async fn config_checks_off_contributes_none_and_starts_in_production() {
+    let unchecked = || {
+        AxumSlice::bind("127.0.0.1:0")
+            .config_checks(false)
+            .sessions_from_with(None, SessionCookie::default().secure(false))
+    };
+    let env = [("PARTON_TRUSTED_PROXIES", "0.0.0.0/0")];
+    let r = checks(jam().with_envs(env), "production", unchecked()).await;
+    assert!(!r.is_refused(), "{r}");
+    assert!(!mentions(&r, "SessionCookie::secure"), "{r}");
+    assert!(!mentions(&r, "PARTON_TRUSTED_PROXIES"), "{r}");
+
+    // the same slice with its checks on is refused
+    let r = checks(
+        jam().with_envs(env),
+        "production",
+        unchecked().config_checks(true),
+    )
+    .await;
+    assert!(r.is_refused(), "{r}");
+
+    // and it starts in production (PARTON_ENV unset)
+    let (loaf, report) = jam()
+        .with_envs(env)
+        .slice(unchecked())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    loaf.shutdown().await.unwrap();
+
+    // a value that does not parse still fails the load
+    let (_, report) = jam()
+        .with_env("PARTON_HTTP_MAX_CONNECTIONS", "-1")
+        .slice(AxumSlice::bind("127.0.0.1:0").config_checks(false))
+        .load()
+        .await
+        .unwrap();
+    assert!(!report.failures.is_empty());
+}
+
+#[tokio::test]
+async fn parton_names_only_ignores_the_generic_names() {
+    // the generic names, even with values that would fail the load, are
+    // neither read nor checked
+    let generic = [
+        ("ADDR", "not an address"),
+        ("TRUSTED_PROXIES", "::/0"),
+        ("REDIS_URL", "redis://someone-elses:6379"),
+    ];
+    let strict = || AxumSlice::bind("127.0.0.1:0").parton_names_only();
+    let (loaf, report) = jam()
+        .with_env("PARTON_ENV", "testing")
+        .with_envs(generic)
+        .with_env("PARTON_HTTP_MAX_CONNECTIONS", "7")
+        .slice(strict().sessions_from_env())
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let c = loaf.section::<AxumPartonConfig>().unwrap();
+    assert_eq!(
+        c.0,
+        AxumConfig {
+            max_connections: Some(7),
+            ..AxumConfig::default()
+        }
+    );
+    // REDIS_URL was not taken: sessions stay in memory (only a warning),
+    // so the slice starts without a Redis
+    loaf.start().await.unwrap();
+    loaf.shutdown().await.unwrap();
+
+    // TRUSTED_PROXIES=::/0 is not refused: it is not this slice's setting
+    let r = checks(jam().with_envs(generic), "production", strict()).await;
+    assert!(!r.is_refused(), "{r}");
+
+    // the PARTON_* names are read and checked as before
+    let r = checks(
+        jam().with_env("PARTON_TRUSTED_PROXIES", "::/0"),
+        "production",
+        strict(),
+    )
+    .await;
+    assert!(r.is_refused(), "{r}");
+    let (_, report) = jam()
+        .with_env("PARTON_ADDR", "nope")
+        .slice(AxumSlice::from_env().parton_names_only())
+        .load()
+        .await
+        .unwrap();
+    let failure = report.failures.first().expect("a bad PARTON_ADDR fails");
+    assert!(
+        failure.error.to_string().contains("PARTON_ADDR"),
+        "{}",
+        failure.error
+    );
+
+    // without it, the same generic names fail the load
+    let (_, report) = jam()
+        .with_envs(generic)
+        .slice(AxumSlice::bind("127.0.0.1:0"))
+        .load()
+        .await
+        .unwrap();
+    assert!(!report.failures.is_empty());
 }

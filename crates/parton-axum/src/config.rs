@@ -128,7 +128,32 @@ impl FromEnv for AxumConfig {
     }
 
     fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
-        if let Some((name, v)) = first_set(env, ADDR_NAMES) {
+        self.apply(env, true)
+    }
+
+    fn fields() -> &'static [FieldInfo] {
+        FIELDS
+    }
+
+    fn field_values(&self) -> Vec<FieldValue> {
+        self.values()
+    }
+}
+
+/// `names`, or with `aliases` off only its first (canonical) name.
+fn names<'a>(names: &'a [&'a str], aliases: bool) -> &'a [&'a str] {
+    if aliases {
+        names
+    } else {
+        &names[..1]
+    }
+}
+
+impl AxumConfig {
+    /// Overwrite the fields whose variables are set in `env`; the old
+    /// names too when `aliases` is on.
+    fn apply(&mut self, env: &Env, aliases: bool) -> Result<(), SectionError> {
+        if let Some((name, v)) = first_set(env, names(ADDR_NAMES, aliases)) {
             let v = v.trim();
             // `host:port` with a numeric port (the host may be a name, so it
             // is resolved when it is bound, at INITIALIZE)
@@ -140,7 +165,7 @@ impl FromEnv for AxumConfig {
             }
             self.addr = Some(v.to_string());
         }
-        if let Some((name, v)) = first_set(env, TRUSTED_PROXIES_NAMES) {
+        if let Some((name, v)) = first_set(env, names(TRUSTED_PROXIES_NAMES, aliases)) {
             self.trusted_proxies = Some(Cidr::parse_list(&v).map_err(|e| invalid(name, e))?);
         }
         if let Some((name, v)) = first_set(env, &[ENV_MAX_CONNECTIONS]) {
@@ -169,19 +194,15 @@ impl FromEnv for AxumConfig {
             }
             self.idle_timeout = Some(t);
         }
-        if let Some((_, v)) = first_set(env, REDIS_URL_NAMES) {
+        if let Some((_, v)) = first_set(env, names(REDIS_URL_NAMES, aliases)) {
             self.redis_url = Some(Secret::new(v.trim().to_string()));
         }
         Ok(())
     }
 
-    fn fields() -> &'static [FieldInfo] {
-        FIELDS
-    }
-
     /// In [`FIELDS`]' order; unset settings show their defaults (the Redis
     /// URL as `***`).
-    fn field_values(&self) -> Vec<FieldValue> {
+    fn values(&self) -> Vec<FieldValue> {
         vec![
             FieldValue::shown(Some(
                 self.addr
@@ -203,5 +224,81 @@ impl FromEnv for AxumConfig {
             ))),
             FieldValue::secret(self.redis_url.as_ref().map(|u| u.expose().clone())),
         ]
+    }
+}
+
+/// [`AxumConfig`] read from the `PARTON_*` names only: the old names
+/// (`ADDR`, `TRUSTED_PROXIES`, `REDIS_URL`) are neither read nor checked.
+/// The section of an `AxumSlice` built with
+/// [`parton_names_only`](crate::AxumSlice::parton_names_only), for an app
+/// whose environment uses those generic names for something else.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AxumPartonConfig(pub AxumConfig);
+
+impl AxumPartonConfig {
+    /// The section's name in errors and reports.
+    pub const NAME: &'static str = "axum (PARTON_* only)";
+}
+
+impl std::ops::Deref for AxumPartonConfig {
+    type Target = AxumConfig;
+
+    fn deref(&self) -> &AxumConfig {
+        &self.0
+    }
+}
+
+const PARTON_FIELDS: &[FieldInfo] = &[
+    FieldInfo::new(AxumPartonConfig::NAME, "addr", ENV_ADDR)
+        .with_default(DEFAULT_ADDR)
+        .with_kind(ValueKind::Text)
+        .with_doc("Where AxumSlice::from_env listens (host:port)."),
+    FieldInfo::new(
+        AxumPartonConfig::NAME,
+        "trusted_proxies",
+        ENV_TRUSTED_PROXIES,
+    )
+    .with_kind(ValueKind::List)
+    .with_separator(",")
+    .with_doc("Proxies (CIDR blocks) whose X-Forwarded-For is believed; default none."),
+    FieldInfo::new(
+        AxumPartonConfig::NAME,
+        "max_connections",
+        ENV_MAX_CONNECTIONS,
+    )
+    .with_default("8192")
+    .with_kind(ValueKind::Int)
+    .with_doc("At most this many connections at once; 0: no limit."),
+    FieldInfo::new(AxumPartonConfig::NAME, "idle_timeout", ENV_IDLE_TIMEOUT)
+        .with_default("75")
+        .with_kind(ValueKind::Time)
+        .with_doc("Close a connection with no request in flight after this long; 0: never."),
+    FieldInfo::new(AxumPartonConfig::NAME, "redis_url", ENV_REDIS_URL)
+        .with_secret(true)
+        .with_kind(ValueKind::Text)
+        .with_doc("Sessions in Redis here (sessions_from_env); unset: in memory."),
+];
+
+impl FromEnv for AxumPartonConfig {
+    fn section_name() -> &'static str {
+        Self::NAME
+    }
+
+    fn from_env(env: &Env) -> Result<Self, SectionError> {
+        let mut c = AxumPartonConfig::default();
+        c.apply_env(env)?;
+        Ok(c)
+    }
+
+    fn apply_env(&mut self, env: &Env) -> Result<(), SectionError> {
+        self.0.apply(env, false)
+    }
+
+    fn fields() -> &'static [FieldInfo] {
+        PARTON_FIELDS
+    }
+
+    fn field_values(&self) -> Vec<FieldValue> {
+        self.0.values()
     }
 }
