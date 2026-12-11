@@ -117,8 +117,9 @@ loaf.shutdown().await?;
 | `HTTP_OPENAPI` | `Event<OpenApiRouter<Loaf>>` | axum (`utoipa`) | add documented utoipa-axum routes or specs |
 | `HTTP_OPENAPI_DOC` | `Event<OpenApi>` | axum (`utoipa`) | adjust or refuse the merged OpenAPI document |
 | `I::ROUTES`, `I::LAYERS`, `I::PRE_ROUTING`, `I::SERVING` | as above | `AxumSlice<I>` | the same, for an instance declared with `axum_instance!` |
-| `OAUTH_LOGIN` | `Event<AuthUser>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
-| `OAUTH_AUTHENTICATE` | `Event<AuthUser>` | axum-oauth | on every authenticated request (bearer or session): live authz/enrichment, or return an error (`403`) |
+| `OAUTH_LOGIN` | `Event<AuthUser, AuthContext>` | axum-oauth | after a browser login: record or adjust the user, or return an error to refuse it (`403`) |
+| `OAUTH_AUTHENTICATE` | `Event<AuthUser, AuthContext>` | axum-oauth | on every authenticated request (bearer or session): live authz/enrichment, or return an error (`403`) |
+| `OAUTH_LOGOUT` | `Signal<AuthContext>` | axum-oauth | at logout, before the session is deleted: end what the session started |
 | `TEMPORAL_CONNECTED` | `Signal` | temporal | the client is connected |
 | `TEMPORAL_WORKER` | `Event<WorkerOptions>` | temporal | once per task queue: `register_workflow::<W>()`, `register_activities(..)`; check `opts.task_queue` |
 | `TEMPORAL_WORKERS_STARTED` | `Signal<Vec<String>>` | temporal | the workers are polling |

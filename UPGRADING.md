@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [axum-oauth: request context on its events, session allowance, logout signal, step-up hardening (oauth-request-context)](#axum-oauth-request-context-on-its-events-session-allowance-logout-signal-step-up-hardening-oauth-request-context)
 - [sandwich `bbce342`: generic `depends`, health checks, degraded starts, shutdown deadlines (bump-sandwich-bbce342)](#sandwich-bbce342-generic-depends-health-checks-degraded-starts-shutdown-deadlines-bump-sandwich-bbce342)
 - [parton-temporal: runtime options retry, poll tracking, health check with lazy_connect (temporal-readiness-polls)](#parton-temporal-runtime-options-retry-poll-tracking-health-check-with-lazy_connect-temporal-readiness-polls)
 - [`config example` names the program (cli-example-name)](#config-example-names-the-program-cli-example-name)
@@ -27,6 +28,36 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## axum-oauth: request context on its events, session allowance, logout signal, step-up hardening (oauth-request-context)
+
+Pull request: see `main` (branch `oauth-request-context`).
+
+**What changed.**
+
+- `OAUTH_LOGIN` and `OAUTH_AUTHENTICATE` are `Event<AuthUser, AuthContext>`
+  (were `Event<AuthUser>`): handlers get the request, the client the caller
+  was authenticated with and the session. `AuthContext::insert(value)`
+  hands a value to the request's handlers (request extensions).
+- New `OAUTH_LOGOUT: Signal<AuthContext>`, before a logout deletes the
+  session.
+- `ProviderResolver::session_clients(parts, own)` (default `[own]`): the
+  clients a session may be bound to at a request. Isolation is unchanged
+  unless a resolver returns more.
+- A step-up gives the session a new id (as a login does).
+- A login refused by `OAUTH_LOGIN` revokes the provider's refresh token.
+- `.step_up_failure_returns(true)` (off by default).
+- `{prefix}/login` and `{prefix}/step-up` also read `returnTo`.
+
+**Who is affected.** Code that runs `loaf.execute(OAUTH_LOGIN, user, ())`
+or `OAUTH_AUTHENTICATE` itself (tests, provisioning): pass an
+`AuthContext` (`AuthContext::detached()` without a request). `#[on(..)]`
+handlers that don't take the args need no change.
+
+**What to do.** Replace `()` with `AuthContext::detached()` where you run
+the events yourself.
 
 ---
 

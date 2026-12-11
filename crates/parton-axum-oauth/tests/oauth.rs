@@ -18,9 +18,9 @@ use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use parton_axum::{AxumSlice, HttpError, MemoryStore, HTTP_ROUTES};
 use parton_axum_oauth::{
-    AuthRejection, AuthSource, AuthUser, BearerVerifier, BoxFuture, ClientConfig, MaybeAuthUser,
-    OAuthError, OAuthSlice, ProviderResolver, RefreshConfig, SessionBackend, SessionHandle,
-    OAUTH_AUTHENTICATE, OAUTH_LOGIN,
+    AuthContext, AuthRejection, AuthSource, AuthUser, BearerVerifier, BoxFuture, ClientConfig,
+    MaybeAuthUser, OAuthError, OAuthSlice, ProviderResolver, RefreshConfig, SessionBackend,
+    SessionHandle, OAUTH_AUTHENTICATE, OAUTH_LOGIN, OAUTH_LOGOUT,
 };
 use sandwich::{slice, Error, Jam, Loaf};
 use serde_json::{json, Value};
@@ -1125,6 +1125,11 @@ async fn the_login_hook_can_refuse_a_user() {
         401,
         "no user in the session for a refused login"
     );
+    assert_eq!(
+        app.idp.revoked_tokens.lock().unwrap().len(),
+        1,
+        "a refused login leaves no session at the provider"
+    );
     app.loaf.shutdown().await.unwrap();
 }
 
@@ -1709,6 +1714,17 @@ async fn step_up_mfa_updates_session_acr_and_auth_time() {
     let stepped = app.callback(&location(&back), Some(&cookie)).await;
     assert_eq!(stepped.status(), StatusCode::SEE_OTHER);
     assert_eq!(location(&stepped), "/private");
+    // a new session id after the step-up: the old one is worthless
+    let old_cookie = cookie;
+    let cookie = cookie_pairs(&stepped);
+    assert!(cookie.starts_with("parton.sid="), "{cookie}");
+    assert_ne!(cookie, old_cookie);
+    assert_eq!(
+        app.get("/private", &[("cookie", &old_cookie)])
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     let me_after: Value = app
         .get("/auth/me", &[("cookie", &cookie)])
@@ -2485,4 +2501,297 @@ async fn oauth_on_an_instance_needs_that_instance() {
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     let err = loaf.start().await.unwrap_err();
     assert!(err.to_string().contains("sessions"), "{err}");
+}
+
+#[tokio::test]
+async fn a_failed_step_up_can_return_with_the_session_as_it_was() {
+    let app = app(|o, a| {
+        with_login(o, a)
+            .step_up_acrs(["mfa"])
+            .step_up_failure_returns(true)
+    })
+    .await;
+    let (_, done) = app.login("/private").await;
+    let cookie = cookie_pairs(&done);
+
+    // the wrong level: back to where it started, no new id, no acr
+    *app.idp.acr_override.lock().unwrap() = Some("aal1".into());
+    let start = app
+        .get(
+            "/auth/step-up?acr=mfa&return_to=/private",
+            &[("cookie", &cookie)],
+        )
+        .await;
+    let back = app.http.get(location(&start)).send().await.unwrap();
+    let res = app.callback(&location(&back), Some(&cookie)).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&res), "/private");
+    let me: Value = app
+        .get("/auth/me", &[("cookie", &cookie)])
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(me["acr"].is_null(), "{me}");
+
+    // given up at the provider: back too
+    *app.idp.acr_override.lock().unwrap() = None;
+    let start = app
+        .get(
+            "/auth/step-up?acr=mfa&return_to=/private",
+            &[("cookie", &cookie)],
+        )
+        .await;
+    let to_idp = url::Url::parse(&location(&start)).unwrap();
+    let state = to_idp
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let res = app
+        .callback(
+            &app.url(&format!("/auth/callback?error=access_denied&state={state}")),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&res), "/private");
+
+    // another person is refused either way
+    let start = app
+        .get(
+            "/auth/step-up?acr=mfa&return_to=/private",
+            &[("cookie", &cookie)],
+        )
+        .await;
+    app.idp.next.lock().unwrap().sub = "someone-else".into();
+    let back = app.http.get(location(&start)).send().await.unwrap();
+    let res = app.callback(&location(&back), Some(&cookie)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// Each tenant's own client, and which other tenants' sessions it lets in.
+struct AllowingResolver {
+    tenants: HashMap<String, ClientConfig>,
+    allow: Arc<Mutex<HashMap<String, Vec<String>>>>,
+}
+
+impl AllowingResolver {
+    fn tenant(parts: &Parts) -> Option<String> {
+        parts
+            .headers
+            .get("x-tenant")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    }
+}
+
+impl ProviderResolver for AllowingResolver {
+    fn resolve<'a>(
+        &'a self,
+        parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<ClientConfig, AuthRejection>> {
+        let tenant = Self::tenant(parts);
+        Box::pin(async move {
+            tenant
+                .and_then(|t| self.tenants.get(&t).cloned())
+                .ok_or(AuthRejection::BadHeader)
+        })
+    }
+
+    fn session_clients<'a>(
+        &'a self,
+        parts: &'a Parts,
+        own: &'a ClientConfig,
+    ) -> BoxFuture<'a, Result<Vec<ClientConfig>, AuthRejection>> {
+        let tenant = Self::tenant(parts).unwrap_or_default();
+        Box::pin(async move {
+            let mut clients = vec![own.clone()];
+            for other in self
+                .allow
+                .lock()
+                .unwrap()
+                .get(&tenant)
+                .into_iter()
+                .flatten()
+            {
+                clients.extend(self.tenants.get(other).cloned());
+            }
+            Ok(clients)
+        })
+    }
+}
+
+/// What `OAUTH_AUTHENTICATE` and `OAUTH_LOGOUT` were given.
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    tenant: Option<String>,
+    session: bool,
+}
+
+struct Contextual {
+    logouts: Mutex<Vec<Seen>>,
+}
+
+#[slice(name = "contextual", allow(OAUTH_AUTHENTICATE, OAUTH_LOGOUT))]
+impl Contextual {
+    #[on(HTTP_ROUTES)]
+    async fn routes(self: Arc<Self>, r: Router<Loaf>) -> Result<Router<Loaf>, Error> {
+        Ok(r.route("/context", get(context)))
+    }
+
+    /// Hands the request's handlers what it was given.
+    #[on(OAUTH_AUTHENTICATE)]
+    async fn check(
+        self: Arc<Self>,
+        cx: Arc<AuthContext>,
+        user: AuthUser,
+    ) -> Result<AuthUser, Error> {
+        assert_eq!(cx.session.is_some(), cx.session_id().is_some());
+        cx.insert(Seen {
+            tenant: cx.tenant().map(str::to_owned),
+            session: cx.session.is_some(),
+        });
+        Ok(user)
+    }
+
+    #[on(OAUTH_LOGOUT)]
+    async fn logout(self: Arc<Self>, cx: Arc<AuthContext>) -> Result<(), Error> {
+        self.logouts.lock().unwrap().push(Seen {
+            tenant: cx.tenant().map(str::to_owned),
+            session: cx.session.is_some(),
+        });
+        Ok(())
+    }
+}
+
+async fn context(_user: AuthUser, axum::Extension(seen): axum::Extension<Seen>) -> String {
+    format!("{:?} {}", seen.tenant, seen.session)
+}
+
+#[tokio::test]
+async fn a_session_counts_only_where_its_client_is_allowed() {
+    let idp_a = Idp::start().await;
+    let idp_b = Idp::start().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cb = url::Url::parse(&format!("http://{addr}/auth/callback")).unwrap();
+    let mut tenants = HashMap::new();
+    tenants.insert(
+        "acme".into(),
+        ClientConfig::new(&idp_a.issuer, "acme-client")
+            .redirect_url(cb.clone())
+            .tenant("acme"),
+    );
+    tenants.insert(
+        "beta".into(),
+        ClientConfig::new(&idp_b.issuer, "beta-client")
+            .redirect_url(cb)
+            .tenant("beta"),
+    );
+    let allow = Arc::new(Mutex::new(HashMap::<String, Vec<String>>::new()));
+    let (loaf, _) = Jam::new("t")
+        .slice(AxumSlice::from_listener(listener).sessions(MemoryStore::default()))
+        .slice(
+            OAuthSlice::with_resolver(AllowingResolver {
+                tenants,
+                allow: allow.clone(),
+            })
+            .login_path("/auth/callback"),
+        )
+        .slice(Api)
+        .slice(Contextual {
+            logouts: Mutex::new(Vec::new()),
+        })
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let get = |tenant: &'static str, path: &str, cookie: &str| {
+        http.get(format!("http://{addr}{path}"))
+            .header("x-tenant", tenant)
+            .header(COOKIE, cookie)
+            .send()
+    };
+
+    // logged in at acme
+    let start = get("acme", "/auth/login?returnTo=/context", "")
+        .await
+        .unwrap();
+    let back = http.get(location(&start)).send().await.unwrap();
+    let done = http
+        .get(location(&back))
+        .header("x-tenant", "acme")
+        .header(COOKIE, cookie_pairs(&start))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(location(&done), "/context", "returnTo is read too");
+    let acme = cookie_pairs(&done);
+    let at_acme = get("acme", "/context", &acme).await.unwrap();
+    assert_eq!(at_acme.text().await.unwrap(), r#"Some("acme") true"#);
+
+    // beta lets in only its own: the acme session is no session there
+    let refused = get("beta", "/context", &acme).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    // beta lets acme's sessions in: accepted, with acme's client
+    allow
+        .lock()
+        .unwrap()
+        .insert("beta".into(), vec!["acme".into()]);
+    let allowed = get("beta", "/context", &acme).await.unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(allowed.text().await.unwrap(), r#"Some("acme") true"#);
+
+    // a login at beta still goes to beta's own provider
+    let start = get("beta", "/auth/login", &acme).await.unwrap();
+    assert!(
+        location(&start).starts_with(&format!("{}/authorize?", idp_b.issuer)),
+        "{}",
+        location(&start)
+    );
+
+    // the allowance is decided per request: withdrawn, refused at once
+    allow.lock().unwrap().clear();
+    assert_eq!(
+        get("beta", "/context", &acme).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // logout: the signal sees the session and the client it is bound to,
+    // before it is deleted
+    allow
+        .lock()
+        .unwrap()
+        .insert("beta".into(), vec!["acme".into()]);
+    let out = http
+        .post(format!("http://{addr}/auth/logout"))
+        .header("x-tenant", "beta")
+        .header(COOKIE, &acme)
+        .header("x-requested-with", "test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        *loaf.get::<Contextual>().unwrap().logouts.lock().unwrap(),
+        vec![Seen {
+            tenant: Some("acme".into()),
+            session: true,
+        }]
+    );
+    assert_eq!(
+        get("acme", "/context", &acme).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    loaf.shutdown().await.unwrap();
 }

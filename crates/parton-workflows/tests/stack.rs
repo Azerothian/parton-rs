@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use parton_axum_oauth::{AuthUser, OAUTH_LOGIN};
+use parton_axum_oauth::{AuthContext, AuthUser, OAUTH_LOGIN};
 use parton_core::{ContextRequest, PartonContext, UserRef};
 use parton_data::DataSlice;
 use parton_sea_orm::{ConnectOptions, SeaOrmSlice};
@@ -316,7 +316,7 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         source: Default::default(),
         claims: json!({"sub": "kc-456"}),
     };
-    let after = within(loaf.execute(OAUTH_LOGIN, login, ()))
+    let after = within(loaf.execute(OAUTH_LOGIN, login, AuthContext::detached()))
         .await
         .unwrap()
         .unwrap();
@@ -673,7 +673,7 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         source: Default::default(),
         claims: json!({"sub": "kc-l9", "email_verified": true}),
     };
-    let after = within(loaf.execute(OAUTH_LOGIN, login, ()))
+    let after = within(loaf.execute(OAUTH_LOGIN, login, AuthContext::detached()))
         .await
         .unwrap()
         .unwrap();
@@ -691,10 +691,12 @@ async fn steps(loaf: Loaf, db: DatabaseConnection) {
         source: Default::default(),
         claims: json!({"sub": "kc-l10", "email_verified": false}),
     };
-    assert!(within(loaf.execute(OAUTH_LOGIN, login, ()))
-        .await
-        .unwrap()
-        .is_err());
+    assert!(
+        within(loaf.execute(OAUTH_LOGIN, login, AuthContext::detached()))
+            .await
+            .unwrap()
+            .is_err()
+    );
     assert_eq!(subject_of(mig10).await, None);
 
     // with PARTON_RECORD_HISTORIES: one syncStructure (no other step runs
