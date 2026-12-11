@@ -272,6 +272,35 @@ pub fn session_handle(session: Session) -> Arc<dyn SessionHandle> {
 /// The slice name.
 pub const NAME: &str = "axum-oauth";
 
+/// An [`OAUTH_LOGIN`] handler's error meaning it could not decide (a service
+/// it needs is down), not that it refuses: the login answers `503`, and the
+/// provider's session is not ended. Return it with
+/// `sandwich::Error::handler(LoginUnavailable("why".into()))`.
+#[derive(Debug, Clone)]
+pub struct LoginUnavailable(pub String);
+
+impl std::fmt::Display for LoginUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the login could not be decided: {}", self.0)
+    }
+}
+
+impl std::error::Error for LoginUnavailable {}
+
+impl LoginUnavailable {
+    /// Whether `e`, or an error it was caused by, is a [`LoginUnavailable`].
+    pub(crate) fn is_in(e: &(dyn std::error::Error + 'static)) -> bool {
+        let mut next = Some(e);
+        while let Some(err) = next {
+            if err.downcast_ref::<LoginUnavailable>().is_some() {
+                return true;
+            }
+            next = err.source();
+        }
+        false
+    }
+}
+
 /// Waterfall, after a browser login succeeds and before the session is
 /// created. Handlers can record the user (upsert it in the database), adjust
 /// it (add roles), keep values of their own in the session
@@ -349,6 +378,7 @@ pub struct OAuthSlice {
     role_extractor: Option<RoleExtractor>,
     step_up_acrs: Vec<String>,
     step_up_failure_returns: bool,
+    step_up_leeway: Option<Duration>,
     backchannel_end_session: bool,
     bearer_verifier: Option<Arc<dyn BearerVerifier>>,
     jwt_bearer_enabled: bool,
@@ -438,6 +468,7 @@ impl OAuthSlice {
             role_extractor: None,
             step_up_acrs: Vec::new(),
             step_up_failure_returns: false,
+            step_up_leeway: None,
             backchannel_end_session: false,
             bearer_verifier: None,
             jwt_bearer_enabled: true,
@@ -724,6 +755,18 @@ impl OAuthSlice {
     pub fn step_up_acrs<I: IntoIterator<Item = S>, S: Into<String>>(mut self, acrs: I) -> Self {
         self.step_up_acrs = acrs.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// How much earlier than the step-up's start its `auth_time` may be and
+    /// still count as fresh (default: [`OAuthSlice::leeway`]). `Duration::ZERO`
+    /// requires an `auth_time` at or after the step-up started.
+    pub fn step_up_leeway(mut self, leeway: Duration) -> Self {
+        self.step_up_leeway = Some(leeway);
+        self
+    }
+
+    pub(crate) fn step_up_slack(&self) -> Duration {
+        self.step_up_leeway.unwrap_or(self.leeway)
     }
 
     /// Back-channel logout (at logout with [`RefreshConfig::backchannel_logout`],
@@ -1173,6 +1216,31 @@ impl OAuthSlice {
     /// [`AuthUser`] extraction does. Other login slices
     /// (`parton-auth-local`) check their sessions through this, so the idle
     /// timeout holds for them too.
+    /// Whether `handle`'s session is live, read-only: its user and the time
+    /// (unix seconds) it stops being live unless used again, the earlier of
+    /// its end and its last activity plus [`OAuthSlice::idle_timeout`].
+    /// Unlike [`OAuthSlice::live_session_user`] it records no activity, so a
+    /// long-lived request (a stream) checking it again and again never keeps
+    /// the session alive past its idle timeout.
+    pub async fn session_deadline(
+        &self,
+        handle: &dyn SessionHandle,
+    ) -> Result<Option<(SessionUser, u64)>, String> {
+        let Some(s) = session_get::<SessionUser>(handle, session::USER_KEY).await? else {
+            return Ok(None);
+        };
+        let now = self.now();
+        if !self.is_live(&s, now) {
+            return Ok(None);
+        }
+        let idle_end = self
+            .idle_timeout
+            .filter(|_| s.touched_at > 0)
+            .map(|idle| s.touched_at.saturating_add(idle.as_secs()));
+        let until = idle_end.map_or(s.expires, |i| i.min(s.expires));
+        Ok(Some((s, until)))
+    }
+
     pub async fn live_session_user(
         &self,
         handle: &dyn SessionHandle,

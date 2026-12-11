@@ -492,6 +492,7 @@ logout goes on.
 | `.role_extractor(f)` | `default_roles` | `f(claims, access_claims, client_id) -> Vec<String>` |
 | `.step_up_acrs([..])` | none | serves `GET {prefix}/step-up?acr=&return_to=` for these `acr` values (§5.5) |
 | `.backchannel_end_session(true)` | off | back-channel logout (at logout, and for a refused login) posts the refresh token to the `end_session_endpoint` (ending the provider's whole session, as Keycloak's does) instead of the `revocation_endpoint`; the revocation endpoint when there is no end-session one |
+| `.step_up_leeway(d)` | `.leeway` | how much earlier than the step-up's start its `auth_time` may be and still be fresh; `Duration::ZERO`: at or after the start |
 | `.step_up_failure_returns(true)` | off | a step-up the person gave up on at the provider, or that comes back at another `acr` or without a fresh `auth_time`, redirects to its `return_to` with the session unchanged instead of `401 login failed`; another subject or session is refused either way |
 | `.bearer_verifier(v)` | none | a `BearerVerifier` tried before JWT verification: `Ok(Some(user))` accepts, `Ok(None)` falls through, `Err` refuses; **never sees an `HS*` / `none` JWT** (§5.3) |
 | `.disable_jwt_bearer()` | — | only the verifier accepts bearer tokens |
@@ -500,6 +501,8 @@ logout goes on.
 | `.allow_get_logout(true)` | off | also a `GET {prefix}/logout`, which still needs the preflight header (§5.5) |
 | `.disable_me()` | — | no `GET {prefix}/me` |
 | `OAuthSlice::with_resolver(r)` + `.login_path(p)` | — | a `ProviderResolver` gives each request its `ClientConfig {issuer, client_id, client_secret, audiences, redirect_url, scopes, tenant}`; providers are discovered on first use and cached per issuer (256); a session is bound to its issuer and tenant and is accepted only where that client is allowed: `ProviderResolver::session_clients(parts, own)` (default `[own]`, the address's own) decides per request which clients' sessions count; the session is refreshed and logged out with the client it matched, and logins and step-ups always use `resolve`'s |
+
+`session_deadline(handle)` is a read-only liveness check: the session's user and when it stops being live unless used again (the earlier of its end and its last activity plus the idle timeout), recording no activity, for a long-lived request (a stream) checking again and again. `LoginUnavailable(reason)`, returned by an `OAUTH_LOGIN` handler (`Error::handler(..)`), is not a refusal: the login answers `503 unavailable` and the provider's session is left alone.
 
 `verify_token(token)`, `authenticate(headers, session)` and
 `authenticate_parts(parts)` are public, for middleware; `prefix()` returns

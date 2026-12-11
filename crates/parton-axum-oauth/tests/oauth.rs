@@ -428,7 +428,8 @@ impl Api {
             .route("/admin", get(admin))
             .route("/maybe", get(maybe))
             .route("/local-login", post(local_login))
-            .route("/local-user", get(local_user)))
+            .route("/local-user", get(local_user))
+            .route("/deadline", get(deadline)))
     }
 
     /// Refuses `banned`, and tags everyone else.
@@ -436,6 +437,11 @@ impl Api {
     async fn on_login(self: Arc<Self>, mut user: AuthUser) -> Result<AuthUser, Error> {
         if user.subject == "banned" {
             return Err(Error::msg("banned"));
+        }
+        if user.subject == "undecided" {
+            return Err(Error::handler(parton_axum_oauth::LoginUnavailable(
+                "the directory is down".into(),
+            )));
         }
         user.roles.push("seen-by-hook".into());
         Ok(user)
@@ -498,6 +504,18 @@ async fn local_user(State(loaf): State<Loaf>, parts: Parts) -> String {
         .unwrap()
     {
         Some(s) => s.user.subject,
+        None => "none".into(),
+    }
+}
+
+/// The session's read-only deadline (`session_deadline`), as a stream would check it.
+async fn deadline(State(loaf): State<Loaf>, parts: Parts) -> String {
+    let slice = loaf.get::<OAuthSlice>().unwrap();
+    let Some(session) = slice.resolve_session(&parts).await.unwrap() else {
+        return "no session".into();
+    };
+    match slice.session_deadline(session.as_ref()).await.unwrap() {
+        Some((_, until)) => until.to_string(),
         None => "none".into(),
     }
 }
@@ -2832,5 +2850,84 @@ async fn backchannel_logout_can_end_the_providers_session() {
     assert_eq!(res.status(), 403);
     assert_eq!(app.idp.ended_sessions.lock().unwrap().len(), 2);
     assert!(app.idp.revoked_tokens.lock().unwrap().is_empty());
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// A read-only liveness check (a stream's) never keeps a session alive: its
+/// deadline is the last activity plus the idle timeout, and it ends there.
+#[tokio::test]
+async fn a_read_only_deadline_records_no_activity() {
+    let fake = parton_clock::FakeClock::frozen_now();
+    let clock = fake.clock();
+    let app = app(move |o, a| {
+        with_login(o, a)
+            .idle_timeout(Duration::from_secs(600))
+            .clock(clock)
+    })
+    .await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    let headers = [("cookie", cookie.as_str())];
+    let start = fake.clock().unix_secs();
+    let deadline = || async { app.get("/deadline", &headers).await.text().await.unwrap() };
+    assert_eq!(deadline().await, (start + 600).to_string());
+    // checked again and again: the deadline does not move
+    fake.travel(Duration::from_secs(300));
+    assert_eq!(deadline().await, (start + 600).to_string());
+    fake.travel(Duration::from_secs(299));
+    assert_eq!(deadline().await, (start + 600).to_string());
+    // at the idle deadline it is over
+    fake.travel(Duration::from_secs(1));
+    assert_eq!(deadline().await, "none");
+    assert_eq!(app.get("/private", &headers).await.status(), 401);
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// A login handler that cannot decide (`LoginUnavailable`) answers 503 and
+/// leaves the provider's session alone; a refusal ends it.
+#[tokio::test]
+async fn a_login_that_cannot_be_decided_is_unavailable_not_refused() {
+    let app = app(|o, a| {
+        with_login(o, a)
+            .refresh_tokens(true)
+            .backchannel_end_session(true)
+    })
+    .await;
+    app.idp.next.lock().unwrap().sub = "undecided".into();
+    let (before, res) = app.login("/").await;
+    assert_eq!(res.status(), 503);
+    assert_eq!(
+        app.get("/private", &[("cookie", &before)]).await.status(),
+        401
+    );
+    assert!(app.idp.ended_sessions.lock().unwrap().is_empty());
+    assert!(app.idp.revoked_tokens.lock().unwrap().is_empty());
+    app.loaf.shutdown().await.unwrap();
+}
+
+/// `step_up_leeway(ZERO)`: an `auth_time` a second before the step-up began
+/// is not fresh.
+#[tokio::test]
+async fn a_zero_step_up_leeway_needs_an_auth_time_from_the_step_up() {
+    let app = app(|o, a| {
+        with_login(o, a)
+            .step_up_acrs(["mfa"])
+            .step_up_leeway(Duration::ZERO)
+    })
+    .await;
+    let (_, done) = app.login("/private").await;
+    let cookie = cookie_pairs(&done);
+    *app.idp.auth_time_override.lock().unwrap() = Some(now() - 2);
+    let start = app
+        .get(
+            "/auth/step-up?acr=mfa&return_to=/private",
+            &[("cookie", &cookie)],
+        )
+        .await;
+    let back = app.http.get(location(&start)).send().await.unwrap();
+    let res = app.callback(&location(&back), Some(&cookie)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    // with the default leeway (30 s) the same is fresh
+    *app.idp.auth_time_override.lock().unwrap() = None;
     app.loaf.shutdown().await.unwrap();
 }

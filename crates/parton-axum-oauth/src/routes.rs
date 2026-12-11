@@ -391,7 +391,9 @@ async fn callback_inner(
             Some("step-up did not reach the requested acr")
         } else if auth_time.is_none() {
             Some("step-up ID token has no `auth_time`")
-        } else if auth_time.is_some_and(|t| t.saturating_add(leeway) < flow.created) {
+        } else if auth_time
+            .is_some_and(|t| t.saturating_add(me.step_up_slack().as_secs()) < flow.created)
+        {
             Some("step-up `auth_time` is not fresh")
         } else {
             None
@@ -466,6 +468,12 @@ async fn callback_inner(
     let cx = AuthContext::new(parts, Some(config.clone()), Some(session.clone()));
     let user = match loaf.execute(OAUTH_LOGIN, user, cx).await {
         Ok(user) => user,
+        Err(e) if crate::LoginUnavailable::is_in(&e) => {
+            // not a refusal: something the login needs is down; the
+            // provider's session is left alone and the person can retry
+            tracing::warn!(error = %e, "oauth: a slice could not decide the login");
+            return Err(unavailable("login is not available"));
+        }
         Err(e) => {
             tracing::info!(error = %e, "oauth: a slice refused the login");
             // a refused login leaves no session at the provider either
