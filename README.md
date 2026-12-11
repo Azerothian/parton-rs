@@ -29,7 +29,7 @@ change to check when you move the `rev` forward.
 | [`parton-items`](crates/parton-items) | The TS `items` module: the item tree as rows under RLS (folder grants in SpiceDB, inherited through `ancestor_ids`), the import (subtree globs only), private values, `getPage` (with dynamic paths) and a cache keyed by the caller's set memberships and the grants' version, and subtree moves under RLS (`moveItem`; SpiceDB's parent follows through a workflow). |
 | [`parton-event-log`](crates/parton-event-log) | Append-only `<table>_log` per listed table, written by triggers with the request's `app.user_id`. |
 | [`parton-sea-orm`](crates/parton-sea-orm) | Connects on `INITIALIZE` (from `ConnectOptions`, or your own sqlx pool or connector), emits `DB_CONNECTED` and `DB_MIGRATE`, collects entities from the `DB_SCHEMA` waterfall, applies the schema (or runs a `sea_orm_migration` migrator with the `migration` feature), then emits `DB_READY`. Handlers take a `Db` parameter (`db.pool::<sqlx::PgPool>()`). Closes the pool on `SHUTDOWN`. Settings from the environment through config sections: `DbConfig` (`PARTON_DATABASE_URL`, or the old `DATABASE_URL`, as a `Secret`, read from the jam at `LOAD` by `SeaOrmSlice::from_env`; `PARTON_DB_CONNECT_TIMEOUT`) and `DdlConfig` (`PARTON_DDL_DEADLINE`, `PARTON_DDL_ALLOW_STALE`, `PARTON_DDL_ALLOW_DOWNGRADE`; a bad value fails the slice at load, and the startup DDL reads them from the process environment only, never a jam's). |
-| [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls (plus `HTTP_PRE_ROUTING`, and `HTTP_OPENAPI` with the `utoipa` feature) and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down; requests still running at `shutdown_timeout` are answered `503`. At most 8,192 connections at once (`max_connections`, `PARTON_HTTP_MAX_CONNECTIONS`), and a connection with no request in flight for 75 s is closed (`idle_timeout`, `PARTON_HTTP_IDLE_TIMEOUT`; never a running request, an event stream or a websocket). Every request carries its `ClientIp`: the peer, or behind `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, or `TRUSTED_PROXIES`) the rightmost `X-Forwarded-For` entry that is not a proxy. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature; `sessions_from_env` reads `PARTON_REDIS_URL`, or `REDIS_URL`), peer addresses (`ConnectInfo`), pluggable error formatting, and more than one server per app (`AxumInstance`). The settings are the `AxumConfig` config section (a bad value fails the load); in production it refuses a session cookie that is not `Secure` and a `/0` trusted proxy block. |
+| [`parton-axum`](crates/parton-axum) | Binds on `INITIALIZE`, so a port in use fails `start()`. Builds the app from the `HTTP_ROUTES` and `HTTP_LAYERS` waterfalls (plus `HTTP_PRE_ROUTING`, and `HTTP_OPENAPI` with the `utoipa` feature) and serves it on `READY`. On `SHUTDOWN` it drains requests *before* any slice shuts down (an instance marked `probe_server()` serves from its own `INITIALIZE` and drains last instead, for Kubernetes probes); requests still running at `shutdown_timeout` are answered `503`. At most 8,192 connections at once (`max_connections`, `PARTON_HTTP_MAX_CONNECTIONS`), and a connection with no request in flight for 75 s is closed (`idle_timeout`, `PARTON_HTTP_IDLE_TIMEOUT`; never a running request, an event stream or a websocket). Every request carries its `ClientIp`: the peer, or behind `trusted_proxies` (`PARTON_TRUSTED_PROXIES`, or `TRUSTED_PROXIES`) the rightmost `X-Forwarded-For` entry that is not a proxy. Optional server-side sessions (tower-sessions), in memory or in Redis (`redis` feature; `sessions_from_env` reads `PARTON_REDIS_URL`, or `REDIS_URL`), peer addresses (`ConnectInfo`), pluggable error formatting, and more than one server per app (`AxumInstance`). The settings are the `AxumConfig` config section (a bad value fails the load); in production it refuses a session cookie that is not `Secure` and a `/0` trusted proxy block. |
 | [`parton-axum-oauth`](crates/parton-axum-oauth) | OpenID Connect on top of the axum slice (depends on it). Validates `Authorization: Bearer` JWTs against the provider's JWKS, and adds a browser login (authorization code + PKCE) that keeps the user in the axum slice's sessions. Handlers take `AuthUser` / `MaybeAuthUser`. `OAuthSlice::from_env` reads the provider from `PARTON_OIDC_ISSUER`, `PARTON_OIDC_CLIENT_ID`, `PARTON_OIDC_CLIENT_SECRET` and `PARTON_OIDC_REDIRECT` (the `OIDC_*` names are aliases); in production a plain `http` issuer or redirect off this machine is refused. |
 | [`parton-gqlize`](crates/parton-gqlize) | Serves [gqlize-rs](https://github.com/Azerothian/gqlize-rs) (a wire-compatible Rust port of [gqlize](https://github.com/Azerothian/gqlize), over its model layer [ormize-rs](https://github.com/Azerothian/ormize-rs)) as a slice: `DB_SCHEMA` registers the models' entities, `DB_READY` builds the schema, `HTTP_ROUTES` serves `POST`/`GET`, multipart uploads, GraphiQL and `graphql-transport-ws` subscriptions. Re-exports the `gqlize` crate. |
 | [`parton-static`](crates/parton-static) | A built web app (a folder, such as a `@parton/ui` app's `dist/`) behind every route: files with cache headers (`/assets` immutable), and the folder's `index.html` for page paths (single-page app), never for API paths (`*.api`, `/healthz`, `/metrics`). |
@@ -197,6 +197,28 @@ options, and each drains at the front of `SHUTDOWN`.
 `build_router_for::<Health>(&loaf)` builds its app.
 `OAuthSlice::on_instance::<I>()` mounts parton-axum-oauth on another
 instance (its routes, extractors and sessions are that server's).
+
+**Probe servers.** By default an instance starts serving at `READY` (after
+every slice's `INITIALIZE`) and drains at the front of `SHUTDOWN`, so
+Kubernetes startup and liveness probes on it would fail while the app starts
+and drains. Opt in per instance:
+
+```rust
+AxumSlice::bind("0.0.0.0:9000").probe_server().instance::<Health>()
+```
+
+- `.serve_from_initialize()`: serves as soon as it is bound, at its own
+  `INITIALIZE`, while the slices after it (those that depend on it, or come
+  later in the `Jam`) are still initialising. Its routes, layers and
+  `SERVING` handlers are built then, so **they must not rely on any other
+  slice being initialised**: report readiness from shared state the other
+  slices fill in (`/readyz` answering `503` until then), never by calling
+  into them. Add the instance early.
+- `.drain_last()`: its drain (`health:drain`) goes at the *end* of the
+  `SHUTDOWN` chain, after every slice's `SHUTDOWN` (reverse dependency
+  order), so it answers until the rest of the app has stopped. A shutdown
+  cut short before the end leaves it to the runtime.
+- `.probe_server()`: both.
 
 ### OpenAPI (`utoipa` feature)
 
