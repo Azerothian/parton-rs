@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::Path;
 use axum::response::sse::{Event, Sse};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures::{SinkExt, StreamExt};
@@ -527,4 +527,60 @@ async fn an_upgraded_socket_split_across_tasks_is_closed_in_both_directions() {
     })
     .await;
     assert!(woke.is_ok(), "the reader was never woken by the cut");
+}
+
+/// Shut down with one request still running past the drain deadline and
+/// return what it got.
+async fn answer_at_the_drain_deadline(axum: AxumSlice) -> (u16, String) {
+    let (loaf, addr, routes) = start(axum.shutdown_timeout(Duration::from_millis(200))).await;
+    let slow = tokio::spawn(async move {
+        let res = reqwest::get(format!("http://{addr}/sleep/10000"))
+            .await
+            .unwrap();
+        let close = res.headers().get("connection").cloned();
+        assert_eq!(close.as_ref().map(|v| v.as_bytes()), Some(&b"close"[..]));
+        (res.status().as_u16(), res.text().await.unwrap())
+    });
+    while routes.sleep_started.load(Ordering::SeqCst) < 1 {
+        routes.sleep_notify.notified().await;
+    }
+    loaf.shutdown().await.unwrap();
+    slow.await.unwrap()
+}
+
+#[tokio::test]
+async fn the_drain_deadline_answer_uses_the_apps_error_shape() {
+    // the default: plain text
+    let (status, body) = answer_at_the_drain_deadline(axum()).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (503, "the server is shutting down")
+    );
+
+    // the error formatter renders it, like any other error
+    let formatted = axum().error_formatter(|e: parton_axum::ErrorInfo| {
+        let body = serde_json::json!({ "error": e.code, "message": e.message });
+        (e.status, axum::Json(body)).into_response()
+    });
+    let (status, body) = answer_at_the_drain_deadline(formatted).await;
+    assert_eq!(status, 503);
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": "unavailable", "message": "the server is shutting down" })
+    );
+
+    // the app's own drain response wins over the formatter
+    let custom = axum()
+        .error_formatter(|e: parton_axum::ErrorInfo| e.status.into_response())
+        .drain_response(|| {
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                [("retry-after", "5")],
+                "come back later",
+            )
+                .into_response()
+        });
+    let (status, body) = answer_at_the_drain_deadline(custom).await;
+    assert_eq!((status, body.as_str()), (503, "come back later"));
 }

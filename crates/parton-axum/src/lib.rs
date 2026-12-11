@@ -19,7 +19,9 @@
 //!   in-flight requests (up to [`AxumSlice::shutdown_timeout`]) **before any
 //!   slice's `SHUTDOWN` handler runs**, so no request sees a half-stopped app.
 //!   Requests still running at the timeout whose response has not started
-//!   are answered `503` (`Connection: close`), given [`DRAIN_GRACE`] to be
+//!   are answered `503` (`Connection: close`; rendered by the
+//!   [`AxumSlice::error_formatter`] when one is set, or the app's own
+//!   [`AxumSlice::drain_response`]), given [`DRAIN_GRACE`] to be
 //!   written, and then every connection left is closed (a response body
 //!   still streaming, such as an event stream, is cut). Upgraded
 //!   connections (websockets) never finish on their own: they are closed
@@ -296,6 +298,7 @@ pub struct AxumSlice<I = Primary> {
     connect_info: bool,
     pre_routing: Option<WrapRouter>,
     error_formatter: Option<ErrorFormatter>,
+    drain_response: Option<server::DrainResponse>,
     #[cfg(feature = "utoipa")]
     openapi: openapi::OpenApiOptions,
     _instance: PhantomData<fn() -> I>,
@@ -351,6 +354,7 @@ impl<I: AxumInstance> AxumSlice<I> {
             connect_info: false,
             pre_routing: None,
             error_formatter: None,
+            drain_response: None,
             #[cfg(feature = "utoipa")]
             openapi: Default::default(),
             _instance: PhantomData,
@@ -437,6 +441,7 @@ impl<I: AxumInstance> AxumSlice<I> {
             connect_info: self.connect_info,
             pre_routing: self.pre_routing,
             error_formatter: self.error_formatter,
+            drain_response: self.drain_response,
             #[cfg(feature = "utoipa")]
             openapi: self.openapi,
             _instance: PhantomData,
@@ -624,6 +629,53 @@ impl<I: AxumInstance> AxumSlice<I> {
     {
         self.error_formatter = Some(Arc::new(formatter));
         self
+    }
+
+    /// The response to a request still running at the drain deadline
+    /// ([`AxumSlice::shutdown_timeout`]), instead of the default. It is sent
+    /// by the server, not the router, so no layer sees it; `Connection:
+    /// close` is added to it. Without this, the [`AxumSlice::error_formatter`]
+    /// renders an [`ErrorInfo`] (`503`, code `unavailable`, "the server is
+    /// shutting down") when one is set, else it is that message as plain
+    /// text.
+    ///
+    /// ```no_run
+    /// # use parton_axum::AxumSlice;
+    /// use axum::{http::StatusCode, response::IntoResponse, Json};
+    ///
+    /// let axum = AxumSlice::bind("0.0.0.0:3000").drain_response(|| {
+    ///     let body = serde_json::json!({ "code": "shutting_down" });
+    ///     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+    /// });
+    /// ```
+    pub fn drain_response<F>(mut self, response: F) -> Self
+    where
+        F: Fn() -> axum::response::Response + Send + Sync + 'static,
+    {
+        self.drain_response = Some(Arc::new(response));
+        self
+    }
+
+    /// What [`AxumSlice::drain_response`] says is sent at the drain
+    /// deadline.
+    fn drain_response_or_default(&self) -> server::DrainResponse {
+        if let Some(r) = &self.drain_response {
+            return r.clone();
+        }
+        match &self.error_formatter {
+            Some(formatter) => {
+                let formatter = formatter.clone();
+                Arc::new(move || {
+                    let status = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                    formatter(ErrorInfo::new(
+                        status,
+                        default_code(status),
+                        server::SHUTTING_DOWN,
+                    ))
+                })
+            }
+            None => Arc::new(server::plain_unavailable),
+        }
     }
 
     /// Wrap the app in middleware that runs before route matching, like an
@@ -995,7 +1047,13 @@ impl<I: AxumInstance> AxumSlice<I> {
             connect_info: self.connect_info,
         };
         let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(server::serve(listener, app, limits, stopped));
+        let task = tokio::spawn(server::serve(
+            listener,
+            app,
+            limits,
+            self.drain_response_or_default(),
+            stopped,
+        ));
         *lock(&self.running) = Some(Running { stop, task });
         tracing::info!(
             instance = I::NAME,

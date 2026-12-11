@@ -40,6 +40,11 @@ workflow replay, checks before handing back): read that file too.
   with the connection still reusable, 503 at the drain deadline with
   `axum:drain` first, limits out of range failing start) and `server.rs`'s
   test that a dropped cut sender closes sockets.
+- The drain-deadline `503` is sent by the server, outside the router: it
+  goes through the app's `drain_response` when set, else the
+  `error_formatter` (an `ErrorInfo`, code `unavailable`), else plain
+  text, always with `Connection: close`. Keep hardening.rs's
+  `the_drain_deadline_answer_uses_the_apps_error_shape`.
 - The slice's settings are a sandwich config section (`AxumConfig`:
   `PARTON_TRUSTED_PROXIES` alias `TRUSTED_PROXIES`, `PARTON_HTTP_*`,
   `PARTON_REDIS_URL` alias `REDIS_URL`, a `Secret`), read through the jam,
