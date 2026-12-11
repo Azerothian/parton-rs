@@ -7,6 +7,13 @@ workflow replay, checks before handing back): read that file too.
 - `parton-axum` and `parton-temporal` must stop taking work before any other
   slice's `SHUTDOWN` runs (the unshifted `axum:drain` / `temporal:drain`
   handlers). Keep the tests that prove it.
+- The exception is opt-in per instance: `serve_from_initialize` serves
+  from the slice's own `INITIALIZE`, `drain_last` pushes its drain to the
+  end of `SHUTDOWN` (`probe_server` sets both), for probe ports whose
+  routes rely on no other slice. Defaults stay unchanged. Keep
+  `tests/probe_server.rs` (answering while another slice's `INITIALIZE`
+  is held; answering while another slice's `SHUTDOWN` is held and still
+  serving when a slice later in reverse order shuts down, then stopped).
 - `parton-axum` serves through its own accept loop (`src/server.rs`): a
   connection limit (`max_connections`, `PARTON_HTTP_MAX_CONNECTIONS`, 8192;
   at the limit new connections wait), an idle timeout for connections with

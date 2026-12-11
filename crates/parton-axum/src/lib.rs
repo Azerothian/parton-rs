@@ -32,6 +32,15 @@
 //!   Browsers use HTTP/2 only over TLS, so behind a TLS-terminating proxy
 //!   speaking HTTP/1.1 to the app this does not arise.
 //!
+//! **Probe servers** (opt-in per instance, [`AxumSlice::probe_server`]):
+//! [`AxumSlice::serve_from_initialize`] serves from the slice's own
+//! `INITIALIZE` (as soon as it is bound, before the slices after it
+//! initialise), and [`AxumSlice::drain_last`] drains it after every slice's
+//! `SHUTDOWN` instead of before. For `/startupz`, `/livez`, `/readyz` and
+//! `/metrics` on their own port, so Kubernetes probes answer while the app
+//! starts and drains. Those routes must not rely on other slices being
+//! initialised (or still running).
+//!
 //! **Connections.** At most [`AxumSlice::max_connections`] at once
 //! (default [`DEFAULT_MAX_CONNECTIONS`], `PARTON_HTTP_MAX_CONNECTIONS`, `0`
 //! for no limit, at most [`MAX_CONNECTIONS_LIMIT`]): at the limit, new
@@ -273,6 +282,8 @@ pub struct AxumSlice<I = Primary> {
     local_addr: Mutex<Option<SocketAddr>>,
     running: Mutex<Option<Running>>,
     drain_registered: AtomicBool,
+    serve_early: bool,
+    drain_last: bool,
     sessions: sessions::Sessions,
     compression: Option<compression::Compression>,
     trusted_proxies: Option<Vec<Cidr>>,
@@ -328,6 +339,8 @@ impl<I: AxumInstance> AxumSlice<I> {
             local_addr: Mutex::new(None),
             running: Mutex::new(None),
             drain_registered: AtomicBool::new(false),
+            serve_early: false,
+            drain_last: false,
             sessions: sessions::Sessions::Off,
             compression: None,
             trusted_proxies: None,
@@ -412,6 +425,8 @@ impl<I: AxumInstance> AxumSlice<I> {
             local_addr: self.local_addr,
             running: self.running,
             drain_registered: self.drain_registered,
+            serve_early: self.serve_early,
+            drain_last: self.drain_last,
             sessions: self.sessions,
             compression: self.compression,
             trusted_proxies: self.trusted_proxies,
@@ -720,6 +735,72 @@ impl<I: AxumInstance> AxumSlice<I> {
         self
     }
 
+    /// Start serving at this slice's own `INITIALIZE`, as soon as the
+    /// listener is bound, instead of at `READY` (default off). For a probe
+    /// port (`/startupz`, `/livez`, `/readyz`, `/metrics`) that must answer
+    /// while the rest of the app is still starting.
+    ///
+    /// The app is built (`I::ROUTES`, `I::LAYERS`, `I::PRE_ROUTING`) and
+    /// `I::SERVING` emitted right then, so **its routes, layers and
+    /// `SERVING` handlers must not rely on any other slice having
+    /// initialised**: they run before the slices that come after this one
+    /// in dependency order, and requests arrive while those slices are
+    /// still in `INITIALIZE`. Report readiness from shared state that the
+    /// other slices fill in (a probe answering `503` until then), not by
+    /// calling into them. Only slices ordered after this one (those that
+    /// depend on it, or come later in the `Jam`) initialise after it starts
+    /// serving: add the instance early.
+    ///
+    /// If `start()` then fails, the server keeps serving until
+    /// [`AxumSlice::stop`] or `SHUTDOWN`.
+    pub fn serve_from_initialize(mut self) -> Self {
+        self.serve_early = true;
+        self
+    }
+
+    /// Drain this server **last** on `SHUTDOWN` (default off): its drain
+    /// is appended to the end of the `SHUTDOWN` chain at the first
+    /// `INITIALIZE`, so it runs after every slice's `SHUTDOWN` handler
+    /// (sandwich's reverse dependency order) and keeps answering until the
+    /// rest of the app has stopped. The session store is closed then too.
+    ///
+    /// The default (off) drains *before* any slice's `SHUTDOWN`, so no
+    /// request sees a half-stopped app; with this on, requests do. Use it
+    /// only for routes that work while other slices shut down (probes).
+    /// A shutdown cut short (`shutdown_with_timeout`, a failing handler
+    /// with `shutdown()`) may not reach the drain; the server then goes
+    /// with the runtime.
+    pub fn drain_last(mut self) -> Self {
+        self.drain_last = true;
+        self
+    }
+
+    /// A health and metrics server for Kubernetes probes:
+    /// [`AxumSlice::serve_from_initialize`] and [`AxumSlice::drain_last`],
+    /// so startup and liveness probes answer while the app starts and
+    /// while it drains. Read both methods' caveats.
+    ///
+    /// ```no_run
+    /// use parton_axum::{axum_instance, AxumSlice};
+    ///
+    /// axum_instance!(pub struct Health = "health");
+    ///
+    /// let health = AxumSlice::bind("0.0.0.0:9000").probe_server().instance::<Health>();
+    /// ```
+    pub fn probe_server(self) -> Self {
+        self.serve_from_initialize().drain_last()
+    }
+
+    /// Whether [`AxumSlice::serve_from_initialize`] is on.
+    pub fn serves_from_initialize(&self) -> bool {
+        self.serve_early
+    }
+
+    /// Whether [`AxumSlice::drain_last`] is on.
+    pub fn drains_last(&self) -> bool {
+        self.drain_last
+    }
+
     /// The bound address, from `INITIALIZE` on. `None` before.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         *lock(&self.local_addr)
@@ -860,26 +941,47 @@ impl<I: AxumInstance> AxumSlice<I> {
         // Drain the server before every other SHUTDOWN handler. Slice
         // handlers run in reverse dependency order, which would stop the
         // slices behind our routes first; a runtime handler at the front of
-        // the chain runs before all of them.
+        // the chain runs before all of them. With `drain_last`, at the end
+        // of the chain instead (after every slice's handler), and it closes
+        // the session store too.
         if !self.drain_registered.swap(true, Ordering::SeqCst) {
             let me = Arc::downgrade(&self);
             let label = format!("{}:drain", I::NAME);
-            loaf.unshift_signal(events::SHUTDOWN, &label, move |_cx| {
+            let last = self.drain_last;
+            let drain = move |_cx| {
                 let me = me.upgrade();
                 async move {
-                    match me {
-                        Some(me) => me.stop().await,
-                        None => Ok(()),
+                    let Some(me) = me else { return Ok(()) };
+                    let stopped = me.stop().await;
+                    if last {
+                        me.sessions.close().await;
                     }
+                    stopped
                 }
-            })?;
+            };
+            if last {
+                loaf.push_signal(events::SHUTDOWN, &label, drain)?;
+            } else {
+                loaf.unshift_signal(events::SHUTDOWN, &label, drain)?;
+            }
+        }
+        if self.serve_early {
+            self.serve(&loaf).await?;
         }
         Ok(())
     }
 
     #[on(events::READY)]
     async fn ready(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let app = build_router_for::<I>(&loaf).await?;
+        if self.serve_early && lock(&self.running).is_some() {
+            return Ok(()); // serving since INITIALIZE
+        }
+        self.serve(&loaf).await
+    }
+
+    /// Build the app and start the server task on the bound listener.
+    async fn serve(&self, loaf: &Loaf) -> Result<(), Error> {
+        let app = build_router_for::<I>(loaf).await?;
         let listener = lock(&self.listener)
             .take()
             .ok_or_else(|| Error::NotReady(format!("the {} listener", I::NAME)))?;
@@ -908,9 +1010,13 @@ impl<I: AxumInstance> AxumSlice<I> {
 
     /// Stops the server if the drain handler was removed (`loaf.clear`),
     /// then closes the session store. This runs after the slices that
-    /// depend on this one have shut down.
+    /// depend on this one have shut down. With [`AxumSlice::drain_last`]
+    /// it leaves both to the drain at the end of the chain.
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
+        if self.drain_last && self.drain_registered.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let stopped = self.stop().await;
         self.sessions.close().await;
         stopped
