@@ -32,6 +32,12 @@ use tower::ServiceExt;
 /// connections get to close once the drain ends).
 pub const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+/// Builds the response for a request still running at the drain deadline
+/// (`AxumSlice::drain_response`, else the error formatter, else
+/// [`plain_unavailable`]). `Connection: close` is added to whatever it
+/// returns.
+pub(crate) type DrainResponse = Arc<dyn Fn() -> Response<Body> + Send + Sync>;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     /// `0`: no limit.
@@ -53,6 +59,7 @@ pub(crate) async fn serve(
     listener: TcpListener,
     app: Router,
     limits: Limits,
+    drain_response: DrainResponse,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let slots =
@@ -101,8 +108,8 @@ pub(crate) async fn serve(
             socket,
             peer,
             app.clone(),
-            limits.idle_timeout,
-            limits.connect_info,
+            limits,
+            drain_response.clone(),
             closing_rx.clone(),
             deadline_rx.clone(),
         ));
@@ -145,16 +152,22 @@ async fn connection(
     socket: Socket,
     peer: SocketAddr,
     app: Router,
-    idle_timeout: Option<Duration>,
-    connect_info: bool,
+    limits: Limits,
+    drain_response: DrainResponse,
     mut closing: watch::Receiver<bool>,
     deadline: watch::Receiver<bool>,
 ) {
+    let Limits {
+        idle_timeout,
+        connect_info,
+        ..
+    } = limits;
     let activity = Activity::new();
     let service = {
         let activity = activity.clone();
         tower::service_fn(move |req: Request<Incoming>| {
             let app = app.clone();
+            let drain_response = drain_response.clone();
             let busy = activity.start();
             let mut deadline = deadline.clone();
             async move {
@@ -168,7 +181,7 @@ async fn connection(
                         Ok(res) => res,
                         Err(never) => match never {},
                     },
-                    _ = reached(&mut deadline) => unavailable(),
+                    _ = reached(&mut deadline) => unavailable(&drain_response),
                 };
                 // the request stays in flight until its body is written
                 // (an event stream: until it ends)
@@ -343,11 +356,23 @@ impl AsyncWrite for Socket {
     }
 }
 
-fn unavailable() -> Response<Body> {
-    let mut res = Response::new(Body::from("the server is shutting down"));
-    *res.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+/// The drain-deadline response, with `Connection: close` (the connection
+/// is closing whatever the app answered).
+fn unavailable(make: &DrainResponse) -> Response<Body> {
+    let mut res = make();
     res.headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    res
+}
+
+/// The drain-deadline message, for the default response and the
+/// [`crate::ErrorInfo`] the error formatter gets.
+pub(crate) const SHUTTING_DOWN: &str = "the server is shutting down";
+
+/// The default drain-deadline response: `503`, plain text.
+pub(crate) fn plain_unavailable() -> Response<Body> {
+    let mut res = Response::new(Body::from(SHUTTING_DOWN));
+    *res.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
