@@ -76,6 +76,11 @@
 //! A variable is checked even when its builder method was called: a bad
 //! value fails the load regardless.
 //!
+//! [`AxumSlice::parton_names_only`] reads only the `PARTON_*` names (not
+//! `ADDR`, `TRUSTED_PROXIES`, `REDIS_URL`), and
+//! [`AxumSlice::config_checks`]`(false)` contributes no production checks,
+//! for an app that configures the server itself.
+//!
 //! **Production checks** ([`parton_config`], contributed at `LOAD`): a
 //! session cookie that is not `Secure` and trusted proxy blocks that
 //! together cover every address (`0.0.0.0/0`, `::/0`, two `/1`s) are
@@ -178,8 +183,9 @@ use tokio::task::JoinHandle;
 pub use client::{client_address, client_from, forwarded_for, Cidr, CidrError, ClientIp};
 pub use compression::DEFAULT_SKIP as COMPRESSION_SKIP;
 pub use config::{
-    AxumConfig, DEFAULT_ADDR, ENV_ADDR, ENV_ADDR_FALLBACK, ENV_IDLE_TIMEOUT, ENV_MAX_CONNECTIONS,
-    ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK, ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK,
+    AxumConfig, AxumPartonConfig, DEFAULT_ADDR, ENV_ADDR, ENV_ADDR_FALLBACK, ENV_IDLE_TIMEOUT,
+    ENV_MAX_CONNECTIONS, ENV_REDIS_URL, ENV_REDIS_URL_FALLBACK, ENV_TRUSTED_PROXIES,
+    ENV_TRUSTED_PROXIES_FALLBACK,
 };
 pub use error::{default_code, format_errors, ErrorFormatter, ErrorInfo, HttpError};
 pub use extract::{Inject, InjectRejection};
@@ -299,6 +305,8 @@ pub struct AxumSlice<I = Primary> {
     pre_routing: Option<WrapRouter>,
     error_formatter: Option<ErrorFormatter>,
     drain_response: Option<server::DrainResponse>,
+    config_checks: bool,
+    parton_names_only: bool,
     #[cfg(feature = "utoipa")]
     openapi: openapi::OpenApiOptions,
     _instance: PhantomData<fn() -> I>,
@@ -330,7 +338,6 @@ impl AxumSlice {
 
 #[slice(
     name = I::NAME,
-    sections(AxumConfig),
     allow(I::ROUTES, I::LAYERS, I::PRE_ROUTING, I::SERVING)
 )]
 impl<I: AxumInstance> AxumSlice<I> {
@@ -355,19 +362,56 @@ impl<I: AxumInstance> AxumSlice<I> {
             pre_routing: None,
             error_formatter: None,
             drain_response: None,
+            config_checks: true,
+            parton_names_only: false,
             #[cfg(feature = "utoipa")]
             openapi: Default::default(),
             _instance: PhantomData,
         }
     }
 
-    /// Declares this instance's OpenAPI events (`utoipa` feature).
+    /// Declares the config section ([`AxumConfig`], or
+    /// [`AxumPartonConfig`] with [`AxumSlice::parton_names_only`]) and this
+    /// instance's OpenAPI events (`utoipa` feature).
     #[register]
-    fn register_openapi(&self, r: &mut sandwich::Registrar<Self>) {
+    fn register_extra(&self, r: &mut sandwich::Registrar<Self>) {
+        if self.parton_names_only {
+            r.section::<AxumPartonConfig>();
+        } else {
+            r.section::<AxumConfig>();
+        }
         #[cfg(feature = "utoipa")]
         r.allow(I::OPENAPI).allow(I::OPENAPI_DOC);
-        #[cfg(not(feature = "utoipa"))]
-        let _ = r;
+    }
+
+    /// The settings from the environment: the section this slice declared.
+    fn config(&self, loaf: &Loaf) -> Result<AxumConfig, Error> {
+        Ok(if self.parton_names_only {
+            loaf.section::<AxumPartonConfig>()?.0.clone()
+        } else {
+            (*loaf.section::<AxumConfig>()?).clone()
+        })
+    }
+
+    /// Contribute no production checks ([`parton_config::check`]) when
+    /// `on` is `false` (default `true`): for an app that configures the
+    /// server itself and checks its own settings. The slice then installs
+    /// no parton-config enforcer either; it runs only when another slice
+    /// contributes a check or the app calls `parton_config::enforce`.
+    /// Settings that do not parse still fail the load.
+    pub fn config_checks(mut self, on: bool) -> Self {
+        self.config_checks = on;
+        self
+    }
+
+    /// Read only the `PARTON_*` variables ([`AxumPartonConfig`]): the old
+    /// names `ADDR`, `TRUSTED_PROXIES` and `REDIS_URL` are neither read nor
+    /// checked, so an app whose environment uses them for something else
+    /// is not configured (or failed) by them. Default off (they are
+    /// aliases).
+    pub fn parton_names_only(mut self) -> Self {
+        self.parton_names_only = true;
+        self
     }
 
     /// The document [`HTTP_OPENAPI`] starts from (`utoipa` feature): its
@@ -442,6 +486,8 @@ impl<I: AxumInstance> AxumSlice<I> {
             pre_routing: self.pre_routing,
             error_formatter: self.error_formatter,
             drain_response: self.drain_response,
+            config_checks: self.config_checks,
+            parton_names_only: self.parton_names_only,
             #[cfg(feature = "utoipa")]
             openapi: self.openapi,
             _instance: PhantomData,
@@ -906,12 +952,15 @@ impl<I: AxumInstance> AxumSlice<I> {
     /// [`AxumSlice::sessions_from_env`] are a warning.
     #[on(events::LOAD)]
     async fn load(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let config = loaf.section::<AxumConfig>()?;
+        let config = self.config(&loaf)?;
         let from_env = matches!(self.sessions, sessions::Sessions::FromEnv(_));
         if from_env && config.redis_url.is_some() && !cfg!(feature = "redis") {
             return Err(Error::msg(format!(
                 "axum: {ENV_REDIS_URL} is set, but parton-axum was built without the `redis` feature"
             )));
+        }
+        if !self.config_checks {
+            return Ok(());
         }
         // the trusted proxies, and where they came from (named in the checks)
         let (proxies, proxies_from) = match &self.trusted_proxies {
@@ -920,7 +969,11 @@ impl<I: AxumInstance> AxumSlice<I> {
                 config.trusted_proxies.clone().unwrap_or_default(),
                 config::first_set(
                     loaf.env(),
-                    &[ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK],
+                    if self.parton_names_only {
+                        &[ENV_TRUSTED_PROXIES]
+                    } else {
+                        &[ENV_TRUSTED_PROXIES, ENV_TRUSTED_PROXIES_FALLBACK]
+                    },
                 )
                 .map_or(ENV_TRUSTED_PROXIES, |(name, _)| name),
             ),
@@ -967,7 +1020,7 @@ impl<I: AxumInstance> AxumSlice<I> {
 
     #[on(events::INITIALIZE)]
     async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
-        let config = loaf.section::<AxumConfig>()?;
+        let config = self.config(&loaf)?;
         let settings = self.settle(&config).map_err(Error::msg)?;
         *lock(&self.settings) = Some(settings);
         let listener = match &self.bind {
