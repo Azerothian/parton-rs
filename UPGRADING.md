@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [axum-oauth: read-only session deadline, LoginUnavailable, step-up leeway (oauth-review-fixes)](#axum-oauth-read-only-session-deadline-loginunavailable-step-up-leeway-oauth-review-fixes)
 - [axum-oauth: back-channel logout at the end-session endpoint (oauth-end-session-logout)](#axum-oauth-back-channel-logout-at-the-end-session-endpoint-oauth-end-session-logout)
 - [axum-oauth: request context on its events, session allowance, logout signal, step-up hardening (oauth-request-context)](#axum-oauth-request-context-on-its-events-session-allowance-logout-signal-step-up-hardening-oauth-request-context)
 - [sandwich `bbce342`: generic `depends`, health checks, degraded starts, shutdown deadlines (bump-sandwich-bbce342)](#sandwich-bbce342-generic-depends-health-checks-degraded-starts-shutdown-deadlines-bump-sandwich-bbce342)
@@ -29,6 +30,18 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## axum-oauth: read-only session deadline, LoginUnavailable, step-up leeway (oauth-review-fixes)
+
+Pull request: see `main` (branch `oauth-review-fixes`).
+
+**What changed.** Additive: `OAuthSlice::session_deadline(handle)` (a liveness
+check that records no activity), `LoginUnavailable` (an `OAUTH_LOGIN` error that
+answers `503` without ending the provider's session) and
+`OAuthSlice::step_up_leeway(d)` (default: the `leeway`, as before).
+**Who is affected.** Nobody unless they use them. **What to do.** Nothing.
 
 ---
 
