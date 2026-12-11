@@ -471,7 +471,12 @@ async fn callback_inner(
             // a refused login leaves no session at the provider either
             if let Some(rt) = tokens.refresh_token.as_deref() {
                 provider
-                    .backchannel_logout(&config.client_id, config.client_secret.as_deref(), rt)
+                    .backchannel_logout(
+                        &config.client_id,
+                        config.client_secret.as_deref(),
+                        rt,
+                        me.backchannel_end_session,
+                    )
                     .await;
             }
             return Err(OAuthError {
@@ -653,7 +658,12 @@ async fn logout_inner(me: &OAuthSlice, loaf: &Loaf, parts: &Parts) -> Result<Res
     if let (Some(cfg), Some(provider), Some(rt)) = (&config, &provider, refresh_token.as_deref()) {
         if me.refresh_config.is_some_and(|c| c.backchannel_logout) {
             provider
-                .backchannel_logout(&cfg.client_id, cfg.client_secret.as_deref(), rt)
+                .backchannel_logout(
+                    &cfg.client_id,
+                    cfg.client_secret.as_deref(),
+                    rt,
+                    me.backchannel_end_session,
+                )
                 .await;
         }
     }

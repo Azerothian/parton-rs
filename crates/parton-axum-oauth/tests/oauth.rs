@@ -113,6 +113,8 @@ struct Idp {
     refresh_count: Mutex<usize>,
     /// Tokens revoked via `/revoke`.
     revoked_tokens: Mutex<Vec<String>>,
+    /// Refresh tokens whose provider session was ended via a `POST /logout`.
+    ended_sessions: Mutex<Vec<String>>,
     /// Omit `name`/`email` from the ID token (to test UserInfo fallback).
     omit_profile_in_id_token: Mutex<bool>,
     /// Override `sub` returned by `/userinfo`.
@@ -160,6 +162,7 @@ impl Idp {
             access_ttl: Mutex::new(300),
             refresh_count: Mutex::new(0),
             revoked_tokens: Mutex::new(Vec::new()),
+            ended_sessions: Mutex::new(Vec::new()),
             omit_profile_in_id_token: Mutex::new(false),
             userinfo_sub_override: Mutex::new(None),
             discovery_count: Mutex::new(0),
@@ -176,6 +179,7 @@ impl Idp {
             .route("/realms/test/authorize", get(authorize))
             .route("/realms/test/token", post(token))
             .route("/realms/test/revoke", post(revoke))
+            .route("/realms/test/logout", post(end_session))
             .route("/realms/test/userinfo", get(userinfo))
             .with_state(idp.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -228,6 +232,17 @@ async fn revoke(State(idp): State<Arc<Idp>>, Form(f): Form<HashMap<String, Strin
         idp.revoked_tokens.lock().unwrap().push(tok.clone());
     }
     StatusCode::OK
+}
+
+async fn end_session(
+    State(idp): State<Arc<Idp>>,
+    Form(f): Form<HashMap<String, String>>,
+) -> StatusCode {
+    if let Some(tok) = f.get("refresh_token") {
+        idp.refresh_tokens.lock().unwrap().remove(tok);
+        idp.ended_sessions.lock().unwrap().push(tok.clone());
+    }
+    StatusCode::NO_CONTENT
 }
 
 async fn userinfo(State(idp): State<Arc<Idp>>) -> Json<Value> {
@@ -2794,4 +2809,28 @@ async fn a_session_counts_only_where_its_client_is_allowed() {
     );
 
     loaf.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn backchannel_logout_can_end_the_providers_session() {
+    let app = app(|o, a| {
+        with_login(o, a)
+            .refresh_tokens(true)
+            .backchannel_end_session(true)
+    })
+    .await;
+    let (_, done) = app.login("/").await;
+    let cookie = cookie_pairs(&done);
+    let out = app.post_json("/auth/logout", &[("cookie", &cookie)]).await;
+    assert_eq!(out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(app.idp.ended_sessions.lock().unwrap().len(), 1);
+    assert!(app.idp.revoked_tokens.lock().unwrap().is_empty());
+
+    // a refused login ends its provider session the same way
+    app.idp.next.lock().unwrap().sub = "banned".into();
+    let (_, res) = app.login("/").await;
+    assert_eq!(res.status(), 403);
+    assert_eq!(app.idp.ended_sessions.lock().unwrap().len(), 2);
+    assert!(app.idp.revoked_tokens.lock().unwrap().is_empty());
+    app.loaf.shutdown().await.unwrap();
 }
