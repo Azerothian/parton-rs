@@ -10,7 +10,7 @@ use sandwich::Loaf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{OAuthError, OAuthSlice, TokenError, OAUTH_AUTHENTICATE};
+use crate::{AuthContext, OAuthError, OAuthSlice, TokenError, OAUTH_AUTHENTICATE};
 
 /// Where an [`AuthUser`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -340,14 +340,24 @@ async fn authenticate(parts: &mut Parts, loaf: &Loaf) -> Result<Option<AuthUser>
         return Ok(done.clone());
     }
     let slice = loaf.get::<OAuthSlice>().ok_or(AuthRejection::Unavailable)?;
-    let user = match slice.authenticate_parts(parts).await {
-        Ok(Some(user)) => match loaf.execute(OAUTH_AUTHENTICATE, user, ()).await {
-            Ok(user) => Some(user),
-            Err(e) => {
-                tracing::info!(error = %e, "oauth: a slice refused the request");
-                return Err(slice.format_rejection(AuthRejection::Forbidden(e.to_string())));
+    let user = match slice.authenticate_request(parts).await {
+        Ok(Some(found)) => {
+            let cx = AuthContext::new(parts, found.client, found.session);
+            match loaf
+                .execute(OAUTH_AUTHENTICATE, found.user, cx.clone())
+                .await
+            {
+                Ok(user) => {
+                    // what the handlers handed the request's handlers
+                    parts.extensions.extend(cx.take_inserted());
+                    Some(user)
+                }
+                Err(e) => {
+                    tracing::info!(error = %e, "oauth: a slice refused the request");
+                    return Err(slice.format_rejection(AuthRejection::Forbidden(e.to_string())));
+                }
             }
-        },
+        }
         Ok(None) => None,
         Err(rej) => return Err(slice.format_rejection(rej)),
     };

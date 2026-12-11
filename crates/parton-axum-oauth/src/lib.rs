@@ -133,7 +133,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use parton_axum::{AxumInstance, AxumSlice, HttpError, Primary, Session};
 use parton_clock::{Clock, SliceClock};
-use sandwich::{events, slice, Dependency, Error, Event, Loaf, Registrar, ResultExt};
+use sandwich::{events, slice, Dependency, Error, Event, Loaf, Registrar, ResultExt, Signal};
 use serde_json::Value;
 use url::Url;
 
@@ -142,8 +142,8 @@ use provider::{Provider, ProviderRegistry, RefreshError};
 
 pub use config::{OidcConfig, ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_ISSUER, ENV_REDIRECT};
 pub use ext::{
-    BearerVerifier, BoxFuture, ClientConfig, ErrorFormatter, OAuthError, ProviderResolver,
-    SessionBackend, SessionHandle,
+    AuthContext, BearerVerifier, BoxFuture, ClientConfig, ErrorFormatter, OAuthError,
+    ProviderResolver, SessionBackend, SessionHandle,
 };
 pub use provider::{ProviderMetadata, TokenError};
 #[cfg(feature = "ring")]
@@ -274,15 +274,26 @@ pub const NAME: &str = "axum-oauth";
 
 /// Waterfall, after a browser login succeeds and before the session is
 /// created. Handlers can record the user (upsert it in the database), adjust
-/// it (add roles) or refuse the login by returning an error, which answers
-/// `403`.
-pub const OAUTH_LOGIN: Event<AuthUser> = Event::new("axum-oauth:login");
+/// it (add roles), keep values of their own in the session
+/// ([`AuthContext::session`]) or refuse the login by returning an error,
+/// which answers `403` (and, when the provider gave a refresh token, ends the
+/// provider's session too). The [`AuthContext`] is the callback's request,
+/// with the address's client.
+pub const OAUTH_LOGIN: Event<AuthUser, AuthContext> = Event::new("axum-oauth:login");
 
 /// Waterfall, on every authenticated request (both bearer tokens and sessions)
 /// before [`AuthUser`] is returned to handlers. Handlers can run live
-/// authorization checks, enrich the caller, or return an error to refuse the
-/// request (`403`).
-pub const OAUTH_AUTHENTICATE: Event<AuthUser> = Event::new("axum-oauth:authenticate");
+/// authorization checks, enrich the caller (or hand the request's handlers a
+/// value of their own, [`AuthContext::insert`]), or return an error to refuse
+/// the request (`403`). The [`AuthContext`] names the request, the client the
+/// caller was authenticated with and the session.
+pub const OAUTH_AUTHENTICATE: Event<AuthUser, AuthContext> = Event::new("axum-oauth:authenticate");
+
+/// Signal, at `{prefix}/logout`, before the session is deleted: handlers can
+/// end what the session started. Its [`AuthContext`] has the session (still
+/// whole) and the client it is bound to. A handler's error is logged; the
+/// logout goes on.
+pub const OAUTH_LOGOUT: Signal<AuthContext> = Signal::new("axum-oauth:logout");
 
 /// Configuration for server-side token refresh and back-channel logout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,6 +348,7 @@ pub struct OAuthSlice {
     fetch_userinfo: bool,
     role_extractor: Option<RoleExtractor>,
     step_up_acrs: Vec<String>,
+    step_up_failure_returns: bool,
     bearer_verifier: Option<Arc<dyn BearerVerifier>>,
     jwt_bearer_enabled: bool,
     session_backend: Option<Arc<dyn SessionBackend>>,
@@ -371,7 +383,7 @@ impl Mount {
     }
 }
 
-#[slice(name = NAME, allow(OAUTH_LOGIN, OAUTH_AUTHENTICATE))]
+#[slice(name = NAME, allow(OAUTH_LOGIN, OAUTH_AUTHENTICATE, OAUTH_LOGOUT))]
 impl OAuthSlice {
     /// Bearer-token validation for the provider at `issuer` (its discovery
     /// document is `{issuer}/.well-known/openid-configuration`), for the
@@ -424,6 +436,7 @@ impl OAuthSlice {
             fetch_userinfo: false,
             role_extractor: None,
             step_up_acrs: Vec::new(),
+            step_up_failure_returns: false,
             bearer_verifier: None,
             jwt_bearer_enabled: true,
             session_backend: None,
@@ -711,6 +724,17 @@ impl OAuthSlice {
         self
     }
 
+    /// A step-up that does not reach its level (the person gives up at the
+    /// provider, or it comes back at another `acr` or without a fresh
+    /// `auth_time`) goes back to its `return_to` with the session as it was,
+    /// instead of answering `401 login failed`. Off by default. A step-up
+    /// that comes back as another person, or for another session, is refused
+    /// either way.
+    pub fn step_up_failure_returns(mut self, enable: bool) -> Self {
+        self.step_up_failure_returns = enable;
+        self
+    }
+
     /// Install a custom [`BearerVerifier`] invoked before OIDC JWT verification
     /// (for opaque API tokens, API keys, or RFC 7662 introspection).
     pub fn bearer_verifier(mut self, verifier: impl BearerVerifier) -> Self {
@@ -856,9 +880,10 @@ impl OAuthSlice {
         }
         if let (true, Some(session)) = (self.login_enabled(), session) {
             let handle = TowerSessionHandle(session.clone());
-            return self
-                .authenticate_session(&handle, config, Some(provider))
-                .await;
+            return Ok(self
+                .authenticate_session(&handle, std::slice::from_ref(config), Some(provider))
+                .await?
+                .map(|(user, _)| user));
         }
         Ok(None)
     }
@@ -870,6 +895,15 @@ impl OAuthSlice {
         &self,
         parts: &Parts,
     ) -> Result<Option<AuthUser>, AuthRejection> {
+        Ok(self.authenticate_request(parts).await?.map(|a| a.user))
+    }
+
+    /// [`OAuthSlice::authenticate_parts`], with the client and the session
+    /// the user was found with.
+    pub(crate) async fn authenticate_request(
+        &self,
+        parts: &Parts,
+    ) -> Result<Option<Authenticated>, AuthRejection> {
         if let Some(token) = parse_bearer(&parts.headers)? {
             if let Some(alg) = provider::forbidden_algorithm(token) {
                 return Err(AuthRejection::Invalid(TokenError::UnsupportedAlgorithm(
@@ -878,7 +912,11 @@ impl OAuthSlice {
             }
             if let Some(verifier) = &self.bearer_verifier {
                 if let Some(user) = verifier.verify(token, parts).await? {
-                    return Ok(Some(user));
+                    return Ok(Some(Authenticated {
+                        user,
+                        client: None,
+                        session: None,
+                    }));
                 }
             }
             if !self.jwt_bearer_enabled {
@@ -900,7 +938,11 @@ impl OAuthSlice {
                 self.role_extractor.as_ref(),
             )
             .map_err(AuthRejection::Invalid)?;
-            return Ok(Some(user));
+            return Ok(Some(Authenticated {
+                user,
+                client: Some(config),
+                session: None,
+            }));
         }
 
         // For static slices with JWT bearer enabled, preserve 503 if discovery
@@ -925,22 +967,30 @@ impl OAuthSlice {
                             AuthRejection::Unavailable
                         })?;
                 if stored.is_some() {
-                    let config = self.resolve_client(parts).await?;
-                    return self
-                        .authenticate_session(handle.as_ref(), &config, static_provider)
-                        .await;
+                    let own = self.resolve_client(parts).await?;
+                    let allowed = self.session_clients(parts, &own).await?;
+                    let found = self
+                        .authenticate_session(handle.as_ref(), &allowed, static_provider)
+                        .await?;
+                    return Ok(found.map(|(user, client)| Authenticated {
+                        user,
+                        client: Some(client),
+                        session: Some(handle),
+                    }));
                 }
             }
         }
         Ok(None)
     }
 
+    /// The session's user if it is live and bound to one of `allowed`, with
+    /// that client (which refreshes it).
     async fn authenticate_session(
         &self,
         handle: &dyn SessionHandle,
-        config: &ClientConfig,
+        allowed: &[ClientConfig],
         prefetched_provider: Option<Arc<Provider>>,
-    ) -> Result<Option<AuthUser>, AuthRejection> {
+    ) -> Result<Option<(AuthUser, ClientConfig)>, AuthRejection> {
         let Some(mut s) = session_get::<session::SessionUser>(handle, session::USER_KEY)
             .await
             .map_err(|e| {
@@ -952,15 +1002,19 @@ impl OAuthSlice {
         };
 
         // Strict tenant & issuer isolation: a session from one issuer or tenant
-        // must never be accepted at another.
-        if let Some(ref iss) = s.issuer {
-            if iss != config.normalized_issuer() {
-                return Ok(None);
-            }
-        }
-        if s.tenant != config.tenant {
+        // is accepted only where that client is explicitly allowed
+        // (`ProviderResolver::session_clients`, by default the address's own).
+        let Some(config) = allowed
+            .iter()
+            .find(|c| c.binds(s.issuer.as_deref(), s.tenant.as_ref()))
+            .cloned()
+        else {
             return Ok(None);
-        }
+        };
+        let config = &config;
+        // a provider fetched for another client is not this one's
+        let prefetched_provider = prefetched_provider
+            .filter(|p| p.metadata.issuer.trim_end_matches('/') == config.normalized_issuer());
 
         let now = self.now();
         if !self.is_live(&s, now) {
@@ -1049,7 +1103,7 @@ impl OAuthSlice {
                                 );
                                 AuthRejection::Unavailable
                             })?;
-                            return Ok(Some(latest.user));
+                            return Ok(Some((latest.user, config.clone())));
                         }
                         Err(RefreshError::Revoked) => {
                             tracing::info!(
@@ -1070,7 +1124,7 @@ impl OAuthSlice {
         }
 
         self.touch(handle, &mut s, now).await;
-        Ok(Some(s.user))
+        Ok(Some((s.user, config.clone())))
     }
 
     /// Whether `s` is neither past its end nor idle too long.
@@ -1281,6 +1335,20 @@ impl OAuthSlice {
         }
     }
 
+    /// The clients a session may be bound to at this request
+    /// ([`ProviderResolver::session_clients`]; `own` alone without a
+    /// resolver).
+    pub(crate) async fn session_clients(
+        &self,
+        parts: &Parts,
+        own: &ClientConfig,
+    ) -> Result<Vec<ClientConfig>, AuthRejection> {
+        match &self.resolver {
+            Resolver::Dynamic(r) => r.session_clients(parts, own).await,
+            _ => Ok(vec![own.clone()]),
+        }
+    }
+
     /// This request's session handle (the [`SessionBackend`], or the axum
     /// slice's session). See [`request_session`].
     pub async fn resolve_session(
@@ -1419,6 +1487,13 @@ impl OAuthSlice {
         map.insert(key.to_owned(), Arc::downgrade(&lock));
         lock
     }
+}
+
+/// A user [`OAuthSlice::authenticate_request`] found, with how.
+pub(crate) struct Authenticated {
+    pub(crate) user: AuthUser,
+    pub(crate) client: Option<ClientConfig>,
+    pub(crate) session: Option<Arc<dyn SessionHandle>>,
 }
 
 fn parse_bearer(headers: &HeaderMap) -> Result<Option<&str>, AuthRejection> {

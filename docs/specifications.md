@@ -271,7 +271,9 @@ stop taking work before any other slice's `SHUTDOWN`; the tests
 | `HTTP_ROUTES` | `axum:routes` | `Event<Router<Loaf>>` | axum |
 | `HTTP_LAYERS` | `axum:layers` | `Event<Router>` | axum |
 | `HTTP_SERVING` | `axum:serving` | `Signal<SocketAddr>` | axum |
-| `OAUTH_LOGIN` | `axum-oauth:login` | `Event<AuthUser>` | axum-oauth |
+| `OAUTH_LOGIN` | `axum-oauth:login` | `Event<AuthUser, AuthContext>` | axum-oauth |
+| `OAUTH_AUTHENTICATE` | `axum-oauth:authenticate` | `Event<AuthUser, AuthContext>` | axum-oauth |
+| `OAUTH_LOGOUT` | `axum-oauth:logout` | `Signal<AuthContext>` | axum-oauth |
 | `TEMPORAL_CONNECTED` | `temporal:connected` | `Signal` | temporal |
 | `TEMPORAL_WORKER` | `temporal:worker` | `Event<WorkerOptions>` | temporal |
 | `TEMPORAL_WORKERS_STARTED` | `temporal:workers-started` | `Signal<Vec<String>>` | temporal |
@@ -435,15 +437,35 @@ slice's server-side session (or a custom `SessionBackend`). Depends on
 
 ### 5.1 Events
 
-`OAUTH_LOGIN` = `"axum-oauth:login"`: `Event<AuthUser>`, after a browser
-login is verified and before the session is created. A handler can record
-or adjust the user; an error refuses the login with `403 login refused`
-(the error is logged at `info`, not returned).
+Each event's args are an `AuthContext`: the request (`method`, `uri`,
+`headers`, a copy of its `extensions`), the `client` the caller was
+authenticated with (`ClientConfig`; `None` for a `BearerVerifier`'s user)
+and the `session` (`Option<Arc<dyn SessionHandle>>`; `None` for a bearer
+token), with `session_id()` and `tenant()`. `AuthContext::new(parts,
+client, session)` and `AuthContext::detached()` (no request) build one
+outside a request. Its `Debug` shows no header and no secret.
 
-`OAUTH_AUTHENTICATE` = `"axum-oauth:authenticate"`: `Event<AuthUser>`, on
-every authenticated request (bearer or session) before the extractor
-returns the user: live checks or enrichment; an error answers
-`403 forbidden` (the error is logged at `info`, not returned).
+`OAUTH_LOGIN` = `"axum-oauth:login"`: `Event<AuthUser, AuthContext>`, after
+a browser login is verified and before the session is created; the context
+has the address's client and the session being logged in (values a
+handler sets in it survive the id's replacement). A handler can record or
+adjust the user, or keep its own values in the session; an error refuses
+the login with `403 login refused` (the error is logged at `info`, not
+returned) and, when the provider gave a refresh token, revokes it at the
+provider (back-channel), so a refused login leaves no provider session.
+
+`OAUTH_AUTHENTICATE` = `"axum-oauth:authenticate"`: `Event<AuthUser,
+AuthContext>`, on every authenticated request (bearer or session) before
+the extractor returns the user: live checks or enrichment; an error
+answers `403 forbidden` (the error is logged at `info`, not returned).
+`AuthContext::insert(value)` hands the request's handlers a value: it is
+added to the request's extensions once every handler accepted.
+
+`OAUTH_LOGOUT` = `"axum-oauth:logout"`: `Signal<AuthContext>`, at
+`{prefix}/logout` after the preflight check and before the session is
+deleted, when the session has a user; the context has the session (whole)
+and the client it is bound to. A handler's error is logged at `warn`; the
+logout goes on.
 
 ### 5.2 Builder
 
@@ -469,13 +491,14 @@ returns the user: live checks or enrichment; an error answers
 | `.fetch_userinfo(true)` | off | at login, fill missing `name` / `email` / `preferred_username` from `userinfo_endpoint`; its `sub` must match (else `401 login failed`) |
 | `.role_extractor(f)` | `default_roles` | `f(claims, access_claims, client_id) -> Vec<String>` |
 | `.step_up_acrs([..])` | none | serves `GET {prefix}/step-up?acr=&return_to=` for these `acr` values (§5.5) |
+| `.step_up_failure_returns(true)` | off | a step-up the person gave up on at the provider, or that comes back at another `acr` or without a fresh `auth_time`, redirects to its `return_to` with the session unchanged instead of `401 login failed`; another subject or session is refused either way |
 | `.bearer_verifier(v)` | none | a `BearerVerifier` tried before JWT verification: `Ok(Some(user))` accepts, `Ok(None)` falls through, `Err` refuses; **never sees an `HS*` / `none` JWT** (§5.3) |
 | `.disable_jwt_bearer()` | — | only the verifier accepts bearer tokens |
 | `.session_backend(b)` | axum sessions | a `SessionBackend` (`resolve(parts) -> SessionHandle`) instead of the axum slice's tower-sessions; then the axum slice needs no sessions |
 | `.error_formatter(f)` | plain text | renders every rejection and route error from an `OAuthError {status, code, message, www_authenticate}` — the same generic message the default answers (§5.4), never the reason |
 | `.allow_get_logout(true)` | off | also a `GET {prefix}/logout`, which still needs the preflight header (§5.5) |
 | `.disable_me()` | — | no `GET {prefix}/me` |
-| `OAuthSlice::with_resolver(r)` + `.login_path(p)` | — | a `ProviderResolver` gives each request its `ClientConfig {issuer, client_id, client_secret, audiences, redirect_url, scopes, tenant}`; providers are discovered on first use and cached per issuer (256); a session is bound to its issuer and tenant and is never accepted for another |
+| `OAuthSlice::with_resolver(r)` + `.login_path(p)` | — | a `ProviderResolver` gives each request its `ClientConfig {issuer, client_id, client_secret, audiences, redirect_url, scopes, tenant}`; providers are discovered on first use and cached per issuer (256); a session is bound to its issuer and tenant and is accepted only where that client is allowed: `ProviderResolver::session_clients(parts, own)` (default `[own]`, the address's own) decides per request which clients' sessions count; the session is refreshed and logged out with the client it matched, and logins and step-ups always use `resolve`'s |
 
 `verify_token(token)`, `authenticate(headers, session)` and
 `authenticate_parts(parts)` are public, for middleware; `prefix()` returns
@@ -551,10 +574,10 @@ bearer token.
 | Route | When | Behaviour |
 | --- | --- | --- |
 | `GET {prefix}/me` | unless `disable_me` | the caller as a `PublicUser` (`subject, name, email, username, roles, expires_at, auth_time, acr, source`; no `claims`: no raw protocol claims or tokens reach the browser) |
-| `GET {prefix}/login?return_to=` | login on | adds a `Flow {state, nonce, verifier, return_to, created, step_up_acr}` to the pending flows under session key `parton.oauth.flow` (at most 4, so several tabs can log in at once; expired ones dropped; state/nonce 24 random bytes, verifier 32, base64url) and redirects to the authorization endpoint with `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge` (S256), `code_challenge_method=S256` |
+| `GET {prefix}/login?return_to=` (`returnTo` also read) | login on | adds a `Flow {state, nonce, verifier, return_to, created, step_up_acr}` to the pending flows under session key `parton.oauth.flow` (at most 4, so several tabs can log in at once; expired ones dropped; state/nonce 24 random bytes, verifier 32, base64url) and redirects to the authorization endpoint with `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge` (S256), `code_challenge_method=S256` |
 | `GET <redirect path>` | login on | the callback (below) |
-| `GET {prefix}/step-up?acr=&return_to=` | `step_up_acrs` set | `acr` must be listed (else `400`) and the caller signed in for this issuer / tenant (else `401`); a login with `max_age=0` and `acr_values=acr`. Its callback needs the same `sub`, `acr` = the requested one and an `auth_time` not before the flow started (each else `401 login failed`), and updates the session in place (`auth_time`, `acr`, ID token, tokens) |
-| `POST {prefix}/logout` | login on | **`POST` only** (a `GET` is `405`: with `SameSite=Lax` the cookie goes with any site's top-level `GET`, so a link or an image could log users out; `allow_get_logout` adds a `GET` held to the same header rule), and only as `application/json` or with a non-empty `X-Requested-With` / `GraphQL-Require-Preflight` header (`is_preflighted_post`; else `415`, before anything is read or deleted: an HTML form from another site sends neither). Then `session.flush()` (deletes it from the store), the refresh token revoked at the provider (with token refresh and `backchannel_logout`), and where to go next: the provider's end-session URL with `client_id`, `post_logout_redirect_uri` and `id_token_hint` (if `after_logout` and the endpoint exist), else `after_logout`, else `/`; as `200 {"redirect": url}` when the request accepts `application/json` (the page then navigates there: RP-initiated logout), else `303` to it. `end_session(session, headers, location)` / `end_session_with(handle, ..)` is the same, shared with `parton-auth-local` |
+| `GET {prefix}/step-up?acr=&return_to=` | `step_up_acrs` set | `acr` must be listed (else `400`) and the caller signed in for this issuer / tenant (else `401`); a login with `max_age=0` and `acr_values=acr`. Its callback needs the same `sub`, `acr` = the requested one and an `auth_time` not before the flow started (each else `401 login failed`, or with `step_up_failure_returns` a redirect to `return_to` for the `acr`, `auth_time` and provider-`error` cases), then gives the session a **new id** (`cycle_id()`, as at login) and updates it (`auth_time`, `acr`, ID token, tokens) |
+| `POST {prefix}/logout` | login on | **`POST` only** (a `GET` is `405`: with `SameSite=Lax` the cookie goes with any site's top-level `GET`, so a link or an image could log users out; `allow_get_logout` adds a `GET` held to the same header rule), and only as `application/json` or with a non-empty `X-Requested-With` / `GraphQL-Require-Preflight` header (`is_preflighted_post`; else `415`, before anything is read or deleted: an HTML form from another site sends neither). Then `OAUTH_LOGOUT` (when the session has a user), `session.flush()` (deletes it from the store), the refresh token revoked at the provider (with token refresh and `backchannel_logout`), both at the provider of the client the session is bound to (`session_clients`, else the address's), and where to go next: the provider's end-session URL with `client_id`, `post_logout_redirect_uri` and `id_token_hint` (if `after_logout` and the endpoint exist), else `after_logout`, else `/`; as `200 {"redirect": url}` when the request accepts `application/json` (the page then navigates there: RP-initiated logout), else `303` to it. `end_session(session, headers, location)` / `end_session_with(handle, ..)` is the same, shared with `parton-auth-local` |
 
 `return_to` is accepted only if it is `/`, or `/` followed by a character
 that is neither `/` nor `\`, made of printable ASCII only (no space, tab,

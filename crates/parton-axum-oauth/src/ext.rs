@@ -3,10 +3,10 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::http::{Extensions, HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use parton_axum::tower_sessions::cookie::time::OffsetDateTime;
 use parton_axum::{Expiry, Session};
@@ -90,15 +90,136 @@ impl ClientConfig {
     pub(crate) fn normalized_issuer(&self) -> &str {
         self.issuer.trim_end_matches('/')
     }
+
+    /// Whether a session stored with `issuer` and `tenant` was logged in at
+    /// this client (no issuer: a local login, bound to the tenant only).
+    pub(crate) fn binds(&self, issuer: Option<&str>, tenant: Option<&String>) -> bool {
+        issuer.is_none_or(|i| i == self.normalized_issuer()) && tenant == self.tenant.as_ref()
+    }
 }
 
 /// Resolves which OpenID provider and client handle an incoming HTTP request
 /// (for multi-tenant / multi-realm deployments).
 pub trait ProviderResolver: Send + Sync + 'static {
+    /// The address's own client: the one a login, a step-up and a bearer JWT
+    /// at this request use.
     fn resolve<'a>(
         &'a self,
         parts: &'a Parts,
     ) -> BoxFuture<'a, Result<ClientConfig, AuthRejection>>;
+
+    /// The clients a session may be bound to at this request, decided per
+    /// request. A session logged in at one of them (same issuer and tenant)
+    /// is accepted here, and refreshed and logged out with that client; any
+    /// other is not a session here. Logins and step-ups still go to
+    /// [`ProviderResolver::resolve`]'s client.
+    ///
+    /// The default is `own` alone (the address's client): sessions are bound
+    /// to the issuer and tenant they logged in at. Return more only to let a
+    /// session from elsewhere in deliberately (an operator's session at a
+    /// tenant's address, say), and check what it may do there in
+    /// [`crate::OAUTH_AUTHENTICATE`], whose [`AuthContext::client`] is the
+    /// client the session was matched to.
+    fn session_clients<'a>(
+        &'a self,
+        parts: &'a Parts,
+        own: &'a ClientConfig,
+    ) -> BoxFuture<'a, Result<Vec<ClientConfig>, AuthRejection>> {
+        let _ = parts;
+        Box::pin(async move { Ok(vec![own.clone()]) })
+    }
+}
+
+/// The request an [`crate::OAUTH_LOGIN`], [`crate::OAUTH_AUTHENTICATE`] or
+/// [`crate::OAUTH_LOGOUT`] handler is run for (owned: an event's args live as
+/// long as its handlers).
+#[derive(Clone)]
+pub struct AuthContext {
+    /// The request's method.
+    pub method: Method,
+    /// The request's URI (as routed: after any pre-routing rewrite).
+    pub uri: Uri,
+    /// The request's headers.
+    pub headers: HeaderMap,
+    /// A copy of the request's extensions (connection info, what earlier
+    /// layers inserted).
+    pub extensions: Extensions,
+    /// The client the caller was authenticated with: the address's at a
+    /// login, the one a session was matched to
+    /// ([`ProviderResolver::session_clients`]), the address's for a bearer
+    /// JWT; `None` for a [`crate::BearerVerifier`]'s user.
+    pub client: Option<ClientConfig>,
+    /// The session the caller came with (`None` for a bearer token). At a
+    /// login it is the session being logged in: values a handler sets in it
+    /// are kept when its id is replaced.
+    pub session: Option<Arc<dyn SessionHandle>>,
+    out: Arc<Mutex<Extensions>>,
+}
+
+impl AuthContext {
+    /// The context of the request `parts`, authenticated with `client` and
+    /// `session`.
+    pub fn new(
+        parts: &Parts,
+        client: Option<ClientConfig>,
+        session: Option<Arc<dyn SessionHandle>>,
+    ) -> Self {
+        AuthContext {
+            method: parts.method.clone(),
+            uri: parts.uri.clone(),
+            headers: parts.headers.clone(),
+            extensions: parts.extensions.clone(),
+            client,
+            session,
+            out: Arc::new(Mutex::new(Extensions::new())),
+        }
+    }
+
+    /// A context with no request behind it (`GET /`, no headers, no client,
+    /// no session): for running the events outside a request, in tests or a
+    /// provisioning job.
+    pub fn detached() -> Self {
+        let (parts, ()) = axum::http::Request::new(()).into_parts();
+        AuthContext::new(&parts, None, None)
+    }
+
+    /// The session's id, if there is a session ([`SessionHandle::id`]).
+    pub fn session_id(&self) -> Option<String> {
+        self.session.as_ref().and_then(|s| s.id())
+    }
+
+    /// The tenant of [`AuthContext::client`].
+    pub fn tenant(&self) -> Option<&str> {
+        self.client.as_ref().and_then(|c| c.tenant.as_deref())
+    }
+
+    /// Give the request's handlers `value`: after [`crate::OAUTH_AUTHENTICATE`]
+    /// it is inserted into the request's extensions (an `Extension<T>`
+    /// extractor, or `parts.extensions.get::<T>()`). What a refused request's
+    /// handlers inserted is dropped.
+    pub fn insert<T: Clone + Send + Sync + 'static>(&self, value: T) {
+        self.out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(value);
+    }
+
+    pub(crate) fn take_inserted(&self) -> Extensions {
+        std::mem::take(&mut *self.out.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl std::fmt::Debug for AuthContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // no headers (cookies, tokens) and no client secret
+        f.debug_struct("AuthContext")
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            .field("issuer", &self.client.as_ref().map(|c| c.issuer.as_str()))
+            .field("tenant", &self.tenant())
+            .field("session", &self.session.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Verifies `Authorization: Bearer <token>` credentials before (or instead of)

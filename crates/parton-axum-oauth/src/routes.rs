@@ -16,10 +16,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::ext::{session_get, session_set, ClientConfig, SessionHandle, TowerSessionHandle};
+use crate::ext::{
+    session_get, session_set, AuthContext, ClientConfig, SessionHandle, TowerSessionHandle,
+};
 use crate::provider::apply_client_auth;
 use crate::session::{self, Flow, PendingFlows, SessionTokens, SessionUser, FLOW_KEY, USER_KEY};
-use crate::{AuthSource, AuthUser, OAuthError, OAuthSlice, PublicUser, OAUTH_LOGIN};
+use crate::{AuthSource, AuthUser, OAuthError, OAuthSlice, PublicUser, OAUTH_LOGIN, OAUTH_LOGOUT};
 
 /// A login or step-up flow must come back from the provider within 10 minutes.
 const FLOW_TTL: u64 = 600;
@@ -42,10 +44,10 @@ pub(crate) fn add(me: Arc<OAuthSlice>, r: Router<Loaf>) -> Router<Loaf> {
     // `allow_get_logout` adds a GET that still needs a preflight header
     let logout_handler = if me.allow_get_logout {
         let logout_get_me = me.clone();
-        post(move |parts: Parts| logout(logout_me.clone(), parts))
-            .get(move |parts: Parts| logout(logout_get_me.clone(), parts))
+        post(move |loaf: State<Loaf>, parts: Parts| logout(logout_me.clone(), loaf, parts))
+            .get(move |loaf: State<Loaf>, parts: Parts| logout(logout_get_me.clone(), loaf, parts))
     } else {
-        post(move |parts: Parts| logout(logout_me.clone(), parts))
+        post(move |loaf: State<Loaf>, parts: Parts| logout(logout_me.clone(), loaf, parts))
     };
     let mut r = r
         .route(
@@ -78,12 +80,14 @@ async fn current_user(user: AuthUser) -> Json<PublicUser> {
 
 #[derive(Deserialize)]
 struct LoginParams {
+    #[serde(alias = "returnTo")]
     return_to: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct StepUpParams {
     acr: String,
+    #[serde(alias = "returnTo")]
     return_to: Option<String>,
 }
 
@@ -268,8 +272,10 @@ async fn callback_inner(
         ));
     }
     if let Some(error) = q.error {
+        let mut taken = None;
         if let Some(st) = q.state.as_deref() {
-            if pending.take_by_state(st).is_some() && !pending.flows.is_empty() {
+            taken = pending.take_by_state(st);
+            if taken.is_some() && !pending.flows.is_empty() {
                 session_set(session.as_ref(), FLOW_KEY, &pending)
                     .await
                     .map_err(store_error)?;
@@ -282,6 +288,13 @@ async fn callback_inner(
         // the provider's reason is logged, never echoed: it is the
         // provider's (or a forged callback's) text, not ours to show
         tracing::info!(error = %error, "oauth: the provider refused the login");
+        // a step-up the person gave up on: back to where they were, the
+        // session as it was
+        if let Some(flow) = taken.filter(|f| f.step_up_acr.is_some()) {
+            if me.step_up_failure_returns && me.now().saturating_sub(flow.created) <= FLOW_TTL {
+                return Ok(step_up_not_reached(&session, &flow.return_to));
+            }
+        }
         return Err(OAuthError {
             status: StatusCode::UNAUTHORIZED,
             code: "login_failed",
@@ -373,16 +386,24 @@ async fn callback_inner(
             return Err(login_failed("step-up tenant does not match the session"));
         }
         let actual_acr = claims.get("acr").and_then(Value::as_str);
-        if actual_acr != Some(expected_acr) {
-            return Err(login_failed("step-up did not reach the requested acr"));
+        let auth_time = claims.get("auth_time").and_then(Value::as_u64);
+        let failure = if actual_acr != Some(expected_acr) {
+            Some("step-up did not reach the requested acr")
+        } else if auth_time.is_none() {
+            Some("step-up ID token has no `auth_time`")
+        } else if auth_time.is_some_and(|t| t.saturating_add(leeway) < flow.created) {
+            Some("step-up `auth_time` is not fresh")
+        } else {
+            None
+        };
+        if let Some(why) = failure {
+            if me.step_up_failure_returns {
+                tracing::info!(reason = why, "oauth: step-up not reached");
+                return Ok(step_up_not_reached(&session, &flow.return_to));
+            }
+            return Err(login_failed(why));
         }
-        let auth_time = claims
-            .get("auth_time")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| login_failed("step-up ID token has no `auth_time`"))?;
-        if auth_time.saturating_add(leeway) < flow.created {
-            return Err(login_failed("step-up `auth_time` is not fresh"));
-        }
+        let auth_time = auth_time.unwrap_or_default();
         existing.user.auth_time = Some(auth_time);
         existing.user.acr = Some(expected_acr.to_owned());
         existing.id_token = Some(id_token);
@@ -398,6 +419,9 @@ async fn callback_inner(
                 });
             }
         }
+        // a new session id after the step-up, as at login: an id seen
+        // before it never carries the stronger authentication
+        session.cycle_id().await.map_err(store_error)?;
         session_set(session.as_ref(), USER_KEY, &existing)
             .await
             .map_err(store_error)?;
@@ -439,15 +463,25 @@ async fn callback_inner(
     let expires = now + me.session_ttl.as_secs();
     user.expires_at = Some(expires);
 
-    let user = loaf.execute(OAUTH_LOGIN, user, ()).await.map_err(|e| {
-        tracing::info!(error = %e, "oauth: a slice refused the login");
-        OAuthError {
-            status: StatusCode::FORBIDDEN,
-            code: "login_refused",
-            message: "login refused".into(),
-            www_authenticate: None,
+    let cx = AuthContext::new(parts, Some(config.clone()), Some(session.clone()));
+    let user = match loaf.execute(OAUTH_LOGIN, user, cx).await {
+        Ok(user) => user,
+        Err(e) => {
+            tracing::info!(error = %e, "oauth: a slice refused the login");
+            // a refused login leaves no session at the provider either
+            if let Some(rt) = tokens.refresh_token.as_deref() {
+                provider
+                    .backchannel_logout(&config.client_id, config.client_secret.as_deref(), rt)
+                    .await;
+            }
+            return Err(OAuthError {
+                status: StatusCode::FORBIDDEN,
+                code: "login_refused",
+                message: "login refused".into(),
+                www_authenticate: None,
+            });
         }
-    })?;
+    };
 
     let session_tokens = if me.refresh_config.is_some() {
         tokens.access_token.map(|access_token| SessionTokens {
@@ -534,19 +568,19 @@ async fn exchange_code(
     })
 }
 
-async fn logout(me: Arc<OAuthSlice>, parts: Parts) -> Response {
+async fn logout(me: Arc<OAuthSlice>, State(loaf): State<Loaf>, parts: Parts) -> Response {
     // checked before anything is read or flushed: a forged request changes
     // nothing
     if !is_preflighted_post(&parts.headers) {
         return me.format_route_error(not_preflighted());
     }
-    match logout_inner(&me, &parts).await {
+    match logout_inner(&me, &loaf, &parts).await {
         Ok(res) => res,
         Err(err) => me.format_route_error(err),
     }
 }
 
-async fn logout_inner(me: &OAuthSlice, parts: &Parts) -> Result<Response, OAuthError> {
+async fn logout_inner(me: &OAuthSlice, loaf: &Loaf, parts: &Parts) -> Result<Response, OAuthError> {
     let session = require_session(me, parts).await?;
     let stored = session_get::<SessionUser>(session.as_ref(), USER_KEY)
         .await
@@ -558,7 +592,32 @@ async fn logout_inner(me: &OAuthSlice, parts: &Parts) -> Result<Response, OAuthE
         .and_then(|s| s.tokens.as_ref())
         .and_then(|t| t.refresh_token.clone());
 
-    let config = me.resolve_client(parts).await.ok();
+    // the client the session is bound to (an allowed one, else the
+    // address's): its provider ends it
+    let config = match me.resolve_client(parts).await {
+        Ok(own) => {
+            let bound = match &stored {
+                Some(s) => me
+                    .session_clients(parts, &own)
+                    .await
+                    .ok()
+                    .and_then(|allowed| {
+                        allowed
+                            .into_iter()
+                            .find(|c| c.binds(s.issuer.as_deref(), s.tenant.as_ref()))
+                    }),
+                None => None,
+            };
+            Some(bound.unwrap_or(own))
+        }
+        Err(_) => None,
+    };
+    if stored.is_some() {
+        let cx = AuthContext::new(parts, config.clone(), Some(session.clone()));
+        if let Err(e) = loaf.emit(OAUTH_LOGOUT, cx).await {
+            tracing::warn!(error = %e, "oauth: a logout handler failed");
+        }
+    }
     let provider = match &config {
         Some(cfg) => me.ensure_provider(cfg, false).await.ok(),
         None => None,
@@ -669,6 +728,14 @@ fn logged_out(session: &dyn SessionHandle, headers: &HeaderMap, location: &str) 
     } else {
         Redirect::to(location).into_response()
     };
+    session.apply_to_response(&mut res);
+    res
+}
+
+/// A step-up that did not reach its level: back to `return_to`, the session
+/// as it was.
+fn step_up_not_reached(session: &Arc<dyn SessionHandle>, return_to: &str) -> Response {
+    let mut res = Redirect::to(return_to).into_response();
     session.apply_to_response(&mut res);
     res
 }
