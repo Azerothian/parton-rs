@@ -161,10 +161,18 @@ fn register_process(_registry: &Registry) -> Result<(), Error> {
 }
 
 async fn serve(Inject(m): Inject<Metrics>) -> Response {
-    match TextEncoder::new().encode_to_string(&m.gather()) {
-        Ok(body) => ([(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)], body).into_response(),
-        Err(e) => {
+    // ProcessCollector on Linux performs synchronous `/proc` reads; offload
+    // gathering + text encoding to the blocking pool so Tokio workers stay free.
+    let encoded =
+        tokio::task::spawn_blocking(move || TextEncoder::new().encode_to_string(&m.gather())).await;
+    match encoded {
+        Ok(Ok(body)) => ([(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)], body).into_response(),
+        Ok(Err(e)) => {
             tracing::error!(error = %e, "metrics: could not encode the registry");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "metrics: encoding task failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

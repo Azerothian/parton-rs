@@ -33,7 +33,7 @@ use parton_data::{BoxFuture, RoleResolver};
 use parton_sea_orm::SeaOrmSlice;
 use sandwich::{slice, Error, Loaf};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ConnectionTrait, EntityTrait, Set};
+use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect, Set};
 
 use crate::client::{Consistency, Subject, Update};
 use crate::model::{AuthzSchema, Definition};
@@ -117,11 +117,13 @@ pub async fn record_role_writes<C: ConnectionTrait>(
 /// The token [`record_role_writes`] recorded for `user`. `Err` when the
 /// table cannot be read.
 pub async fn role_token<C: ConnectionTrait>(db: &C, user: i64) -> Result<Option<String>, Error> {
-    Ok(authz_role_token::Entity::find_by_id(user.to_string())
+    authz_role_token::Entity::find_by_id(user.to_string())
+        .select_only()
+        .column(authz_role_token::Column::Token)
+        .into_tuple::<String>()
         .one(db)
         .await
-        .map_err(Error::handler)?
-        .map(|r| r.token))
+        .map_err(Error::handler)
 }
 
 /// Resolves a user's role on a site from SpiceDB role membership.
@@ -199,9 +201,10 @@ impl RoleResolver for SpiceDbRoles {
                 .lookup_resources("site_role", "member", &Subject::user(user.id), consistency)
                 .await
                 .map_err(Error::handler)?;
+            let held_ids: Vec<i64> = held.iter().filter_map(|h| h.parse::<i64>().ok()).collect();
             Ok(candidates
                 .iter()
-                .find(|(sr, _)| held.iter().any(|h| h == &sr.to_string()))
+                .find(|(sr, _)| held_ids.contains(sr))
                 .map(|(_, role)| *role))
         })
     }

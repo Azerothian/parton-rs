@@ -12,7 +12,7 @@ use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
 use crate::entities::email;
-use crate::{deliver, fail, start, DeliveryError, DEFAULT_ATTEMPTS};
+use crate::{deliver, fail, DeliveryError, DEFAULT_ATTEMPTS};
 
 /// [`crate::workflows::SendEmailWorkflow`]'s input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,9 +117,10 @@ impl EmailActivities {
     ) -> Result<usize, ActivityError> {
         let db = self.db()?;
         let before = Utc::now() - chrono::Duration::minutes(1);
-        let ids: Vec<i32> = email::Entity::find()
+        let rows: Vec<(i32, Option<chrono::DateTime<Utc>>)> = email::Entity::find()
             .select_only()
             .column(email::Column::Id)
+            .column(email::Column::Schedule)
             .filter(email::Column::Sent.eq(false))
             .filter(email::Column::Failed.eq(false))
             .filter(email::Column::CreatedAt.lt(before))
@@ -129,9 +130,37 @@ impl EmailActivities {
             .all(&db)
             .await
             .map_err(transient)?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let client = parton_temporal::TemporalSlice::client_from_loaf(&self.loaf)
+            .map_err(|_| transient("Temporal is not available"))?;
+        let (wf_queue, queue, attempts) = crate::workflow_params(&self.loaf);
+        use futures::stream::{self, StreamExt};
+        let results: Vec<(i32, Result<bool, sandwich::Error>)> = stream::iter(rows)
+            .map(|(id, schedule)| {
+                let client = &client;
+                let wf_queue = wf_queue.as_str();
+                let queue = queue.as_str();
+                async move {
+                    let res = crate::start_with_params(
+                        client,
+                        wf_queue,
+                        queue,
+                        attempts,
+                        id.into(),
+                        schedule.map(|s| s.timestamp_millis()),
+                    )
+                    .await;
+                    (id, res)
+                }
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
         let mut n = 0;
-        for id in ids {
-            match start(&self.loaf, id.into()).await {
+        for (id, res) in results {
+            match res {
                 Ok(true) => n += 1,
                 Ok(false) => return Err(transient("Temporal is not available")),
                 Err(e) => tracing::warn!(email = id, error = %e, "email: sweep could not start it"),

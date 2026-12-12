@@ -1,8 +1,20 @@
 import { Kind, parse, print, type DocumentNode } from "graphql";
 
 const cache = new Map<string, DocumentNode>();
+const staticTemplates = new WeakMap<TemplateStringsArray, DocumentNode>();
+const printedDocs = new WeakMap<DocumentNode, string>();
 /** keeps the cache from growing without end (documents built at run time) */
 const CACHE_LIMIT = 1000;
+
+/** Print a GraphQL document, cached per `DocumentNode` identity. */
+export function printDoc(doc: DocumentNode): string {
+  let text = printedDocs.get(doc);
+  if (text === undefined) {
+    text = print(doc);
+    printedDocs.set(doc, text);
+  }
+  return text;
+}
 
 const isDocument = (v: unknown): v is DocumentNode =>
   !!v &&
@@ -24,6 +36,10 @@ export function gql(
   let text: string;
   if (typeof strings === "string") {
     text = strings;
+  } else if (values.length === 0) {
+    const fast = staticTemplates.get(strings);
+    if (fast) return fast;
+    text = strings[0] ?? "";
   } else {
     const fragments = new Map<string, string>();
     text = strings.reduce((out, s, i) => {
@@ -31,9 +47,13 @@ export function gql(
       const v = values[i];
       if (isDocument(v)) {
         for (const d of v.definitions) {
-          const name =
-            d.kind === Kind.FRAGMENT_DEFINITION ? d.name.value : print(d);
-          if (!fragments.has(name)) fragments.set(name, print(d));
+          if (d.kind === Kind.FRAGMENT_DEFINITION) {
+            const name = d.name.value;
+            if (!fragments.has(name)) fragments.set(name, print(d));
+          } else {
+            const printed = print(d);
+            if (!fragments.has(printed)) fragments.set(printed, printed);
+          }
         }
         return out + s;
       }
@@ -42,10 +62,17 @@ export function gql(
     if (fragments.size > 0) text += "\n" + [...fragments.values()].join("\n");
   }
   let doc = cache.get(text);
-  if (!doc) {
+  if (doc) {
+    // Refresh recency (true LRU) so hot documents are not evicted first.
+    cache.delete(text);
+    cache.set(text, doc);
+  } else {
     doc = parse(text);
     if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
     cache.set(text, doc);
+  }
+  if (typeof strings !== "string" && values.length === 0) {
+    staticTemplates.set(strings, doc);
   }
   return doc;
 }

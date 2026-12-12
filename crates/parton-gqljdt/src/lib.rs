@@ -19,8 +19,9 @@
 //! graphql-jtd falls back to anyway, but without logging an error for each.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
+use axum::body::Bytes;
 use axum::extract::Path;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -39,13 +40,13 @@ pub const PATH: &str = "/gqljdt.api";
 #[derive(Clone)]
 struct Doc {
     content_type: &'static str,
-    body: Arc<Vec<u8>>,
+    body: Bytes,
 }
 
 /// The slice. See the [crate docs](crate).
 pub struct GqljdtSlice {
     cbor: bool,
-    docs: Mutex<HashMap<String, Doc>>,
+    docs: RwLock<HashMap<String, Doc>>,
     follow: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -88,7 +89,7 @@ impl GqljdtSlice {
     pub fn new() -> Self {
         GqljdtSlice {
             cbor: true,
-            docs: Mutex::new(HashMap::new()),
+            docs: RwLock::new(HashMap::new()),
             follow: Mutex::new(None),
         }
     }
@@ -110,8 +111,16 @@ impl GqljdtSlice {
         let task = tokio::spawn(async move {
             while rebuilt.changed().await.is_ok() {
                 let Some(me) = me.upgrade() else { return };
-                if let Err(e) = me.build(&gqlize) {
-                    tracing::error!(error = %e, "gqljdt: rebuilding the documents failed");
+                let g = gqlize.clone();
+                let res = tokio::task::spawn_blocking(move || me.build(&g)).await;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::error!(error = %e, "gqljdt: rebuilding the documents failed");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "gqljdt: rebuild task failed");
+                    }
                 }
             }
         });
@@ -151,17 +160,17 @@ impl GqljdtSlice {
                 ciborium::into_writer(&value, &mut buf).map_err(Error::handler)?;
                 Doc {
                     content_type: "application/cbor",
-                    body: Arc::new(buf),
+                    body: Bytes::from(buf),
                 }
             } else {
                 Doc {
                     content_type: "application/json",
-                    body: Arc::new(value.to_string().into_bytes()),
+                    body: Bytes::from(value.to_string().into_bytes()),
                 }
             };
             docs.insert(key, doc);
         }
-        *self.docs.lock().unwrap_or_else(|e| e.into_inner()) = docs;
+        *self.docs.write().unwrap_or_else(|e| e.into_inner()) = docs;
         Ok(())
     }
 }
@@ -190,12 +199,12 @@ async fn document(
     }
     let doc = slice
         .docs
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&mine)
         .cloned();
     match doc {
-        Some(d) => ([(header::CONTENT_TYPE, d.content_type)], d.body.to_vec()).into_response(),
+        Some(d) => ([(header::CONTENT_TYPE, d.content_type)], d.body).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }

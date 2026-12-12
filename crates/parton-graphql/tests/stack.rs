@@ -972,7 +972,8 @@ const SLOW_CONFIG_HOOKS: &str = r#"
 CREATE SEQUENCE IF NOT EXISTS test_write_entered;
 CREATE SEQUENCE IF NOT EXISTS test_fence_reached;
 CREATE SEQUENCE IF NOT EXISTS test_fence_taken;
-CREATE OR REPLACE FUNCTION test_slow_config_write() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION test_slow_config_write() RETURNS trigger LANGUAGE plpgsql
+  SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
   IF NEW.kind LIKE 'slow-write-%' THEN
     PERFORM nextval('test_write_entered');

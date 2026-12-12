@@ -57,13 +57,17 @@ impl Predicate for SkipTypes {
     where
         B: axum::body::HttpBody,
     {
-        let ct = response
+        let Some(ct) = response
             .headers()
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        !self.0.iter().any(|s| ct.starts_with(s.as_str()))
+        else {
+            return true;
+        };
+        let ct = ct.trim().as_bytes();
+        !self.0.iter().any(|s| {
+            let prefix = s.as_bytes();
+            ct.len() >= prefix.len() && ct[..prefix.len()].eq_ignore_ascii_case(prefix)
+        })
     }
 }

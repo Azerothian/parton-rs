@@ -654,7 +654,10 @@ impl Authz {
                     if attempt >= self.options.retries {
                         return Err(e);
                     }
-                    let wait = Duration::from_millis(100u64 << attempt.min(6));
+                    let base_ms = 100u64 << attempt.min(6);
+                    // Add +/-25% jitter using monotonic nanos to avoid retry storms.
+                    let jitter = (parton_shared::now_nanos() as u64) % (base_ms / 2 + 1);
+                    let wait = Duration::from_millis((base_ms * 3 / 4) + jitter);
                     tracing::debug!(error = %e, ?wait, "spicedb: {what} failed; retrying");
                     attempt += 1;
                     tokio::time::sleep(wait).await;

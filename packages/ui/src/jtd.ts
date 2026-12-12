@@ -252,6 +252,22 @@ export function cleanDocument(
         }
         const field = parent.p?.[name];
         if (!field) return null;
+        const target = resolve(schema, field);
+        let selectionSet: SelectionSetNode | undefined;
+        let childUsed: Set<string> | undefined;
+        if (s.selectionSet) {
+          // a selection on a scalar (such as `getPage`'s JSON) asks for all of it
+          if (target && !isLeaf(target)) {
+            childUsed = new Set<string>();
+            const cleaned = cleanSelectionSet(
+              s.selectionSet,
+              target,
+              childUsed,
+            );
+            if (!cleaned) return null;
+            selectionSet = cleaned;
+          }
+        }
         const args: ArgumentNode[] = [];
         for (const a of s.arguments ?? []) {
           const argType = field.args?.[a.name.value];
@@ -259,25 +275,13 @@ export function cleanDocument(
           const value = cleanValueNode(a.value, argType, used);
           if (value) args.push({ ...a, value });
         }
-        const target = resolve(schema, field);
+        if (childUsed) {
+          for (const v of childUsed) used.add(v);
+        }
+        markDirectives(s.directives, used);
         if (!s.selectionSet) {
-          markDirectives(s.directives, used);
           return { ...s, arguments: args };
         }
-        // a selection on a scalar (such as `getPage`'s JSON) asks for all of it
-        if (!target || isLeaf(target)) {
-          markDirectives(s.directives, used);
-          return { ...s, arguments: args, selectionSet: undefined };
-        }
-        const childUsed = new Set<string>();
-        const selectionSet = cleanSelectionSet(
-          s.selectionSet,
-          target,
-          childUsed,
-        );
-        if (!selectionSet) return null;
-        for (const v of childUsed) used.add(v);
-        markDirectives(s.directives, used);
         return { ...s, arguments: args, selectionSet };
       }
       case Kind.INLINE_FRAGMENT: {
@@ -427,6 +431,23 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   );
 }
 
+const enumSets = new WeakMap<JtdMin, Set<string>>();
+function enumSet(def: JtdMin): Set<string> {
+  let set = enumSets.get(def);
+  if (!set) {
+    set = new Set(def.em);
+    enumSets.set(def, set);
+  }
+  return set;
+}
+
+/** True when `type` is a non-list scalar that `cleanValue` never modifies or strips. */
+function isPassThroughType(type: JtdMin, schema: JtdMinRoot): boolean {
+  if (type.el) return false;
+  const def = resolve(schema, type);
+  return !def || (!def.el && !def.em && !def.p);
+}
+
 /** Fits one value to its type: unknown input fields and enum values go. */
 export function cleanValue(
   value: unknown,
@@ -436,25 +457,40 @@ export function cleanValue(
   if (value === null || value === undefined) return value;
   if (type.el) {
     if (Array.isArray(value)) {
-      return value
-        .map((v) => cleanValue(v, type.el as JtdMin, schema))
-        .filter((v) => v !== undefined);
+      const elemType = type.el;
+      if (isPassThroughType(elemType, schema)) {
+        // Plain scalar list: only drop `undefined` entries if any exist.
+        let hasUndef = false;
+        for (let i = 0; i < value.length; i++) {
+          if (value[i] === undefined) {
+            hasUndef = true;
+            break;
+          }
+        }
+        return hasUndef ? value.filter((v) => v !== undefined) : value;
+      }
+      const out: unknown[] = [];
+      for (let i = 0; i < value.length; i++) {
+        const cleaned = cleanValue(value[i], elemType, schema);
+        if (cleaned !== undefined) out.push(cleaned);
+      }
+      return out;
     }
     return cleanValue(value, type.el, schema);
   }
   const def = resolve(schema, type);
   if (!def) return value;
   if (def.em) {
-    return typeof value === "string" && def.em.includes(value)
+    return typeof value === "string" && enumSet(def).has(value)
       ? value
       : undefined;
   }
   if (def.p && isPlainObject(value)) {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
+    for (const k of Object.keys(value)) {
       const ft = def.p[k];
       if (!ft) continue;
-      const cleaned = cleanValue(v, ft, schema);
+      const cleaned = cleanValue(value[k], ft, schema);
       if (cleaned !== undefined) out[k] = cleaned;
     }
     return out;

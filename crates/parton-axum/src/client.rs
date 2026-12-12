@@ -170,17 +170,17 @@ pub fn client_from(trusted: &[Cidr], peer: IpAddr, forwarded: &[&str]) -> String
     if !is_trusted(peer) {
         return peer.to_canonical().to_string();
     }
-    let mut leftmost = None;
+    let mut leftmost: Option<IpAddr> = None;
     for entry in forwarded.iter().rev() {
         match entry.parse::<IpAddr>() {
-            Ok(ip) if is_trusted(ip) => leftmost = Some(ip.to_canonical().to_string()),
+            Ok(ip) if is_trusted(ip) => leftmost = Some(ip),
             Ok(ip) => return ip.to_canonical().to_string(),
             // not an address: what the last trusted proxy was reached from
             // is unknown; the entry stands for it
-            Err(_) => return entry.to_string(),
+            Err(_) => return (*entry).to_string(),
         }
     }
-    leftmost.unwrap_or_else(|| peer.to_canonical().to_string())
+    leftmost.unwrap_or(peer).to_canonical().to_string()
 }
 
 /// [`client_from`] for a request: `peer` is the connection's
@@ -190,12 +190,43 @@ pub fn client_address(trusted: &[Cidr], peer: Option<SocketAddr>, headers: &Head
     let Some(peer) = peer else {
         return "unknown".into();
     };
-    if trusted.is_empty() {
-        return peer.ip().to_canonical().to_string();
+    let peer_ip = peer.ip();
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
+    if trusted.is_empty() || !is_trusted(peer_ip) {
+        return peer_ip.to_canonical().to_string();
     }
-    let entries = forwarded_for(headers);
-    let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-    client_from(trusted, peer.ip(), &entries)
+    // Walk X-Forwarded-For lines right-to-left without allocating intermediate
+    // Vec<String>s. Non-UTF-8 bytes are preserved via `from_utf8_lossy`, so a
+    // spoiled header line is never dropped.
+    let mut leftmost: Option<IpAddr> = None;
+    for v in headers.get_all("x-forwarded-for").iter().rev() {
+        for raw in v.as_bytes().rsplit(|b| *b == b',') {
+            match std::str::from_utf8(raw) {
+                Ok(s) => {
+                    let entry = s.trim();
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    match entry.parse::<IpAddr>() {
+                        Ok(ip) if is_trusted(ip) => leftmost = Some(ip),
+                        Ok(ip) => return ip.to_canonical().to_string(),
+                        Err(_) => return entry.to_string(),
+                    }
+                }
+                Err(_) => {
+                    let lossy = String::from_utf8_lossy(raw);
+                    let entry = lossy.trim();
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    // U+FFFD is never a valid IpAddr, so this entry stands for
+                    // the unknown client address directly.
+                    return entry.to_string();
+                }
+            }
+        }
+    }
+    leftmost.unwrap_or(peer_ip).to_canonical().to_string()
 }
 
 /// Every `X-Forwarded-For` entry, left to right, trimmed, empty ones

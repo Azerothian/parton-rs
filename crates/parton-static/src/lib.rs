@@ -160,24 +160,41 @@ impl StaticSlice {
         }
     }
 
-    async fn serve(self: Arc<Self>, req: Request) -> Response {
+    async fn serve(self: Arc<Self>, files: ServeDir, index: ServeFile, req: Request) -> Response {
         if req.method() != Method::GET && req.method() != Method::HEAD {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let path = req.uri().path().to_string();
-        let method = req.method().clone();
-        if self.is_api(&path) {
+        if self.is_api(req.uri().path()) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let index = self.dir.join(&self.index);
+        let path = req.uri().path().to_string();
         if path.ends_with('/') {
             return if path == "/" || self.is_page(path.trim_end_matches('/')) {
-                self.file(ServeFile::new(index), req, NO_CACHE).await
+                self.file(index, req, NO_CACHE).await
             } else {
                 StatusCode::NOT_FOUND.into_response()
             };
         }
-        let files = ServeDir::new(&self.dir).append_index_html_on_directories(false);
+        let is_page = self.is_page(&path);
+        // Preserve conditional/negotiation headers for SPA fallback so
+        // `If-Modified-Since` / `If-None-Match` can still answer `304`.
+        let fallback_req = if is_page {
+            let mut b = Request::builder().method(req.method().clone()).uri("/");
+            for h in [
+                axum::http::header::IF_MODIFIED_SINCE,
+                axum::http::header::IF_UNMODIFIED_SINCE,
+                axum::http::header::IF_NONE_MATCH,
+                axum::http::header::IF_MATCH,
+                axum::http::header::ACCEPT_ENCODING,
+            ] {
+                if let Some(v) = req.headers().get(&h) {
+                    b = b.header(h, v);
+                }
+            }
+            Some(b.body(Body::empty()).unwrap_or_default())
+        } else {
+            None
+        };
         let res = match files.oneshot(req.map(|_| Body::empty())).await {
             Ok(res) => res.map(Body::new),
             Err(e) => match e {},
@@ -185,13 +202,8 @@ impl StaticSlice {
         if res.status() != StatusCode::NOT_FOUND {
             return with_cache(res, self.cache_for(&path));
         }
-        if self.is_page(&path) {
-            let req = Request::builder()
-                .method(method)
-                .uri("/")
-                .body(Body::empty())
-                .unwrap_or_default();
-            return self.file(ServeFile::new(index), req, NO_CACHE).await;
+        if let Some(fallback_req) = fallback_req {
+            return self.file(index, fallback_req, NO_CACHE).await;
         }
         StatusCode::NOT_FOUND.into_response()
     }
@@ -225,8 +237,14 @@ impl StaticSlice {
             )));
         }
         tracing::debug!(dir = %self.dir.display(), "static: serving");
+        let files = ServeDir::new(&self.dir).append_index_html_on_directories(false);
+        let index_file = ServeFile::new(index);
         let me = self.clone();
-        Ok(r.fallback(move |req: Request| me.clone().serve(req)))
+        Ok(
+            r.fallback(move |req: Request| {
+                me.clone().serve(files.clone(), index_file.clone(), req)
+            }),
+        )
     }
 }
 

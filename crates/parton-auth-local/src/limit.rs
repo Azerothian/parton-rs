@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use parton_clock::SliceClock;
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, EntityTrait, Statement, Value};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, Statement,
+};
 
 use crate::entities::auth_rate_limit;
 
@@ -30,14 +32,6 @@ const PRUNE_EVERY: u32 = 256;
 
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 4)
-}
-
-/// The `n`th placeholder (from 1) for `backend`.
-fn ph(backend: DbBackend, n: usize) -> String {
-    match backend {
-        DbBackend::Postgres => format!("${n}"),
-        _ => format!("?{n}"),
-    }
 }
 
 /// Counts per key. Keys carry their own limit.
@@ -79,6 +73,35 @@ impl Limiter {
         Ok(Some(Duration::from_millis(left as u64)))
     }
 
+    /// Check two keys (`first`, `second`) in a single query; returns the wait
+    /// for `first` if blocked, else `second`.
+    pub async fn blocked_pair<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        first: &str,
+        second: &str,
+    ) -> Result<Option<Duration>, DbErr> {
+        let rows = auth_rate_limit::Entity::find()
+            .filter(auth_rate_limit::Column::RateKey.is_in([first.to_string(), second.to_string()]))
+            .all(db)
+            .await?;
+        let now = self.now_ms();
+        let mut first_wait = None;
+        let mut second_wait = None;
+        for w in rows {
+            let left = w.window_start + w.window_ms - now;
+            if left > 0 && w.count >= w.max_count {
+                let d = Duration::from_millis(left as u64);
+                if w.rate_key == first {
+                    first_wait = Some(d);
+                } else if w.rate_key == second {
+                    second_wait = Some(d);
+                }
+            }
+        }
+        Ok(first_wait.or(second_wait))
+    }
+
     /// Count one event for `key`; returns the count in its window.
     pub async fn hit<C: ConnectionTrait>(
         &self,
@@ -86,44 +109,66 @@ impl Limiter {
         key: &str,
         limit: RateLimit,
     ) -> Result<u32, DbErr> {
-        let b = db.get_database_backend();
-        if b == DbBackend::MySql {
-            return Err(DbErr::Custom(
-                "auth-local rate limits need Postgres or SQLite".into(),
-            ));
-        }
-        let t = "auth_rate_limits";
-        let (p1, p2, p3, p4) = (ph(b, 1), ph(b, 2), ph(b, 3), ph(b, 4));
-        let expired = format!("{t}.window_start + {t}.window_ms <= {p2}");
-        let sql = format!(
-            "INSERT INTO {t} (rate_key, count, window_start, window_ms, max_count) \
-             VALUES ({p1}, 1, {p2}, {p3}, {p4}) \
+        const UPSERT_PG: &str =
+            "INSERT INTO auth_rate_limits (rate_key, count, window_start, window_ms, max_count) \
+             VALUES ($1, 1, $2, $3, $4) \
              ON CONFLICT (rate_key) DO UPDATE SET \
-             count = CASE WHEN {expired} THEN 1 ELSE {t}.count + 1 END, \
-             window_start = CASE WHEN {expired} THEN {p2} ELSE {t}.window_start END, \
+             count = CASE WHEN auth_rate_limits.window_start + auth_rate_limits.window_ms <= $2 THEN 1 ELSE auth_rate_limits.count + 1 END, \
+             window_start = CASE WHEN auth_rate_limits.window_start + auth_rate_limits.window_ms <= $2 THEN $2 ELSE auth_rate_limits.window_start END, \
              window_ms = excluded.window_ms, max_count = excluded.max_count \
-             RETURNING count"
-        );
+             RETURNING count";
+        const UPSERT_SQLITE: &str =
+            "INSERT INTO auth_rate_limits (rate_key, count, window_start, window_ms, max_count) \
+             VALUES (?, 1, ?, ?, ?) \
+             ON CONFLICT (rate_key) DO UPDATE SET \
+             count = CASE WHEN auth_rate_limits.window_start + auth_rate_limits.window_ms <= ? THEN 1 ELSE auth_rate_limits.count + 1 END, \
+             window_start = CASE WHEN auth_rate_limits.window_start + auth_rate_limits.window_ms <= ? THEN ? ELSE auth_rate_limits.window_start END, \
+             window_ms = excluded.window_ms, max_count = excluded.max_count \
+             RETURNING count";
+        const PRUNE_PG: &str = "DELETE FROM auth_rate_limits WHERE window_start + window_ms < $1";
+        const PRUNE_SQLITE: &str =
+            "DELETE FROM auth_rate_limits WHERE window_start + window_ms < ?";
+
+        let b = db.get_database_backend();
+        let now = self.now_ms();
         let max = i32::try_from(limit.max).unwrap_or(i32::MAX);
-        let values: [Value; 4] = [
-            key.into(),
-            self.now_ms().into(),
-            ms(limit.window).into(),
-            max.into(),
-        ];
+        let stmt = match b {
+            DbBackend::Postgres => Statement::from_sql_and_values(
+                b,
+                UPSERT_PG,
+                [key.into(), now.into(), ms(limit.window).into(), max.into()],
+            ),
+            DbBackend::Sqlite => Statement::from_sql_and_values(
+                b,
+                UPSERT_SQLITE,
+                [
+                    key.into(),
+                    now.into(),
+                    ms(limit.window).into(),
+                    max.into(),
+                    now.into(),
+                    now.into(),
+                    now.into(),
+                ],
+            ),
+            DbBackend::MySql | _ => {
+                return Err(DbErr::Custom(
+                    "auth-local rate limits need Postgres or SQLite".into(),
+                ));
+            }
+        };
         let row = db
-            .query_one_raw(Statement::from_sql_and_values(b, sql, values))
+            .query_one_raw(stmt)
             .await?
             .ok_or_else(|| DbErr::Custom("the rate limit upsert returned nothing".into()))?;
         let count: i32 = row.try_get("", "count")?;
         if self.counted.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY == PRUNE_EVERY - 1 {
-            let prune = format!("DELETE FROM {t} WHERE window_start + window_ms < {p1}");
+            let prune = match b {
+                DbBackend::Postgres => PRUNE_PG,
+                _ => PRUNE_SQLITE,
+            };
             let _ = db
-                .execute_raw(Statement::from_sql_and_values(
-                    b,
-                    prune,
-                    [self.now_ms().into()],
-                ))
+                .execute_raw(Statement::from_sql_and_values(b, prune, [now.into()]))
                 .await;
         }
         Ok(u32::try_from(count).unwrap_or(0))

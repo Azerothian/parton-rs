@@ -45,9 +45,11 @@
 //! and waits until a batch at or past it has been applied (`authz_fence`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::stream::{StreamExt, TryStreamExt};
 use parton_sea_orm::ddl::{DdlObject, StartupDdl};
 use parton_sea_orm::{SeaOrmSlice, DB_SCHEMA};
 use sandwich::{events, slice, Error, Loaf};
@@ -338,6 +340,9 @@ pub struct MaterializerSlice {
     rules_digest: Mutex<Option<String>>,
     /// What the recent batches spent on pending removals (a test hook).
     batches: Mutex<std::collections::VecDeque<BatchStats>>,
+    /// Set once `public.authz_copy_pending` has been observed on this slice's
+    /// database so subsequent batches/sweeps skip the `to_regclass` round trip.
+    copy_pending_seen: AtomicBool,
 }
 
 /// What one batch (a rebuild, a change batch, a sweep) spent on the pending
@@ -640,6 +645,7 @@ impl MaterializerSlice {
             row_copies: Mutex::new(Vec::new()),
             rules_digest: Mutex::new(None),
             batches: Mutex::new(std::collections::VecDeque::new()),
+            copy_pending_seen: AtomicBool::new(false),
         }
     }
 
@@ -1321,7 +1327,7 @@ impl MaterializerSlice {
         lock_checkpoint(&txn).await?;
         // the pending removals a sync has applied, read before the revision
         // is taken: that revision includes what they did
-        let clearing = Clearing::MarkedIds(marked_pending(&txn).await?);
+        let clearing = Clearing::MarkedIds(marked_pending(&txn, &self.copy_pending_seen).await?);
         // one revision for every read: a check always returns one (a read of
         // nothing does not)
         let token = match plan
@@ -1350,29 +1356,49 @@ impl MaterializerSlice {
                 .map_err(Error::handler)?,
         };
         let c = Consistency::AtExact(token.clone());
-        let mut grants = Vec::new();
-        for ty in plan.targets.keys() {
-            let (rels, _) = authz
-                .read(&Filter::resource_type(ty.clone()), c.clone())
-                .await
-                .map_err(Error::handler)?;
-            let mut by_id: BTreeMap<String, Vec<Rel>> = BTreeMap::new();
-            for r in rels {
-                by_id.entry(r.resource.id.clone()).or_default().push(r);
-            }
-            for (id, rels) in by_id {
-                for (p, set) in plan.grants(ty, &rels) {
-                    grants.push((ty.clone(), id.clone(), p, set));
-                }
-            }
-        }
+        let target_types: Vec<String> = plan.targets.keys().cloned().collect();
+        let type_grants: Vec<Vec<(String, String, String, String)>> =
+            futures::stream::iter(target_types)
+                .map(|ty| {
+                    let c = c.clone();
+                    let plan = &plan;
+                    async move {
+                        let (rels, _) = authz
+                            .read(&Filter::resource_type(ty.clone()), c)
+                            .await
+                            .map_err(Error::handler)?;
+                        let mut by_id: BTreeMap<String, Vec<Rel>> = BTreeMap::new();
+                        for r in rels {
+                            by_id.entry(r.resource.id.clone()).or_default().push(r);
+                        }
+                        let mut out = Vec::new();
+                        for (id, rels) in by_id {
+                            for (p, set) in plan.grants(&ty, &rels) {
+                                out.push((ty.clone(), id.clone(), p, set));
+                            }
+                        }
+                        Ok::<_, Error>(out)
+                    }
+                })
+                .buffer_unordered(8)
+                .try_collect()
+                .await?;
+        let grants: Vec<_> = type_grants.into_iter().flatten().collect();
         let sets: BTreeSet<String> = grants.iter().map(|g| g.3.clone()).collect();
-        let mut members = Vec::new();
-        for s in &sets {
-            for u in plan.members(authz, s, &c).await.map_err(Error::handler)? {
-                members.push((s.clone(), u));
-            }
-        }
+        let sets_vec: Vec<String> = sets.iter().cloned().collect();
+        let set_members: Vec<Vec<(String, String)>> = futures::stream::iter(sets_vec)
+            .map(|s| {
+                let c = c.clone();
+                let plan = &plan;
+                async move {
+                    let us = plan.members(authz, &s, &c).await.map_err(Error::handler)?;
+                    Ok::<_, Error>(us.into_iter().map(|u| (s.clone(), u)).collect())
+                }
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        let members: Vec<_> = set_members.into_iter().flatten().collect();
         // the fences written up to here are covered (a schema without the
         // fence type has none)
         let fences = match authz
@@ -1532,28 +1558,61 @@ impl MaterializerSlice {
             resources: resources.clone(),
             ..Default::default()
         };
-        for (ty, id) in &resources {
-            let obj = Object::new(ty.clone(), id.clone());
-            let (rels, _) = authz
-                .read(&Filter::resource(&obj), c.clone())
-                .await
-                .map_err(Error::handler)?;
-            for (p, set) in plan.grants(ty, &rels) {
-                delta.grants.push((ty.clone(), id.clone(), p, set));
-            }
-        }
+        let resources_vec: Vec<(String, String)> = resources.iter().cloned().collect();
+        let resource_grants: Vec<Vec<(String, String, String, String)>> =
+            futures::stream::iter(resources_vec)
+                .map(|(ty, id)| {
+                    let c = c.clone();
+                    let plan = &plan;
+                    async move {
+                        let obj = Object::new(ty.clone(), id.clone());
+                        let (rels, _) = authz
+                            .read(&Filter::resource(&obj), c)
+                            .await
+                            .map_err(Error::handler)?;
+                        let mut out = Vec::new();
+                        for (p, set) in plan.grants(&ty, &rels) {
+                            out.push((ty.clone(), id.clone(), p, set));
+                        }
+                        Ok::<_, Error>(out)
+                    }
+                })
+                .buffer_unordered(8)
+                .try_collect()
+                .await?;
+        delta.grants = resource_grants.into_iter().flatten().collect();
         // sets of the touched kinds that grants reference
-        for (y, n) in &kinds {
-            let found: Vec<String> = authz_grant::Entity::find()
-                .select_only()
-                .column(authz_grant::Column::SetId)
-                .filter(authz_grant::Column::SetId.like(format!("{y}:%#{n}")))
-                .distinct()
-                .into_tuple()
-                .all(db)
-                .await
-                .map_err(db_err)?;
-            sets.extend(found);
+        if !kinds.is_empty() {
+            if db.get_database_backend() == sea_orm::DbBackend::Postgres {
+                let patterns: Vec<String> =
+                    kinds.iter().map(|(y, n)| format!("{y}:%#{n}")).collect();
+                let rows = db
+                    .query_all_raw(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DbBackend::Postgres,
+                        "SELECT DISTINCT set_id FROM authz_grant WHERE set_id LIKE ANY($1)",
+                        [patterns.into()],
+                    ))
+                    .await
+                    .map_err(db_err)?;
+                for r in rows {
+                    if let Ok(s) = r.try_get::<String>("", "set_id") {
+                        sets.insert(s);
+                    }
+                }
+            } else {
+                for (y, n) in &kinds {
+                    let found: Vec<String> = authz_grant::Entity::find()
+                        .select_only()
+                        .column(authz_grant::Column::SetId)
+                        .filter(authz_grant::Column::SetId.like(format!("{y}:%#{n}")))
+                        .distinct()
+                        .into_tuple()
+                        .all(db)
+                        .await
+                        .map_err(db_err)?;
+                    sets.extend(found);
+                }
+            }
         }
         // sets new grants reference that have no members yet
         let new_sets: BTreeSet<String> = delta.grants.iter().map(|g| g.3.clone()).collect();
@@ -1576,11 +1635,20 @@ impl MaterializerSlice {
             }
             sets.extend(new_sets.into_iter().filter(|s| !known.contains(s)));
         }
-        for s in &sets {
-            for u in plan.members(authz, s, &c).await.map_err(Error::handler)? {
-                delta.members.push((s.clone(), u));
-            }
-        }
+        let sets_vec: Vec<String> = sets.iter().cloned().collect();
+        let set_members: Vec<Vec<(String, String)>> = futures::stream::iter(sets_vec)
+            .map(|s| {
+                let c = c.clone();
+                let plan = &plan;
+                async move {
+                    let us = plan.members(authz, &s, &c).await.map_err(Error::handler)?;
+                    Ok::<_, Error>(us.into_iter().map(|u| (s.clone(), u)).collect())
+                }
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        delta.members = set_members.into_iter().flatten().collect();
         delta.sets = sets;
         // the held removals this batch can undo: those of the users it
         // writes a grant or a membership for (a batch that writes none of
@@ -1687,47 +1755,117 @@ impl MaterializerSlice {
         // a fresh provisional row may be newer than the revision read here:
         // keep it until the truth confirms it, or the sweep drops it
         let cutoff = now_secs() - self.provisional_ttl.as_secs() as i64;
-        for (ty, id) in &delta.resources {
-            authz_grant::Entity::delete_many()
-                .filter(authz_grant::Column::ResourceType.eq(ty.as_str()))
-                .filter(authz_grant::Column::ResourceId.eq(id.as_str()))
-                .filter(
-                    authz_grant::Column::ProvisionalAt
-                        .is_null()
-                        .or(authz_grant::Column::ProvisionalAt.lt(cutoff)),
-                )
-                .exec(&txn)
-                .await
-                .map_err(db_err)?;
-        }
-        insert_grants(&txn, &delta.grants, None).await?;
-        for s in &delta.sets {
-            authz_member::Entity::delete_many()
-                .filter(authz_member::Column::SetId.eq(s.as_str()))
-                .filter(
-                    authz_member::Column::ProvisionalAt
-                        .is_null()
-                        .or(authz_member::Column::ProvisionalAt.lt(cutoff)),
-                )
-                .exec(&txn)
-                .await
-                .map_err(db_err)?;
+        if txn.get_database_backend() == sea_orm::DbBackend::Postgres {
+            if !delta.resources.is_empty() {
+                let res_vec: Vec<&(String, String)> = delta.resources.iter().collect();
+                for chunk in res_vec.chunks(10_000) {
+                    let types: Vec<String> = chunk.iter().map(|(ty, _)| ty.clone()).collect();
+                    let ids: Vec<String> = chunk.iter().map(|(_, id)| id.clone()).collect();
+                    txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DbBackend::Postgres,
+                        "DELETE FROM authz_grant g \
+                         USING unnest($1::text[], $2::text[]) AS t(rt, ri) \
+                         WHERE g.resource_type = t.rt AND g.resource_id = t.ri \
+                           AND (g.provisional_at IS NULL OR g.provisional_at < $3)",
+                        [types.into(), ids.into(), cutoff.into()],
+                    ))
+                    .await
+                    .map_err(db_err)?;
+                }
+            }
+            insert_grants(&txn, &delta.grants, None).await?;
+            if !delta.sets.is_empty() {
+                let sets_vec: Vec<String> = delta.sets.iter().cloned().collect();
+                for chunk in sets_vec.chunks(10_000) {
+                    txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DbBackend::Postgres,
+                        "DELETE FROM authz_member \
+                         WHERE set_id = ANY($1) \
+                           AND (provisional_at IS NULL OR provisional_at < $2)",
+                        [chunk.to_vec().into(), cutoff.into()],
+                    ))
+                    .await
+                    .map_err(db_err)?;
+                }
+            }
+        } else {
+            for (ty, id) in &delta.resources {
+                authz_grant::Entity::delete_many()
+                    .filter(authz_grant::Column::ResourceType.eq(ty.as_str()))
+                    .filter(authz_grant::Column::ResourceId.eq(id.as_str()))
+                    .filter(
+                        authz_grant::Column::ProvisionalAt
+                            .is_null()
+                            .or(authz_grant::Column::ProvisionalAt.lt(cutoff)),
+                    )
+                    .exec(&txn)
+                    .await
+                    .map_err(db_err)?;
+            }
+            insert_grants(&txn, &delta.grants, None).await?;
+            for s in &delta.sets {
+                authz_member::Entity::delete_many()
+                    .filter(authz_member::Column::SetId.eq(s.as_str()))
+                    .filter(
+                        authz_member::Column::ProvisionalAt
+                            .is_null()
+                            .or(authz_member::Column::ProvisionalAt.lt(cutoff)),
+                    )
+                    .exec(&txn)
+                    .await
+                    .map_err(db_err)?;
+            }
         }
         insert_members(&txn, &members, None).await?;
         // members of sets nothing references any more
-        authz_member::Entity::delete_many()
-            .filter(
-                authz_member::Column::SetId.not_in_subquery(
-                    Query::select()
-                        .distinct()
-                        .column(authz_grant::Column::SetId)
-                        .from(authz_grant::Entity)
-                        .to_owned(),
-                ),
-            )
-            .exec(&txn)
-            .await
-            .map_err(db_err)?;
+        if !delta.resources.is_empty() {
+            authz_member::Entity::delete_many()
+                .filter(
+                    authz_member::Column::SetId.not_in_subquery(
+                        Query::select()
+                            .distinct()
+                            .column(authz_grant::Column::SetId)
+                            .from(authz_grant::Entity)
+                            .to_owned(),
+                    ),
+                )
+                .exec(&txn)
+                .await
+                .map_err(db_err)?;
+        } else if !delta.sets.is_empty() {
+            // Only the sets touched by this batch could have newly-inserted
+            // unreferenced members (e.g. from clearing a pending removal or
+            // sweeping provisional members without touching grants).
+            if txn.get_database_backend() == sea_orm::DbBackend::Postgres {
+                let sets_vec: Vec<String> = delta.sets.iter().cloned().collect();
+                for chunk in sets_vec.chunks(10_000) {
+                    txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DbBackend::Postgres,
+                        "DELETE FROM authz_member \
+                         WHERE set_id = ANY($1) \
+                           AND set_id NOT IN (SELECT DISTINCT set_id FROM authz_grant)",
+                        [chunk.to_vec().into()],
+                    ))
+                    .await
+                    .map_err(db_err)?;
+                }
+            } else {
+                authz_member::Entity::delete_many()
+                    .filter(authz_member::Column::SetId.is_in(delta.sets.iter().cloned()))
+                    .filter(
+                        authz_member::Column::SetId.not_in_subquery(
+                            Query::select()
+                                .distinct()
+                                .column(authz_grant::Column::SetId)
+                                .from(authz_grant::Entity)
+                                .to_owned(),
+                        ),
+                    )
+                    .exec(&txn)
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
         let clock = PendingClock::start(&cost);
         if following {
             let t = tokio::time::Instant::now();
@@ -1932,7 +2070,8 @@ impl MaterializerSlice {
             .await
             .map_err(db_err)?;
         // pending removals are checked by every recompute, this one too
-        let pending = !self.row_copies().is_empty() && pending_exists(db).await?;
+        let pending =
+            !self.row_copies().is_empty() && pending_exists(db, &self.copy_pending_seen).await?;
         if grants.is_empty() && sets.is_empty() && !pending {
             return Ok(());
         }
@@ -1957,7 +2096,9 @@ impl MaterializerSlice {
     /// is written now, after the sync that marked them, so the batch that
     /// applies it includes that sync.
     async fn fence_marked(&self, db: &DatabaseConnection, authz: &Authz) -> Result<(), Error> {
-        if db.get_database_backend() != sea_orm::DbBackend::Postgres || !pending_exists(db).await? {
+        if db.get_database_backend() != sea_orm::DbBackend::Postgres
+            || !pending_exists(db, &self.copy_pending_seen).await?
+        {
             return Ok(());
         }
         let rows = db
@@ -2433,6 +2574,9 @@ impl MaterializerSlice {
         db: &C,
         updates: &[Update],
     ) -> Result<(), Error> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let role = db
             .query_one_raw(sea_orm::Statement::from_string(
                 sea_orm::DbBackend::Postgres,
@@ -2816,25 +2960,42 @@ async fn insert_members<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Whether a copy's trigger left a removal pending (Postgres).
-async fn pending_exists(db: &DatabaseConnection) -> Result<bool, Error> {
-    if db.get_database_backend() != sea_orm::DbBackend::Postgres {
-        return Ok(false);
+/// Whether `public.authz_copy_pending` exists on `db`, memoized once seen.
+async fn copy_pending_table_exists<C: ConnectionTrait>(
+    db: &C,
+    seen: &AtomicBool,
+) -> Result<bool, Error> {
+    if seen.load(Ordering::Acquire) {
+        return Ok(true);
     }
-    let one = |sql: &str| sea_orm::Statement::from_string(sea_orm::DbBackend::Postgres, sql);
     let exists = db
-        .query_one_raw(one(
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
             "SELECT to_regclass('public.authz_copy_pending') IS NOT NULL AS e",
         ))
         .await
         .map_err(db_err)?
         .and_then(|r| r.try_get::<bool>("", "e").ok())
         .unwrap_or(false);
-    if !exists {
+    if exists {
+        seen.store(true, Ordering::Release);
+    }
+    Ok(exists)
+}
+
+/// Whether a copy's trigger left a removal pending (Postgres).
+async fn pending_exists(db: &DatabaseConnection, seen: &AtomicBool) -> Result<bool, Error> {
+    if db.get_database_backend() != sea_orm::DbBackend::Postgres {
+        return Ok(false);
+    }
+    if !copy_pending_table_exists(db, seen).await? {
         return Ok(false);
     }
     Ok(db
-        .query_one_raw(one("SELECT EXISTS (SELECT 1 FROM authz_copy_pending) AS e"))
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT EXISTS (SELECT 1 FROM authz_copy_pending) AS e",
+        ))
         .await
         .map_err(db_err)?
         .and_then(|r| r.try_get::<bool>("", "e").ok())
@@ -2842,24 +3003,19 @@ async fn pending_exists(db: &DatabaseConnection) -> Result<bool, Error> {
 }
 
 /// The pending removals a copy's sync marked applied (Postgres).
-async fn marked_pending<C: ConnectionTrait>(db: &C) -> Result<BTreeSet<i64>, Error> {
+async fn marked_pending<C: ConnectionTrait>(
+    db: &C,
+    seen: &AtomicBool,
+) -> Result<BTreeSet<i64>, Error> {
     if db.get_database_backend() != sea_orm::DbBackend::Postgres {
         return Ok(BTreeSet::new());
     }
-    let one = |sql: &str| sea_orm::Statement::from_string(sea_orm::DbBackend::Postgres, sql);
-    let exists = db
-        .query_one_raw(one(
-            "SELECT to_regclass('public.authz_copy_pending') IS NOT NULL AS e",
-        ))
-        .await
-        .map_err(db_err)?
-        .and_then(|r| r.try_get::<bool>("", "e").ok())
-        .unwrap_or(false);
-    if !exists {
+    if !copy_pending_table_exists(db, seen).await? {
         return Ok(BTreeSet::new());
     }
     let rows = db
-        .query_all_raw(one(
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
             "SELECT id FROM authz_copy_pending WHERE applied_at IS NOT NULL",
         ))
         .await

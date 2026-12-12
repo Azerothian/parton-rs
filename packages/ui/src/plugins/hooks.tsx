@@ -64,16 +64,25 @@ export function useNav(): NavEntry[] {
   const { registry, locale } = usePartonUIConfig();
   const gate = useGate();
   return useMemo(() => {
-    const shown = registry.nav.filter(gate);
+    const byParent = new Map<string | undefined, Entry<NavExtension>[]>();
+    for (const e of registry.nav) {
+      if (!gate(e)) continue;
+      let list = byParent.get(e.parent);
+      if (!list) {
+        list = [];
+        byParent.set(e.parent, list);
+      }
+      list.push(e);
+    }
     const make = (e: Entry<NavExtension>): NavEntry => ({
       id: e.id,
       plugin: e.plugin,
       title: translate(registry.locales, locale, e.plugin, e.title),
       to: e.to,
       ...(e.meta ? { meta: e.meta } : {}),
-      children: shown.filter((c) => c.parent === e.id).map(make),
+      children: (byParent.get(e.id) ?? []).map(make),
     });
-    return shown.filter((e) => e.parent === undefined).map(make);
+    return (byParent.get(undefined) ?? []).map(make);
   }, [registry, locale, gate]);
 }
 

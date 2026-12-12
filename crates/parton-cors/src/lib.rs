@@ -465,8 +465,9 @@ impl CorsSlice {
 /// allow: a response without `access-control-allow-origin` gets no
 /// `access-control-*` header at all.
 async fn only_for_allowed_origins(req: Request, next: Next) -> Response {
+    let has_origin = req.headers().contains_key(axum::http::header::ORIGIN);
     let mut res = next.run(req).await;
-    if !res.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN) {
+    if has_origin && !res.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN) {
         let cors: Vec<HeaderName> = res
             .headers()
             .keys()

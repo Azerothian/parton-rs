@@ -3,6 +3,8 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
+  useRef,
 } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useQuery } from "../data";
@@ -77,6 +79,9 @@ export function AuthManager(props: AuthManagerProps) {
     }
   }, [to, result.isSuccess, user, location.pathname, navigate]);
 
+  const locationRef = useRef(location);
+  locationRef.current = location;
+
   const login = useCallback(
     async (username: string, password: string) => {
       const u = await client.login(username, password);
@@ -91,34 +96,44 @@ export function AuthManager(props: AuthManagerProps) {
   }, [client, reloadSchema]);
   const loginWithRedirect = useCallback(
     (returnTo?: string) => {
+      const loc = locationRef.current;
       window.location.assign(
-        client.loginUrl(returnTo ?? `${location.pathname}${location.search}`),
+        client.loginUrl(returnTo ?? `${loc.pathname}${loc.search}`),
       );
     },
-    [client, location.pathname, location.search],
+    [client],
   );
   const logoutWithRedirect = useCallback(async () => {
     const to = await client.logout();
     window.location.assign(to ?? "/");
   }, [client]);
 
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      user,
+      loading,
+      error,
+      login,
+      logout,
+      loginWithRedirect,
+      logoutWithRedirect,
+    }),
+    [
+      user,
+      loading,
+      error,
+      login,
+      logout,
+      loginWithRedirect,
+      logoutWithRedirect,
+    ],
+  );
+
   if (loading && !user) {
     return <Loader />;
   }
   return (
-    <AuthContext.Provider
-      value={{
-        user,
-        loading,
-        error,
-        login,
-        logout,
-        loginWithRedirect,
-        logoutWithRedirect,
-      }}
-    >
-      {props.children}
-    </AuthContext.Provider>
+    <AuthContext.Provider value={value}>{props.children}</AuthContext.Provider>
   );
 }
 

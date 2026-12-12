@@ -49,7 +49,7 @@
 //! # }
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use axum::body::Bytes;
 use axum::extract::{Query, Request};
@@ -114,12 +114,12 @@ pub type SelectFn = Arc<dyn Fn(&Parts) -> Option<String> + Send + Sync>;
 pub const MAX_BATCH: usize = 20;
 
 pub struct GqlizeSlice {
-    registry: Mutex<Option<Arc<Registry>>>,
+    registry: RwLock<Option<Arc<Registry>>>,
     deferred: Option<DeferredModels>,
     deferred_registry: Option<DeferredRegistry>,
     variants: Option<VariantsFn>,
     select: Option<SelectFn>,
-    executors: Mutex<std::collections::HashMap<String, Arc<Executor>>>,
+    executors: RwLock<std::collections::HashMap<String, Arc<Executor>>>,
     options: SchemaOptions,
     path: String,
     graphiql: bool,
@@ -127,7 +127,7 @@ pub struct GqlizeSlice {
     context: Option<ContextFn>,
     rls: Option<gqlize::ormize::rls::runtime::RlsConfig>,
     ws_origins: Vec<String>,
-    executor: Mutex<Option<Arc<Executor>>>,
+    executor: RwLock<Option<Arc<Executor>>>,
     /// Serializes variant rebuilds.
     rebuilding: tokio::sync::Mutex<()>,
     /// Counts the variant builds (see [`GqlizeSlice::rebuilt`]).
@@ -139,12 +139,12 @@ impl GqlizeSlice {
     /// problem is an error now rather than at request time).
     pub fn new(models: Models) -> Result<Self, DefinitionError> {
         Ok(GqlizeSlice {
-            registry: Mutex::new(Some(Arc::new(models.registry()?))),
+            registry: RwLock::new(Some(Arc::new(models.registry()?))),
             deferred: None,
             deferred_registry: None,
             variants: None,
             select: None,
-            executors: Mutex::new(Default::default()),
+            executors: RwLock::new(Default::default()),
             options: SchemaOptions::default(),
             path: "/graphql".into(),
             graphiql: false,
@@ -152,7 +152,7 @@ impl GqlizeSlice {
             context: None,
             rls: None,
             ws_origins: Vec::new(),
-            executor: Mutex::new(None),
+            executor: RwLock::new(None),
             rebuilding: tokio::sync::Mutex::new(()),
             generation: tokio::sync::watch::channel(0).0,
         })
@@ -166,12 +166,12 @@ impl GqlizeSlice {
         Fut: std::future::Future<Output = Result<Models, Error>> + Send + 'static,
     {
         GqlizeSlice {
-            registry: Mutex::new(None),
+            registry: RwLock::new(None),
             deferred: Some(Arc::new(move |l| Box::pin(models(l)))),
             deferred_registry: None,
             variants: None,
             select: None,
-            executors: Mutex::new(Default::default()),
+            executors: RwLock::new(Default::default()),
             options: SchemaOptions::default(),
             path: "/graphql".into(),
             graphiql: false,
@@ -179,7 +179,7 @@ impl GqlizeSlice {
             context: None,
             rls: None,
             ws_origins: Vec::new(),
-            executor: Mutex::new(None),
+            executor: RwLock::new(None),
             rebuilding: tokio::sync::Mutex::new(()),
             generation: tokio::sync::watch::channel(0).0,
         }
@@ -193,12 +193,12 @@ impl GqlizeSlice {
         Fut: std::future::Future<Output = Result<Registry, Error>> + Send + 'static,
     {
         GqlizeSlice {
-            registry: Mutex::new(None),
+            registry: RwLock::new(None),
             deferred: None,
             deferred_registry: Some(Arc::new(move |l| Box::pin(registry(l)))),
             variants: None,
             select: None,
-            executors: Mutex::new(Default::default()),
+            executors: RwLock::new(Default::default()),
             options: SchemaOptions::default(),
             path: "/graphql".into(),
             graphiql: false,
@@ -206,7 +206,7 @@ impl GqlizeSlice {
             context: None,
             rls: None,
             ws_origins: Vec::new(),
-            executor: Mutex::new(None),
+            executor: RwLock::new(None),
             rebuilding: tokio::sync::Mutex::new(()),
             generation: tokio::sync::watch::channel(0).0,
         }
@@ -239,7 +239,7 @@ impl GqlizeSlice {
     /// The registry, once known.
     pub fn registry(&self) -> Result<Arc<Registry>, Error> {
         self.registry
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::NotReady("the gqlize models".into()))
@@ -249,12 +249,17 @@ impl GqlizeSlice {
     /// built.
     pub fn sdls(&self) -> Vec<(String, String)> {
         if self.variants.is_some() {
-            let mut out: Vec<(String, String)> = self
+            // Snapshot handles under the read lock, then format SDLs outside it.
+            let snapshot: Vec<(String, Arc<Executor>)> = self
                 .executors
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .map(|(k, e)| (k.clone(), e.schema.sdl()))
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect();
+            let mut out: Vec<(String, String)> = snapshot
+                .into_iter()
+                .map(|(k, e)| (k, e.schema.sdl()))
                 .collect();
             out.sort();
             return out;
@@ -272,7 +277,7 @@ impl GqlizeSlice {
         let key = self.select.as_ref().and_then(|f| f(parts));
         let found = key.and_then(|k| {
             self.executors
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&k)
                 .cloned()
@@ -346,11 +351,24 @@ impl GqlizeSlice {
         };
         let _one = self.rebuilding.lock().await;
         let conn = SeaOrmSlice::from_loaf(&loaf)?;
-        let mut built = std::collections::HashMap::new();
-        for (key, options) in f(loaf).await? {
-            built.insert(key, self.build(conn.clone(), &options)?);
-        }
-        *self.executors.lock().unwrap_or_else(|e| e.into_inner()) = built;
+        let registry = self.registry()?;
+        let on_scope_miss = self.on_scope_miss;
+        let rls = self.rls.clone();
+        let variant_opts = f(loaf).await?;
+        let built = tokio::task::spawn_blocking(move || {
+            let mut built = std::collections::HashMap::with_capacity(variant_opts.len());
+            for (key, options) in variant_opts {
+                let schema = gqlize::try_build(&registry, &options).map_err(Error::msg)?;
+                let mut engine = Engine::new(registry.clone(), conn.clone());
+                engine.on_scope_miss = on_scope_miss;
+                engine.rls = rls.clone();
+                built.insert(key, Arc::new(Executor::new(schema, Arc::new(engine))));
+            }
+            Ok::<_, Error>(built)
+        })
+        .await
+        .map_err(Error::handler)??;
+        *self.executors.write().unwrap_or_else(|e| e.into_inner()) = built;
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -376,7 +394,7 @@ impl GqlizeSlice {
     /// The executor, once `DB_READY` has built it.
     pub fn executor(&self) -> Result<Arc<Executor>, Error> {
         self.executor
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::NotReady("the gqlize executor".into()))
@@ -398,11 +416,11 @@ impl GqlizeSlice {
     ) -> Result<SchemaBuilder, Error> {
         if let Some(f) = &self.deferred_registry {
             let registry = f(loaf).await?;
-            *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
+            *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
         } else if let Some(f) = &self.deferred {
             let models = f(loaf).await?;
             let registry = models.registry().map_err(|e| Error::msg(e.0))?;
-            *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
+            *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(registry));
         }
         let registry = self.registry()?;
         let mut joins = std::collections::BTreeMap::new();
@@ -428,7 +446,7 @@ impl GqlizeSlice {
             return Ok(());
         }
         let executor = self.build(SeaOrmSlice::from_loaf(&loaf)?, &self.options)?;
-        *self.executor.lock().unwrap_or_else(|e| e.into_inner()) = Some(executor);
+        *self.executor.write().unwrap_or_else(|e| e.into_inner()) = Some(executor);
         Ok(())
     }
 
@@ -445,6 +463,10 @@ impl GqlizeSlice {
 
 fn error_body(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "errors": [{ "message": message }] }))).into_response()
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 /// GraphQL over HTTP: a JSON body on `POST`, query parameters on `GET`.
@@ -467,100 +489,104 @@ async fn serve(Inject(slice): Inject<Dep<GqlizeSlice>>, request: Request) -> Res
         .headers
         .get(header::CONTENT_TYPE)
         .and_then(|c| c.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let params: Map<String, Value> =
-        if parts.method == Method::POST && content_type.starts_with("multipart/form-data") {
-            // multipart is a CORS "simple" request: insist on a header a
-            // cross-site form cannot send, so a cookie-authenticated upload
-            // cannot be forged
-            let preflighted = [
-                "graphql-require-preflight",
-                "apollo-require-preflight",
-                "x-apollo-operation-name",
-            ]
-            .iter()
-            .any(|h| parts.headers.get(*h).is_some_and(|v| !v.is_empty()));
-            if !preflighted {
+        .unwrap_or_default();
+    let mut preloaded_executor: Option<Arc<Executor>> = None;
+    let mut params: Map<String, Value> = if parts.method == Method::POST
+        && starts_with_ignore_ascii_case(content_type, "multipart/form-data")
+    {
+        // multipart is a CORS "simple" request: insist on a header a
+        // cross-site form cannot send, so a cookie-authenticated upload
+        // cannot be forged
+        let preflighted = [
+            "graphql-require-preflight",
+            "apollo-require-preflight",
+            "x-apollo-operation-name",
+        ]
+        .iter()
+        .any(|h| parts.headers.get(*h).is_some_and(|v| !v.is_empty()));
+        if !preflighted {
+            return error_body(
+                StatusCode::BAD_REQUEST,
+                "A multipart request needs a non-empty `GraphQL-Require-Preflight` header.",
+            );
+        }
+        let mut request = Request::new(body);
+        *request.headers_mut() = parts.headers.clone();
+        // a file is kept up to the largest CSV limit (and a byte over,
+        // so the reader reports `CSV_TOO_LARGE` as gqlize does)
+        preloaded_executor = slice.executor_for(&parts).ok();
+        let file_cap = preloaded_executor
+            .as_ref()
+            .and_then(|e| {
+                e.engine
+                    .registry
+                    .models
+                    .keys()
+                    .filter_map(|m| e.engine.csv_limits(m).map(|l| l.max_bytes))
+                    .max()
+            })
+            .unwrap_or(MAX_BODY);
+        match multipart_params(request, file_cap).await {
+            Ok(p) => p,
+            Err((status, message)) => return error_body(status, &message),
+        }
+    } else if parts.method == Method::POST {
+        // JSON only: a `text/plain` or form body is what a cross-site page
+        // can send without a preflight
+        if !(starts_with_ignore_ascii_case(content_type, "application/json")
+            || starts_with_ignore_ascii_case(content_type, "application/graphql-response+json"))
+        {
+            return error_body(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Send the request as application/json, or as multipart/form-data for uploads.",
+            );
+        }
+        let bytes: Bytes = match axum::body::to_bytes(body, MAX_BODY).await {
+            Ok(b) => b,
+            Err(_) => {
+                return error_body(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "The request body is too large.",
+                )
+            }
+        };
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(o)) => o,
+            // a batch: each operation in turn, the answers in order
+            Ok(Value::Array(ops)) => return batch(&slice, &parts, ops).await,
+            _ => {
                 return error_body(
                     StatusCode::BAD_REQUEST,
-                    "A multipart request needs a non-empty `GraphQL-Require-Preflight` header.",
-                );
+                    "The request body must be a JSON object, or an array of them.",
+                )
             }
-            let mut request = Request::new(body);
-            *request.headers_mut() = parts.headers.clone();
-            // a file is kept up to the largest CSV limit (and a byte over,
-            // so the reader reports `CSV_TOO_LARGE` as gqlize does)
-            let file_cap = slice
-                .executor_for(&parts)
-                .ok()
-                .and_then(|e| {
-                    e.engine
-                        .registry
-                        .models
-                        .keys()
-                        .filter_map(|m| e.engine.csv_limits(m).map(|l| l.max_bytes))
-                        .max()
-                })
-                .unwrap_or(MAX_BODY);
-            match multipart_params(request, file_cap).await {
-                Ok(p) => p,
-                Err((status, message)) => return error_body(status, &message),
-            }
-        } else if parts.method == Method::POST {
-            // JSON only: a `text/plain` or form body is what a cross-site page
-            // can send without a preflight
-            if !(content_type.starts_with("application/json")
-                || content_type.starts_with("application/graphql-response+json"))
-            {
-                return error_body(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "Send the request as application/json, or as multipart/form-data for uploads.",
-                );
-            }
-            let bytes: Bytes = match axum::body::to_bytes(body, MAX_BODY).await {
-                Ok(b) => b,
-                Err(_) => {
-                    return error_body(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "The request body is too large.",
-                    )
-                }
+        }
+    } else {
+        let Query(q): Query<std::collections::HashMap<String, String>> =
+            match Query::try_from_uri(&parts.uri) {
+                Ok(q) => q,
+                Err(_) => return error_body(StatusCode::BAD_REQUEST, "Bad query string."),
             };
-            match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(o)) => o,
-                // a batch: each operation in turn, the answers in order
-                Ok(Value::Array(ops)) => return batch(&slice, &parts, ops).await,
-                _ => {
-                    return error_body(
-                        StatusCode::BAD_REQUEST,
-                        "The request body must be a JSON object, or an array of them.",
-                    )
-                }
-            }
-        } else {
-            let Query(q): Query<std::collections::HashMap<String, String>> =
-                match Query::try_from_uri(&parts.uri) {
-                    Ok(q) => q,
-                    Err(_) => return error_body(StatusCode::BAD_REQUEST, "Bad query string."),
-                };
-            if !q.contains_key("query") && wants_html && slice.graphiql {
-                return Html(graphiql_page(&slice.path)).into_response();
-            }
-            let mut o = Map::new();
-            for (k, v) in q {
-                let value = if k == "variables" {
-                    serde_json::from_str(&v).unwrap_or(Value::Null)
-                } else {
-                    Value::String(v)
-                };
-                o.insert(k, value);
-            }
-            o
-        };
-    let executor = match slice.executor_for(&parts) {
-        Ok(e) => e,
-        Err(e) => return refused(&slice, e),
+        if !q.contains_key("query") && wants_html && slice.graphiql {
+            return Html(graphiql_page(&slice.path)).into_response();
+        }
+        let mut o = Map::new();
+        for (k, v) in q {
+            let value = if k == "variables" {
+                serde_json::from_str(&v).unwrap_or(Value::Null)
+            } else {
+                Value::String(v)
+            };
+            o.insert(k, value);
+        }
+        o
+    };
+    let executor = match preloaded_executor {
+        Some(e) => e,
+        None => match slice.executor_for(&parts) {
+            Ok(e) => e,
+            Err(e) => return refused(&slice, e),
+        },
     };
     let Some(query) = params.get("query").and_then(|q| q.as_str()) else {
         return error_body(StatusCode::BAD_REQUEST, "Must provide query string.");
@@ -588,8 +614,8 @@ async fn serve(Inject(slice): Inject<Dep<GqlizeSlice>>, request: Request) -> Res
     if let Some(op) = params.get("operationName").and_then(|o| o.as_str()) {
         req = req.operation_name(op);
     }
-    if let Some(Value::Object(vars)) = params.get("variables") {
-        req = req.variables(vars.clone());
+    if let Some(Value::Object(vars)) = params.remove("variables") {
+        req = req.variables(vars);
     }
     if let Some(f) = &slice.context {
         req = req.context(f(&parts));
@@ -621,7 +647,7 @@ async fn batch(slice: &GqlizeSlice, parts: &Parts, ops: Vec<Value>) -> Response 
     };
     let context = slice.context.as_ref().map(|f| f(parts));
     let mut out = Vec::with_capacity(ops.len());
-    for op in ops {
+    for mut op in ops {
         let Some(query) = op.get("query").and_then(|q| q.as_str()) else {
             out.push(json!({ "errors": [{ "message": "Must provide query string." }] }));
             continue;
@@ -630,8 +656,8 @@ async fn batch(slice: &GqlizeSlice, parts: &Parts, ops: Vec<Value>) -> Response 
         if let Some(name) = op.get("operationName").and_then(|o| o.as_str()) {
             req = req.operation_name(name);
         }
-        if let Some(Value::Object(vars)) = op.get("variables") {
-            req = req.variables(vars.clone());
+        if let Some(Value::Object(vars)) = op.as_object_mut().and_then(|o| o.remove("variables")) {
+            req = req.variables(vars);
         }
         if let Some(c) = &context {
             req = req.context(c.clone());

@@ -252,6 +252,8 @@ pub struct AuthLocalSlice {
     trusted_proxies: Vec<Cidr>,
     queue: String,
     hasher: Hasher,
+    /// Caps concurrent Argon2id `spawn_blocking` tasks so bursts cannot OOM.
+    hash_permits: Arc<tokio::sync::Semaphore>,
     limiter: limit::Limiter,
     clock: SliceClock,
     background_tasks: tokio::sync::watch::Sender<usize>,
@@ -525,6 +527,12 @@ impl AuthLocalSlice {
             trusted_proxies: Vec::new(),
             queue: CORE_QUEUE.into(),
             hasher: Hasher::default(),
+            hash_permits: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 16),
+            )),
             limiter: limit::Limiter::default(),
             clock: SliceClock::default(),
             background_tasks: tokio::sync::watch::channel(0).0,
@@ -809,10 +817,12 @@ impl AuthLocalSlice {
         let context = signer.sign(&PartonContext::system(), None);
         let hasher = self.hasher.clone();
         let pw = password.to_string();
+        let permit = self.hash_permits.acquire().await.handler_err()?;
         let hash = tokio::task::spawn_blocking(move || hasher.hash(&pw))
             .await
             .handler_err()?
             .map_err(Error::msg)?;
+        drop(permit);
         let client = TemporalSlice::client_from_loaf(loaf)?;
         workflow::run_set_password(
             &client,
@@ -896,21 +906,34 @@ impl AuthLocalSlice {
         };
         let mut pairs = Vec::new();
         match candidates(&db, name).await {
-            Ok(users) => {
-                for u in users {
-                    match user_password::Entity::find_by_id(u.id).one(&db).await {
-                        Ok(Some(p)) => pairs.push((u, p)),
-                        Ok(None) => {}
-                        Err(e) => tracing::error!(error = %e, "auth-local: reading a password"),
+            Ok(users) if !users.is_empty() => {
+                let ids: Vec<i32> = users.iter().map(|u| u.id).collect();
+                match user_password::Entity::find()
+                    .filter(user_password::Column::UserId.is_in(ids))
+                    .all(&db)
+                    .await
+                {
+                    Ok(passwords) => {
+                        let mut by_user: std::collections::HashMap<i32, user_password::Model> =
+                            passwords.into_iter().map(|p| (p.user_id, p)).collect();
+                        for u in users {
+                            if let Some(p) = by_user.remove(&u.id) {
+                                pairs.push((u, p));
+                            }
+                        }
                     }
+                    Err(e) => tracing::error!(error = %e, "auth-local: reading passwords"),
                 }
             }
+            Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "auth-local: looking up a user"),
         }
         let hasher = self.hasher.clone();
         let pw = password.to_string();
         let hashes: Vec<String> = pairs.iter().map(|(_, p)| p.hash.clone()).collect();
-        // find the matching hash (or burn a dummy's time) off the runtime
+        // find the matching hash (or burn a dummy's time) off the runtime,
+        // bounded so concurrent 19 MiB Argon2id runs cannot OOM the process
+        let permit = self.hash_permits.acquire().await.ok()?;
         let outcome = tokio::task::spawn_blocking(move || {
             if hashes.is_empty() {
                 hasher.burn(&pw);
@@ -927,6 +950,7 @@ impl AuthLocalSlice {
         .await
         .ok()
         .flatten();
+        drop(permit);
         let (i, new_hash) = outcome?;
         let (u, p) = pairs.swap_remove(i);
         if let Some(new_hash) = new_hash {
@@ -977,12 +1001,9 @@ impl AuthLocalSlice {
         let Ok(db) = SeaOrmSlice::from_loaf(&loaf) else {
             return unavailable();
         };
-        let blocked = match (
-            self.limiter.blocked(&db, &akey).await,
-            self.limiter.blocked(&db, &ikey).await,
-        ) {
-            (Ok(a), Ok(i)) => a.or(i),
-            (Err(e), _) | (_, Err(e)) => {
+        let blocked = match self.limiter.blocked_pair(&db, &akey, &ikey).await {
+            Ok(w) => w,
+            Err(e) => {
                 tracing::error!(error = %e, "auth-local: reading the rate limits");
                 return unavailable();
             }
@@ -1007,8 +1028,12 @@ impl AuthLocalSlice {
                     None => "unknown user, no local password, or wrong password",
                 };
                 tracing::info!(%ip, reason = why, "auth-local: login failed");
-                for (key, limit) in [(&akey, self.account_limit), (&ikey, self.ip_limit)] {
-                    if let Err(e) = self.limiter.hit(&db, key, limit).await {
+                let (acc_res, ip_res) = tokio::join!(
+                    self.limiter.hit(&db, &akey, self.account_limit),
+                    self.limiter.hit(&db, &ikey, self.ip_limit),
+                );
+                for res in [acc_res, ip_res] {
+                    if let Err(e) = res {
                         tracing::error!(error = %e, "auth-local: counting a failed login");
                     }
                 }
@@ -1288,16 +1313,34 @@ impl AuthLocalSlice {
             return Ok(false);
         }
         let db = SeaOrmSlice::from_loaf(loaf)?;
+        let token_hash = sha256_hex(token);
+        let now = self.clock.get().now_utc();
+        // Pre-check that the token exists, is unused and unexpired before
+        // paying the 19 MiB Argon2id cost (prevents CPU/memory burn on bogus
+        // tokens without holding a DB transaction open during hashing).
+        let Some(pre) = password_reset::Entity::find()
+            .filter(password_reset::Column::TokenHash.eq(&token_hash))
+            .one(&db)
+            .await
+            .handler_err()?
+        else {
+            return Ok(false);
+        };
+        if pre.used_at.is_some() || pre.expires_at <= now {
+            return Ok(false);
+        }
         let hasher = self.hasher.clone();
         let pw = password.to_string();
+        let _permit = self.hash_permits.acquire().await.handler_err()?;
         let hash = tokio::task::spawn_blocking(move || hasher.hash(&pw))
             .await
             .handler_err()?
             .map_err(Error::msg)?;
+        drop(_permit);
         let now = self.clock.get().now_utc();
         let txn = db.begin().await.handler_err()?;
         let Some(row) = password_reset::Entity::find()
-            .filter(password_reset::Column::TokenHash.eq(sha256_hex(token)))
+            .filter(password_reset::Column::TokenHash.eq(token_hash))
             .one(&txn)
             .await
             .handler_err()?
@@ -1665,28 +1708,70 @@ async fn session_user(
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let db = SeaOrmSlice::from_loaf(loaf).ok()?;
-    let found = match user::Entity::find_by_id(id).one(&db).await {
-        Ok(Some(u)) => user_password::Entity::find_by_id(id)
-            .one(&db)
-            .await
-            .map(|p| Some((u, p))),
-        Ok(None) => Ok(None),
-        Err(e) => Err(e),
-    };
-    match found {
-        Ok(Some((u, Some(p)))) if !u.disabled && p.session_generation == generation => {
-            Some(user_ref(&u))
+    let sql = match db.get_database_backend() {
+        DbBackend::Postgres => {
+            "SELECT u.id, u.user_name, u.email, u.role_id, u.disabled, p.session_generation \
+             FROM users u LEFT JOIN user_passwords p ON p.user_id = u.id WHERE u.id = $1"
         }
-        Ok(found) => {
+        _ => {
+            "SELECT u.id, u.user_name, u.email, u.role_id, u.disabled, p.session_generation \
+             FROM users u LEFT JOIN user_passwords p ON p.user_id = u.id WHERE u.id = ?"
+        }
+    };
+    let found = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            db.get_database_backend(),
+            sql,
+            [id.into()],
+        ))
+        .await;
+    match found {
+        Ok(Some(row)) => {
+            let decode = (|| -> Result<_, sea_orm::DbErr> {
+                let uid: i32 = row.try_get("", "id")?;
+                let user_name: String = row.try_get("", "user_name")?;
+                let email: Option<String> = row.try_get("", "email")?;
+                let role_id: Option<i32> = row.try_get("", "role_id")?;
+                let disabled: bool = row.try_get("", "disabled")?;
+                let session_gen: Option<i64> = row.try_get("", "session_generation")?;
+                Ok((uid, user_name, email, role_id, disabled, session_gen))
+            })();
+            let (uid, user_name, email, role_id, disabled, session_gen) = match decode {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(error = %e, user = id, "auth-local: reading the session user");
+                    return None;
+                }
+            };
+            if !disabled && session_gen == Some(generation) {
+                return Some(UserRef {
+                    id: uid.into(),
+                    user_name,
+                    email,
+                    role_id: role_id.map(Into::into),
+                });
+            }
             // disabled or deleted since the login, or the password changed
             // (or was removed): the login ends
-            let why = match found {
-                Some((u, _)) if u.disabled => "the user is disabled",
-                Some((_, Some(_))) => "the password changed",
-                Some((_, None)) => "the user has no local password",
-                None => "the user is gone",
+            let why = if disabled {
+                "the user is disabled"
+            } else if session_gen.is_some() {
+                "the password changed"
+            } else {
+                "the user has no local password"
             };
             tracing::info!(user = id, reason = why, "auth-local: ending a login");
+            if let Err(e) = session.flush().await {
+                tracing::error!(error = %e, "auth-local: could not end a session");
+            }
+            None
+        }
+        Ok(None) => {
+            tracing::info!(
+                user = id,
+                reason = "the user is gone",
+                "auth-local: ending a login"
+            );
             if let Err(e) = session.flush().await {
                 tracing::error!(error = %e, "auth-local: could not end a session");
             }

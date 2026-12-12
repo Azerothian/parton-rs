@@ -5,11 +5,13 @@ import {
   type UseQueryOptions,
 } from "@tanstack/react-query";
 import type { DocumentNode } from "graphql";
-import { print } from "graphql";
+import { printDoc } from "./gql";
 import { usePartonUIConfig } from "./managers/config";
 import type { UploadFile } from "./client";
 
 type Variables = Record<string, unknown>;
+
+const EMPTY_VARS: Variables = Object.freeze({});
 
 /** The key a query is cached under: the role's schema, the document, the variables. */
 export function queryKey(
@@ -17,7 +19,12 @@ export function queryKey(
   doc: DocumentNode,
   variables?: Variables,
 ) {
-  return ["parton", schemaVersion, print(doc), variables ?? {}] as const;
+  return [
+    "parton",
+    schemaVersion,
+    printDoc(doc),
+    variables ?? EMPTY_VARS,
+  ] as const;
 }
 
 function useSchema() {
@@ -44,7 +51,8 @@ export function useQuery<TData = unknown>(
   const { ui, schema } = useSchema();
   return useTSQuery({
     queryKey: queryKey(ui.schemaVersion, query, variables),
-    queryFn: () => ui.client.request<TData>(query, schema, variables),
+    queryFn: ({ signal }) =>
+      ui.client.request<TData>(query, schema, variables, undefined, signal),
     ...options,
   });
 }

@@ -1,4 +1,4 @@
-import React, { useContext, useEffect } from "react";
+import React, { useContext, useEffect, useMemo } from "react";
 import { useLocation } from "react-router";
 import { DefaultError, PartonUIConfigContext } from "./config";
 import { RenderExtension, useGate } from "../plugins/hooks";
@@ -31,15 +31,22 @@ export interface PageManagerProps {
  * boundary. No page, or no layout for it (or one whose `needs` do not
  * hold), renders `controls.F404`; a failed query renders `controls.Error`.
  */
+const EMPTY_PROPS: Record<string, unknown> = {};
+
 export default function Page(props: PageManagerProps) {
   const { levels = 1, setTitle = true } = props;
   const location = useLocation();
-  const result = useQuery(getPageQuery, {
-    uri: location.pathname,
-    levels,
-  });
-  const { isLoading, error } = result;
-  const page = getPageQueryResult(result, location.pathname);
+  const variables = useMemo(
+    () => ({ uri: location.pathname, levels }),
+    [location.pathname, levels],
+  );
+  const result = useQuery(getPageQuery, variables);
+  const { isLoading, error, data } = result;
+  const page = useMemo(
+    () => getPageQueryResult({ data }, location.pathname),
+    [data, location.pathname],
+  );
+  const pageContextValue = useMemo(() => ({ page }), [page]);
 
   useEffect(() => {
     if (setTitle && page) {
@@ -63,11 +70,11 @@ export default function Page(props: PageManagerProps) {
     return <F404 />;
   }
   return (
-    <PageProvider value={{ page }}>
+    <PageProvider value={pageContextValue}>
       <RenderExtension
         entry={entry}
         resetKey={page.webPath}
-        props={page.layout?.props ?? {}}
+        props={page.layout?.props ?? EMPTY_PROPS}
       />
     </PageProvider>
   );

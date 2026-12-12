@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+futures = { workspace = true }
 parton-sea-orm = { workspace = true }
 parton-shared = { workspace = true }
 sandwich = { workspace = true }

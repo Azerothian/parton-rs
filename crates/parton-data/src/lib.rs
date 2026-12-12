@@ -34,7 +34,8 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use gqlize::ormize::describe;
@@ -212,18 +213,34 @@ pub fn doc_hash(doc: &Value) -> String {
     parton_shared::sha256_hex(s)
 }
 
+/// Precomputed per-site role lookups inside [`Snapshot`].
+struct SiteRoleIndex {
+    /// `(site_role.id, site_role.role_id)` in ascending order.
+    candidates: Vec<(i64, i64)>,
+    /// `role_id` -> index into `Snapshot::site_roles` (first matching row).
+    by_role: HashMap<i32, usize>,
+    /// Index of the site's default `site_role`, if any.
+    default_idx: Option<usize>,
+}
+
 /// What the context waterfall reads, loaded together and cached.
 struct Snapshot {
     at: Instant,
     sites: Vec<site::Model>,
+    sites_by_id: HashMap<i32, usize>,
+    host_to_site: HashMap<String, usize>,
+    default_site: Option<usize>,
     site_roles: Vec<site_role::Model>,
+    site_roles_by_site: HashMap<i32, SiteRoleIndex>,
     roles: HashMap<i32, role::Model>,
 }
 
 /// The data slice. See the [crate docs](crate).
 pub struct DataSlice {
     ttl: Duration,
-    snapshot: Mutex<Option<Arc<Snapshot>>>,
+    snapshot: RwLock<Option<Arc<Snapshot>>>,
+    generation: AtomicU64,
+    refresh: tokio::sync::Mutex<()>,
     resolver: Option<Arc<dyn RoleResolver>>,
     /// By core model name.
     overrides: HashMap<String, CoreOverride>,
@@ -288,25 +305,74 @@ fn site_role_ref(s: &site_role::Model) -> SiteRoleRef {
 }
 
 impl Snapshot {
-    /// The site whose `doc.hostnames` lists `host`, else the default site.
-    fn site_by_id(&self, id: i64) -> Option<&site::Model> {
-        self.sites.iter().find(|s| i64::from(s.id) == id)
+    fn build(
+        sites: Vec<site::Model>,
+        site_roles: Vec<site_role::Model>,
+        roles: HashMap<i32, role::Model>,
+    ) -> Self {
+        let mut sites_by_id = HashMap::with_capacity(sites.len());
+        let mut host_to_site = HashMap::new();
+        let mut default_site = None;
+        for (idx, s) in sites.iter().enumerate() {
+            sites_by_id.insert(s.id, idx);
+            if default_site.is_none() && s.is_default {
+                default_site = Some(idx);
+            }
+            if let Some(hs) = s.doc.get("hostnames").and_then(Value::as_array) {
+                for h in hs.iter().filter_map(Value::as_str) {
+                    host_to_site.entry(h.to_ascii_lowercase()).or_insert(idx);
+                }
+            }
+        }
+        let mut site_roles_by_site: HashMap<i32, SiteRoleIndex> = HashMap::new();
+        for (idx, sr) in site_roles.iter().enumerate() {
+            let entry = site_roles_by_site
+                .entry(sr.site_id)
+                .or_insert_with(|| SiteRoleIndex {
+                    candidates: Vec::new(),
+                    by_role: HashMap::new(),
+                    default_idx: None,
+                });
+            entry
+                .candidates
+                .push((i64::from(sr.id), i64::from(sr.role_id)));
+            entry.by_role.entry(sr.role_id).or_insert(idx);
+            if entry.default_idx.is_none() && sr.is_default {
+                entry.default_idx = Some(idx);
+            }
+        }
+        for index in site_roles_by_site.values_mut() {
+            index.candidates.sort();
+        }
+        Snapshot {
+            at: Instant::now(),
+            sites,
+            sites_by_id,
+            host_to_site,
+            default_site,
+            site_roles,
+            site_roles_by_site,
+            roles,
+        }
     }
 
+    /// The site with id `id`.
+    fn site_by_id(&self, id: i64) -> Option<&site::Model> {
+        let id = i32::try_from(id).ok()?;
+        self.sites_by_id.get(&id).map(|&idx| &self.sites[idx])
+    }
+
+    /// The site whose `doc.hostnames` lists `host`, else the default site.
     fn site(&self, host: Option<&str>) -> Option<&site::Model> {
         let by_host = host.and_then(|h| {
-            self.sites.iter().find(|s| {
-                s.doc
-                    .get("hostnames")
-                    .and_then(Value::as_array)
-                    .is_some_and(|hs| {
-                        hs.iter()
-                            .filter_map(Value::as_str)
-                            .any(|x| x.eq_ignore_ascii_case(h))
-                    })
-            })
+            let idx = if h.bytes().all(|b| !b.is_ascii_uppercase()) {
+                self.host_to_site.get(h)
+            } else {
+                self.host_to_site.get(&h.to_ascii_lowercase())
+            };
+            idx.map(|&i| &self.sites[i])
         });
-        by_host.or_else(|| self.sites.iter().find(|s| s.is_default))
+        by_host.or_else(|| self.default_site.map(|idx| &self.sites[idx]))
     }
 
     fn role(&self, id: i64) -> Option<&role::Model> {
@@ -324,7 +390,9 @@ impl DataSlice {
     pub fn new() -> Self {
         DataSlice {
             ttl: Duration::from_secs(300),
-            snapshot: Mutex::new(None),
+            snapshot: RwLock::new(None),
+            generation: AtomicU64::new(0),
+            refresh: tokio::sync::Mutex::new(()),
             resolver: None,
             overrides: HashMap::new(),
             override_errors: Vec::new(),
@@ -420,34 +488,57 @@ impl DataSlice {
 
     /// Drop the cache (after changing sites, site roles or roles).
     pub fn invalidate(&self) {
-        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     async fn snapshot(&self, db: &sea_orm::DatabaseConnection) -> Result<Arc<Snapshot>, Error> {
-        let cached = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(s) = cached.filter(|s| s.at.elapsed() < self.ttl) {
-            return Ok(s);
+        if self.ttl.is_zero() {
+            let (sites, site_roles, roles_vec) = tokio::try_join!(
+                site::Entity::find().all(db),
+                site_role::Entity::find().all(db),
+                role::Entity::find().all(db),
+            )
+            .handler_err()?;
+            let roles = roles_vec.into_iter().map(|r| (r.id, r)).collect();
+            return Ok(Arc::new(Snapshot::build(sites, site_roles, roles)));
         }
-        let sites = site::Entity::find().all(db).await.handler_err()?;
-        let site_roles = site_role::Entity::find().all(db).await.handler_err()?;
-        let roles = role::Entity::find()
-            .all(db)
-            .await
-            .handler_err()?
-            .into_iter()
-            .map(|r| (r.id, r))
-            .collect();
-        let s = Arc::new(Snapshot {
-            at: Instant::now(),
-            sites,
-            site_roles,
-            roles,
-        });
-        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+        {
+            let cached = self
+                .snapshot
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(s) = cached.filter(|s| s.at.elapsed() < self.ttl) {
+                return Ok(s);
+            }
+        }
+        // Single-flight reload so concurrent requests on cache expiry do not
+        // stampede the database.
+        let _guard = self.refresh.lock().await;
+        {
+            let cached = self
+                .snapshot
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(s) = cached.filter(|s| s.at.elapsed() < self.ttl) {
+                return Ok(s);
+            }
+        }
+        let gen_before = self.generation.load(Ordering::Acquire);
+        let (sites, site_roles, roles_vec) = tokio::try_join!(
+            site::Entity::find().all(db),
+            site_role::Entity::find().all(db),
+            role::Entity::find().all(db),
+        )
+        .handler_err()?;
+        let roles = roles_vec.into_iter().map(|r| (r.id, r)).collect();
+        let s = Arc::new(Snapshot::build(sites, site_roles, roles));
+        let mut slot = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(Ordering::Acquire) == gen_before {
+            *slot = Some(s.clone());
+        }
         Ok(s)
     }
 
@@ -530,14 +621,11 @@ impl DataSlice {
         if ctx.role.is_none() {
             let role_id = match (&self.resolver, &ctx.user, site) {
                 (Some(r), Some(u), Some(site)) => {
-                    let mut candidates: Vec<(i64, i64)> = snap
-                        .site_roles
-                        .iter()
-                        .filter(|s| s.site_id == site.id)
-                        .map(|s| (i64::from(s.id), i64::from(s.role_id)))
-                        .collect();
-                    candidates.sort();
-                    r.role_for(&loaf, u, site.id.into(), &candidates)
+                    let candidates: &[(i64, i64)] = snap
+                        .site_roles_by_site
+                        .get(&site.id)
+                        .map_or(&[], |idx| idx.candidates.as_slice());
+                    r.role_for(&loaf, u, site.id.into(), candidates)
                         .await?
                         .filter(|id| candidates.iter().any(|(_, r)| r == id))
                 }
@@ -547,26 +635,20 @@ impl DataSlice {
             ctx.role = role_id.and_then(|id| snap.role(id)).map(role_ref);
         }
         if let Some(site) = site {
-            let on_site = |s: &&site_role::Model| s.site_id == site.id;
-            let pair = ctx.role.as_ref().and_then(|r| {
-                snap.site_roles
-                    .iter()
-                    .filter(on_site)
-                    .find(|s| i64::from(s.role_id) == r.id)
-            });
-            let chosen = match pair {
-                Some(p) => Some(p),
-                None => snap
-                    .site_roles
-                    .iter()
-                    .filter(on_site)
-                    .find(|s| s.is_default),
-            };
-            if let Some(sr) = chosen {
-                if ctx.role.is_none() {
-                    ctx.role = snap.role(sr.role_id.into()).map(role_ref);
+            if let Some(index) = snap.site_roles_by_site.get(&site.id) {
+                let pair = ctx
+                    .role
+                    .as_ref()
+                    .and_then(|r| i32::try_from(r.id).ok())
+                    .and_then(|rid| index.by_role.get(&rid))
+                    .map(|&idx| &snap.site_roles[idx]);
+                let chosen = pair.or_else(|| index.default_idx.map(|idx| &snap.site_roles[idx]));
+                if let Some(sr) = chosen {
+                    if ctx.role.is_none() {
+                        ctx.role = snap.role(sr.role_id.into()).map(role_ref);
+                    }
+                    ctx.site_role = Some(site_role_ref(sr));
                 }
-                ctx.site_role = Some(site_role_ref(sr));
             }
         }
         Ok(ctx)

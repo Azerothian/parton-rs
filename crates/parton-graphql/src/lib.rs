@@ -58,7 +58,7 @@ use parton_spicedb::{
 use parton_temporalize::TemporalizeSlice;
 use parton_workflows::{Changes, Workflows, PARTON_USER_ID_CLAIM};
 use sandwich::{slice, Error, Loaf};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde_json::Value;
 
 /// Where parton serves GraphQL.
@@ -116,22 +116,30 @@ async fn caller(loaf: &Loaf, parts: &mut axum::http::request::Parts) -> PartonCo
         .and_then(|id| i32::try_from(id).ok());
     let mut base = PartonContext::anonymous();
     if let (Some(login), Ok(db)) = (&login, SeaOrmSlice::from_loaf(loaf)) {
-        let found = match id {
-            Some(id) => user::Entity::find_by_id(id).one(&db).await,
-            None => {
-                user::Entity::find()
-                    .filter(user::Column::Subject.eq(login.subject.as_str()))
-                    .one(&db)
-                    .await
-            }
+        type UserCols = (i32, String, Option<String>, Option<i32>, bool);
+        let q = match id {
+            Some(id) => user::Entity::find_by_id(id),
+            None => user::Entity::find().filter(user::Column::Subject.eq(login.subject.as_str())),
         };
-        if let Ok(Some(u)) = found {
-            if !u.disabled {
+        let found = q
+            .select_only()
+            .columns([
+                user::Column::Id,
+                user::Column::UserName,
+                user::Column::Email,
+                user::Column::RoleId,
+                user::Column::Disabled,
+            ])
+            .into_tuple::<UserCols>()
+            .one(&db)
+            .await;
+        if let Ok(Some((uid, user_name, email, role_id, disabled))) = found {
+            if !disabled {
                 base = PartonContext::user(UserRef {
-                    id: u.id.into(),
-                    user_name: u.user_name,
-                    email: u.email,
-                    role_id: u.role_id.map(i64::from),
+                    id: uid.into(),
+                    user_name,
+                    email,
+                    role_id: role_id.map(i64::from),
                 });
             }
         }
@@ -678,15 +686,29 @@ pub fn graphql(options: GraphqlOptions) -> GqlizeSlice {
             let admins = admins.clone();
             let grantable = grantable.clone();
             async move {
-                let mut out = Vec::new();
-                for role in parton_core::roles(&loaf).await? {
-                    let authz = loaf
-                        .get::<SpiceDbSlice>()
-                        .ok_or_else(|| Error::missing("spicedb"))?
-                        .authz()?;
-                    let visibility = SpiceDbPermission::load(&authz, role.id)
-                        .await
-                        .map_err(Error::handler)?;
+                use futures::stream::{self, StreamExt, TryStreamExt};
+                let authz = loaf
+                    .get::<SpiceDbSlice>()
+                    .ok_or_else(|| Error::missing("spicedb"))?
+                    .authz()?;
+                let roles = parton_core::roles(&loaf).await?;
+                // Load each role's SpiceDB visibility concurrently instead of
+                // 5 * N_roles sequential RPCs.
+                let loaded: Vec<(parton_core::RoleRef, SpiceDbPermission)> = stream::iter(roles)
+                    .map(|role| {
+                        let authz = authz.clone();
+                        async move {
+                            let vis = SpiceDbPermission::load(&authz, role.id)
+                                .await
+                                .map_err(Error::handler)?;
+                            Ok::<_, Error>((role, vis))
+                        }
+                    })
+                    .buffered(8)
+                    .try_collect()
+                    .await?;
+                let mut out = Vec::with_capacity(loaded.len());
+                for (role, visibility) in loaded {
                     // every role gets `classMethods.User.getCurrentUser`
                     let mut opts = parton_data::with_current_user(SchemaOptions {
                         permission: Some(Arc::new(visibility)),

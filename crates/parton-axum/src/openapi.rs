@@ -96,10 +96,9 @@ pub(crate) async fn merge<I: AxumInstance>(
     let slice = loaf.get::<AxumSlice<I>>();
     let serve_at = slice.as_ref().and_then(|a| a.openapi.serve_at.clone());
     let json = match &serve_at {
-        Some(_) => Some(
-            doc.to_json()
-                .map_err(|e| Error::msg(format!("{}: the OpenAPI document: {e}", I::NAME)))?,
-        ),
+        Some(_) => Some(axum::body::Bytes::from(doc.to_json().map_err(|e| {
+            Error::msg(format!("{}: the OpenAPI document: {e}", I::NAME))
+        })?)),
         None => None,
     };
     if let Some(slice) = &slice {

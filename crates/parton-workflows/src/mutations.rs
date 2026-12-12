@@ -238,10 +238,16 @@ impl WorkflowMutations {
             }
             Err(e) => return Err(failure(&model, op, e)),
         };
-        Ok(out
-            .as_array()
-            .map(|rows| rows.iter().filter_map(|r| r.as_object().cloned()).collect())
-            .unwrap_or_default())
+        Ok(match out {
+            Value::Array(rows) => rows
+                .into_iter()
+                .filter_map(|r| match r {
+                    Value::Object(m) => Some(m),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
     }
 }
 

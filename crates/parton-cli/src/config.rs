@@ -126,10 +126,17 @@ struct SectionView {
 /// Every section: the registry's, in its order, then each listed section
 /// the registry doesn't have (matched by type, then name), read from the
 /// jam's environment without building it.
-fn views(loaf: &Loaf, known: &[KnownSection]) -> Vec<SectionView> {
+fn views(
+    loaf: &Loaf,
+    known: &[KnownSection],
+    only: Option<&str>,
+    render_values: bool,
+) -> Vec<SectionView> {
+    let matches_only = |name: &str| only.is_none_or(|want| name.eq_ignore_ascii_case(want));
     let registry = loaf.sections();
     let mut out: Vec<SectionView> = registry
         .iter()
+        .filter(|r| matches_only(r.name))
         .map(|r| SectionView {
             name: r.name,
             process_only: known
@@ -142,34 +149,56 @@ fn views(loaf: &Loaf, known: &[KnownSection]) -> Vec<SectionView> {
                 .iter()
                 .map(|f| FieldView {
                     info: f.info,
-                    value: f.value.clone(),
+                    value: if render_values { f.value.clone() } else { None },
                     source: f.source.clone(),
                 })
                 .collect(),
         })
         .collect();
     for k in known {
+        let k_name = k.name();
+        if !matches_only(k_name) {
+            continue;
+        }
         let have = registry
             .iter()
-            .any(|r| r.type_name == (k.type_name)() || r.name == k.name());
+            .any(|r| r.type_name == (k.type_name)() || r.name == k_name);
         if have {
             continue;
         }
         out.push(SectionView {
-            name: k.name(),
+            name: k_name,
             declared_by: Vec::new(),
             loaded: false,
             process_only: k.process_only,
             fields: {
                 let fields = k.fields();
-                // the section's own rendering, when it builds and renders
-                // every field
-                let values = (k.values)(loaf.env()).filter(|v| v.len() == fields.len());
-                fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| unloaded(loaf.env(), f, values.as_ref().map(|v| &v[i])))
-                    .collect()
+                if render_values {
+                    // the section's own rendering, when it builds and renders
+                    // every field
+                    let values = (k.values)(loaf.env()).filter(|v| v.len() == fields.len());
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| unloaded(loaf.env(), f, values.as_ref().map(|v| &v[i])))
+                        .collect()
+                } else {
+                    fields
+                        .iter()
+                        .map(|f| {
+                            let names: Vec<&str> = f.names().collect();
+                            let source = loaf
+                                .env()
+                                .source_any(&names)
+                                .unwrap_or(ValueSource::Default);
+                            FieldView {
+                                info: *f,
+                                value: None,
+                                source,
+                            }
+                        })
+                        .collect()
+                }
             },
         });
     }
@@ -232,9 +261,8 @@ pub fn render_show(
     section: Option<&str>,
     json: bool,
 ) -> (String, u8) {
-    let mut views = views(loaf, known);
+    let views = views(loaf, known, section, true);
     if let Some(name) = section {
-        views.retain(|v| v.name.eq_ignore_ascii_case(name));
         if views.is_empty() {
             return (format!("no such config section: {name}"), 1);
         }
@@ -353,7 +381,7 @@ pub async fn render_check(
         }
     };
 
-    let views = views(loaf, known);
+    let views = views(loaf, known, None, false);
     for w in app_warnings {
         lines.push(format!("warn: {w}"));
         warnings += 1;
