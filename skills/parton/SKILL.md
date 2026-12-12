@@ -52,6 +52,14 @@ Pin `parton-*` crates, `sandwich`, `gqlize`, and `temporalize` to matching git c
 "@parton/ui": "git+https://github.com/Azerothian/parton-rs.git#<rev>&path:/packages/ui"
 ```
 
+Pin hygiene for a downstream app:
+
+- Every `parton-*` crate and `@parton/ui` on **one** parton-rs `rev` (a commit on `main`); `sandwich`, `gqlize` and `temporalize` on the revs that parton-rs's own workspace `Cargo.toml` pins.
+- Bump on purpose: apply every section of parton-rs's `UPGRADING.md` between the old and new rev, **oldest first**, then re-run every check.
+- No `[patch]` or `path` dependencies in commits. To build a parton-rs rev not yet pushed, fetch it into cargo's git db (`git -C <cargo home>/git/db/parton-rs-<hash> fetch ~/dev/parton-rs <branch>`) instead of patching.
+- Fix framework problems upstream in parton-rs and re-pin; don't work around them in the app.
+- Keep the deploy docs naming every pinned `(repo, branch, sha)` and check it with a script (read the git sources from `Cargo.lock` and the UI's lockfile, fail when the docs miss one, when the sha is not on its named branch, or, online, when the remote does not serve it), so a re-pin cannot leave the go-live push list stale.
+
 Compose slices in a `Jam` and run the lifecycle (`load` -> `start` -> signal -> `shutdown`):
 
 ```rust
@@ -249,7 +257,9 @@ site_roles:
 
 - **Queues**: Every workflow runs on `parton.workflows` (`parton_temporal::workflow_queue`). Activities run on dedicated queues (`parton.<Model>`, `parton.functions`, `parton.core`, `parton.email`, or custom queues declared in `TEMPORAL_QUEUES`).
 - **Per-process queue selection**: Configure `TemporalSlice::poll_from_env()` and set `PARTON_TEMPORAL_QUEUES` (default all; `none` for an API-only process; e.g. `parton.workflows,parton.User` for dedicated workers).
-- **Transactional named functions**: Contribute `Function::write` / `Function::read` on `TEMPORALIZE_FUNCTIONS`, grant roles access via `roles.<role>.functions` in `authz.yaml`, and invoke with `TemporalizeSlice::call_function`.
+- **Transactional named functions**: Contribute `Function::write` / `Function::read` on `TEMPORALIZE_FUNCTIONS`, grant roles access via `roles.<role>.functions` in `authz.yaml`, and invoke with `TemporalizeSlice::call_function`. Apps can make them their only writes (GraphQL fields just call them; commit fence for truthful timeouts; external writes last; `TEMPORALIZE_AFTER` audit): see the reference.
+- **After-commit side effects** (start a workflow, delete objects): a job table filled by a trigger in the writing transaction and drained by a follower, never inline (see `database-and-entities.md`).
+- **Workflows started by name across crates**: write down the type, queues, id format and input JSON in both crates; every process polling `parton.workflows` registers every workflow type.
 - **Workflow-backed model writes**: List model names in `WorkflowMutationsSlice::new([...])` so GraphQL and direct ormize writes execute through temporalize's `mutateWorkflow` / `csvWorkflow` with a signed caller context.
 - **Cron schedules**: Return `ScheduleSpec` items from `TEMPORAL_SCHEDULES`. To disable or retire a schedule, keep returning `ScheduleSpec::new(...).enabled(false)` or `ScheduleSpec::removed(id)` so the next start deletes it from Temporal.
 
@@ -305,6 +315,11 @@ function MainLayout() {
   ```
 - **Full-stack integration tests** (Postgres + SpiceDB + Temporal + RustFS in `parton-rs`; reuses established services/foundation when present or starts throwaway local Docker containers automatically):
   `test-support/spicedb-stack.sh [-p <crate>]`
+- **Downstream app test isolation**:
+  - Every test runs in parallel with every other, in any order, repeated: its own data (unique names), no reliance on another test having run, no fixed names, ports, buckets, namespaces, realms, mail addresses or workflow ids.
+  - Stack tests reuse long-lived shared services (a "foundation": PostGIS/Postgres, S3, Temporal, Keycloak, mail catcher) and allocate a **run** per test binary or worker: its own database and logins, bucket, Temporal namespace, realm, mail domain, SpiceDB (parton's definitions have fixed names, so one per run) and Redis; tear every run down, even kept ones. Tests never start or restart the shared services. Every run and test jam sets `PARTON_ENV=testing`.
+  - Browser e2e (e.g. Playwright, fully parallel, a run and server per worker): each test seeds its own data and removes it, puts back anything global it changes, and checks what was stored through a **checker** endpoint that lives only in the test binary (rows as the owner, rows as the user under RLS via `CONTEXT_CREATE` + `request_txn`, bucket objects through the app's `Store`, SpiceDB relationships, `MaterializerSlice::wait_materialized` for waits). Wait on definitive signals, never fixed sleeps.
+  - Pin applied migrations by digest and keep `.env.example` generated (`config example`) and tested; test-only hooks sit behind a feature that cannot ship (see the references).
 
 ## Detailed References
 
@@ -312,7 +327,7 @@ Load these reference files on demand for exact APIs, schemas, and patterns:
 
 - **[references/project-layout.md](references/project-layout.md)**: Recommended folder organization for Rust backend modules (`entities/`, `migrations/`, `slices/`, `routes/`, `graphql/`, `workflows/`, `activities/`, `functions/`, `schedules/`, `cli/`), `.env.example`, workflow replay histories, `data/` assets, multi-domain scaling, and `@parton/ui` frontends.
 - **[references/slices-and-events.md](references/slices-and-events.md)**: Full catalog of all 27 parton crates (including `parton-clock`, `parton-config`, and `parton-shared`), every event/signal key and signature, exact startup/shutdown lifecycle ordering, Cargo features, and canonical `PARTON_*` environment variables & aliases.
-- **[references/database-and-entities.md](references/database-and-entities.md)**: `entities/` (one entity per file) and `migrations/` (one numbered migration per file) directory layouts, SeaORM 2.0 `#[sea_orm::model]` conventions, `DB_SCHEMA` & `DATA_MODELS` (`describe`), `DATA_MODEL_EXTENSIONS` & `DataSlice::core_model`, `SchemaMode`, `MigrateSlice`, PostGIS, `EventLogSlice`, and RLS vs system queries.
-- **[references/authz-and-rls.md](references/authz-and-rls.md)**: Complete `authz.yaml` schema, SpiceDB definitions & materializer, RLS policies & conditions, relation copies, row-owned role membership (`RoleMembership`), admin `grant`/`assignRole` rules, and versioned `StartupDdl` / `ddl::run_at_start`.
-- **[references/temporal-and-workflows.md](references/temporal-and-workflows.md)**: Queue topology, signed contexts on `Clock`, `TEMPORALIZE_FUNCTIONS` / `TEMPORALIZE_REQUEST` / `TEMPORALIZE_AFTER`, `WorkflowMutationsSlice`, custom Temporal workflows & activities, offline workflow replay testing (`WorkflowRegistry` & `tests/histories/*.json`), and `TEMPORAL_SCHEDULES`.
-- **[references/auth-files-email-ui.md](references/auth-files-email-ui.md)**: HTTP hardening (`ClientIp`, connection/idle limits, 503 drain), OIDC + local auth, sessions & CSRF, `/file.api` + S3 `Store` & memory fake, `parton-email` MJML rendering/seeding & `RecordingMailer` fake, `parton-items`, `parton-static`, `parton-cli` (`slices`/`events`/`config`), `parton-clock` testing, and `@parton/ui` wire protocol & plugins.
+- **[references/database-and-entities.md](references/database-and-entities.md)**: `entities/` (one entity per file) and `migrations/` (one numbered migration per file) directory layouts, SeaORM 2.0 `#[sea_orm::model]` conventions, `DB_SCHEMA` & `DATA_MODELS` (`describe`), `DATA_MODEL_EXTENSIONS` & `DataSlice::core_model`, `SchemaMode`, `MigrateSlice` (and the migration digest test), PostGIS, `EventLogSlice`, RLS vs system queries, and after-commit job queues filled by triggers.
+- **[references/authz-and-rls.md](references/authz-and-rls.md)**: Complete `authz.yaml` schema, SpiceDB definitions & materializer, RLS policies & conditions, relation copies, row-owned role membership (`RoleMembership`, `RowRoles`: rows as the role, lock the user first, never poll), admin `grant`/`assignRole` rules, and versioned `StartupDdl` / `ddl::run_at_start`.
+- **[references/temporal-and-workflows.md](references/temporal-and-workflows.md)**: Queue topology, signed contexts on `Clock`, `TEMPORALIZE_FUNCTIONS` / `TEMPORALIZE_REQUEST` / `TEMPORALIZE_AFTER`, named functions as an app's only writes (commit fence, external writes last, audit), validating values where they are written, `WorkflowMutationsSlice`, custom Temporal workflows & activities, cross-crate workflow contracts, offline workflow replay testing (`WorkflowRegistry` & `tests/histories/*.json`), and `TEMPORAL_SCHEDULES`.
+- **[references/auth-files-email-ui.md](references/auth-files-email-ui.md)**: HTTP hardening (`ClientIp`, connection/idle limits, 503 drain), OIDC + local auth, sessions & CSRF, `/file.api` + S3 `Store` & memory fake, `parton-email` MJML rendering/seeding & `RecordingMailer` fake, `parton-items`, `parton-static`, `parton-cli` (`slices`/`events`/`config`), `parton-clock` testing, test-only hooks behind a feature that cannot ship, stable vs per-call presigned links, and `@parton/ui` wire protocol & plugins.

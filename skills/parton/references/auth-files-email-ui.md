@@ -49,7 +49,7 @@ Configure with `FilesSlice::from_env()` (reads `PARTON_S3_*` / `S3_*` at `LOAD`;
 - `POST /file.api`: `multipart/form-data` (`itemId`, `file`) with non-empty `GraphQL-Require-Preflight` or `X-Requested-With` header; checks item `edit` via RLS. Returns `{ id, uri }`.
 - `DELETE /file.api/<id>`: Deletes row under RLS (`edit` permission) then deletes object.
 - **Programmatic S3 access (`Store`)**:
-  - `Store::presign_get_stable(key, &opts)` returns a stable presigned URL (timed on `Store`'s `Clock`) for 15 minutes (valid >= 45 min more) so polling UIs keep browser cache hits.
+  - `Store::presign_get_stable(key, &opts)` returns a stable presigned URL (timed on `Store`'s `Clock`) for 15 minutes (valid >= 45 min more) so polling UIs keep browser cache hits. Sign every link a screen lists or polls (thumbnails, previews, GraphQL `url` fields) this way; use per-call `Store::presign_get(key, expires_in, &opts)` only where the caller chooses an expiry (e.g. a one-off download link), since a fresh signature per response defeats the browser cache and refetches every image on each poll.
   - Standalone workers using `Store` should call `Store::check_bucket` or `Store::probe_bucket` at startup.
 - **Testing fake**: Use `FilesSlice::memory()` / `Store::memory()` in unit/integration tests (signed presigned URLs verified by `Store::resolve_presigned`; never chosen by env or default).
 
@@ -105,6 +105,10 @@ Use `CliSlice::section::<T>()` / `sections(..)` to list sections of optional sli
 
 - **Time travel**: Inject `let fake = FakeClock::new(ts);` via `Jam::context(fake.clock())` and advance with `fake.travel(dur)` / `travel_to` / `freeze` / `resume` to test session TTL, idle timeout, login-flow expiry, reset-token expiry, rate-limit windows, signed Temporalize contexts, and presigned S3 URLs without sleeping.
 - **Test harness**: Use `sandwich::testing::{run, start_fails, load_fails}` (dev-dependency) with `Jam::isolated_env().with_env("PARTON_ENV", "testing")` — never call `std::env::set_var` in tests.
+- **Test-only hooks (crash/slow injection)**: Put them behind a cargo feature (e.g. `test-hooks`) that only the test dev-dependency enables (`my-app = { path = ".", features = ["test-hooks"] }`), and make it impossible to ship:
+  - `#[cfg(all(feature = "test-hooks", not(debug_assertions)))] compile_error!(..);` so a release build with it does not compile;
+  - the app's config refuses to start a build that has it (`cfg!(feature = "test-hooks")`) unless an explicit opt-in variable is set, which only the tests that spawn the binary set;
+  - the hooks' variables (e.g. `APP_TEST_ABORT_AT=before-commit|after-commit`) are the only ones read from `std::env`, are never in `.env.example`, and have a unit test of the refusal.
 
 ## React Client (`@parton/ui`)
 

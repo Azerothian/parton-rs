@@ -154,10 +154,23 @@ async fn internal_job(db: SystemDb) -> Result<(), Error> {
 
 If role changes must take effect atomically on Postgres commit regardless of SpiceDB latency/availability, use `parton_spicedb::membership`:
 
-1. Create the membership table using `RoleMembership::default().ddl()` (default table `user_site_roles (user_id, site_id, site_role_id)`).
-2. Add `RoleMembership::default().copy()` to your `authz.yaml` `copies:` (mirrors rows into `site_role#member`; copy trigger revokes removals in the writing transaction and holds them revoked in `authz_copy_pending` until SpiceDB confirms).
-3. Configure `DataSlice::new().role_resolver(Arc::new(RowRoles::default()))`.
+1. Create the membership table using `RoleMembership::default().ddl()` (default table `user_site_roles (user_id, site_id, site_role_id)`), in a migration of its own.
+2. Add the copy that `RoleMembership::copy()` describes to your `authz.yaml` `copies:` (mirrors rows into `site_role#member`; copy trigger revokes removals in the writing transaction and holds them revoked in `authz_copy_pending` until SpiceDB confirms):
+   ```yaml
+   copies:
+     - { table: user_site_roles, resource: site_role, column: site_role_id, relation: member, subject: user, subject_column: user_id }
+   ```
+3. Configure `DataSlice::new().role_resolver(Arc::new(RowRoles::default()))` (or `RowRoles(membership)` for a custom table: build one `RoleMembership` in one helper and pass it everywhere).
 4. Add `RoleMembershipSlice::default()` to the `Jam`. (`assignRole` writes the table row; `grant` refuses direct `site_role#member` writes.)
+5. Give the table row policies in `policies:` (e.g. `resource: site`, `foreign_key: site_id`, every action on `manage`), so request writers are decided by SpiceDB permissions, never by role name.
+
+Rules once membership is row-owned:
+
+- **The row is the role.** Write roles only with `RoleMembership::assign(&txn, user, site, Some(site_role) | None)` in the writer's own transaction (a request as the caller under RLS; a CLI/seed/migration as the system), together with the rest of that write. Read with `RoleMembership::site_role_of`.
+- **Lock the user row first** (`SELECT id FROM users WHERE id = $1 FOR UPDATE` in the same transaction, under RLS: only callers that may update the user get the lock), so concurrent edits of one user's details and role serialize and none is lost.
+- **Never write `site_role#member` to SpiceDB** yourself (the copy owns it and removes anything else), and never record a ZedToken for it (`record_role_writes` is for SpiceDB-owned membership).
+- **Never wait a role change out** (no polling SpiceDB or the resolver): the gate, the per-role schema and RLS have the new role from the commit. "Does the caller manage this site?" is asked in the same transaction as the caller (the table's own `parton_can` policy) or with `parton_graphql::manages`, both from committed rows.
+- Keep stack tests for: a demotion with SpiceDB behind (copy sync held) and with SpiceDB down, concurrent writes of one user, and a refused self-promotion.
 
 ## Admin GraphQL Mutations (`grant` and `assignRole`)
 
