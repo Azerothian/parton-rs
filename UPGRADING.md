@@ -11,7 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
-- [Probes in parton-healthz, readiness checks in the dependency slices (probes-readiness)](#probes-in-parton-healthz-readiness-checks-in-the-dependency-slices-probes-readiness)
+- [Probes in parton-healthz, readiness checks in the dependency slices, the function fence (probes-readiness)](#probes-in-parton-healthz-readiness-checks-in-the-dependency-slices-the-function-fence-probes-readiness)
 - [axum-oauth: read-only session deadline, LoginUnavailable, step-up leeway (oauth-review-fixes)](#axum-oauth-read-only-session-deadline-loginunavailable-step-up-leeway-oauth-review-fixes)
 - [axum-oauth: back-channel logout at the end-session endpoint (oauth-end-session-logout)](#axum-oauth-back-channel-logout-at-the-end-session-endpoint-oauth-end-session-logout)
 - [axum-oauth: request context on its events, session allowance, logout signal, step-up hardening (oauth-request-context)](#axum-oauth-request-context-on-its-events-session-allowance-logout-signal-step-up-hardening-oauth-request-context)
@@ -34,7 +34,7 @@ The starting point is `a194352` (snp-support merged into main).
 
 ---
 
-## Probes in parton-healthz, readiness checks in the dependency slices (probes-readiness)
+## Probes in parton-healthz, readiness checks in the dependency slices, the function fence (probes-readiness)
 
 Branch `probes-readiness` (not merged yet: a `rev` on that branch has it).
 
@@ -66,6 +66,11 @@ Branch `probes-readiness` (not merged yet: a `rev` on that branch has it).
   has no connection (before `INITIALIZE`, after `SHUTDOWN`).
 - `parton-static`'s default exclusions add `/startupz`, `/livez` and
   `/readyz` (`DEFAULT_EXCLUDE`): never answered with `index.html`.
+- `parton_temporalize::fence` documents (and a stack test proves) that it
+  covers named functions: a `Function::write` called with
+  `call_function_as(.., Some(id))`, `id` starting `WRITE_FENCE_PREFIX`,
+  records itself before it commits, and `fence::take` answers
+  `Committed` / `Abandoned` / `Unknown` for it. No code change.
 
 **Who is affected.**
 
@@ -83,6 +88,7 @@ Branch `probes-readiness` (not merged yet: a `rev` on that branch has it).
   `livenessProbe` at `/livez`).
 - Code relying on `/healthz` being served only from `READY`, or stopping
   before the other slices' `SHUTDOWN` handlers (it no longer does).
+- Apps keeping a function fence table of their own: parton's does the same.
 
 **What to do.**
 
@@ -98,9 +104,11 @@ Branch `probes-readiness` (not merged yet: a `rev` on that branch has it).
    `healthz-checks`.
 3. If a dependency is optional for your app (it serves without it), turn
    its check off with `.readiness_check(false)`.
+4. Optionally move function calls to `WRITE_FENCE_PREFIX` ids and
+   `fence::take` instead of a fence of your own.
 
 **What to search for:** `HealthzSlice`, `probe_server(`, `Probe::Readiness`,
-`add_check`, `"/readyz"`, `StaticSlice::exclude`.
+`add_check`, `"/readyz"`, `StaticSlice::exclude`, `call_function_as(`.
 
 ---
 
