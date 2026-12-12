@@ -143,6 +143,8 @@ pub fn jam(env: &Env) -> Result<Jam, Error> {
     let files = on.files;
     let mut jam = Jam::new("parton-server")
         .env(env.clone())
+        // the probe port first: it answers while the slices after it start
+        .slice(HealthzSlice::new())
         .slice(SeaOrmSlice::from_env()?)
         .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new())))
         .slice(FieldHashSlice::new())
@@ -194,7 +196,6 @@ pub fn jam(env: &Env) -> Result<Jam, Error> {
             ..Default::default()
         }))
         .slice(GqljdtSlice::new())
-        .slice(HealthzSlice::new())
         .slice(MetricsSlice::new());
     // the origins allowed to call the API from a browser, with credentials
     // (the UI's session cookie) as before

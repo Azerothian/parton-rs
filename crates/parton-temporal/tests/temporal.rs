@@ -1103,7 +1103,49 @@ async fn status_while_temporal_is_down() {
     let why = temporal.readiness().unwrap_err();
     assert!(why.starts_with("not connected to Temporal"), "{why}");
     assert!(!why.contains("127.0.0.1"), "{why}");
+    // the same answer as the slice's readiness check: the app started, but
+    // is not ready; Temporal is never a liveness check
+    let report = loaf.readiness().await;
+    assert!(!report.is_ok(), "{report}");
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == parton_temporal::READINESS_CHECK)
+        .expect("the temporal readiness check");
+    assert!(
+        check
+            .result
+            .as_ref()
+            .unwrap_err()
+            .starts_with("not connected to Temporal"),
+        "{report}"
+    );
+    assert!(loaf.liveness().await.is_ok());
     loaf.shutdown().await.unwrap();
+}
+
+/// The readiness check is declared by default, and left out with
+/// `readiness_check(false)`.
+#[tokio::test]
+async fn the_readiness_check_is_declared_unless_turned_off() {
+    use sandwich::Probe;
+    let (loaf, _) = Jam::new("t")
+        .slice(TemporalSlice::connect("127.0.0.1:1", "default").unwrap())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(loaf.check_names(Probe::Readiness), ["temporal"]);
+    assert!(loaf.check_names(Probe::Liveness).is_empty());
+    let (loaf, _) = Jam::new("t")
+        .slice(
+            TemporalSlice::connect("127.0.0.1:1", "default")
+                .unwrap()
+                .readiness_check(false),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert!(loaf.check_names(Probe::Readiness).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1131,6 +1173,8 @@ async fn status_reports_polling_workers_and_recent_contact() {
     loaf.start().await.unwrap();
     let temporal = loaf.get::<TemporalSlice>().unwrap();
     assert_eq!(temporal.readiness(), Ok(()));
+    let report = loaf.readiness().await;
+    assert!(report.is_ok(), "{report}");
     let s = temporal.status();
     assert!(s.connected);
     assert_eq!(

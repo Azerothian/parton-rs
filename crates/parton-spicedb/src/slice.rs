@@ -1,4 +1,11 @@
 //! `SpiceDbSlice`: the connection and the schema.
+//!
+//! The slice declares a sandwich readiness check, `spicedb`
+//! ([`READINESS_CHECK`]): one `ReadSchema` ([`Authz::ping`]) within
+//! [`READINESS_TIMEOUT`], failing while there is no connection (before
+//! `INITIALIZE`, after `SHUTDOWN`). No liveness check: a SpiceDB outage
+//! takes the process out of rotation but never restarts it.
+//! [`SpiceDbSlice::readiness_check`]`(false)` leaves it out.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -130,9 +137,16 @@ pub struct SpiceDbSlice {
     write_schema: bool,
     options: AuthzOptions,
     connect_timeout: Option<Duration>,
+    readiness: bool,
     authz: std::sync::RwLock<Option<Authz>>,
     schema: std::sync::RwLock<Option<AuthzSchema>>,
 }
+
+/// The name of the slice's readiness check.
+pub const READINESS_CHECK: &str = "spicedb";
+
+/// How long the readiness check's `ReadSchema` may take.
+pub const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[slice(
     name = NAME,
@@ -149,6 +163,7 @@ impl SpiceDbSlice {
             write_schema: true,
             options: AuthzOptions::default(),
             connect_timeout: None,
+            readiness: true,
             authz: std::sync::RwLock::new(None),
             schema: std::sync::RwLock::new(None),
         }
@@ -205,6 +220,30 @@ impl SpiceDbSlice {
         let connection = Self::connection_from(&config).map_err(Error::Section)?;
         let _ = self.resolved.set(connection);
         Ok(())
+    }
+
+    /// Whether the slice declares its readiness check, `spicedb` (default
+    /// on; see the module docs).
+    pub fn readiness_check(mut self, on: bool) -> Self {
+        self.readiness = on;
+        self
+    }
+
+    /// The readiness check: SpiceDB answers a `ReadSchema` in time.
+    #[register]
+    fn checks(self: &Arc<Self>, r: &mut sandwich::Registrar<Self>) {
+        if !self.readiness {
+            return;
+        }
+        r.readiness(READINESS_CHECK, |me| async move {
+            let authz = me
+                .authz()
+                .map_err(|_| "no SpiceDB connection (not started, or stopped)".to_string())?;
+            authz
+                .ping(READINESS_TIMEOUT)
+                .await
+                .map_err(|e| e.to_string())
+        });
     }
 
     /// Write the declared schema on `INITIALIZE` (default on). Turn it off

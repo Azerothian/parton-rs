@@ -246,6 +246,40 @@ async fn db_is_not_ready_before_start_or_after_shutdown() {
     );
 }
 
+/// The `database` readiness check: not ready before the connection and
+/// after the shutdown, ready while connected; never a liveness check; left
+/// out with `readiness_check(false)`.
+#[tokio::test]
+async fn the_database_readiness_check_follows_the_connection() {
+    use sandwich::Probe;
+    let (loaf, _) = Jam::new("t").slice(memory()).load().await.unwrap();
+    assert_eq!(loaf.check_names(Probe::Readiness), ["database"]);
+    assert!(loaf.check_names(Probe::Liveness).is_empty());
+    let check = |loaf: Loaf| async move {
+        let report = loaf.readiness().await;
+        report
+            .checks
+            .into_iter()
+            .find(|c| c.name == parton_sea_orm::READINESS_CHECK)
+            .unwrap()
+            .result
+    };
+    let before = check(loaf.clone()).await.unwrap_err();
+    assert!(before.contains("no database connection"), "{before}");
+    loaf.start().await.unwrap();
+    assert_eq!(check(loaf.clone()).await, Ok(()));
+    assert!(loaf.readiness().await.is_ok());
+    loaf.shutdown().await.unwrap();
+    assert!(check(loaf.clone()).await.is_err());
+
+    let (loaf, _) = Jam::new("t")
+        .slice(memory().readiness_check(false))
+        .load()
+        .await
+        .unwrap();
+    assert!(loaf.check_names(Probe::Readiness).is_empty());
+}
+
 #[tokio::test]
 async fn connect_failure_fails_start_with_the_db_error() {
     let errors = Arc::new(Errors::default());

@@ -256,6 +256,14 @@ The parton development skill lives under `skills/parton/`.
   reader-wait test), `fence_ddl`, the event-log stack test,
   parton-authz's `held` policy-lock test, parton-temporal's held
   workers tests and `fence_ddl`'s end-to-end held-workers test.
+- Probes: `parton-healthz` is the probe port (`/startupz`, `/livez`,
+  `/readyz`, `/healthz`), serving from its own `INITIALIZE` until the end
+  of `SHUTDOWN`. A slice that owns an outside dependency declares a
+  bounded sandwich readiness check for it (`database`, `spicedb`,
+  `bucket`, `temporal`; `.readiness_check(false)` turns it off), never a
+  liveness check: an outage must not restart the process. Probe answers
+  never carry a check's reason (it is logged). Keep `parton-healthz`'s
+  `tests/healthz.rs` and each slice's readiness-check test.
 - Checks before handing back: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` (and again with
   `--features parton-axum/redis,parton-axum-oauth/redis`),

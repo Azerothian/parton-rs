@@ -92,7 +92,11 @@ async fn files_pages_and_api_paths() {
         "/graphql.api/nope",
         "/auth.api/login",
         "/file.api/documents/download",
+        "/startupz",
+        "/livez",
+        "/readyz",
         "/healthz",
+        "/metrics",
         "/docs/page",
         "/../Cargo.toml",
     ] {

@@ -67,6 +67,13 @@
 //! [`TemporalSlice::poll_meter`]: the SDK keeps its last successful poll time
 //! to itself). The reasons never contain the address or credentials.
 //!
+//! The slice declares it as a sandwich readiness check, `temporal`
+//! ([`READINESS_CHECK`]), so `parton-healthz`'s `/readyz` (or any
+//! `loaf.readiness()`) runs it with the other slices' checks; never as a
+//! liveness check, so Temporal down takes the process out of rotation but
+//! never restarts it. [`TemporalSlice::readiness_check`]`(false)` leaves it
+//! out (for an app that reports it its own way).
+//!
 //! ```ignore
 //! // a parton-axum route; the router's state is the Loaf
 //! async fn readyz(State(loaf): State<Loaf>) -> (StatusCode, String) {
@@ -999,7 +1006,12 @@ pub struct TemporalSlice {
     start_lock: tokio::sync::Mutex<()>,
     /// The background connector of [`TemporalSlice::lazy_connect`].
     connector: Mutex<Option<JoinHandle<()>>>,
+    /// Declare [`TemporalSlice::readiness`] as a readiness check.
+    readiness_check: bool,
 }
+
+/// The name of the slice's readiness check ([`TemporalSlice::readiness`]).
+pub const READINESS_CHECK: &str = "temporal";
 
 #[slice(
     name = NAME,
@@ -1048,6 +1060,23 @@ impl TemporalSlice {
             stopping: watch::channel(false).0,
             start_lock: tokio::sync::Mutex::new(()),
             connector: Mutex::new(None),
+            readiness_check: true,
+        }
+    }
+
+    /// Whether the slice declares [`TemporalSlice::readiness`] as the
+    /// sandwich readiness check `temporal` (default on; see the crate
+    /// docs).
+    pub fn readiness_check(mut self, on: bool) -> Self {
+        self.readiness_check = on;
+        self
+    }
+
+    /// The readiness check: [`TemporalSlice::readiness`].
+    #[register]
+    fn checks(self: &Arc<Self>, r: &mut sandwich::Registrar<Self>) {
+        if self.readiness_check {
+            r.readiness_sync(READINESS_CHECK, |me| me.readiness());
         }
     }
 

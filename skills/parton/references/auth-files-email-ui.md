@@ -86,7 +86,7 @@ Jam::new("app")
 ```
 
 - Serves `/assets/*` with `Cache-Control: public, max-age=31536000, immutable`, everything else `no-cache`.
-- Falls back to `index.html` for extensionless `GET`/`HEAD` paths, **never** for `*.api`, `/healthz`, or `/metrics`.
+- Falls back to `index.html` for extensionless `GET`/`HEAD` paths, **never** for `*.api`, the probes (`/startupz`, `/livez`, `/readyz`, `/healthz`), or `/metrics` (`DEFAULT_EXCLUDE`).
 
 ## CLI & Introspection (`parton-cli`)
 

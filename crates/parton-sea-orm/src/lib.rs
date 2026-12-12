@@ -51,6 +51,16 @@
 //! dependency order, so slices that depend on this one can still use the
 //! database in their own `SHUTDOWN` handlers.
 //!
+//! ## Readiness
+//!
+//! The slice declares a sandwich readiness check, `database`
+//! ([`READINESS_CHECK`]): a ping on the pool (`SELECT 1`), bounded by
+//! [`READINESS_TIMEOUT`], failing while there is no connection (before
+//! `INITIALIZE` has connected, after `SHUTDOWN`). `parton-healthz`'s
+//! `/readyz` runs it with the others; no liveness check is declared, so a
+//! database outage takes the process out of rotation but never restarts
+//! it. [`SeaOrmSlice::readiness_check`]`(false)` leaves it out.
+//!
 //! ```no_run
 //! use std::sync::Arc;
 //! use parton_sea_orm::{Db, SeaOrmSlice, DB_READY, DB_SCHEMA};
@@ -249,8 +259,16 @@ pub struct SeaOrmSlice {
     resolved: Mutex<Option<ConnectOptions>>,
     schema: SchemaMode,
     connect_timeout: Option<Duration>,
+    readiness: bool,
     db: RwLock<Option<DatabaseConnection>>,
 }
+
+/// The name of the slice's readiness check (see the crate docs).
+pub const READINESS_CHECK: &str = "database";
+
+/// How long the readiness check's ping may take (a pool with no free
+/// connection waits for one only this long).
+pub const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `parton-healthz`'s check chain, by name (this crate does not depend on
 /// it): unhealthy while a security startup DDL is deferred
@@ -278,6 +296,7 @@ impl SeaOrmSlice {
             resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
+            readiness: true,
             db: RwLock::new(None),
         }
     }
@@ -320,6 +339,7 @@ impl SeaOrmSlice {
             resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
+            readiness: true,
             db: RwLock::new(None),
         }
     }
@@ -336,6 +356,7 @@ impl SeaOrmSlice {
             resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
+            readiness: true,
             db: RwLock::new(None),
         })
     }
@@ -370,6 +391,34 @@ impl SeaOrmSlice {
     pub fn schema_mode(mut self, mode: SchemaMode) -> Self {
         self.schema = mode;
         self
+    }
+
+    /// Whether the slice declares its readiness check, `database` (default
+    /// on; see the crate docs).
+    pub fn readiness_check(mut self, on: bool) -> Self {
+        self.readiness = on;
+        self
+    }
+
+    /// The readiness check: a ping within [`READINESS_TIMEOUT`]. Its reason
+    /// never carries the URL.
+    #[register]
+    fn checks(self: &Arc<Self>, r: &mut sandwich::Registrar<Self>) {
+        if !self.readiness {
+            return;
+        }
+        r.readiness(READINESS_CHECK, |me| async move {
+            let db = me
+                .db()
+                .map_err(|_| "no database connection (not started, or stopped)".to_string())?;
+            match tokio::time::timeout(READINESS_TIMEOUT, db.ping()).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("the database ping failed: {e}")),
+                Err(_) => Err(format!(
+                    "the database ping did not answer within {READINESS_TIMEOUT:?}"
+                )),
+            }
+        });
     }
 
     /// How long `INITIALIZE` keeps retrying a connection reset or dropped

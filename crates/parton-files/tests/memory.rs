@@ -370,3 +370,56 @@ async fn an_s3_store_does_not_resolve_presigned_urls_and_the_slice_takes_a_memor
     );
     assert!(FilesSlice::memory().store().unwrap().is_memory());
 }
+
+/// The `bucket` readiness check: a memory store answers, a store nothing
+/// listens for does not, a slice whose store is made at `INITIALIZE` has
+/// none before; left out with `readiness_check(false)`. (Loaded only: the
+/// database is never connected.)
+#[tokio::test]
+async fn the_bucket_readiness_check() {
+    use parton_sea_orm::SeaOrmSlice;
+    use sandwich::{Jam, Probe};
+    let config = parton_files::S3Config {
+        endpoint: "http://127.0.0.1:9".into(),
+        bucket: "b".into(),
+        access_key: "k".into(),
+        secret_key: "s".into(),
+        region: "us-east-1".into(),
+        public_endpoint: None,
+        timeouts: Default::default(),
+    };
+    let bucket = |files: FilesSlice| async move {
+        let (loaf, report) = Jam::new("t")
+            .with_env("PARTON_ENV", "testing")
+            .slice(SeaOrmSlice::from_url("postgres://127.0.0.1:1/none"))
+            .slice(files)
+            .load()
+            .await
+            .unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(loaf.check_names(Probe::Liveness).is_empty());
+        loaf.readiness()
+            .await
+            .checks
+            .into_iter()
+            .find(|c| c.name == parton_files::READINESS_CHECK)
+            .map(|c| c.result)
+    };
+    assert_eq!(bucket(FilesSlice::memory()).await, Some(Ok(())));
+    let unreachable = bucket(FilesSlice::with_store(Store::new(&config).unwrap()))
+        .await
+        .unwrap()
+        .unwrap_err();
+    // refused at once, or (a port that drops packets) bounded
+    assert!(
+        unreachable.contains("cannot reach") || unreachable.contains("did not answer within"),
+        "{unreachable}"
+    );
+    assert!(!unreachable.contains(" s ") && !unreachable.contains("secret"));
+    let not_made = bucket(FilesSlice::new(config)).await.unwrap().unwrap_err();
+    assert!(not_made.contains("no object store"), "{not_made}");
+    assert_eq!(
+        bucket(FilesSlice::memory().readiness_check(false)).await,
+        None
+    );
+}

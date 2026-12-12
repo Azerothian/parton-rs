@@ -1,6 +1,6 @@
 [package]
 name = "parton-healthz"
-description = "parton's health check: a sandwich slice serving GET /healthz on its own port, answered by the `healthz:check` chain."
+description = "parton's probe port: a sandwich slice serving /startupz, /livez, /readyz and /healthz on its own port, from INITIALIZE through SHUTDOWN, answered by sandwich's readiness and liveness checks and the `healthz:check` chain."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,13 +10,14 @@ publish.workspace = true
 [dependencies]
 sandwich = { workspace = true }
 axum = { workspace = true }
-tokio = { workspace = true, features = ["net", "rt", "sync"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
 sandwich = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", default-features = false }
+tower = { version = "0.5", features = ["util"] }
 
 [lints]
 workspace = true

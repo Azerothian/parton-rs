@@ -45,6 +45,14 @@
 //! missing object ([`S3Error`]). [`Store::probe_bucket`] says which as a
 //! [`BucketErrorKind`], for a worker that waits for its store to come up
 //! (retry while unreachable, stop at a configuration error).
+//!
+//! Readiness: the slice declares a sandwich readiness check, `bucket`
+//! ([`READINESS_CHECK`]): [`Store::probe_bucket`] (one listing of at most
+//! one key) within [`READINESS_TIMEOUT`], failing while there is no store
+//! (before `INITIALIZE` made it). No liveness check: a store outage takes
+//! the process out of rotation but never restarts it.
+//! [`FilesSlice::readiness_check`]`(false)` leaves it out (an app that
+//! serves without its files, say).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,7 +115,14 @@ pub struct FilesSlice {
     store: std::sync::RwLock<Option<Store>>,
     app_role: String,
     max_bytes: usize,
+    readiness: bool,
 }
+
+/// The name of the slice's readiness check.
+pub const READINESS_CHECK: &str = "bucket";
+
+/// How long the readiness check's bucket listing may take.
+pub const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A file name safe in a `Content-Disposition` header.
 fn safe_name(name: &str) -> String {
@@ -139,6 +154,7 @@ impl FilesSlice {
             store: std::sync::RwLock::new(None),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
+            readiness: true,
         }
     }
 
@@ -153,6 +169,7 @@ impl FilesSlice {
             store: std::sync::RwLock::new(Some(store)),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
+            readiness: true,
         }
     }
 
@@ -168,6 +185,7 @@ impl FilesSlice {
             store: std::sync::RwLock::new(None),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
+            readiness: true,
         }
     }
 
@@ -215,6 +233,32 @@ impl FilesSlice {
     /// environment.
     pub fn memory() -> Self {
         Self::with_store(Store::memory())
+    }
+
+    /// Whether the slice declares its readiness check, `bucket` (default
+    /// on; see the crate docs).
+    pub fn readiness_check(mut self, on: bool) -> Self {
+        self.readiness = on;
+        self
+    }
+
+    /// The readiness check: the bucket answers a listing in time.
+    #[register]
+    fn checks(self: &Arc<Self>, r: &mut sandwich::Registrar<Self>) {
+        if !self.readiness {
+            return;
+        }
+        r.readiness(READINESS_CHECK, |me| async move {
+            let store = me
+                .store()
+                .map_err(|_| "no object store (not started)".to_string())?;
+            match tokio::time::timeout(READINESS_TIMEOUT, store.probe_bucket()).await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err(format!(
+                    "object store: the bucket did not answer within {READINESS_TIMEOUT:?}"
+                )),
+            }
+        });
     }
 
     /// The largest upload (default 64 MiB).

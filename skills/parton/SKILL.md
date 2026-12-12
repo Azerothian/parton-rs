@@ -37,7 +37,7 @@ Follow these invariants whenever writing parton code:
    - Temporal workers are `!Send` and run on `spawn_blocking` threads — always use a multi-threaded Tokio runtime (`#[tokio::main]`).
    - Register workflows through a generic `register_workflows<R: WorkflowRegistry>` shared between the `TEMPORAL_WORKER` handler and offline `tests/replay.rs` (`parton_temporal::replay` + committed `tests/histories/*.json`). Evolve running workflows with `ctx.patched` or new workflow types, never by breaking replay.
 6. **Startup DDL never blocks live traffic (`StartupDdl`)**:
-   - Never run bare `DROP TRIGGER`, `ALTER TABLE`, `CREATE INDEX`, or policies on request tables at startup. Use `parton_sea_orm::ddl::StartupDdl::ensure_at_start` (or `ddl::run_at_start`): catalog-checked by per-part SQL digest, Postgres 14+ (`CREATE OR REPLACE TRIGGER`), monotonic `version` + `compatible_from`, lock timeout + jittered backoff, and exact expected owner/grants. Security DDL fails closed (or holds Temporal workers and `/healthz` under `PARTON_DDL_ALLOW_STALE`); `PARTON_DDL_*` is process-only.
+   - Never run bare `DROP TRIGGER`, `ALTER TABLE`, `CREATE INDEX`, or policies on request tables at startup. Use `parton_sea_orm::ddl::StartupDdl::ensure_at_start` (or `ddl::run_at_start`): catalog-checked by per-part SQL digest, Postgres 14+ (`CREATE OR REPLACE TRIGGER`), monotonic `version` + `compatible_from`, lock timeout + jittered backoff, and exact expected owner/grants. Security DDL fails closed (or holds Temporal workers and fails `/readyz` / `/healthz` under `PARTON_DDL_ALLOW_STALE`); `PARTON_DDL_*` is process-only.
 7. **HTTP hardening, CSRF & browser security**:
    - `AxumSlice` enforces `max_connections` (8192), `idle_timeout` (75s), `503` at shutdown drain deadline, and sets `ClientIp` from `X-Forwarded-For` only for peers in `PARTON_TRUSTED_PROXIES`.
    - JSON `POST`s require `application/json`. Multipart uploads (`POST /graphql.api`, `POST /file.api`) require `GraphQL-Require-Preflight` (or `X-Requested-With` for `/file.api`). Logout is `POST`-only. Session cookies stay `SameSite=Lax` (set `secure(false)` only for local plain HTTP dev with `PARTON_ENV=local`).
@@ -88,6 +88,9 @@ async fn main() -> Result<(), Error> {
 
     let (loaf, report) = Jam::new("my-app")
         .slice(CliSlice::new()) // adds `slices`, `events`, `config show|check|example`
+        // the probe port first: /startupz, /livez, /readyz, /healthz answer
+        // from its INITIALIZE (while the rest starts) through SHUTDOWN
+        .slice(HealthzSlice::bind("0.0.0.0:9876"))
         .slice(SeaOrmSlice::from_env())
         .slice(DataSlice::new().role_resolver(Arc::new(SpiceDbRoles::new())))
         .slice(FieldHashSlice::new())
@@ -109,7 +112,6 @@ async fn main() -> Result<(), Error> {
             ..Default::default()
         }))
         .slice(GqljdtSlice::new())
-        .slice(HealthzSlice::new())
         .slice(MetricsSlice::new())
         // Add your domain slices here:
         .slice(MyFeatureSlice)
@@ -291,7 +293,7 @@ function MainLayout() {
 ```
 
 - `@parton/ui` fetches the caller's role schema from `/gqljdt.api` (JTD 4.0) and strips fields/mutations the role lacks before sending requests to `/graphql.api`.
-- Serve the built SPA (`dist/`) from the Rust server with `StaticSlice::new("web/dist")` (falls back to `index.html` for page paths, never for `*.api`, `/healthz`, or `/metrics`).
+- Serve the built SPA (`dist/`) from the Rust server with `StaticSlice::new("web/dist")` (falls back to `index.html` for page paths, never for `*.api`, the probes (`/startupz`, `/livez`, `/readyz`, `/healthz`) or `/metrics`).
 - Test UI components without a backend using `<WithParton pages={...} user={...} graphql={...} />` from `@parton/ui/testing`.
 
 ## Testing & Verification
