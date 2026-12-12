@@ -14,8 +14,8 @@
  * | OIDC login | the browser goes to `{host}{authPath}/login?return_to=<path>` |
  */
 import type { DocumentNode } from "graphql";
-import { print } from "graphql";
 import { CborDecoder } from "@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js";
+import { printDoc } from "./gql";
 import {
   cleanDocument,
   cleanVariables,
@@ -143,6 +143,7 @@ export interface PartonClient {
     schema: JtdMinRoot,
     variables?: Record<string, unknown>,
     operationName?: string,
+    signal?: AbortSignal,
   ): Promise<T>;
   /** Runs one operation with files (GraphQL multipart request spec). */
   upload<T = unknown>(
@@ -192,11 +193,38 @@ export function createPartonClient(
   fetchImpl?: typeof fetch,
 ): PartonClient {
   const ep: PartonEndpoint = { ...endpointDefaults, ...endpoint };
+  const graphqlUrl = join(ep.host, ep.path);
+  const jdtUrl = join(ep.host, ep.jdtPath);
+  const authBaseUrl = join(ep.host, ep.authPath);
+  const baseHeaders = headersOf(ep.options?.headers);
+  const gqlHeaders: Record<string, string> = {
+    ...baseHeaders,
+    "content-type": "application/json",
+    accept: "application/graphql-response+json, application/json",
+  };
+  const uploadHeaders: Record<string, string> = {
+    ...baseHeaders,
+    "graphql-require-preflight": "1",
+    accept: "application/graphql-response+json, application/json",
+  };
+  const jdtHeaders: Record<string, string> = {
+    ...baseHeaders,
+    accept: "application/cbor, application/json",
+  };
+  const authJsonHeaders: Record<string, string> = {
+    ...baseHeaders,
+    "content-type": "application/json",
+    accept: "application/json",
+  };
   const doFetch = (input: string, init: RequestInit) =>
     (fetchImpl ?? globalThis.fetch)(input, init);
-  const base = (extra?: HeadersInit): RequestInit => ({
+  const initWith = (
+    headers: Record<string, string>,
+    extra: RequestInit,
+  ): RequestInit => ({
     ...ep.options,
-    headers: { ...headersOf(ep.options?.headers), ...headersOf(extra) },
+    ...extra,
+    headers,
   });
 
   function prepare(doc: DocumentNode, schema: JtdMinRoot) {
@@ -254,14 +282,13 @@ export function createPartonClient(
 
   /** A JSON POST to an `/auth.api` route; a non-2xx throws its `error`. */
   async function authPost(route: string, body: Record<string, string>) {
-    const res = await doFetch(join(ep.host, `${ep.authPath}/${route}`), {
-      ...base({
-        "content-type": "application/json",
-        accept: "application/json",
+    const res = await doFetch(
+      `${authBaseUrl}/${route}`,
+      initWith(authJsonHeaders, {
+        method: "POST",
+        body: JSON.stringify(body),
       }),
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+    );
     if (res.ok) return;
     let message = `Request failed: ${res.status}`;
     try {
@@ -277,10 +304,10 @@ export function createPartonClient(
     endpoint: ep,
     prepare,
     async fetchSchema() {
-      const res = await doFetch(join(ep.host, ep.jdtPath), {
-        ...base({ accept: "application/cbor, application/json" }),
-        method: "GET",
-      });
+      const res = await doFetch(
+        jdtUrl,
+        initWith(jdtHeaders, { method: "GET" }),
+      );
       if (!res.ok) {
         throw new PartonRequestError(
           `No schema for this caller: ${res.status}`,
@@ -297,22 +324,23 @@ export function createPartonClient(
       schema: JtdMinRoot,
       variables?: Record<string, unknown>,
       operationName?: string,
+      signal?: AbortSignal,
     ) {
       const c = prepare(doc, schema);
       const op = pick(c, operationName);
       if (op.empty) return {} as T;
-      const res = await doFetch(join(ep.host, ep.path), {
-        ...base({
-          "content-type": "application/json",
-          accept: "application/graphql-response+json, application/json",
+      const res = await doFetch(
+        graphqlUrl,
+        initWith(gqlHeaders, {
+          method: "POST",
+          ...(signal ? { signal } : {}),
+          body: JSON.stringify({
+            query: printDoc(c.doc),
+            variables: cleanVariables(op, schema, variables),
+            ...(op.name ? { operationName: op.name } : {}),
+          }),
         }),
-        method: "POST",
-        body: JSON.stringify({
-          query: print(c.doc),
-          variables: cleanVariables(op, schema, variables),
-          ...(op.name ? { operationName: op.name } : {}),
-        }),
-      });
+      );
       return answer<T>(res);
     },
     async upload<T>(
@@ -342,7 +370,7 @@ export function createPartonClient(
       form.append(
         "operations",
         JSON.stringify({
-          query: print(c.doc),
+          query: printDoc(c.doc),
           variables: vars,
           ...(op.name ? { operationName: op.name } : {}),
         }),
@@ -351,25 +379,23 @@ export function createPartonClient(
       files.forEach((f, i) => form.append(String(i), f.file, f.name));
       // parton refuses a multipart POST without a preflight header: a page
       // on another site can send a form, but not this header
-      const res = await doFetch(join(ep.host, ep.path), {
-        ...base({
-          "graphql-require-preflight": "1",
-          accept: "application/graphql-response+json, application/json",
+      const res = await doFetch(
+        graphqlUrl,
+        initWith(uploadHeaders, {
+          method: "POST",
+          body: form,
         }),
-        method: "POST",
-        body: form,
-      });
+      );
       return answer<T>(res);
     },
     async login(username: string, password: string) {
-      const res = await doFetch(join(ep.host, `${ep.authPath}/login`), {
-        ...base({
-          "content-type": "application/json",
-          accept: "application/json",
+      const res = await doFetch(
+        `${authBaseUrl}/login`,
+        initWith(authJsonHeaders, {
+          method: "POST",
+          body: JSON.stringify({ username, password }),
         }),
-        method: "POST",
-        body: JSON.stringify({ username, password }),
-      });
+      );
       if (!res.ok) throw new PartonLoginError(res.status);
       try {
         return (await res.json()) as LoginUser;
@@ -378,15 +404,14 @@ export function createPartonClient(
       }
     },
     async logout() {
-      const res = await doFetch(join(ep.host, `${ep.authPath}/logout`), {
-        ...base({
-          "content-type": "application/json",
-          accept: "application/json",
+      const res = await doFetch(
+        `${authBaseUrl}/logout`,
+        initWith(authJsonHeaders, {
+          method: "POST",
+          body: "{}",
+          redirect: "manual",
         }),
-        method: "POST",
-        body: "{}",
-        redirect: "manual",
-      });
+      );
       // a redirect (to `/` or the provider) is an answer too; it is not
       // followed
       if (res.type !== "opaqueredirect" && res.status >= 400) {
@@ -404,13 +429,13 @@ export function createPartonClient(
       }
     },
     loginUrl(returnTo?: string) {
-      const url = join(ep.host, `${ep.authPath}/login`);
+      const url = `${authBaseUrl}/login`;
       return returnTo
         ? `${url}?return_to=${encodeURIComponent(returnTo)}`
         : url;
     },
     logoutUrl() {
-      return join(ep.host, `${ep.authPath}/logout`);
+      return `${authBaseUrl}/logout`;
     },
     async forgotPassword(username: string) {
       await authPost("forgot-password", { username });

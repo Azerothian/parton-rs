@@ -41,7 +41,7 @@
 //! - [`ITEM_PROCESS`]: a waterfall over each item a page returns.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use gqlize::schema::ExtendField;
@@ -837,6 +837,9 @@ pub async fn move_item(
     )))
 }
 
+/// Maximum number of pages kept in the per-process cache.
+const CACHE_LIMIT: usize = 4096;
+
 /// A cached page.
 struct Cached {
     at: Instant,
@@ -847,7 +850,7 @@ struct Cached {
 pub struct ItemsSlice {
     app_role: String,
     ttl: Duration,
-    cache: Mutex<HashMap<String, Cached>>,
+    cache: RwLock<HashMap<String, Cached>>,
 }
 
 impl Default for ItemsSlice {
@@ -866,7 +869,7 @@ impl ItemsSlice {
         ItemsSlice {
             app_role: parton_data::APP_ROLE.into(),
             ttl: Duration::from_secs(30),
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -878,16 +881,56 @@ impl ItemsSlice {
 
     /// Drop every cached page (after changing items).
     pub fn invalidate(&self) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
-    /// The caller's set memberships, hashed: callers with the same sets see
-    /// the same pages.
-    async fn membership_key(db: &DatabaseConnection, ctx: &Value) -> Result<String, Error> {
+    /// The caller's set memberships and current authz version, fetched in one
+    /// Postgres round trip when possible (falling back if `authz_version` is
+    /// absent).
+    async fn cache_state(
+        db: &DatabaseConnection,
+        ctx: &Value,
+    ) -> Result<(Option<i64>, String), Error> {
         let user = match ctx.get("user").and_then(|u| u.get("id")) {
             Some(Value::Number(n)) => n.to_string(),
             _ => String::new(),
         };
+        let combined = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT \
+                   (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM authz_version) AS v, \
+                   COALESCE(array_agg(set_id ORDER BY set_id), ARRAY[]::text[]) AS sets \
+                 FROM authz_member \
+                 WHERE user_id IN ($1, '*')",
+                [user.clone().into()],
+            ))
+            .await;
+        if let Ok(Some(row)) = combined {
+            if let (Ok(v), Ok(sets)) = (
+                row.try_get::<i64>("", "v"),
+                row.try_get::<Vec<String>>("", "sets"),
+            ) {
+                let mut h = Sha256::new();
+                for s in &sets {
+                    h.update(s.as_bytes());
+                    h.update([0]);
+                }
+                return Ok((Some(v), parton_shared::hex_encode(&h.finalize())));
+            }
+        }
+        // Fallback (e.g. if `authz_version` does not exist): query concurrently.
+        let (version, membership) = tokio::join!(
+            parton_spicedb::authz_version(db),
+            Self::membership_key(db, &user),
+        );
+        Ok((version, membership?))
+    }
+
+    async fn membership_key(db: &DatabaseConnection, user: &str) -> Result<String, Error> {
         let rows = db
             .query_all_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
@@ -905,7 +948,7 @@ impl ItemsSlice {
             );
             h.update([0]);
         }
-        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        Ok(parton_shared::hex_encode(&h.finalize()))
     }
 
     /// `getPage(uri, levels)` for the context `ctx`.
@@ -921,58 +964,49 @@ impl ItemsSlice {
             return Ok(Value::Null);
         };
         let levels = levels.clamp(0, 10);
-        // the grants' version: any change to what RLS lets callers see
-        // starts a new cache generation
-        let version = parton_spicedb::authz_version(&db).await;
-        let key = format!(
-            "{site}\u{0}{uri}\u{0}{levels}\u{0}{}\u{0}{version:?}",
-            Self::membership_key(&db, ctx).await?
-        );
-        if !self.ttl.is_zero() {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        // Only query authz_version & membership_key when caching is enabled.
+        let key = if !self.ttl.is_zero() {
+            let (version, membership) = Self::cache_state(&db, ctx).await?;
+            let key = format!("{site}\u{0}{uri}\u{0}{levels}\u{0}{membership}\u{0}{version:?}");
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = cache.get(&key).filter(|c| c.at.elapsed() < self.ttl) {
                 return Ok(c.page.clone());
             }
-        }
+            drop(cache);
+            Some(key)
+        } else {
+            None
+        };
         let txn = parton_data::request_txn_json(&db, ctx, &self.app_role)
             .await
             .map_err(Error::handler)?;
+        // Resolve an exact path match or, if none exists, the nearest
+        // `dynamic` ancestor (the TS `/**/*` web paths) in one RLS query.
+        let prefixes = prefixes(uri);
         let root = txn
             .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
-                "SELECT id, cardinality(ancestor_ids) AS depth FROM items WHERE site_id = $1 AND path = $2",
-                [(site as i32).into(), uri.into()],
+                "SELECT id, path, cardinality(ancestor_ids) AS depth, (path = $2) AS exact \
+                 FROM items \
+                 WHERE site_id = $1 \
+                   AND (path = $2 OR (path = ANY ($3) AND (values->>'dynamic')::boolean IS TRUE)) \
+                 ORDER BY (path = $2) DESC, length(path) DESC \
+                 LIMIT 1",
+                [(site as i32).into(), uri.into(), prefixes.into()],
             ))
             .await
             .map_err(Error::handler)?;
-        // no item at the uri: the nearest ancestor marked `dynamic` answers
-        // for everything under it (the TS `/**/*` web paths), with the rest
-        let mut rest: Option<String> = None;
-        let root = match root {
-            Some(r) => Some(r),
-            None => {
-                let prefixes = prefixes(uri);
-                let found = txn
-                    .query_one_raw(Statement::from_sql_and_values(
-                        DbBackend::Postgres,
-                        "SELECT id, path, cardinality(ancestor_ids) AS depth FROM items \
-                         WHERE site_id = $1 AND path = ANY ($2) AND (values->>'dynamic')::boolean IS TRUE \
-                         ORDER BY length(path) DESC LIMIT 1",
-                        [(site as i32).into(), prefixes.into()],
-                    ))
-                    .await
-                    .map_err(Error::handler)?;
-                if let Some(r) = &found {
-                    let base: String = r.try_get("", "path").map_err(Error::handler)?;
-                    let tail = uri.strip_prefix(base.as_str()).unwrap_or(uri);
-                    rest = Some(tail.trim_start_matches('/').to_string());
-                }
-                found
-            }
-        };
         let Some(root) = root else {
             txn.rollback().await.ok();
             return Ok(Value::Null);
+        };
+        let exact: bool = root.try_get("", "exact").map_err(Error::handler)?;
+        let rest: Option<String> = if exact {
+            None
+        } else {
+            let base: String = root.try_get("", "path").map_err(Error::handler)?;
+            let tail = uri.strip_prefix(base.as_str()).unwrap_or(uri);
+            Some(tail.trim_start_matches('/').to_string())
         };
         let root_id: i32 = root.try_get("", "id").map_err(Error::handler)?;
         let depth: i32 = root.try_get("", "depth").map_err(Error::handler)?;
@@ -992,10 +1026,12 @@ impl ItemsSlice {
         // a template is how a visible item renders, not content of its own:
         // its values are read as the system, for the templates visible items
         // name
-        let template_ids: Vec<i32> = rows
+        let mut template_ids: Vec<i32> = rows
             .iter()
             .filter_map(|r| r.try_get::<Option<i32>>("", "template_id").ok().flatten())
             .collect();
+        template_ids.sort_unstable();
+        template_ids.dedup();
         let mut templates: HashMap<i32, Map<String, Value>> = HashMap::new();
         if !template_ids.is_empty() {
             let found = db
@@ -1014,8 +1050,8 @@ impl ItemsSlice {
                 }
             }
         }
-        let mut nodes: BTreeMap<i32, (Option<i32>, Value)> = BTreeMap::new();
-        let mut order = Vec::new();
+        let mut nodes: HashMap<i32, (Option<i32>, Value)> = HashMap::with_capacity(rows.len());
+        let mut order = Vec::with_capacity(rows.len());
         for r in &rows {
             let get_json = |c: &str| r.try_get::<Option<Value>>("", c).ok().flatten();
             let mut values = r
@@ -1044,32 +1080,45 @@ impl ItemsSlice {
             nodes.insert(id, (parent, node));
             order.push(id);
         }
-        // children under their parents, deepest first
+        // children under their parents, deepest first (push in reverse then
+        // reverse each children list once to avoid O(K^2) insert(0, ..))
         for id in order.iter().rev() {
             if *id == root_id {
                 continue;
             }
-            let Some((Some(parent), node)) = nodes.remove(id) else {
+            let Some((Some(parent), mut node)) = nodes.remove(id) else {
                 continue;
             };
+            if let Some(Value::Array(children)) = node.get_mut("children") {
+                children.reverse();
+            }
             if let Some((_, p)) = nodes.get_mut(&parent) {
                 if let Some(Value::Array(children)) = p.get_mut("children") {
-                    children.insert(0, node);
+                    children.push(node);
                 }
             }
         }
         let mut page = nodes
             .remove(&root_id)
-            .map(|(_, n)| n)
+            .map(|(_, mut n)| {
+                if let Some(Value::Array(children)) = n.get_mut("children") {
+                    children.reverse();
+                }
+                n
+            })
             .unwrap_or(Value::Null);
         if let (Some(rest), Some(o)) = (rest, page.as_object_mut()) {
             o.insert("rest".into(), Value::String(rest));
         }
-        if !self.ttl.is_zero() {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            // expired entries (older generations included) go
-            let ttl = self.ttl;
-            cache.retain(|_, c| c.at.elapsed() < ttl);
+        if let Some(key) = key {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= CACHE_LIMIT {
+                let ttl = self.ttl;
+                cache.retain(|_, c| c.at.elapsed() < ttl);
+                if cache.len() >= CACHE_LIMIT {
+                    cache.clear();
+                }
+            }
             cache.insert(
                 key,
                 Cached {

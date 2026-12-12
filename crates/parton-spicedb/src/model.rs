@@ -172,6 +172,9 @@ pub struct Decomposition {
 #[derive(Debug, Clone, Default)]
 pub struct AuthzSchema {
     defs: Vec<Definition>,
+    /// Lazily compiled & validated schema, shared across clones and invalidated
+    /// whenever [`AuthzSchema::definition`] mutates `defs`.
+    compiled: std::sync::Arc<std::sync::OnceLock<Result<HashMap<String, Compiled>, SchemaError>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -211,11 +214,19 @@ impl AuthzSchema {
             }
             None => self.defs.push(d),
         }
+        self.compiled = std::sync::Arc::new(std::sync::OnceLock::new());
         self
     }
 
     pub fn definitions(&self) -> &[Definition] {
         &self.defs
+    }
+
+    fn compiled(&self) -> Result<&HashMap<String, Compiled>, SchemaError> {
+        self.compiled
+            .get_or_init(|| self.compile())
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     fn compile(&self) -> Result<HashMap<String, Compiled>, SchemaError> {
@@ -321,12 +332,12 @@ impl AuthzSchema {
 
     /// Check the schema (names, references).
     pub fn validate(&self) -> Result<(), SchemaError> {
-        self.compile().map(|_| ())
+        self.compiled().map(|_| ())
     }
 
     /// The schema in SpiceDB's schema language.
     pub fn to_zed(&self) -> Result<String, SchemaError> {
-        self.compile()?;
+        self.compiled()?;
         let mut out = String::new();
         for d in &self.defs {
             if d.relations.is_empty() && d.permissions.is_empty() {
@@ -367,7 +378,7 @@ impl AuthzSchema {
     /// What `ty#permission` is made of (permissions of the same type are
     /// expanded). An unknown type or permission is an error.
     pub fn decompose(&self, ty: &str, permission: &str) -> Result<Decomposition, SchemaError> {
-        let compiled = self.compile()?;
+        let compiled = self.compiled()?;
         let c = compiled
             .get(ty)
             .ok_or_else(|| SchemaError(format!("unknown type `{ty}`")))?;
@@ -375,19 +386,19 @@ impl AuthzSchema {
             return Err(SchemaError(format!("`{ty}` has no `{permission}`")));
         }
         let mut out = Decomposition::default();
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![permission.to_string()];
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut stack: Vec<&str> = vec![permission];
         while let Some(name) = stack.pop() {
-            if !seen.insert(name.clone()) {
+            if !seen.insert(name) {
                 continue;
             }
-            if c.relations.contains_key(&name) {
-                out.direct.insert(name);
+            if c.relations.contains_key(name) {
+                out.direct.insert(name.to_string());
                 continue;
             }
-            for term in c.permissions.get(&name).into_iter().flatten() {
+            for term in c.permissions.get(name).into_iter().flatten() {
                 match term {
-                    Term::Name(n) => stack.push(n.clone()),
+                    Term::Name(n) => stack.push(n.as_str()),
                     Term::Arrow(r, q) => {
                         let pair = (r.clone(), q.clone());
                         if c.hierarchy.as_deref() == Some(r.as_str()) {
@@ -410,31 +421,31 @@ impl AuthzSchema {
         ty: &str,
         name: &str,
     ) -> Result<BTreeSet<(String, String)>, SchemaError> {
-        let compiled = self.compile()?;
+        let compiled = self.compiled()?;
         let mut out = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![(ty.to_string(), name.to_string())];
+        let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+        let mut stack: Vec<(&str, &str)> = vec![(ty, name)];
         while let Some((t, n)) = stack.pop() {
-            if !seen.insert((t.clone(), n.clone())) {
+            if !seen.insert((t, n)) {
                 continue;
             }
-            let Some(c) = compiled.get(&t) else { continue };
-            if let Some(subjects) = c.relations.get(&n) {
-                out.insert((t.clone(), n.clone()));
+            let Some(c) = compiled.get(t) else { continue };
+            if let Some(subjects) = c.relations.get(n) {
+                out.insert((t.to_string(), n.to_string()));
                 for s in subjects {
                     if let SubjectType::Set(st, sr) = s {
-                        stack.push((st.clone(), sr.clone()));
+                        stack.push((st.as_str(), sr.as_str()));
                     }
                 }
                 continue;
             }
-            for term in c.permissions.get(&n).into_iter().flatten() {
+            for term in c.permissions.get(n).into_iter().flatten() {
                 match term {
-                    Term::Name(x) => stack.push((t.clone(), x.clone())),
+                    Term::Name(x) => stack.push((t, x.as_str())),
                     Term::Arrow(r, q) => {
-                        out.insert((t.clone(), r.clone()));
+                        out.insert((t.to_string(), r.clone()));
                         for s in c.relations.get(r).into_iter().flatten() {
-                            stack.push((s.type_name().to_string(), q.clone()));
+                            stack.push((s.type_name(), q.as_str()));
                         }
                     }
                 }

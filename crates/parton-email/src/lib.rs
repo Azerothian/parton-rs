@@ -297,18 +297,47 @@ pub async fn start(loaf: &Loaf, id: i64) -> Result<bool, Error> {
         .await
         .handler_err()?
         .ok_or_else(|| Error::msg(format!("no email {id}")))?;
-    let (queue, attempts) = loaf
-        .get::<EmailSlice>()
-        .map(|s| (s.queue.clone(), s.max_attempts))
-        .unwrap_or_else(|| (EMAIL_QUEUE.to_string(), DEFAULT_ATTEMPTS));
+    start_with_client(
+        loaf,
+        &client,
+        id,
+        row.schedule.map(|s| s.timestamp_millis()),
+    )
+    .await
+}
+
+/// Start email `id`'s `sendEmail` workflow when `schedule_ms` is already known
+/// (avoids re-fetching the `emails` row in `enqueue` and `sweep`).
+pub(crate) async fn start_with_schedule(
+    loaf: &Loaf,
+    id: i64,
+    schedule_ms: Option<i64>,
+) -> Result<bool, Error> {
+    let Ok(client) = TemporalSlice::client_from_loaf(loaf) else {
+        tracing::warn!(
+            email = id,
+            "email: Temporal is not available; the sweep will send it"
+        );
+        return Ok(false);
+    };
+    start_with_client(loaf, &client, id, schedule_ms).await
+}
+
+pub(crate) async fn start_with_params(
+    client: &parton_temporal::Client,
+    wf_queue: &str,
+    queue: &str,
+    attempts: u32,
+    id: i64,
+    schedule_ms: Option<i64>,
+) -> Result<bool, Error> {
     let input = SendInput {
         email_id: id,
-        schedule_ms: row.schedule.map(|s| s.timestamp_millis()),
+        schedule_ms,
         max_attempts: attempts,
-        activity_queue: Some(queue.clone()),
+        activity_queue: Some(queue.to_string()),
     };
-    let wf_queue = parton_temporal::workflow_queue(loaf);
-    let opts = WorkflowStartOptions::new(wf_queue.as_str(), workflow_id(&queue, id)).build();
+    let opts = WorkflowStartOptions::new(wf_queue, workflow_id(queue, id)).build();
     match client
         .start_workflow(SendEmailWorkflow::run, input, opts)
         .await
@@ -316,6 +345,25 @@ pub async fn start(loaf: &Loaf, id: i64) -> Result<bool, Error> {
         Ok(_) | Err(WorkflowStartError::AlreadyStarted { .. }) => Ok(true),
         Err(e) => Err(Error::handler(e)),
     }
+}
+
+pub(crate) fn workflow_params(loaf: &Loaf) -> (String, String, u32) {
+    let (queue, attempts) = loaf
+        .get::<EmailSlice>()
+        .map(|s| (s.queue.clone(), s.max_attempts))
+        .unwrap_or_else(|| (EMAIL_QUEUE.to_string(), DEFAULT_ATTEMPTS));
+    let wf_queue = parton_temporal::workflow_queue(loaf);
+    (wf_queue, queue, attempts)
+}
+
+async fn start_with_client(
+    loaf: &Loaf,
+    client: &parton_temporal::Client,
+    id: i64,
+    schedule_ms: Option<i64>,
+) -> Result<bool, Error> {
+    let (wf_queue, queue, attempts) = workflow_params(loaf);
+    start_with_params(client, &wf_queue, &queue, attempts, id, schedule_ms).await
 }
 
 const DEFAULT_ATTEMPTS: u32 = 8;
@@ -443,8 +491,9 @@ impl EmailSlice {
     /// Queue `email` and start its workflow. Returns the email id.
     pub async fn enqueue(loaf: &Loaf, email: NewEmail) -> Result<i64, EmailError> {
         let db = SeaOrmSlice::from_loaf(loaf).map_err(EmailError::Other)?;
+        let schedule_ms = email.schedule.map(|s| s.timestamp_millis());
         let id = insert(&db, &email).await?;
-        if let Err(e) = start(loaf, id).await {
+        if let Err(e) = start_with_schedule(loaf, id, schedule_ms).await {
             // the row is queued; the sweep picks it up
             tracing::warn!(email = id, error = %e, "email: could not start the workflow");
         }
@@ -703,31 +752,19 @@ pub async fn deliver(loaf: &Loaf, email_id: i64) -> Result<Delivery, DeliveryErr
     if row.sent || row.failed {
         return Ok(Delivery::Skipped);
     }
-    let template = match row.template_id {
-        Some(t) => email_template::Entity::find_by_id(t)
-            .one(&db)
-            .await
-            .map_err(DeliveryError::transient)?,
-        None => None,
+    let (template, attachments) = match row.template_id {
+        Some(t) => futures::try_join!(
+            email_template::Entity::find_by_id(t).one(&db),
+            email_template_attachment::Entity::find()
+                .filter(email_template_attachment::Column::TemplateId.eq(t))
+                .order_by_asc(email_template_attachment::Column::Id)
+                .all(&db),
+        )
+        .map_err(DeliveryError::transient)?,
+        None => (None, Vec::new()),
     };
     let Some(template) = template else {
         return Err(record(&db, row, "its template was deleted".into()).await);
-    };
-    let attachments = email_template_attachment::Entity::find()
-        .filter(email_template_attachment::Column::TemplateId.eq(template.id))
-        .order_by_asc(email_template_attachment::Column::Id)
-        .all(&db)
-        .await
-        .map_err(DeliveryError::transient)?;
-    let mut data = row.data.clone();
-    if let (Value::Object(d), Some(Value::Object(s))) = (&mut data, &row.secret_data) {
-        for (k, v) in s {
-            d.insert(k.clone(), v.clone());
-        }
-    }
-    let rendered = match render::render(&template.subject, &template.body, &data) {
-        Ok(r) => r,
-        Err(e) => return Err(record(&db, row, e.to_string()).await),
     };
     let slice = loaf
         .get::<EmailSlice>()
@@ -736,9 +773,39 @@ pub async fn deliver(loaf: &Loaf, email_id: i64) -> Result<Delivery, DeliveryErr
         .sender()
         .ok_or_else(|| DeliveryError::transient("no SMTP server is configured"))?;
     let from = sender.sender().map_err(DeliveryError::transient)?;
-    let msg = match smtp::message(from, &row.to, &rendered, &attachments) {
-        Ok(m) => m,
-        Err(f) => return Err(record(&db, row, f.message).await),
+
+    let data = if row.secret_data.is_some() {
+        let mut merged = row.data.clone();
+        if let (Value::Object(d), Some(Value::Object(s))) = (&mut merged, &row.secret_data) {
+            for (k, v) in s {
+                d.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    } else {
+        row.data.clone()
+    };
+    let subject = template.subject;
+    let body = template.body;
+    let to = row.to.clone();
+    // Run MJML rendering (on cache miss) and MIME/base64 construction off the
+    // async worker thread.
+    let built = tokio::task::spawn_blocking(move || {
+        let rendered = match render::render(&subject, &body, &data) {
+            Ok(r) => r,
+            Err(e) => return Err((e.to_string(), attachments)),
+        };
+        let msg = match smtp::message(from, &to, &rendered, &attachments) {
+            Ok(m) => m,
+            Err(f) => return Err((f.message, attachments)),
+        };
+        Ok((rendered, msg, attachments))
+    })
+    .await
+    .map_err(|e| DeliveryError::transient(format!("email render task failed: {e}")))?;
+    let (rendered, msg, attachments) = match built {
+        Ok(v) => v,
+        Err((err_msg, _)) => return Err(record(&db, row, err_msg).await),
     };
     let attempts = row.attempts + 1;
     let outcome = match sender {

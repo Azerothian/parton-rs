@@ -1,6 +1,6 @@
 //! `SpiceDbSlice`: the connection and the schema.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parton_sea_orm::config::{read_setting, read_setting_any};
@@ -130,8 +130,8 @@ pub struct SpiceDbSlice {
     write_schema: bool,
     options: AuthzOptions,
     connect_timeout: Option<Duration>,
-    authz: Mutex<Option<Authz>>,
-    schema: Mutex<Option<AuthzSchema>>,
+    authz: std::sync::RwLock<Option<Authz>>,
+    schema: std::sync::RwLock<Option<AuthzSchema>>,
 }
 
 #[slice(
@@ -149,8 +149,8 @@ impl SpiceDbSlice {
             write_schema: true,
             options: AuthzOptions::default(),
             connect_timeout: None,
-            authz: Mutex::new(None),
-            schema: Mutex::new(None),
+            authz: std::sync::RwLock::new(None),
+            schema: std::sync::RwLock::new(None),
         }
     }
 
@@ -259,7 +259,7 @@ impl SpiceDbSlice {
     /// The connection, once `INITIALIZE` has made it.
     pub fn authz(&self) -> Result<Authz, Error> {
         self.authz
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::NotReady("the spicedb connection".into()))
@@ -268,7 +268,7 @@ impl SpiceDbSlice {
     /// The schema the slices declared.
     pub fn schema(&self) -> Result<AuthzSchema, Error> {
         self.schema
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::NotReady("the spicedb schema".into()))
@@ -320,14 +320,14 @@ impl SpiceDbSlice {
             tokio::time::sleep(backoff.min(left)).await;
             backoff = (backoff * 2).min(Duration::from_secs(2));
         };
-        *self.schema.lock().unwrap_or_else(|e| e.into_inner()) = Some(schema);
-        *self.authz.lock().unwrap_or_else(|e| e.into_inner()) = Some(authz);
+        *self.schema.write().unwrap_or_else(|e| e.into_inner()) = Some(schema);
+        *self.authz.write().unwrap_or_else(|e| e.into_inner()) = Some(authz);
         loaf.emit(SPICEDB_READY, ()).await
     }
 
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
-        self.authz.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.authz.write().unwrap_or_else(|e| e.into_inner()).take();
         Ok(())
     }
 }

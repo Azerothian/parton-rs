@@ -15,7 +15,8 @@ parton-spicedb = { workspace = true }
 parton-graphql = { workspace = true }
 parton-temporalize = { workspace = true }
 parton-workflows = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+parton-shared = { workspace = true }
+tokio = { workspace = true, features = ["time", "macros"] }
 gqlize = { workspace = true }
 sandwich = { workspace = true }
 sea-orm = { workspace = true, features = ["with-json", "postgres-array"] }

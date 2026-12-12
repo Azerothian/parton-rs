@@ -12,6 +12,7 @@ parton-axum = { workspace = true }
 sandwich = { workspace = true }
 axum = { workspace = true }
 tracing = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 prometheus = { version = "0.14", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]

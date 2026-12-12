@@ -3415,6 +3415,7 @@ dependencies = [
 name = "parton-authz"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gqlize",
  "parton-cli",
  "parton-core",
@@ -3585,6 +3586,7 @@ dependencies = [
 name = "parton-event-log"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "parton-sea-orm",
  "parton-shared",
  "sandwich",
@@ -3667,6 +3669,7 @@ name = "parton-graphql"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures",
  "gqlize",
  "parton-axum",
  "parton-axum-oauth",
@@ -3707,6 +3710,7 @@ dependencies = [
  "parton-data",
  "parton-graphql",
  "parton-sea-orm",
+ "parton-shared",
  "parton-spicedb",
  "parton-temporal",
  "parton-temporalize",

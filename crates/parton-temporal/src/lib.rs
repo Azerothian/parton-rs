@@ -218,7 +218,7 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use sandwich::config::{Env, FromEnv};
@@ -449,15 +449,25 @@ impl QueueSet {
 
     /// Whether `queue` is polled (of the candidates).
     pub fn matches(&self, queue: &str) -> bool {
-        let m = |p: &str| pattern_matches(p, queue);
         match self {
             QueueSet::None => false,
             QueueSet::Listed | QueueSet::All => true,
             QueueSet::Only(patterns) => {
-                let (out, inc): (Vec<&String>, Vec<&String>) =
-                    patterns.iter().partition(|p| p.starts_with('!'));
-                let included = inc.is_empty() || inc.iter().any(|p| m(p));
-                included && !out.iter().any(|p| m(&p[1..]))
+                let mut has_inc = false;
+                let mut matched_inc = false;
+                for p in patterns {
+                    if let Some(neg) = p.strip_prefix('!') {
+                        if pattern_matches(neg, queue) {
+                            return false;
+                        }
+                    } else {
+                        has_inc = true;
+                        if !matched_inc && pattern_matches(p, queue) {
+                            matched_inc = true;
+                        }
+                    }
+                }
+                !has_inc || matched_inc
             }
         }
     }
@@ -696,10 +706,17 @@ impl ScheduleSpec {
 /// returned. Duplicate ids are an error, and nothing is applied then.
 pub async fn apply_schedules(client: &Client, specs: &[ScheduleSpec]) -> Result<(), Error> {
     check_schedules(specs)?;
-    let mut first_err = None;
-    for s in specs {
-        if let Err(e) = apply_schedule(client, s).await {
+    let results = futures::future::join_all(specs.iter().map(|s| async move {
+        let res = apply_schedule(client, s).await;
+        if let Err(ref e) = res {
             tracing::error!(schedule = %s.id, error = %e, "temporal: could not apply the schedule");
+        }
+        res
+    }))
+    .await;
+    let mut first_err = None;
+    for res in results {
+        if let Err(e) = res {
             first_err.get_or_insert(e);
         }
     }
@@ -965,7 +982,7 @@ pub struct TemporalSlice {
     status: Arc<watch::Sender<TemporalStatus>>,
     checker: Mutex<Option<JoinHandle<()>>>,
     runtime_options: RuntimeSource,
-    client: Mutex<Option<Client>>,
+    client: RwLock<Option<Client>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     workers: Mutex<Vec<RunningWorker>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -1020,7 +1037,7 @@ impl TemporalSlice {
             status: Arc::new(watch::channel(TemporalStatus::default()).0),
             checker: Mutex::new(None),
             runtime_options: RuntimeSource::Default,
-            client: Mutex::new(None),
+            client: RwLock::new(None),
             runtime: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
             threads: Mutex::new(Vec::new()),
@@ -1356,7 +1373,9 @@ impl TemporalSlice {
     /// connected (in `INITIALIZE`, or later with
     /// [`TemporalSlice::lazy_connect`]) and after `SHUTDOWN`.
     pub fn client(&self) -> Result<Client, Error> {
-        lock(&self.client)
+        self.client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::NotReady("the temporal client (not connected)".into()))
     }
@@ -1372,7 +1391,9 @@ impl TemporalSlice {
     /// channel). Same lifetime as [`TemporalSlice::client`]: `Error::NotReady`
     /// before `INITIALIZE` has connected and after `SHUTDOWN`.
     pub fn connection(&self) -> Result<Connection, Error> {
-        lock(&self.client)
+        self.client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|c| c.connection().clone())
             .ok_or_else(|| Error::NotReady("the temporal connection (not connected)".into()))
@@ -1391,9 +1412,16 @@ impl TemporalSlice {
     pub fn running_workers(&self) -> Vec<String> {
         lock(&self.workers)
             .iter()
-            .filter(|w| !w.done.load(Ordering::SeqCst))
+            .filter(|w| !w.done.load(Ordering::Acquire))
             .map(|w| w.task_queue.clone())
             .collect()
+    }
+
+    fn running_worker_count(&self) -> usize {
+        lock(&self.workers)
+            .iter()
+            .filter(|w| !w.done.load(Ordering::Acquire))
+            .count()
     }
 
     /// How many worker threads are running now.
@@ -1669,7 +1697,7 @@ impl TemporalSlice {
     fn set_connected(&self, client: Client) {
         let connection = client.connection().clone();
         let namespace = temporalio_client::NamespacedClient::namespace(&client);
-        *lock(&self.client) = Some(client);
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = Some(client);
         self.status.send_modify(|s| {
             s.connected = true;
             s.last_contact = Some(Instant::now());
@@ -1925,7 +1953,10 @@ impl TemporalSlice {
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
         self.stopping.send_replace(true);
         let result = self.stop_workers().await;
-        lock(&self.client).take();
+        self.client
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(checker) = lock(&self.checker).take() {
             checker.abort();
         }
@@ -2209,10 +2240,7 @@ impl prometheus::core::Collector for WorkersCollector {
     }
 
     fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
-        let n = self
-            .slice
-            .upgrade()
-            .map_or(0, |s| s.running_workers().len());
+        let n = self.slice.upgrade().map_or(0, |s| s.running_worker_count());
         self.gauge.set(i64::try_from(n).unwrap_or(i64::MAX));
         self.gauge.collect()
     }

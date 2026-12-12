@@ -233,7 +233,7 @@ pub struct TemporalizeSlice {
     from_spicedb: bool,
     rls: Option<String>,
     refresh_every: std::time::Duration,
-    engine: Mutex<Option<Arc<Temporalize>>>,
+    engine: std::sync::RwLock<Option<Arc<Temporalize>>>,
     watcher: Mutex<Option<Arc<ChangeWatcher>>>,
 }
 
@@ -365,7 +365,7 @@ impl TemporalizeSlice {
             from_spicedb: true,
             rls: Some(parton_data::APP_ROLE.into()),
             refresh_every: std::time::Duration::from_secs(300),
-            engine: Mutex::new(None),
+            engine: std::sync::RwLock::new(None),
             watcher: Mutex::new(None),
         }
     }
@@ -424,7 +424,7 @@ impl TemporalizeSlice {
     /// The engine, once `DB_READY` has built it.
     pub fn engine(&self) -> Result<Arc<Temporalize>, Error> {
         self.engine
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::NotReady("the temporalize engine".into()))
@@ -660,7 +660,7 @@ impl TemporalizeSlice {
         for f in loaf.execute(TEMPORALIZE_FUNCTIONS, Vec::new(), ()).await? {
             engine = engine.function(f).map_err(|e| Error::msg(e.message))?;
         }
-        *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(engine));
+        *self.engine.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(engine));
         Ok(())
     }
 
@@ -775,7 +775,10 @@ impl TemporalizeSlice {
         if let Some(w) = watcher {
             w.stop().await;
         }
-        self.engine.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.engine
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         Ok(())
     }
 }

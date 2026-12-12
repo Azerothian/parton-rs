@@ -29,7 +29,10 @@ use serde_json::Value;
 pub const APP_ROLE: &str = "parton_app";
 
 fn plain(role: &str) -> bool {
-    parton_shared::is_plain_ident(role)
+    // Reject `"none"` explicitly: `set_config('role', 'none', true)` acts as
+    // `RESET ROLE` in Postgres (staying as the connecting owner role), which
+    // would silently bypass RLS instead of failing closed.
+    parton_shared::is_plain_ident(role) && !role.eq_ignore_ascii_case("none")
 }
 
 fn id_text(v: Option<&Value>) -> String {
@@ -89,8 +92,6 @@ pub async fn request_txn(
             "`{app_role}` is not a plain role name"
         )));
     }
-    txn.execute_unprepared(&format!("SET LOCAL ROLE \"{app_role}\""))
-        .await?;
     let user = ctx
         .user
         .as_ref()
@@ -106,7 +107,7 @@ pub async fn request_txn(
         .as_ref()
         .map(|r| r.id.to_string())
         .unwrap_or_default();
-    settings(&txn, user, site, role).await?;
+    settings(&txn, user, site, role, app_role).await?;
     Ok(txn)
 }
 
@@ -131,28 +132,27 @@ pub async fn request_txn_json(
             "`{app_role}` is not a plain role name"
         )));
     }
-    txn.execute_unprepared(&format!("SET LOCAL ROLE \"{app_role}\""))
-        .await?;
     let user = id_text(ctx.get("user").and_then(|u| u.get("id")));
     let site = id_text(ctx.get("site").and_then(|s| s.get("id")));
     let role = id_text(ctx.get("role").and_then(|r| r.get("id")));
-    settings(&txn, user, site, role).await?;
+    settings(&txn, user, site, role, app_role).await?;
     Ok(txn)
 }
 
-/// The settings the policies read, local to the transaction, as bound
-/// parameters.
+/// The settings the policies read and the transaction-local role (`SET LOCAL
+/// ROLE`), applied together in one Postgres round trip as bound parameters.
 async fn settings(
     txn: &DatabaseTransaction,
     user: String,
     site: String,
     role: String,
+    app_role: &str,
 ) -> Result<(), DbErr> {
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "SELECT set_config('app.user_id', $1, true), set_config('app.site_id', $2, true), \
-         set_config('app.role_id', $3, true)",
-        [user.into(), site.into(), role.into()],
+         set_config('app.role_id', $3, true), set_config('role', $4, true)",
+        [user.into(), site.into(), role.into(), app_role.into()],
     ))
     .await?;
     Ok(())
@@ -210,5 +210,14 @@ mod tests {
         assert_eq!((c.role)(&json!({"override": true})), None);
         let anon = (c.settings)(&json!({"user": null}));
         assert_eq!(anon[0].1, SettingValue::Text(String::new()));
+    }
+
+    #[test]
+    fn none_is_rejected_as_a_plain_role() {
+        assert!(plain(APP_ROLE));
+        assert!(!plain("none"));
+        assert!(!plain("NONE"));
+        assert!(!plain(""));
+        assert!(!plain("bad role"));
     }
 }

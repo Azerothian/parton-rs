@@ -89,8 +89,74 @@ impl std::fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
+#[derive(Clone, Copy)]
+enum KeyFamily {
+    Rsa,
+    Ec,
+    Okp,
+    Other,
+}
+
+struct PreparedKey {
+    kid: Option<String>,
+    key_algorithm: Option<jsonwebtoken::jwk::KeyAlgorithm>,
+    family: KeyFamily,
+    decoding: Result<DecodingKey, String>,
+}
+
+impl PreparedKey {
+    fn from_jwk(k: &Jwk) -> Self {
+        let family = match &k.algorithm {
+            AlgorithmParameters::RSA(_) => KeyFamily::Rsa,
+            AlgorithmParameters::EllipticCurve(_) => KeyFamily::Ec,
+            AlgorithmParameters::OctetKeyPair(_) => KeyFamily::Okp,
+            _ => KeyFamily::Other,
+        };
+        PreparedKey {
+            kid: k.common.key_id.clone(),
+            key_algorithm: k.common.key_algorithm,
+            family,
+            decoding: DecodingKey::from_jwk(k).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn fits(&self, alg: Algorithm) -> bool {
+        if let Some(ka) = self.key_algorithm {
+            if !key_alg_matches(ka, alg) {
+                return false;
+            }
+        }
+        use Algorithm::*;
+        matches!(
+            (self.family, alg),
+            (
+                KeyFamily::Rsa,
+                RS256 | RS384 | RS512 | PS256 | PS384 | PS512
+            ) | (KeyFamily::Ec, ES256 | ES384)
+                | (KeyFamily::Okp, EdDSA)
+        )
+    }
+}
+
+fn key_alg_matches(ka: jsonwebtoken::jwk::KeyAlgorithm, alg: Algorithm) -> bool {
+    use jsonwebtoken::jwk::KeyAlgorithm as K;
+    use Algorithm as A;
+    matches!(
+        (ka, alg),
+        (K::RS256, A::RS256)
+            | (K::RS384, A::RS384)
+            | (K::RS512, A::RS512)
+            | (K::PS256, A::PS256)
+            | (K::PS384, A::PS384)
+            | (K::PS512, A::PS512)
+            | (K::ES256, A::ES256)
+            | (K::ES384, A::ES384)
+            | (K::EdDSA, A::EdDSA)
+    )
+}
+
 struct Keys {
-    set: Arc<Vec<Jwk>>,
+    set: Arc<Vec<PreparedKey>>,
     fetched: Instant,
 }
 
@@ -333,13 +399,13 @@ impl Provider {
             .unwrap_or_else(|e| e.into_inner())
             .set
             .clone();
-        let candidates: Vec<&Jwk> = set
+        let candidates: Vec<&PreparedKey> = set
             .iter()
             .filter(|k| match &header.kid {
-                Some(kid) => k.common.key_id.as_deref() == Some(kid.as_str()),
+                Some(kid) => k.kid.as_deref() == Some(kid.as_str()),
                 None => true,
             })
-            .filter(|k| key_fits(k, header.alg))
+            .filter(|k| k.fits(header.alg))
             .collect();
         if candidates.is_empty() {
             return Err(TokenError::UnknownKey);
@@ -356,8 +422,11 @@ impl Provider {
 
         let mut last = TokenError::UnknownKey;
         for k in candidates {
-            let key = DecodingKey::from_jwk(k).map_err(|e| TokenError::Invalid(e.to_string()))?;
-            match jsonwebtoken::decode::<Value>(token, &key, &v) {
+            let key = k
+                .decoding
+                .as_ref()
+                .map_err(|e| TokenError::Invalid(e.clone()))?;
+            match jsonwebtoken::decode::<Value>(token, key, &v) {
                 Ok(data) => return Ok(data.claims),
                 Err(e) => {
                     last = match e.kind() {
@@ -498,37 +567,20 @@ pub(crate) fn apply_client_auth(
     req.header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"))
 }
 
-/// Whether `key` can verify a token signed with `alg`.
-fn key_fits(key: &Jwk, alg: Algorithm) -> bool {
-    if let Some(ka) = &key.common.key_algorithm {
-        if format!("{ka:?}") != format!("{alg:?}") {
-            return false;
-        }
-    }
-    use Algorithm::*;
-    matches!(
-        (&key.algorithm, alg),
-        (
-            AlgorithmParameters::RSA(_),
-            RS256 | RS384 | RS512 | PS256 | PS384 | PS512
-        ) | (AlgorithmParameters::EllipticCurve(_), ES256 | ES384)
-            | (AlgorithmParameters::OctetKeyPair(_), EdDSA)
-    )
-}
-
 /// The signing keys from a JWKS. Keys of a type this crate can't parse, and
 /// encryption keys, are skipped rather than failing the whole set.
-async fn fetch_jwks(http: &reqwest::Client, url: &str) -> Result<Vec<Jwk>, String> {
+async fn fetch_jwks(http: &reqwest::Client, url: &str) -> Result<Vec<PreparedKey>, String> {
     #[derive(Deserialize)]
     struct Raw {
         keys: Vec<Value>,
     }
     let raw: Raw = get_json(http, url).await?;
-    let keys: Vec<Jwk> = raw
+    let keys: Vec<PreparedKey> = raw
         .keys
         .into_iter()
         .filter_map(|k| serde_json::from_value::<Jwk>(k).ok())
         .filter(|k| !matches!(k.common.public_key_use, Some(PublicKeyUse::Encryption)))
+        .map(|k| PreparedKey::from_jwk(&k))
         .collect();
     if keys.is_empty() {
         return Err(format!("the JWKS at {url} has no usable signing keys"));

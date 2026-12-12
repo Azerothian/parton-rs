@@ -97,7 +97,7 @@ pub mod ddl;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use sandwich::config::{Env, FromEnv};
@@ -249,7 +249,7 @@ pub struct SeaOrmSlice {
     resolved: Mutex<Option<ConnectOptions>>,
     schema: SchemaMode,
     connect_timeout: Option<Duration>,
-    db: Mutex<Option<DatabaseConnection>>,
+    db: RwLock<Option<DatabaseConnection>>,
 }
 
 /// `parton-healthz`'s check chain, by name (this crate does not depend on
@@ -278,7 +278,7 @@ impl SeaOrmSlice {
             resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
-            db: Mutex::new(None),
+            db: RwLock::new(None),
         }
     }
 
@@ -320,7 +320,7 @@ impl SeaOrmSlice {
             resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
-            db: Mutex::new(None),
+            db: RwLock::new(None),
         }
     }
 
@@ -336,7 +336,7 @@ impl SeaOrmSlice {
             resolved: Mutex::new(None),
             schema: SchemaMode::default(),
             connect_timeout: None,
-            db: Mutex::new(None),
+            db: RwLock::new(None),
         })
     }
 
@@ -435,7 +435,7 @@ impl SeaOrmSlice {
     /// connected, and after `SHUTDOWN` has closed it.
     pub fn db(&self) -> Result<DatabaseConnection, Error> {
         self.db
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::NotReady("the sea-orm connection".into()))
@@ -501,9 +501,9 @@ impl SeaOrmSlice {
         let db = self.connect(self.connect_timeout_from(&config)).await?;
         // stored first, so DB_CONNECTED / DB_MIGRATE handlers can take a `Db`;
         // a temporary guard, dropped at the `;`: never held across `.await`
-        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
+        *self.db.write().unwrap_or_else(|e| e.into_inner()) = Some(db.clone());
         if let Err(e) = prepare(&loaf, &db, self.schema).await {
-            self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.db.write().unwrap_or_else(|e| e.into_inner()).take();
             // the error that matters is `e`; closing is best effort
             let _ = db.close().await;
             return Err(e);
@@ -545,7 +545,7 @@ impl SeaOrmSlice {
 
     #[on(events::SHUTDOWN)]
     async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
-        let db = self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let db = self.db.write().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(db) = db {
             db.close().await.handler_err()?;
         }

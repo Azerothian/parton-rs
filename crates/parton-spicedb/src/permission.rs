@@ -37,9 +37,10 @@
 //! function. [`function_schema`] adds the `function` definition, and
 //! [`SpiceDbPermissions::may_call`] answers for a request context.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, RwLock};
 
+use futures::stream::{self, StreamExt, TryStreamExt};
 use gqlize::ormize::permission::Permission;
 use serde_json::Value;
 
@@ -77,16 +78,29 @@ pub fn function_name(object_id: &str) -> String {
     object_id.replace('/', ".")
 }
 
+static EMPTY_PERMISSION: LazyLock<Arc<SpiceDbPermission>> =
+    LazyLock::new(|| Arc::new(SpiceDbPermission::none()));
+
+fn insert_field_map(map: &mut HashMap<String, HashSet<String>>, spec: &str) {
+    if let Some((m, f)) = spec.split_once('/') {
+        map.entry(m.to_string()).or_default().insert(f.to_string());
+    }
+}
+
+fn contains_field(map: &HashMap<String, HashSet<String>>, m: &str, f: &str) -> bool {
+    !map.is_empty() && map.get(m).is_some_and(|fs| fs.contains(f))
+}
+
 /// One role's permissions, read from SpiceDB.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpiceDbPermission {
-    query: BTreeSet<String>,
-    mutate: BTreeSet<String>,
-    /// `Model/field`
-    hidden: BTreeSet<String>,
-    readonly: BTreeSet<String>,
+    query: HashSet<String>,
+    mutate: HashSet<String>,
+    /// `Model -> {field}` (zero-allocation lookups via `&str`)
+    hidden: HashMap<String, HashSet<String>>,
+    readonly: HashMap<String, HashSet<String>>,
     /// function names (`<service>.<verb>`)
-    functions: BTreeSet<String>,
+    functions: HashSet<String>,
 }
 
 impl SpiceDbPermission {
@@ -98,33 +112,37 @@ impl SpiceDbPermission {
     /// `role`'s models.
     pub async fn load(authz: &Authz, role_id: i64) -> Result<Self, AuthzError> {
         let who = Subject::set("role", role_id, "member");
-        let query = authz
-            .lookup_resources("model", "query", &who, Consistency::Full)
-            .await?;
-        let mutate = authz
-            .lookup_resources("model", "mutate", &who, Consistency::Full)
-            .await?;
-        let hidden = authz
-            .lookup_resources("model_field", "hide", &who, Consistency::Full)
-            .await?;
-        let readonly = authz
-            .lookup_resources("model_field", "readonly", &who, Consistency::Full)
-            .await?;
-        // without the `function` definition (no slice serves functions),
-        // no function is granted
-        let functions = match authz
-            .lookup_resources("function", "call", &who, Consistency::Full)
-            .await
-        {
-            Ok(f) => f,
-            Err(e) if e.to_string().contains("not found") => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let (query, mutate, hidden_raw, readonly_raw, functions) = tokio::try_join!(
+            authz.lookup_resources("model", "query", &who, Consistency::Full),
+            authz.lookup_resources("model", "mutate", &who, Consistency::Full),
+            authz.lookup_resources("model_field", "hide", &who, Consistency::Full),
+            authz.lookup_resources("model_field", "readonly", &who, Consistency::Full),
+            async {
+                // without the `function` definition (no slice serves functions),
+                // no function is granted
+                match authz
+                    .lookup_resources("function", "call", &who, Consistency::Full)
+                    .await
+                {
+                    Ok(f) => Ok(f),
+                    Err(e) if e.to_string().contains("not found") => Ok(Vec::new()),
+                    Err(e) => Err(e),
+                }
+            }
+        )?;
+        let mut hidden = HashMap::new();
+        for s in &hidden_raw {
+            insert_field_map(&mut hidden, s);
+        }
+        let mut readonly = HashMap::new();
+        for s in &readonly_raw {
+            insert_field_map(&mut readonly, s);
+        }
         Ok(SpiceDbPermission {
             query: query.into_iter().collect(),
             mutate: mutate.into_iter().collect(),
-            hidden: hidden.into_iter().collect(),
-            readonly: readonly.into_iter().collect(),
+            hidden,
+            readonly,
             functions: functions.iter().map(|f| function_name(f)).collect(),
         })
     }
@@ -165,7 +183,9 @@ impl SpiceDbPermission {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.hidden.extend(fields.into_iter().map(Into::into));
+        for f in fields {
+            insert_field_map(&mut self.hidden, &f.into());
+        }
         self
     }
 
@@ -175,21 +195,28 @@ impl SpiceDbPermission {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.readonly.extend(fields.into_iter().map(Into::into));
+        for f in fields {
+            insert_field_map(&mut self.readonly, &f.into());
+        }
         self
     }
 
+    #[inline]
     fn visible(&self, m: &str, f: &str) -> bool {
-        self.model(m) && !self.hidden.contains(&format!("{m}/{f}"))
+        self.model(m) && !contains_field(&self.hidden, m, f)
     }
 
     /// `mutate` granted, and not a system model.
+    #[inline]
     fn mutable(&self, m: &str) -> bool {
         self.mutate.contains(m) && !parton_data::is_system_model(m)
     }
 
+    #[inline]
     fn writable(&self, m: &str, f: &str) -> bool {
-        self.mutable(m) && self.visible(m, f) && !self.readonly.contains(&format!("{m}/{f}"))
+        self.mutable(m)
+            && !contains_field(&self.hidden, m, f)
+            && !contains_field(&self.readonly, m, f)
     }
 }
 
@@ -269,10 +296,15 @@ impl SpiceDbPermissions {
 
     /// Re-read `roles` from SpiceDB (others are dropped).
     pub async fn refresh(&self, authz: &Authz, roles: &[i64]) -> Result<(), AuthzError> {
-        let mut map = HashMap::new();
-        for r in roles {
-            map.insert(*r, Arc::new(SpiceDbPermission::load(authz, *r).await?));
-        }
+        let loaded: Vec<(i64, Arc<SpiceDbPermission>)> = stream::iter(roles.iter().copied())
+            .map(|r| async move {
+                let p = SpiceDbPermission::load(authz, r).await?;
+                Ok::<_, AuthzError>((r, Arc::new(p)))
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        let map: HashMap<i64, Arc<SpiceDbPermission>> = loaded.into_iter().collect();
         *self.by_role.write().unwrap_or_else(|e| e.into_inner()) = map;
         Ok(())
     }
@@ -292,7 +324,7 @@ impl SpiceDbPermissions {
             .unwrap_or_else(|e| e.into_inner())
             .get(&role)
             .cloned()
-            .unwrap_or_else(|| Arc::new(SpiceDbPermission::none()))
+            .unwrap_or_else(|| Arc::clone(&EMPTY_PERMISSION))
     }
 
     /// Whether a request context may call the function `name`: the system
@@ -320,7 +352,7 @@ impl SpiceDbPermissions {
             .and_then(Value::as_i64);
         let p: Arc<dyn Permission> = match role {
             Some(r) => self.role(r),
-            None => Arc::new(SpiceDbPermission::none()),
+            None => Arc::clone(&*EMPTY_PERMISSION) as Arc<dyn Permission>,
         };
         Some(p)
     }

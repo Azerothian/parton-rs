@@ -93,9 +93,11 @@
 //! from the [`AuthzConfig`] section, else the app's built-in one. A missing
 //! or bad file fails the load.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use futures::stream::{self, StreamExt, TryStreamExt};
 
 use gqlize::ormize::Registry;
 use parton_cli::{ArgMatches, CliOutcome, Command, CLI_CONFIGURE, CLI_RUN};
@@ -738,18 +740,13 @@ struct Ids {
 
 impl Ids {
     async fn load(db: &DatabaseConnection) -> Result<Self, AuthzFileError> {
-        let sites = site::Entity::find()
-            .all(db)
-            .await
-            .map_err(AuthzFileError::failed)?;
-        let roles = role::Entity::find()
-            .all(db)
-            .await
-            .map_err(AuthzFileError::failed)?;
-        let site_roles = site_role::Entity::find()
-            .all(db)
-            .await
-            .map_err(AuthzFileError::failed)?;
+        let (sites, roles, site_roles) = futures::future::try_join3(
+            site::Entity::find().all(db),
+            role::Entity::find().all(db),
+            site_role::Entity::find().all(db),
+        )
+        .await
+        .map_err(AuthzFileError::failed)?;
         Ok(Ids {
             sites: sites.into_iter().map(|s| (s.name.clone(), s)).collect(),
             roles: roles.into_iter().map(|r| (r.name.clone(), r)).collect(),
@@ -1085,6 +1082,22 @@ impl AuthzFile {
                 }
             }
         }
+        // Load column metadata for every referenced table in one pg_catalog
+        // round-trip instead of N+1 information_schema.columns queries.
+        let mut tables_to_check: Vec<String> = Vec::new();
+        let mut seen_tables: HashSet<&str> = HashSet::new();
+        for (_, c) in &self.copies {
+            if seen_tables.insert(c.table.as_str()) {
+                tables_to_check.push(c.table.clone());
+            }
+        }
+        for (_, t) in &self.tables {
+            if seen_tables.insert(t.table.as_str()) {
+                tables_to_check.push(t.table.clone());
+            }
+        }
+        let table_columns = load_table_columns(env.db, &tables_to_check).await?;
+
         for (at, c) in &self.copies {
             match schema.relation_subjects(&c.resource_type, &c.relation) {
                 None => p.add(
@@ -1112,7 +1125,7 @@ impl AuthzFile {
             if let SubjectSource::Column(s) = &c.subject {
                 cols.push(s.clone());
             }
-            self.check_columns(env, &mut p, at, &c.table, &cols).await?;
+            check_columns_from(&table_columns, &mut p, at, &c.table, &cols);
         }
         let materialized: Option<BTreeSet<(String, String)>> = env.materialized.map(|m| {
             m.iter()
@@ -1144,53 +1157,22 @@ impl AuthzFile {
                     cols.push(c.clone());
                 }
             }
-            self.check_columns(env, &mut p, at, &t.table, &cols).await?;
+            check_columns_from(&table_columns, &mut p, at, &t.table, &cols);
         }
         p.into_result()
-    }
-
-    async fn check_columns(
-        &self,
-        env: &Env<'_>,
-        p: &mut Problems,
-        at: &str,
-        table: &str,
-        cols: &[String],
-    ) -> Result<(), AuthzFileError> {
-        let rows = query(
-            env.db,
-            "SELECT column_name::text AS c FROM information_schema.columns \
-             WHERE table_schema = current_schema() AND table_name = $1",
-            vec![table.into()],
-        )
-        .await?;
-        let have: BTreeSet<String> = rows
-            .iter()
-            .filter_map(|r| r.try_get::<String>("", "c").ok())
-            .collect();
-        if have.is_empty() {
-            p.add(at, format!("no table `{table}`"));
-            return Ok(());
-        }
-        for c in cols {
-            if !have.contains(c) {
-                p.add(at, format!("`{table}` has no column `{c}`"));
-            }
-        }
-        Ok(())
     }
 
     /// Upsert sites, roles and site roles; returns the ids afterwards.
     async fn apply_rows(
         &self,
         env: &Env<'_>,
-        ids: Ids,
+        mut ids: Ids,
         dry_run: bool,
         report: &mut Report,
     ) -> Result<Ids, AuthzFileError> {
         let spec = &self.spec;
         let db = env.db;
-        let txn = db.begin().await.map_err(AuthzFileError::failed)?;
+        let mut txn: Option<sea_orm::DatabaseTransaction> = None;
         let f = AuthzFileError::failed;
         for (name, s) in &spec.sites {
             let hostnames = json!(s.hostnames);
@@ -1199,7 +1181,11 @@ impl AuthzFile {
                     report.changes.push(format!("+ site {name}"));
                     let doc = json!({ "hostnames": hostnames });
                     if !dry_run {
-                        site::ActiveModel {
+                        if txn.is_none() {
+                            txn = Some(db.begin().await.map_err(f)?);
+                        }
+                        let t = txn.as_ref().unwrap();
+                        let inserted = site::ActiveModel {
                             name: Set(name.clone()),
                             display_name: Set(s.display_name.clone()),
                             is_default: Set(s.default),
@@ -1207,9 +1193,10 @@ impl AuthzFile {
                             doc: Set(doc),
                             ..Default::default()
                         }
-                        .insert(&txn)
+                        .insert(t)
                         .await
                         .map_err(f)?;
+                        ids.sites.insert(inserted.name.clone(), inserted);
                     }
                 }
                 Some(row) => {
@@ -1223,12 +1210,17 @@ impl AuthzFile {
                     {
                         report.changes.push(format!("~ site {name}"));
                         if !dry_run {
+                            if txn.is_none() {
+                                txn = Some(db.begin().await.map_err(f)?);
+                            }
+                            let t = txn.as_ref().unwrap();
                             let mut am: site::ActiveModel = row.clone().into();
                             am.is_default = Set(s.default);
                             am.display_name = Set(display);
                             am.doc_hash = Set(Some(doc_hash(&doc)));
                             am.doc = Set(doc);
-                            am.update(&txn).await.map_err(f)?;
+                            let updated = am.update(t).await.map_err(f)?;
+                            ids.sites.insert(updated.name.clone(), updated);
                         }
                     }
                 }
@@ -1239,14 +1231,19 @@ impl AuthzFile {
                 None => {
                     report.changes.push(format!("+ role {name}"));
                     if !dry_run {
-                        role::ActiveModel {
+                        if txn.is_none() {
+                            txn = Some(db.begin().await.map_err(f)?);
+                        }
+                        let t = txn.as_ref().unwrap();
+                        let inserted = role::ActiveModel {
                             name: Set(name.clone()),
                             enabled: Set(r.enabled),
                             ..Default::default()
                         }
-                        .insert(&txn)
+                        .insert(t)
                         .await
                         .map_err(f)?;
+                        ids.roles.insert(inserted.name.clone(), inserted);
                     }
                 }
                 Some(row) if row.enabled != r.enabled => {
@@ -1255,36 +1252,21 @@ impl AuthzFile {
                         row.enabled, r.enabled
                     ));
                     if !dry_run {
+                        if txn.is_none() {
+                            txn = Some(db.begin().await.map_err(f)?);
+                        }
+                        let t = txn.as_ref().unwrap();
                         let mut am: role::ActiveModel = row.clone().into();
                         am.enabled = Set(r.enabled);
-                        am.update(&txn).await.map_err(f)?;
+                        let updated = am.update(t).await.map_err(f)?;
+                        ids.roles.insert(updated.name.clone(), updated);
                     }
                 }
                 Some(_) => {}
             }
         }
-        // the ids rows inserted above got
-        let now = if dry_run {
-            None
-        } else {
-            let sites = site::Entity::find().all(&txn).await.map_err(f)?;
-            let roles = role::Entity::find().all(&txn).await.map_err(f)?;
-            Some((
-                sites
-                    .into_iter()
-                    .map(|s| (s.name.clone(), s.id))
-                    .collect::<BTreeMap<_, _>>(),
-                roles
-                    .into_iter()
-                    .map(|r| (r.name.clone(), r.id))
-                    .collect::<BTreeMap<_, _>>(),
-            ))
-        };
         for sr in &spec.site_roles {
-            let (site_id, role_id) = match &now {
-                Some((s, r)) => (s.get(&sr.site).copied(), r.get(&sr.role).copied()),
-                None => (ids.site(&sr.site), ids.role(&sr.role)),
-            };
+            let (site_id, role_id) = (ids.site(&sr.site), ids.role(&sr.role));
             let label = format!("{}/{}", sr.site, sr.role);
             let existing = site_id.zip(role_id).and_then(|k| ids.site_roles.get(&k));
             match existing {
@@ -1300,8 +1282,12 @@ impl AuthzFile {
                                 format!("`{label}`: unknown site or role"),
                             ));
                         };
+                        if txn.is_none() {
+                            txn = Some(db.begin().await.map_err(f)?);
+                        }
+                        let t = txn.as_ref().unwrap();
                         let doc = json!({});
-                        site_role::ActiveModel {
+                        let inserted = site_role::ActiveModel {
                             site_id: Set(site_id),
                             role_id: Set(role_id),
                             is_default: Set(sr.default),
@@ -1309,9 +1295,11 @@ impl AuthzFile {
                             doc: Set(doc),
                             ..Default::default()
                         }
-                        .insert(&txn)
+                        .insert(t)
                         .await
                         .map_err(f)?;
+                        ids.site_roles
+                            .insert((inserted.site_id, inserted.role_id), inserted);
                     }
                 }
                 Some(row) if row.is_default != sr.default => {
@@ -1320,20 +1308,24 @@ impl AuthzFile {
                         row.is_default, sr.default
                     ));
                     if !dry_run {
+                        if txn.is_none() {
+                            txn = Some(db.begin().await.map_err(f)?);
+                        }
+                        let t = txn.as_ref().unwrap();
                         let mut am: site_role::ActiveModel = row.clone().into();
                         am.is_default = Set(sr.default);
-                        am.update(&txn).await.map_err(f)?;
+                        let updated = am.update(t).await.map_err(f)?;
+                        ids.site_roles
+                            .insert((updated.site_id, updated.role_id), updated);
                     }
                 }
                 Some(_) => {}
             }
         }
-        if dry_run {
-            txn.rollback().await.ok();
-            return Ok(ids);
+        if let Some(txn) = txn {
+            txn.commit().await.map_err(f)?;
         }
-        txn.commit().await.map_err(f)?;
-        Ids::load(db).await
+        Ok(ids)
     }
 
     /// The relationships the file implies (with placeholders for ids a dry
@@ -1342,6 +1334,59 @@ impl AuthzFile {
         let spec = &self.spec;
         let mut out = BTreeSet::new();
         let mut p = Problems::default();
+
+        // Batch-resolve every (site_id, path) referenced by role item grants
+        // in one Postgres query instead of N+1 SELECTs.
+        let mut item_queries: Vec<(i32, String)> = Vec::new();
+        let mut seen_items: HashSet<(i32, String)> = HashSet::new();
+        let mut first_item_at: Option<String> = None;
+        for (name, r) in &spec.roles {
+            for (i, item) in r.items.iter().enumerate() {
+                let site = match &item.site {
+                    Some(s) => s.as_str(),
+                    None => spec
+                        .site_roles
+                        .iter()
+                        .find(|x| &x.role == name)
+                        .map(|x| x.site.as_str())
+                        .unwrap_or_default(),
+                };
+                if let Some(site_id) = ids.site(site) {
+                    if first_item_at.is_none() {
+                        first_item_at = Some(format!("roles.{name}.items[{i}]"));
+                    }
+                    let path = subtree(&item.path).unwrap_or_default();
+                    if seen_items.insert((site_id, path.clone())) {
+                        item_queries.push((site_id, path));
+                    }
+                }
+            }
+        }
+        let mut item_ids: HashMap<(i32, String), i32> = HashMap::with_capacity(item_queries.len());
+        if !item_queries.is_empty() {
+            let at = first_item_at.as_deref().unwrap_or("roles");
+            let site_ids: Vec<i32> = item_queries.iter().map(|(s, _)| *s).collect();
+            let paths: Vec<String> = item_queries.into_iter().map(|(_, p)| p).collect();
+            let rows = query(
+                env.db,
+                "SELECT i.site_id, i.path, i.id FROM items i \
+                 JOIN UNNEST($1::int[], $2::text[]) AS q(site_id, path) \
+                   ON i.site_id = q.site_id AND i.path = q.path",
+                vec![site_ids.into(), paths.into()],
+            )
+            .await
+            .map_err(|e| AuthzFileError::one(at, format!("cannot read items: {e}")))?;
+            for r in rows {
+                if let (Ok(sid), Ok(path), Ok(id)) = (
+                    r.try_get::<i32>("", "site_id"),
+                    r.try_get::<String>("", "path"),
+                    r.try_get::<i32>("", "id"),
+                ) {
+                    item_ids.insert((sid, path), id);
+                }
+            }
+        }
+
         for (name, r) in &spec.roles {
             let who = Subject::set("role", or_new(ids.role(name), name), "member");
             for (model, grants) in &r.models {
@@ -1393,19 +1438,9 @@ impl AuthzFile {
                         .unwrap_or_default(),
                 };
                 let path = subtree(&item.path).unwrap_or_default();
-                let item_id = match ids.site(&site) {
-                    Some(site_id) => {
-                        let rows = query(
-                            env.db,
-                            "SELECT id FROM items WHERE site_id = $1 AND path = $2",
-                            vec![site_id.into(), path.clone().into()],
-                        )
-                        .await
-                        .map_err(|e| AuthzFileError::one(&at, format!("cannot read items: {e}")))?;
-                        rows.first().and_then(|r| r.try_get::<i32>("", "id").ok())
-                    }
-                    None => None,
-                };
+                let item_id = ids
+                    .site(&site)
+                    .and_then(|site_id| item_ids.get(&(site_id, path.clone())).copied());
                 let Some(item_id) = item_id else {
                     p.add(&at, format!("no item `{path}` on site `{site}`"));
                     continue;
@@ -1483,13 +1518,20 @@ impl AuthzFile {
             .chain(ledger.iter())
             .map(|r| (r.resource.ty.clone(), r.relation.clone()))
             .collect();
+        let read_batches: Vec<Vec<Rel>> = stream::iter(pairs)
+            .map(|(ty, rel)| async move {
+                let (rels, _) = env
+                    .authz
+                    .read(&Filter::resource_type(ty).relation(rel), Consistency::Full)
+                    .await
+                    .map_err(AuthzFileError::failed)?;
+                Ok::<_, AuthzFileError>(rels)
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
         let mut have = BTreeSet::new();
-        for (ty, rel) in pairs {
-            let (rels, _) = env
-                .authz
-                .read(&Filter::resource_type(ty).relation(rel), Consistency::Full)
-                .await
-                .map_err(AuthzFileError::failed)?;
+        for rels in read_batches {
             have.extend(rels);
         }
         let stale: BTreeSet<Rel> = ledger.difference(expected).cloned().collect();
@@ -1504,36 +1546,36 @@ impl AuthzFile {
         for u in &updates {
             report.changes.push(update_line(u, None));
         }
-        let unrecorded = expected.difference(&ledger).count() + stale.len();
-        if dry_run || (updates.is_empty() && unrecorded == 0) {
+        let to_record: Vec<String> = expected
+            .difference(&ledger)
+            .map(|r| r.to_string())
+            .collect();
+        if dry_run || (updates.is_empty() && to_record.is_empty() && stale.is_empty()) {
             return Ok(());
         }
-        // the ledger first holds both, so a failure part way never leaves
-        // an owned relationship unrecorded
-        let insert = |rels: Vec<String>| async move {
-            for chunk in rels.chunks(500) {
-                let mut values: Vec<sea_orm::Value> = vec![env.source.into()];
-                let params: Vec<String> = chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        values.push(r.clone().into());
-                        format!("($1, ${})", i + 2)
-                    })
-                    .collect();
-                query(
-                    env.db,
-                    &format!(
-                        "INSERT INTO authz_file_owned (source, rel) VALUES {} ON CONFLICT DO NOTHING",
-                        params.join(", ")
-                    ),
-                    values,
-                )
-                .await?;
-            }
-            Ok::<(), AuthzFileError>(())
-        };
-        insert(expected.iter().map(|r| r.to_string()).collect()).await?;
+        // the ledger first holds both (existing `ledger` rows plus newly
+        // expected rows), so a failure part way never leaves an owned
+        // relationship unrecorded
+        for chunk in to_record.chunks(500) {
+            let mut values: Vec<sea_orm::Value> = vec![env.source.into()];
+            let params: Vec<String> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    values.push(r.clone().into());
+                    format!("($1, ${})", i + 2)
+                })
+                .collect();
+            query(
+                env.db,
+                &format!(
+                    "INSERT INTO authz_file_owned (source, rel) VALUES {} ON CONFLICT DO NOTHING",
+                    params.join(", ")
+                ),
+                values,
+            )
+            .await?;
+        }
         for chunk in updates.chunks(500) {
             let token = env
                 .authz
@@ -1544,15 +1586,66 @@ impl AuthzFile {
                 .await
                 .map_err(AuthzFileError::failed)?;
         }
-        for r in &stale {
-            query(
-                env.db,
-                "DELETE FROM authz_file_owned WHERE source = $1 AND rel = $2",
-                vec![env.source.into(), r.to_string().into()],
-            )
-            .await?;
+        if !stale.is_empty() {
+            let stale_strs: Vec<String> = stale.iter().map(|r| r.to_string()).collect();
+            for chunk in stale_strs.chunks(500) {
+                query(
+                    env.db,
+                    "DELETE FROM authz_file_owned WHERE source = $1 AND rel = ANY($2)",
+                    vec![env.source.into(), chunk.to_vec().into()],
+                )
+                .await?;
+            }
         }
         Ok(())
+    }
+}
+
+async fn load_table_columns(
+    db: &DatabaseConnection,
+    tables: &[String],
+) -> Result<HashMap<String, HashSet<String>>, AuthzFileError> {
+    if tables.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = query(
+        db,
+        "SELECT c.relname::text AS t, a.attname::text AS c \
+         FROM pg_catalog.pg_attribute a \
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = current_schema() \
+           AND c.relname = ANY($1) \
+           AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+           AND a.attnum > 0 \
+           AND NOT a.attisdropped",
+        vec![tables.to_vec().into()],
+    )
+    .await?;
+    let mut map: HashMap<String, HashSet<String>> = HashMap::with_capacity(tables.len());
+    for r in rows {
+        if let (Ok(t), Ok(c)) = (r.try_get::<String>("", "t"), r.try_get::<String>("", "c")) {
+            map.entry(t).or_default().insert(c);
+        }
+    }
+    Ok(map)
+}
+
+fn check_columns_from(
+    table_columns: &HashMap<String, HashSet<String>>,
+    p: &mut Problems,
+    at: &str,
+    table: &str,
+    cols: &[String],
+) {
+    let Some(have) = table_columns.get(table) else {
+        p.add(at, format!("no table `{table}`"));
+        return;
+    };
+    for c in cols {
+        if !have.contains(c) {
+            p.add(at, format!("`{table}` has no column `{c}`"));
+        }
     }
 }
 

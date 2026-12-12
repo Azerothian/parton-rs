@@ -17,6 +17,7 @@
 //! [`PollTracker`]; everything still reaches the wrapped meter.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,22 +48,58 @@ fn base_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+const UNSET: u64 = u64::MAX;
+
+struct SlotCounters {
+    available: AtomicU64,
+    used: AtomicU64,
+}
+
+impl SlotCounters {
+    fn new() -> Self {
+        SlotCounters {
+            available: AtomicU64::new(UNSET),
+            used: AtomicU64::new(UNSET),
+        }
+    }
+}
+
 #[derive(Default)]
-struct State {
-    /// The meter made an instrument: it is the runtime's meter.
-    wired: bool,
-    last_finished: Option<Instant>,
-    finished: u64,
+struct GaugeRegistry {
     /// Polls in flight, by the gauge's attributes (poller type, queue).
-    in_flight: HashMap<String, u64>,
+    in_flight: HashMap<String, Arc<AtomicU64>>,
     /// `(available, used)` task slots, by the gauges' attributes.
-    slots: HashMap<String, (Option<u64>, Option<u64>)>,
+    slots: HashMap<String, Arc<SlotCounters>>,
+}
+
+struct Inner {
+    epoch: Instant,
+    /// The meter made an instrument: it is the runtime's meter.
+    wired: AtomicBool,
+    /// Nanoseconds since `epoch` + 1 (`0` means `None`).
+    last_finished_ns: AtomicU64,
+    finished: AtomicU64,
+    /// Bound gauge targets, locked only when binding new attributes or reading
+    /// aggregate status; hot-path metric updates touch only atomics.
+    gauges: Mutex<GaugeRegistry>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Inner {
+            epoch: Instant::now(),
+            wired: AtomicBool::new(false),
+            last_finished_ns: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
+            gauges: Mutex::new(GaugeRegistry::default()),
+        }
+    }
 }
 
 /// What the workers' polling loops are doing, as the SDK's metrics report
 /// it. Cheap to clone; fed by a [`PollMeter`].
 #[derive(Clone, Default)]
-pub struct PollTracker(Arc<Mutex<State>>);
+pub struct PollTracker(Arc<Inner>);
 
 impl std::fmt::Debug for PollTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,53 +113,61 @@ impl std::fmt::Debug for PollTracker {
 }
 
 impl PollTracker {
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    fn gauges(&self) -> std::sync::MutexGuard<'_, GaugeRegistry> {
+        self.0.gauges.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether a [`PollMeter`] on this tracker is the SDK runtime's meter
     /// (it has made the SDK's instruments).
     pub fn is_wired(&self) -> bool {
-        self.state().wired
+        self.0.wired.load(Ordering::Acquire)
     }
 
     /// When a poll last finished, with or without a task.
     pub fn last_poll(&self) -> Option<Instant> {
-        self.state().last_finished
+        let ns = self.0.last_finished_ns.load(Ordering::Acquire);
+        (ns > 0).then(|| self.0.epoch + Duration::from_nanos(ns - 1))
     }
 
     /// How many polls have finished.
     pub fn polls_finished(&self) -> u64 {
-        self.state().finished
+        self.0.finished.load(Ordering::Acquire)
     }
 
     /// Polls in flight now, all poller types together.
     pub fn polls_in_flight(&self) -> u64 {
-        self.state().in_flight.values().sum()
+        self.gauges()
+            .in_flight
+            .values()
+            .map(|c| c.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// `Ok` while the polling loops are active: a poll is in flight, a poll
     /// finished within `window`, or some worker type has every task slot
     /// busy (its poller waits for a slot, which is not a fault).
     pub fn active_within(&self, window: Duration) -> Result<(), String> {
-        let s = self.state();
-        if !s.wired {
+        if !self.is_wired() {
             return Err(
                 "poll tracking is on but the SDK runtime's meter is not the slice's \
                  poll_meter"
                     .into(),
             );
         }
-        if s.in_flight.values().any(|n| *n > 0) {
-            return Ok(());
-        }
-        if s.slots
-            .values()
-            .any(|(avail, used)| *avail == Some(0) && used.unwrap_or(0) > 0)
         {
-            return Ok(());
+            let g = self.gauges();
+            if g.in_flight.values().any(|n| n.load(Ordering::Relaxed) > 0) {
+                return Ok(());
+            }
+            if g.slots.values().any(|slot| {
+                let avail = slot.available.load(Ordering::Relaxed);
+                let used = slot.used.load(Ordering::Relaxed);
+                avail == 0 && used != UNSET && used > 0
+            }) {
+                return Ok(());
+            }
         }
-        match s.last_finished {
+        match self.last_poll() {
             Some(t) if t.elapsed() <= window => Ok(()),
             Some(_) => Err(format!(
                 "no poll in flight and none finished for {window:?}"
@@ -132,24 +177,62 @@ impl PollTracker {
     }
 
     fn poll_finished(&self) {
-        let mut s = self.state();
-        s.last_finished = Some(Instant::now());
-        s.finished += 1;
+        let elapsed_ns = self
+            .0
+            .epoch
+            .elapsed()
+            .as_nanos()
+            .min((u64::MAX - 1) as u128) as u64;
+        self.0
+            .last_finished_ns
+            .store(elapsed_ns + 1, Ordering::Release);
+        self.0.finished.fetch_add(1, Ordering::Release);
     }
 
-    fn record(&self, kind: Observed, key: &str, value: u64) {
-        let mut s = self.state();
+    fn bind_gauge(&self, kind: Observed, key: String) -> GaugeTarget {
+        let mut g = self.gauges();
         match kind {
-            Observed::Pollers => {
-                s.in_flight.insert(key.to_string(), value);
-            }
-            Observed::SlotsAvailable => s.slots.entry(key.to_string()).or_default().0 = Some(value),
-            Observed::SlotsUsed => s.slots.entry(key.to_string()).or_default().1 = Some(value),
+            Observed::Pollers => GaugeTarget::Pollers(
+                g.in_flight
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                    .clone(),
+            ),
+            Observed::SlotsAvailable => GaugeTarget::SlotsAvailable(
+                g.slots
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(SlotCounters::new()))
+                    .clone(),
+            ),
+            Observed::SlotsUsed => GaugeTarget::SlotsUsed(
+                g.slots
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(SlotCounters::new()))
+                    .clone(),
+            ),
         }
     }
 
     fn wire(&self) {
-        self.state().wired = true;
+        self.0.wired.store(true, Ordering::Release);
+    }
+}
+
+enum GaugeTarget {
+    Pollers(Arc<AtomicU64>),
+    SlotsAvailable(Arc<SlotCounters>),
+    SlotsUsed(Arc<SlotCounters>),
+}
+
+impl GaugeTarget {
+    fn record(&self, value: u64) {
+        match self {
+            GaugeTarget::Pollers(c) => c.store(value, Ordering::Relaxed),
+            GaugeTarget::SlotsAvailable(s) => {
+                s.available.store(value.min(UNSET - 1), Ordering::Relaxed)
+            }
+            GaugeTarget::SlotsUsed(s) => s.used.store(value.min(UNSET - 1), Ordering::Relaxed),
+        }
     }
 }
 
@@ -295,26 +378,25 @@ impl MetricAttributable<Box<dyn GaugeBase>> for ObservedGauge {
     ) -> Result<Box<dyn GaugeBase>, Box<dyn std::error::Error>> {
         // the attribute set (poller or worker type, task queue) says what
         // the gauge counts; a worker type's two slot gauges share one
+        let target = self
+            .tracker
+            .bind_gauge(self.kind, format!("{attributes:?}"));
         Ok(Box::new(BoundGauge {
             inner: self.inner.with_attributes(attributes)?,
-            tracker: self.tracker.clone(),
-            key: format!("{attributes:?}"),
-            kind: self.kind,
+            target,
         }))
     }
 }
 
 struct BoundGauge {
     inner: Gauge,
-    tracker: PollTracker,
-    key: String,
-    kind: Observed,
+    target: GaugeTarget,
 }
 
 impl GaugeBase for BoundGauge {
     fn records(&self, value: u64) {
         self.inner.records(value);
-        self.tracker.record(self.kind, &self.key, value);
+        self.target.record(value);
     }
 }
 

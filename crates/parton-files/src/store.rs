@@ -180,7 +180,12 @@ impl std::fmt::Debug for ObjectStream {
 impl ObjectStream {
     /// Read the whole body (for small objects).
     pub async fn collect(mut self) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
+        let cap = self
+            .content_length
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+            .min(64 * 1024 * 1024);
+        let mut out = Vec::with_capacity(cap);
         while let Some(chunk) = self.stream.next().await {
             out.extend_from_slice(&chunk?);
         }

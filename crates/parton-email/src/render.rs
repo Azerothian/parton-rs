@@ -22,7 +22,18 @@
 //! not a path is left as it is. Values are not scanned again, so a value
 //! containing `{{ x }}` stays literal.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, RwLock};
+
 use serde_json::Value;
+
+/// Bounded cache of compiled MJML -> HTML keyed by SHA-256 of the MJML body.
+/// MJML compilation depends only on the template body (placeholders are
+/// substituted after HTML rendering), so repeated deliveries of the same
+/// template skip XML/MJML parsing and CSS compilation completely.
+const MJML_CACHE_LIMIT: usize = 256;
+static MJML_CACHE: LazyLock<RwLock<HashMap<String, Arc<String>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Why a template did not render.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,9 +63,28 @@ pub fn mjml_to_html(mjml: &str) -> Result<String, RenderError> {
         .map_err(|e| RenderError(format!("MJML did not render: {e}")))
 }
 
+fn mjml_to_html_cached(mjml: &str) -> Result<Arc<String>, RenderError> {
+    let key = parton_shared::sha256_hex(mjml);
+    if let Some(hit) = MJML_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let html = Arc::new(mjml_to_html(mjml)?);
+    let mut cache = MJML_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MJML_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(key, Arc::clone(&html));
+    Ok(html)
+}
+
 /// Render a template's subject and MJML body with `data`.
 pub fn render(subject: &str, mjml: &str, data: &Value) -> Result<Rendered, RenderError> {
-    let html = mjml_to_html(mjml)?;
+    let html = mjml_to_html_cached(mjml)?;
     Ok(Rendered {
         subject: substitute(subject, data, Escape::Text),
         html: substitute(&html, data, Escape::Html),

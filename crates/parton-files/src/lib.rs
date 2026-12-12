@@ -104,7 +104,7 @@ pub struct FilesSlice {
     from_env: bool,
     /// The store [`FilesConfig`] named.
     env_config: std::sync::OnceLock<S3Config>,
-    store: std::sync::Mutex<Option<Store>>,
+    store: std::sync::RwLock<Option<Store>>,
     app_role: String,
     max_bytes: usize,
 }
@@ -136,7 +136,7 @@ impl FilesSlice {
             config: Some(config),
             from_env: false,
             env_config: std::sync::OnceLock::new(),
-            store: std::sync::Mutex::new(None),
+            store: std::sync::RwLock::new(None),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
         }
@@ -150,7 +150,7 @@ impl FilesSlice {
             config: None,
             from_env: false,
             env_config: std::sync::OnceLock::new(),
-            store: std::sync::Mutex::new(Some(store)),
+            store: std::sync::RwLock::new(Some(store)),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
         }
@@ -165,7 +165,7 @@ impl FilesSlice {
             config: None,
             from_env: true,
             env_config: std::sync::OnceLock::new(),
-            store: std::sync::Mutex::new(None),
+            store: std::sync::RwLock::new(None),
             app_role: parton_data::APP_ROLE.into(),
             max_bytes: 64 * 1024 * 1024,
         }
@@ -227,7 +227,7 @@ impl FilesSlice {
     /// given).
     pub fn store(&self) -> Result<Store, Error> {
         self.store
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Error::NotReady("the object store".into()))
@@ -253,7 +253,7 @@ impl FilesSlice {
                 Err(e) => return Err(e),
             }
         }
-        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+        *self.store.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
         Ok(())
     }
 
@@ -379,7 +379,7 @@ async fn upload(
     let (mut item_id, mut file) = (None::<i32>, None::<(String, String, Vec<u8>)>);
     loop {
         match multipart.next_field().await {
-            Ok(Some(field)) => match field.name() {
+            Ok(Some(mut field)) => match field.name() {
                 Some("itemId") => {
                     item_id = field.text().await.ok().and_then(|t| t.trim().parse().ok())
                 }
@@ -389,15 +389,28 @@ async fn upload(
                         .content_type()
                         .unwrap_or("application/octet-stream")
                         .to_string();
-                    match field.bytes().await {
-                        Ok(b) if b.len() <= slice.max_bytes => file = Some((name, ct, b.to_vec())),
-                        Ok(_) => {
-                            return status(StatusCode::PAYLOAD_TOO_LARGE, "The file is too large.")
-                        }
-                        Err(_) => {
-                            return status(StatusCode::BAD_REQUEST, "The upload is malformed.")
+                    // Read chunks incrementally so oversized uploads fail
+                    // immediately without buffering the whole body or
+                    // allocating a second `b.to_vec()` copy.
+                    let mut buf = Vec::new();
+                    loop {
+                        match field.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if buf.len().saturating_add(chunk.len()) > slice.max_bytes {
+                                    return status(
+                                        StatusCode::PAYLOAD_TOO_LARGE,
+                                        "The file is too large.",
+                                    );
+                                }
+                                buf.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                return status(StatusCode::BAD_REQUEST, "The upload is malformed.")
+                            }
                         }
                     }
+                    file = Some((name, ct, buf));
                 }
                 _ => {}
             },

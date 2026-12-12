@@ -185,6 +185,15 @@ pub async fn run(
     pool: &dyn Connection,
     migrations: &[Arc<dyn Migration>],
 ) -> Result<Vec<String>, OrmError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for m in migrations {
+        if !seen.insert(m.name()) {
+            return Err(OrmError::msg(format!(
+                "migrate: `{}` is listed twice",
+                m.name()
+            )));
+        }
+    }
     pool.execute(Stmt::new(
         format!("CREATE TABLE IF NOT EXISTS {TABLE} (name VARCHAR(255) PRIMARY KEY, applied_at BIGINT NOT NULL)"),
         vec![],
@@ -203,15 +212,6 @@ pub async fn run(
             _ => None,
         })
         .collect();
-    let mut seen = std::collections::BTreeSet::new();
-    for m in migrations {
-        if !seen.insert(m.name().to_string()) {
-            return Err(OrmError::msg(format!(
-                "migrate: `{}` is listed twice",
-                m.name()
-            )));
-        }
-    }
     let insert = match pool.backend() {
         Backend::Postgres => format!("INSERT INTO {TABLE} (name, applied_at) VALUES ($1, $2)"),
         _ => format!("INSERT INTO {TABLE} (name, applied_at) VALUES (?, ?)"),
@@ -354,15 +354,18 @@ impl MigrateSlice {
                 }
             })?;
         }
-        let me = Arc::downgrade(&self);
-        loaf.unshift_signal(DB_READY, HANDLER, move |cx| {
-            let me = me.upgrade();
-            async move {
-                let Some(me) = me else { return Ok(()) };
-                let pool = (me.pool)(&cx.loaf)?;
-                run(&*pool, &me.migrations).await.map_err(Error::handler)?;
-                Ok(())
-            }
-        })
+        if !self.migrations.is_empty() {
+            let me = Arc::downgrade(&self);
+            loaf.unshift_signal(DB_READY, HANDLER, move |cx| {
+                let me = me.upgrade();
+                async move {
+                    let Some(me) = me else { return Ok(()) };
+                    let pool = (me.pool)(&cx.loaf)?;
+                    run(&*pool, &me.migrations).await.map_err(Error::handler)?;
+                    Ok(())
+                }
+            })?;
+        }
+        Ok(())
     }
 }

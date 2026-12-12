@@ -1,6 +1,6 @@
 //! [`Inject<T>`]: sandwich handler parameters as axum extractors.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::extract::FromRef;
 use axum::extract::FromRequestParts;
@@ -34,6 +34,8 @@ impl<T> std::ops::Deref for Inject<T> {
     }
 }
 
+static UNIT: LazyLock<Arc<()>> = LazyLock::new(|| Arc::new(()));
+
 impl<T, S> FromRequestParts<S> for Inject<T>
 where
     T: FromCall<()>,
@@ -44,7 +46,7 @@ where
 
     async fn from_request_parts(_parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let loaf = Loaf::from_ref(state);
-        T::from_call(&loaf, &Arc::new(()))
+        T::from_call(&loaf, &UNIT)
             .map(Inject)
             .map_err(InjectRejection)
     }

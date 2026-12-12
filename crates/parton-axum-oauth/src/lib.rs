@@ -936,8 +936,22 @@ impl OAuthSlice {
         }
         if let (true, Some(session)) = (self.login_enabled(), session) {
             let handle = TowerSessionHandle(session.clone());
+            let Some(stored) = session_get::<session::SessionUser>(&handle, session::USER_KEY)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "oauth: could not read the session");
+                    AuthRejection::Unavailable
+                })?
+            else {
+                return Ok(None);
+            };
             return Ok(self
-                .authenticate_session(&handle, std::slice::from_ref(config), Some(provider))
+                .authenticate_session(
+                    &handle,
+                    stored,
+                    std::slice::from_ref(config),
+                    Some(provider),
+                )
                 .await?
                 .map(|(user, _)| user));
         }
@@ -1022,11 +1036,11 @@ impl OAuthSlice {
                             tracing::error!(error = %e, "oauth: could not read the session");
                             AuthRejection::Unavailable
                         })?;
-                if stored.is_some() {
+                if let Some(stored) = stored {
                     let own = self.resolve_client(parts).await?;
                     let allowed = self.session_clients(parts, &own).await?;
                     let found = self
-                        .authenticate_session(handle.as_ref(), &allowed, static_provider)
+                        .authenticate_session(handle.as_ref(), stored, &allowed, static_provider)
                         .await?;
                     return Ok(found.map(|(user, client)| Authenticated {
                         user,
@@ -1044,19 +1058,10 @@ impl OAuthSlice {
     async fn authenticate_session(
         &self,
         handle: &dyn SessionHandle,
+        mut s: session::SessionUser,
         allowed: &[ClientConfig],
         prefetched_provider: Option<Arc<Provider>>,
     ) -> Result<Option<(AuthUser, ClientConfig)>, AuthRejection> {
-        let Some(mut s) = session_get::<session::SessionUser>(handle, session::USER_KEY)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "oauth: could not read the session");
-                AuthRejection::Unavailable
-            })?
-        else {
-            return Ok(None);
-        };
-
         // Strict tenant & issuer isolation: a session from one issuer or tenant
         // is accepted only where that client is explicitly allowed
         // (`ProviderResolver::session_clients`, by default the address's own).

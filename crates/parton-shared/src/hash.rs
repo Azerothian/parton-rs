@@ -1,16 +1,18 @@
 //! Lowercase hex encoding and SHA-256 hex digest helpers.
 
-use std::fmt::Write;
-
 use sha2::{Digest, Sha256};
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Encode `bytes` as lowercase hexadecimal.
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
     }
-    out
+    // SAFETY: `HEX` contains only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// Lowercase hex SHA-256 digest of `bytes` (64 characters).

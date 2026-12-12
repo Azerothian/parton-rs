@@ -23,7 +23,7 @@
 //!   "iat": 1767225600, "exp": 1767312000, "sig": "…" }
 //! ```
 
-use std::collections::BTreeMap;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +34,40 @@ use serde_json::{json, Map, Value};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
+
+struct KeyMaterial {
+    bytes: Vec<u8>,
+    /// Pre-keyed HMAC state so every sign/verify only clones the key schedule.
+    mac: HmacSha256,
+    is_empty: bool,
+}
+
+impl KeyMaterial {
+    fn new(bytes: Vec<u8>) -> Self {
+        let is_empty = bytes.iter().all(u8::is_ascii_whitespace);
+        let mac = HmacSha256::new_from_slice(&bytes).expect("hmac accepts any key length");
+        KeyMaterial {
+            bytes,
+            mac,
+            is_empty,
+        }
+    }
+}
+
+struct MacWriter<'a>(&'a mut HmacSha256);
+
+impl io::Write for MacWriter<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Who a verified context names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +108,7 @@ pub struct ContextSigner {
     /// Shared by every clone; set once (by [`ContextSigner::new`], or at
     /// `LOAD` for [`TemporalizeSlice::from_env`](crate::TemporalizeSlice::from_env)).
     /// Unset reads as empty: verifies nothing.
-    key: Arc<std::sync::OnceLock<Vec<u8>>>,
+    key: Arc<std::sync::OnceLock<KeyMaterial>>,
     max_age: Duration,
     clock: SliceClock,
 }
@@ -91,48 +125,84 @@ impl std::fmt::Debug for ContextSigner {
     }
 }
 
-/// Sorted keys, no whitespace: the bytes the signature covers.
-fn canonical(v: &Value, out: &mut String) {
-    match v {
-        Value::Object(o) => {
-            let sorted: BTreeMap<&String, &Value> = o.iter().collect();
-            out.push('{');
-            for (i, (k, v)) in sorted.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&Value::String(k.clone()).to_string());
-                out.push(':');
-                canonical(v, out);
-            }
-            out.push('}');
+/// Sorted keys, no whitespace: streams canonical JSON directly into `mac`
+/// without intermediate `String` or `Map` clones.
+fn write_canonical_object(o: &Map<String, Value>, skip_key: Option<&str>, mac: &mut HmacSha256) {
+    let mut keys: Vec<(&String, &Value)> = o
+        .iter()
+        .filter(|(k, _)| skip_key != Some(k.as_str()))
+        .collect();
+    keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    mac.update(b"{");
+    for (i, (k, v)) in keys.into_iter().enumerate() {
+        if i > 0 {
+            mac.update(b",");
         }
+        let _ = serde_json::to_writer(MacWriter(mac), k.as_str());
+        mac.update(b":");
+        write_canonical_value(v, mac);
+    }
+    mac.update(b"}");
+}
+
+fn write_canonical_value(v: &Value, mac: &mut HmacSha256) {
+    match v {
+        Value::Object(o) => write_canonical_object(o, None, mac),
         Value::Array(a) => {
-            out.push('[');
+            mac.update(b"[");
             for (i, v) in a.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    mac.update(b",");
                 }
-                canonical(v, out);
+                write_canonical_value(v, mac);
             }
-            out.push(']');
+            mac.update(b"]");
         }
-        other => out.push_str(&other.to_string()),
+        Value::Null => mac.update(b"null"),
+        Value::Bool(true) => mac.update(b"true"),
+        Value::Bool(false) => mac.update(b"false"),
+        Value::String(s) => {
+            let _ = serde_json::to_writer(MacWriter(mac), s.as_str());
+        }
+        Value::Number(n) => {
+            let _ = serde_json::to_writer(MacWriter(mac), n);
+        }
     }
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    // SAFETY: `HEX` contains only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn unhex32(s: &str) -> Option<[u8; 32]> {
+    let raw = s.as_bytes();
+    if raw.len() != 64 {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(raw[i * 2])?;
+        let lo = hex_nibble(raw[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 impl ContextSigner {
@@ -141,7 +211,7 @@ impl ContextSigner {
     /// key verifies nothing.
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
         let signer = Self::unkeyed();
-        let _ = signer.key.set(key.into());
+        let _ = signer.key.set(KeyMaterial::new(key.into()));
         signer
     }
 
@@ -158,7 +228,7 @@ impl ContextSigner {
     /// Set the key of an [`unkeyed`](Self::unkeyed) signer (and of every
     /// clone); `false` when it already had one, which stays.
     pub(crate) fn set_key(&self, key: Vec<u8>) -> bool {
-        self.key.set(key).is_ok()
+        self.key.set(KeyMaterial::new(key)).is_ok()
     }
 
     /// Whether the key was set (even to an empty one).
@@ -167,7 +237,7 @@ impl ContextSigner {
     }
 
     fn key(&self) -> &[u8] {
-        self.key.get().map_or(&[], Vec::as_slice)
+        self.key.get().map_or(&[], |k| k.bytes.as_slice())
     }
 
     /// Read the time from `clock` (default: the system clock, or the app's
@@ -192,12 +262,12 @@ impl ContextSigner {
         self
     }
 
-    fn mac(&self, body: &Map<String, Value>) -> HmacSha256 {
-        let mut s = String::new();
-        canonical(&Value::Object(body.clone()), &mut s);
-        // HMAC takes keys of any length
-        let mut mac = HmacSha256::new_from_slice(self.key()).expect("hmac accepts any key length");
-        mac.update(s.as_bytes());
+    fn mac(&self, body: &Map<String, Value>, skip_key: Option<&str>) -> HmacSha256 {
+        let mut mac = match self.key.get() {
+            Some(k) => k.mac.clone(),
+            None => HmacSha256::new_from_slice(&[]).expect("hmac accepts any key length"),
+        };
+        write_canonical_object(body, skip_key, &mut mac);
         mac
     }
 
@@ -214,7 +284,7 @@ impl ContextSigner {
         hostname: Option<&str>,
         site_id: Option<i64>,
     ) -> Value {
-        let mut body = Map::new();
+        let mut body = Map::with_capacity(8);
         body.insert("parton".into(), json!(1));
         body.insert(
             "userId".into(),
@@ -234,8 +304,8 @@ impl ContextSigner {
             "exp".into(),
             json!(iat.saturating_add(self.max_age.as_secs())),
         );
-        let sig = hex(&self.mac(&body).finalize().into_bytes());
-        body.insert("sig".into(), json!(sig));
+        let sig = hex(&self.mac(&body, None).finalize().into_bytes());
+        body.insert("sig".into(), Value::String(sig));
         Value::Object(body)
     }
 
@@ -243,7 +313,7 @@ impl ContextSigner {
     /// trusts nothing ([`Self::verify`] refuses every context), and
     /// [`TemporalizeSlice`](crate::TemporalizeSlice) refuses to load with it.
     pub fn key_is_empty(&self) -> bool {
-        self.key().iter().all(u8::is_ascii_whitespace)
+        self.key.get().is_none_or(|k| k.is_empty)
     }
 
     /// The key's length in bytes (never the key).
@@ -264,18 +334,17 @@ impl ContextSigner {
         if self.key_is_empty() {
             return Err(Untrusted::BadSignature);
         }
-        let Some(o) = context.as_object() else {
+        let Some(body) = context.as_object() else {
             return Err(Untrusted::NotSigned);
         };
-        let mut body = o.clone();
-        let sig = match body.remove("sig") {
-            Some(Value::String(s)) => unhex(&s).ok_or(Untrusted::BadSignature)?,
+        let sig = match body.get("sig") {
+            Some(Value::String(s)) => unhex32(s).ok_or(Untrusted::BadSignature)?,
             _ => return Err(Untrusted::NotSigned),
         };
-        self.mac(&body)
+        self.mac(body, Some("sig"))
             .verify_slice(&sig)
             .map_err(|_| Untrusted::BadSignature)?;
-        if body.get("parton") != Some(&json!(1)) {
+        if body.get("parton").and_then(Value::as_i64) != Some(1) {
             return Err(Untrusted::Malformed("unknown version"));
         }
         let user_id = match body.get("userId") {

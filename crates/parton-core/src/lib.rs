@@ -56,7 +56,35 @@ impl RoleRef {
 
 /// `createHexString`: the hex of `id`'s decimal string (`12` → `"3132"`).
 pub fn role_hex(id: i64) -> String {
-    id.to_string().bytes().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Format decimal into a stack buffer (i64::MIN is 20 bytes) and hex-encode
+    // directly with a single allocation.
+    let mut dec = [0u8; 20];
+    let mut pos = dec.len();
+    let neg = id < 0;
+    let mut mag = id.unsigned_abs();
+    if mag == 0 {
+        pos -= 1;
+        dec[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            dec[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        if neg {
+            pos -= 1;
+            dec[pos] = b'-';
+        }
+    }
+    let bytes = &dec[pos..];
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    // SAFETY: `HEX` contains only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// The site a request is for.

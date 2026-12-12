@@ -15,7 +15,10 @@
 //! (`event-logs.ts:347`), its table shape depended on reset vs sync, and it
 //! built SQL by interpolating names.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+
+use futures::stream::{self, StreamExt, TryStreamExt};
 
 use parton_sea_orm::ddl::{DdlObject, StartupDdl};
 use parton_sea_orm::{Db, DB_READY};
@@ -127,14 +130,26 @@ impl EventLogSlice {
         if db.get_database_backend() != DbBackend::Postgres {
             return Ok(());
         }
+        let mut seen = HashSet::with_capacity(self.tables.len());
+        let mut ddls = Vec::with_capacity(self.tables.len());
         for t in &self.tables {
-            // skipped when the log's triggers and functions are current
-            // (no lock on the logged table), else under a lock timeout; an
-            // out-of-date log that cannot be had keeps the installed
-            // version and is retried in the background (logged, listed in
-            // `parton_sea_orm::ddl::deferred`)
-            startup_ddl(t)?.ensure_at_start(&*db).await.handler_err()?;
+            if seen.insert(t.as_str()) {
+                ddls.push(startup_ddl(t)?);
+            }
         }
+        // skipped when the log's triggers and functions are current
+        // (no lock on the logged table), else under a lock timeout; an
+        // out-of-date log that cannot be had keeps the installed
+        // version and is retried in the background (logged, listed in
+        // `parton_sea_orm::ddl::deferred`). Bounded concurrency avoids
+        // starving small connection pools while overlapping catalog checks
+        // and lock waits across tables.
+        let conn = &*db;
+        stream::iter(ddls)
+            .map(|ddl| async move { ddl.ensure_at_start(conn).await.handler_err() })
+            .buffer_unordered(4)
+            .try_for_each(|_| async { Ok(()) })
+            .await?;
         Ok(())
     }
 }

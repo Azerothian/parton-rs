@@ -343,11 +343,16 @@ impl CoreActivities {
         let id = match found {
             Some(u) => {
                 let id = u.id;
-                let mut am: user::ActiveModel = u.into();
-                am.email = Set(input.email);
-                am.first_name = Set(input.first_name);
-                am.last_name = Set(input.last_name);
-                am.update(&db).await.map_err(transient)?;
+                if u.email != input.email
+                    || u.first_name != input.first_name
+                    || u.last_name != input.last_name
+                {
+                    let mut am: user::ActiveModel = u.into();
+                    am.email = Set(input.email);
+                    am.first_name = Set(input.first_name);
+                    am.last_name = Set(input.last_name);
+                    am.update(&db).await.map_err(transient)?;
+                }
                 id
             }
             None if input.link.is_some()

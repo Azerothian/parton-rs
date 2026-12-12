@@ -111,11 +111,8 @@ impl Hasher {
     /// Check `password` against `stored`. An unknown or malformed hash
     /// never matches.
     pub fn verify(&self, password: &str, stored: &str) -> Verified {
-        match scheme(stored) {
-            Some(Scheme::Argon2id) => {
-                let Ok(parsed) = PasswordHash::new(stored) else {
-                    return Verified::No;
-                };
+        if stored.starts_with("$argon2id$") {
+            if let Ok(parsed) = PasswordHash::new(stored) {
                 // verify with the hash's own parameters
                 let ok = Argon2::default()
                     .verify_password(password.as_bytes(), &parsed)
@@ -130,23 +127,24 @@ impl Hasher {
                             && p.p_cost() == self.params.lanes
                     })
                     .unwrap_or(false);
-                Verified::Yes { rehash: !current }
+                return Verified::Yes { rehash: !current };
             }
-            Some(Scheme::Bcrypt) => {
-                // node's bcrypt hashes the first 72 bytes, as this does
-                if bcrypt::verify(password, stored).unwrap_or(false) {
-                    Verified::Yes { rehash: true }
-                } else {
-                    // a bcrypt check at cost 5 is far quicker than argon2:
-                    // pad it so a failure takes as long as for anyone else
-                    self.burn(password);
-                    Verified::No
-                }
-            }
-            None => {
+            self.burn(password);
+            return Verified::No;
+        }
+        if matches!(scheme(stored), Some(Scheme::Bcrypt)) {
+            // node's bcrypt hashes the first 72 bytes, as this does
+            if bcrypt::verify(password, stored).unwrap_or(false) {
+                Verified::Yes { rehash: true }
+            } else {
+                // a bcrypt check at cost 5 is far quicker than argon2:
+                // pad it so a failure takes as long as for anyone else
                 self.burn(password);
                 Verified::No
             }
+        } else {
+            self.burn(password);
+            Verified::No
         }
     }
 
