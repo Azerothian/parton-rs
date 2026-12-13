@@ -2243,6 +2243,11 @@ it in the write's own transaction just before it commits
 (`parton_write_committed(id, result)`, security definer: `committed`, the
 rows, the transaction's user, in `parton_write_fences`, owner only; it takes
 only a fenced id, and removes records older than a day eight at a time).
+A named function with a write outside its transaction records the fence
+itself first (`fence::record_now`: the same record, and a transaction-local
+`parton.write_fence` naming it, so the engine's record after the handler
+only sets the result), and reads `fence::abandoned` (owner's connection)
+before that write.
 On any failure but a refusal (`!ClientError::refused()`: a timeout; a
 workflow the client lost track of, `ClientError::lost()`, i.e. a start
 error, whose workflow may have started, or a transport or server error

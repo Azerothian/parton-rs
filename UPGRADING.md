@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [The function fence recorded early: `fence::record_now`, `fence::abandoned` (fence-early)](#the-function-fence-recorded-early-fencerecord_now-fenceabandoned-fence-early)
 - [Probes in parton-healthz, readiness checks in the dependency slices, the function fence (probes-readiness)](#probes-in-parton-healthz-readiness-checks-in-the-dependency-slices-the-function-fence-probes-readiness)
 - [axum-oauth: read-only session deadline, LoginUnavailable, step-up leeway (oauth-review-fixes)](#axum-oauth-read-only-session-deadline-loginunavailable-step-up-leeway-oauth-review-fixes)
 - [axum-oauth: back-channel logout at the end-session endpoint (oauth-end-session-logout)](#axum-oauth-back-channel-logout-at-the-end-session-endpoint-oauth-end-session-logout)
@@ -34,9 +35,46 @@ The starting point is `a194352` (snp-support merged into main).
 
 ---
 
+## The function fence recorded early: `fence::record_now`, `fence::abandoned` (fence-early)
+
+Pull request #39, on `main`.
+
+**What changed.**
+
+- `parton_temporalize::fence::record_now(cx, &result)`: a named function
+  records its fence itself, in its transaction, before an effect outside
+  it (a write to another service) that must follow the fence. From then a
+  caller that gives up waits for the call's commit instead of taking the
+  key. The engine's record after the handler only sets the final result.
+- `parton_temporalize::fence::abandoned(&conn, id)`: whether the caller has
+  already taken the key. Read it on the owner's connection, in the
+  transaction that records "about to write" for the call, under a lock the
+  caller's check of that record also takes.
+- `parton_write_committed` accepts the second record of a write its
+  transaction already recorded. The fence's startup DDL changes, so the
+  first start on this rev applies it (under the startup DDL lock, as
+  usual).
+
+**Who is affected.** Apps that keep a fence of their own because a function
+makes an external write after its fence (SNP's `roles.grant`, which writes
+SpiceDB). Nothing changes for any other caller.
+
+**What to do.**
+
+1. Start those calls under `WRITE_FENCE_PREFIX` ids and answer failures with
+   `fence::take`, like any other function.
+2. In the function, call `fence::record_now(cx, &result).await?` just
+   before the external write, and in the transaction that records "about
+   to write" check `fence::abandoned` instead of your own fence table.
+3. Drop the app's fence table and record function in a new migration.
+
+**What to search for:** `call_committed`, `call_fences`, `fenced(`.
+
+---
+
 ## Probes in parton-healthz, readiness checks in the dependency slices, the function fence (probes-readiness)
 
-Branch `probes-readiness` (not merged yet: a `rev` on that branch has it).
+Pull request #38, merged as `56910bd` on `main`.
 
 **What changed.**
 

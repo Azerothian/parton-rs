@@ -23,8 +23,12 @@ workflow replay, checks before handing back): read that file too.
   (`Function::write` called under a fenced workflow id): a call that
   committed is `Committed` with its answer for its caller only, a call
   whose key was taken first rolls back (`Abandoned`), and `Unknown` is
-  never answered as "nothing was saved". Keep `tests/fence_ddl.rs`'s
-  `a_fenced_function_write_is_answered_from_its_fence` and
+  never answered as "nothing was saved". A function with an external write
+  after its fence records it first (`fence::record_now`, the engine's
+  record then only sets the result) and checks `fence::abandoned` before
+  the write. Keep `tests/fence_ddl.rs`'s
+  `a_fenced_function_write_is_answered_from_its_fence` (its early-record
+  cases included) and
   parton-graphql's stack test's fence cases.
 - The context signing key is never empty: an empty or whitespace-only key
   fails `TemporalizeSlice`'s load in every environment and makes
