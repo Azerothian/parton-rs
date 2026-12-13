@@ -489,12 +489,15 @@ impl TemporalizeSlice {
     }
 
     /// [`TemporalizeSlice::call_function`] under the workflow id
-    /// `workflow_id` (`None`: a fresh `parton-fn-…` one). A caller that
-    /// knows the id can tell, on [`ErrorType::Unavailable`] or a lost
-    /// workflow ([`ClientError::lost`]: a start or transport error, the
-    /// outcome unknown), whether the call committed after all: the function records itself in its own
-    /// transaction under `FunctionCx::origin().workflow_id` (a commit
-    /// fence, temporalize's spec §13.7) and the caller checks that record.
+    /// `workflow_id` (`None`: a fresh `parton-fn-…` one). Under an id
+    /// starting [`fence::WRITE_FENCE_PREFIX`] (unique per call), a
+    /// `Function::write` records itself in its own transaction just before
+    /// it commits (parton's commit fence), so a caller whose call failed
+    /// other than as refused ([`ErrorType::Unavailable`], a lost workflow,
+    /// [`ClientError::lost`], or the workflow's own failure) learns what it
+    /// came to with [`fence::take`]: committed (with its answer), abandoned
+    /// (nothing saved, and no late commit can succeed) or unknown. See
+    /// [`fence`].
     pub async fn call_function_as(
         &self,
         loaf: &Loaf,

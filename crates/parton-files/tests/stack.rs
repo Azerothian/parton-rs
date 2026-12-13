@@ -114,6 +114,16 @@ async fn files_follow_their_items() {
         .await
         .unwrap();
     loaf.ready().await.unwrap();
+    // every dependency's readiness check passes on the live stack: the
+    // database, SpiceDB and the bucket
+    let report = loaf.readiness().await;
+    assert!(report.is_ok(), "{report}");
+    for name in ["database", "spicedb", "bucket"] {
+        assert!(
+            report.checks.iter().any(|c| c.name == name && c.is_ok()),
+            "{name}: {report}"
+        );
+    }
     let authz = loaf.get::<SpiceDbSlice>().unwrap().authz().unwrap();
     let mut roles = std::collections::BTreeMap::new();
     roles.insert(

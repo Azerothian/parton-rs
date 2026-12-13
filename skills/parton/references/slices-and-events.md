@@ -26,11 +26,18 @@
 | `parton-email` | MJML email templates (`EmailTemplate`, `EmailTemplateAttachment`, `Email`), HTML-escaped rendering, template seeding (`seed_dir`), `EmailSlice::from_env` (`EmailConfig`), `EmailSlice::enqueue`, `sendEmail` workflow (`parton.email`), unsent sweep schedule, plus `EmailSlice::fake()` (`RecordingMailer`, `deliver`, `send_queued`) for tests. |
 | `parton-auth-local` | Local username/email + argon2id password login into the OIDC session (`AuthLocalSlice::from_env`, `AuthLocalConfig`), `Clock`-timed DB-backed rate limits (`auth_rate_limits`) and reset tokens via `parton-email`, `GET /auth.api/password`, and admin `setPassword` workflow. |
 | `parton-event-log` | Append-only `<table>_log` tables written by `SECURITY DEFINER` triggers recording `app.user_id`. |
-| `parton-static` | Serves a built SPA folder behind all routes (immutable `/assets`, SPA fallback to `index.html`, never for `*.api`, `/healthz`, `/metrics`). |
+| `parton-static` | Serves a built SPA folder behind all routes (immutable `/assets`, SPA fallback to `index.html`, never for `*.api`, `/startupz`, `/livez`, `/readyz`, `/healthz`, `/metrics`: `DEFAULT_EXCLUDE`). |
 | `parton-cors` | Exact-origin `CorsLayer` on `HTTP_LAYERS` (`CorsSlice::from_env`, `CorsConfig`) + `CORS_CONFIGURE` waterfall (refuses credentials + wildcard). |
-| `parton-healthz` | Standalone `GET /healthz` listener (default `127.0.0.1:9876`) running the `HEALTHZ_CHECK` condition chain. |
+| `parton-healthz` | The probe port (`HealthzSlice::bind`, default `127.0.0.1:9876`; add it first): `/startupz` (phase running), `/livez` (sandwich liveness checks), `/readyz` (sandwich readiness checks + the `HEALTHZ_CHECK` chain), `/healthz` (`/readyz` as `200 OK` / `500 Not OK`), served from its `INITIALIZE` until the end of `SHUTDOWN`; bodies say `ok` / `not ok` per check, reasons only logged; `probe_timeout` (750 ms); `parton_healthz::router(loaf)` for in-process tests. |
 | `parton-metrics` | Prometheus `GET /metrics` endpoint + `METRICS_REGISTRY` signal + `Inject<Metrics>`. |
 | `parton-cli` | Clap-based CLI composed via `CLI_CONFIGURE` and `CLI_RUN` (`parton_cli::main` / `parton_cli::run`), with built-in pre-`INITIALIZE` introspection commands: `slices`, `events`, `config show`, `config check`, and `config example`. |
+
+## Probes and readiness checks
+
+- Kubernetes probes come from `parton-healthz` (`HealthzSlice`, the first slice in the jam): `startupProbe` -> `/startupz`, `livenessProbe` -> `/livez`, `readinessProbe` -> `/readyz` (`/healthz` stays for older probes).
+- The slices that own a dependency declare a sandwich **readiness** check, never a liveness one (an outage takes the pod out of rotation, never restarts it): `database` (`SeaOrmSlice`: ping), `spicedb` (`SpiceDbSlice`: `ReadSchema`), `bucket` (`FilesSlice`: one-key listing), `temporal` (`TemporalSlice::readiness`: connected, workers polling, health check). Each is bounded (2 s; the probe's 750 ms caps it) and opt-out with `.readiness_check(false)`.
+- An app's own check: `#[register] fn checks(self: &Arc<Self>, r: &mut Registrar<Self>) { r.readiness("name", |me| async move { .. }) }` (or `loaf.add_check(Probe::Readiness, ..)` for something made at runtime). Return `Err(reason)`; the reason is logged, never answered, so keep secrets out of it anyway. A liveness check only for a state a restart fixes (a wedged worker).
+- A slice that failed to load or started degraded fails `/readyz` by itself (sandwich adds those checks).
 
 ## Event Index
 
@@ -63,7 +70,7 @@
 | `GRAPHQL_OPTIONS` | `graphql:options` | `Event<SchemaOptions, RoleRef>` | `parton-graphql` | Add per-role GraphQL query/mutation extensions |
 | `ITEM_PROCESS` | `item:process` | `Event<Value, Value>` | `parton-items` | Transform each item returned by `getPage` |
 | `CORS_CONFIGURE` | `cors:configure` | `Event<CorsOptions>` | `parton-cors` | Add CORS origins/options before layer build |
-| `HEALTHZ_CHECK` | `healthz:check` | `Event<bool>` | `parton-healthz` | Condition chain for `/healthz` (`ok && healthy`) |
+| `HEALTHZ_CHECK` | `healthz:check` | `Event<bool>` | `parton-healthz` | Condition chain for `/readyz` and `/healthz` (`ok && healthy`); prefer a sandwich readiness check (`r.readiness(..)`) for new checks |
 | `METRICS_REGISTRY` | `metrics:registry` | `Signal<Registry>` | `parton-metrics` | Register Prometheus collectors |
 | `CLI_CONFIGURE` | `cli:configure` | `Event<Command>` | `parton-cli` | Add clap subcommands |
 | `CLI_RUN` | `cli:run` | `Event<CliOutcome, ArgMatches>` | `parton-cli` | Condition chain dispatching CLI subcommands |
@@ -82,13 +89,14 @@
    - `TemporalSlice` connects its client, unshifts `temporal:drain` on `SHUTDOWN`, emits `TEMPORAL_CONNECTED`.
    - `SpiceDbSlice` connects, runs `SPICEDB_SCHEMA`, validates and writes schema, emits `SPICEDB_READY`.
    - `AuthzFileSlice` (depends on `DataSlice` and `SpiceDbSlice`) applies `authz.yaml` (sites, roles, site roles, SpiceDB grants, copy triggers, RLS policies) before any `READY` handler reads grants.
-   - `OAuthSlice` fetches OIDC discovery/JWKS (unless `lazy_discovery`); `FilesSlice` ensures S3 bucket; `HealthzSlice` binds & unshifts `healthz:stopping`; `MetricsSlice` emits `METRICS_REGISTRY`.
+   - `OAuthSlice` fetches OIDC discovery/JWKS (unless `lazy_discovery`); `FilesSlice` ensures S3 bucket; `HealthzSlice` binds, starts serving the probes at once and pushes `healthz:drain` to the end of `SHUTDOWN`; `MetricsSlice` emits `METRICS_REGISTRY`.
 3. **`READY`** (in dependency order):
    - `AxumSlice` runs `HTTP_ROUTES` -> attaches `Loaf` state -> runs `HTTP_LAYERS` -> wraps with session layer -> starts serving -> emits `HTTP_SERVING`.
    - `TemporalSlice` runs `TEMPORAL_QUEUES` / `TEMPORAL_AWAITED` / `TEMPORAL_WORKER`, starts workers (or holds them on `temporal:hold` if a security DDL is deferred under `PARTON_DDL_ALLOW_STALE`), emits `TEMPORAL_WORKERS_STARTED`, reconciles `TEMPORAL_SCHEDULES`.
-   - `MaterializerSlice` sets up `authz_version` and starts following SpiceDB's watch stream; `AuthzFileSlice` starts `CopyFollower`; `TemporalizeSlice` and `ContextSlice` start watching SpiceDB changes; `GqlizeSlice` builds per-role executors; `GqljdtSlice` builds JTD docs; `HealthzSlice` starts serving.
+   - `MaterializerSlice` sets up `authz_version` and starts following SpiceDB's watch stream; `AuthzFileSlice` starts `CopyFollower`; `TemporalizeSlice` and `ContextSlice` start watching SpiceDB changes; `GqlizeSlice` builds per-role executors; `GqljdtSlice` builds JTD docs.
 4. **`SHUTDOWN`**:
-   - Unshifted handlers run **first** (last-unshifted first): `healthz:stopping` (`/healthz` -> 500), `temporal:drain` (stop polling & finish in-flight tasks up to 30s), `axum:drain` (stop accepting & finish in-flight requests up to `shutdown_timeout`, answering remaining requests `503` + `DRAIN_GRACE` before closing).
+   - The loaf is `Stopping` from the start, so `/readyz`, `/healthz`, `/startupz` and `/livez` fail at once (the probe port keeps answering until `healthz:drain`, the last handler).
+   - Unshifted handlers run **first** (last-unshifted first): `temporal:drain` (stop polling & finish in-flight tasks up to 30s), `axum:drain` (stop accepting & finish in-flight requests up to `shutdown_timeout`, answering remaining requests `503` + `DRAIN_GRACE` before closing).
    - Remaining slice `SHUTDOWN` handlers run in reverse dependency order, closing `SeaOrmSlice`'s DB pool last.
 
 ## Cargo Features

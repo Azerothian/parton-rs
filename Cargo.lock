@@ -3698,6 +3698,7 @@ dependencies = [
  "reqwest",
  "sandwich",
  "tokio",
+ "tower",
  "tracing",
 ]
 

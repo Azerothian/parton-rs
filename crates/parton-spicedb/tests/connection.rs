@@ -59,6 +59,39 @@ async fn a_hung_server_times_out() {
         .await
         .unwrap_err();
     assert_eq!(err.code, Some(tonic::Code::DeadlineExceeded), "{err}");
+    // the readiness ping: once, within its own bound
+    let started = Instant::now();
+    let err = authz.ping(Duration::from_millis(300)).await.unwrap_err();
+    assert_eq!(err.code, Some(tonic::Code::DeadlineExceeded), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// The slice's `spicedb` readiness check fails while it has no connection
+/// (loaded, not started), and is a readiness check only.
+#[tokio::test]
+async fn the_readiness_check_fails_without_a_connection() {
+    use sandwich::Probe;
+    let (loaf, report) = Jam::new("t")
+        .slice(SpiceDbSlice::new("http://127.0.0.1:1", "key"))
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(loaf.check_names(Probe::Readiness), ["spicedb"]);
+    assert!(loaf.check_names(Probe::Liveness).is_empty());
+    let report = loaf.readiness().await;
+    let why = report.checks[0].result.clone().unwrap_err();
+    assert!(why.contains("no SpiceDB connection"), "{why}");
+    let (loaf, _) = Jam::new("t")
+        .slice(SpiceDbSlice::new("http://127.0.0.1:1", "key").readiness_check(false))
+        .load()
+        .await
+        .unwrap();
+    assert!(loaf.check_names(Probe::Readiness).is_empty());
 }
 
 #[tokio::test]
@@ -140,7 +173,12 @@ async fn the_slice_retries_a_server_that_refuses_then_drops_connections() {
     if let Err(e) = authz.read_schema().await {
         assert_eq!(e.code, Some(tonic::Code::NotFound), "{e}");
     }
+    // the readiness check passes on the live connection, and fails once
+    // the connection is gone
+    let report = loaf.readiness().await;
+    assert!(report.is_ok(), "{report}");
     loaf.shutdown().await.unwrap();
+    assert!(!loaf.readiness().await.checks[0].is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]

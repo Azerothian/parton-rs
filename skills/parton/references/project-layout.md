@@ -55,8 +55,11 @@ my-parton-app/
     │   └── mod.rs
     ├── histories/                 # Committed Temporal workflow histories for offline replay
     │   └── send_invoice.json
+    ├── fixtures/
+    │   └── migrations.sha256      # One digest line per applied migration (append only)
     ├── api.rs
     ├── config.rs                  # Config section defaults/aliases/validation & .env.example sync
+    ├── migrations.rs              # Fails when an applied migration was edited, renamed or reordered
     └── replay.rs                  # Replays tests/histories/*.json against register_workflows
 ```
 

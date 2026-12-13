@@ -306,7 +306,20 @@ pub fn slice(registry: &Registry) -> Result<MigrateSlice, Error> {
 ```
 
 - **Custom migrations**: For complex data migrations, implement `parton_migrate::Migration` on a struct inside its own `src/migrations/m0003_<name>.rs` file and register it in `src/migrations/mod.rs`.
-- **Immutability**: Never rename or edit a migration after it has run in a shared environment (`parton_migrations` tracks applied migrations by name); add a new numbered file instead.
+- **Immutability**: Never rename or edit a migration after it has run in a shared environment (`parton_migrations` tracks applied migrations by name); add a new numbered file instead. Enforce it with a test that pins each migration by digest, in order (expose the lists from `src/migrations/mod.rs` so the test can read them):
+  ```rust
+  // tests/migrations.rs; tests/fixtures/migrations.sha256 has one "<name> <sha256>" line per migration
+  #[test]
+  fn applied_migrations_are_unchanged() {
+      let now: Vec<String> = my_app::migrations::all().iter()
+          .map(|m| format!("{} {}", parton_migrate::Migration::name(m), parton_shared::sha256_hex(format!("{m:?}"))))
+          .collect();
+      let pinned: Vec<&str> = include_str!("fixtures/migrations.sha256").lines()
+          .filter(|l| !l.trim().is_empty() && !l.starts_with('#')).collect();
+      assert_eq!(now, pinned, "applied migrations are never edited, renamed, removed or reordered; append a new one's line");
+  }
+  ```
+  (`Sql` derives `Debug`: name, statements and backend.) A new migration appends its line; a changed digest is a bug, not a fixture to refresh.
 - **PostGIS**: With `parton-sea-orm/postgres` + `CREATE EXTENSION IF NOT EXISTS postgis` in `before_schema`, geometry columns read and write as GeoJSON through gqlize/ormize.
 - **Audit logs**: Add `EventLogSlice::new().table("books")` to maintain an append-only `books_log` table populated by `SECURITY DEFINER` triggers with `app.user_id`.
 - **Startup triggers/indexes on live tables**: Never run bare `DROP TRIGGER`, `ALTER TABLE`, `CREATE INDEX`, or policies on every boot — use `parton_sea_orm::ddl::StartupDdl::ensure_at_start` or `ddl::run_at_start` (see [authz-and-rls.md](authz-and-rls.md)). `PARTON_DDL_*` is process-only (`ddl::scoped` / `set_deadline` / `set_allow_stale` in tests, never `Jam::with_env`).
@@ -317,4 +330,13 @@ pub fn slice(registry: &Registry) -> Result<MigrateSlice, Error> {
 - **GraphQL extension resolvers**: Use `parton_data::request_txn_json(&db, &ctx_json, APP_ROLE)`.
 - **System / background operations**: Use `parton_data::SystemDb` (or `SeaOrmSlice::from_loaf(&loaf)` in Temporal activities) when intentionally bypassing RLS as the table owner.
 - **Seeding on `DB_READY`**: Handlers taking `db: Db` run after `migrate:up` and can safely insert idempotent seed rows.
+
+## After-Commit Work: a Queue Table Filled by a Trigger
+
+Side effects that must happen only once a write commits (starting a workflow, deleting bucket objects, calling another service) never run inline in the writer (a rollback would leave them done; a crash after commit would lose them). Instead:
+
+- **A job table** (owner only: `REVOKE ALL ... FROM PUBLIC`; e.g. `kind`, the row's id, what the job needs such as the deleted row's object keys, `attempts`, `not_before`, `queued_at`), created in a migration.
+- **A `SECURITY DEFINER` trigger** (`SET search_path = pg_catalog, public`, `REVOKE ALL ON FUNCTION ... FROM PUBLIC`) on the source table inserts the job **in the writing transaction**, on exactly the transitions that need it (e.g. `status` Uploading → Ready, a `DELETE`). Every writer is covered (GraphQL, functions, workflows, plain SQL), the request role needs no grant on the queue, and a rolled-back write queues nothing.
+- **A follower** in a slice (started on `READY`, stopped on `SHUTDOWN`) takes committed, due jobs with `SELECT ... FOR UPDATE SKIP LOCKED` (replicas share them), does the work, and deletes a job only once the work succeeded (else bumps `attempts` / `not_before` and retries). Make the work idempotent (a deterministic workflow id with a conflict policy; deleting a missing object is success).
+- Delays are rows too (`not_before`), so a later write can make them due at once.
 - **Concurrency rule**: Never hold a `std::sync::Mutex` guard across any `.await` (including database queries).

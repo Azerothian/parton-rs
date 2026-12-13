@@ -15,16 +15,32 @@
 //! security startup DDL deferred at `SeaOrmSlice`'s start holds the
 //! process's Temporal workers, so a workflow queued meanwhile runs only
 //! once the background retry has applied the DDL.
+//!
+//! The fence for named functions (`Function::write` called through
+//! Temporal under a `WRITE_FENCE_PREFIX` workflow id): one that committed
+//! is `Committed` with its result for its caller (`Unknown` for anyone
+//! else), one whose caller took the key first can no longer commit (it
+//! rolls back: `Abandoned`), and one whose caller timed out is
+//! `Abandoned` with nothing saved.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parton_data::{role, site, site_role, user, DataSlice, RoleUpsertSlice};
 use parton_sea_orm::ddl::{self, DdlObject, DdlOutcome, DdlStatus, StartupDdl};
 use parton_sea_orm::{Db, SeaOrmSlice, DB_READY};
+use parton_spicedb::{SpiceDbPermission, SpiceDbPermissions};
 use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_WORKER};
-use parton_temporalize::fence::startup_ddl;
+use parton_temporalize::fence::{startup_ddl, take, Fenced, WRITE_FENCE_PREFIX};
+use parton_temporalize::{
+    handler, ErrorType, Failure, Function, TemporalizeSlice, TEMPORALIZE_FUNCTIONS,
+};
 use sandwich::{slice, Error, Jam, ResultExt};
-use sea_orm::{ConnectionTrait, Database, DbBackend, Statement, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DbBackend, EntityTrait, QueryFilter,
+    Set, Statement, TransactionTrait,
+};
+use serde_json::{json, Value};
 use temporalio_client::{WorkflowGetResultOptions, WorkflowStartOptions};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{WorkflowContext, WorkflowContextView, WorkflowResult};
@@ -454,4 +470,309 @@ async fn a_deferred_security_ddl_holds_the_temporal_workers_until_applied() {
         .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .await
         .unwrap();
+}
+
+// ----- the fence for named functions -------------------------------------------
+
+const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
+
+/// `admin` and its user `root`, on the site `main`.
+struct FenceSeed;
+
+#[slice(name = "fence-seed", depends(RoleUpsertSlice))]
+impl FenceSeed {
+    #[on(DB_READY)]
+    async fn seed(self: Arc<Self>, db: Db) -> Result<(), Error> {
+        let admin = role::Entity::find()
+            .filter(role::Column::Name.eq("admin"))
+            .one(&*db)
+            .await
+            .handler_err()?
+            .ok_or_else(|| Error::msg("no role"))?;
+        let main = site::ActiveModel {
+            name: Set("main".into()),
+            is_default: Set(true),
+            doc: Set(json!({})),
+            ..Default::default()
+        }
+        .insert(&*db)
+        .await
+        .handler_err()?;
+        site_role::ActiveModel {
+            site_id: Set(main.id),
+            role_id: Set(admin.id),
+            is_default: Set(true),
+            doc: Set(json!({})),
+            ..Default::default()
+        }
+        .insert(&*db)
+        .await
+        .handler_err()?;
+        for name in ["root", "other"] {
+            user::ActiveModel {
+                user_name: Set(name.into()),
+                disabled: Set(false),
+                role_id: Set(Some(admin.id)),
+                ..Default::default()
+            }
+            .insert(&*db)
+            .await
+            .handler_err()?;
+        }
+        Ok(())
+    }
+}
+
+/// How many `fence.note` calls finished their handler (inserted, before
+/// the commit fence).
+static NOTES_RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `fence.note`: a write that inserts `input.text` into `fence_notes` in
+/// the call's transaction (as the caller, under its RLS role), after
+/// `input.sleepMs`, and answers the row.
+struct Notes;
+
+#[slice(name = "fence-notes", depends(TemporalizeSlice))]
+impl Notes {
+    #[on(TEMPORALIZE_FUNCTIONS)]
+    async fn functions(self: Arc<Self>, mut f: Vec<Function>) -> Result<Vec<Function>, Error> {
+        f.push(Function::write(
+            "fence.note",
+            handler(|cx, input| {
+                Box::pin(async move {
+                    if let Some(ms) = input["sleepMs"].as_u64() {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    let text = input["text"].as_str().unwrap_or_default().to_string();
+                    let txn = cx
+                        .scope()
+                        .txn
+                        .clone()
+                        .ok_or_else(|| Failure::transient("no transaction"))?;
+                    txn.connection()
+                        .execute(gqlize::ormize::adapter::Stmt::new(
+                            "INSERT INTO fence_notes (text, by_user) \
+                             VALUES ($1, nullif(current_setting('app.user_id', true), '')::bigint)",
+                            vec![sea_orm::sea_query::Value::String(Some(text.clone()))],
+                        ))
+                        .await
+                        .map_err(|e| Failure::transient(e.message))?;
+                    NOTES_RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(json!({"text": text}))
+                })
+            }),
+        ));
+        Ok(f)
+    }
+}
+
+/// A fenced `Function::write` called through Temporal answers truthfully
+/// from the fence: committed (its result, for its caller only), abandoned
+/// before it could commit (rolled back), and timed out (nothing saved).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_function_write_is_answered_from_its_fence() {
+    let (Ok(url), Ok(address)) = (
+        std::env::var("DATABASE_URL"),
+        std::env::var("TEMPORAL_ADDRESS"),
+    ) else {
+        eprintln!("skipped: set DATABASE_URL (Postgres) and TEMPORAL_ADDRESS to run");
+        return;
+    };
+    if !url.starts_with("postgres") || address.is_empty() {
+        eprintln!("skipped: set DATABASE_URL (Postgres) and TEMPORAL_ADDRESS to run");
+        return;
+    }
+    let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".into());
+    let admin = Database::connect(&url).await.unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("fence_fn_{:x}_{}", nanos, std::process::id());
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    // the request role of this test's own (the calls run as it)
+    let app_role = name.clone();
+    admin
+        .execute_unprepared(&format!(
+            "CREATE ROLE \"{app_role}\" NOLOGIN; GRANT \"{app_role}\" TO CURRENT_USER"
+        ))
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let db_url = format!("{base}/{name}");
+    let db = Database::connect(&db_url).await.unwrap();
+    db.execute_unprepared(&format!(
+        "CREATE TABLE fence_notes (id bigserial PRIMARY KEY, text text NOT NULL, by_user bigint); \
+         GRANT SELECT, INSERT ON fence_notes TO \"{app_role}\"; \
+         GRANT USAGE ON SEQUENCE fence_notes_id_seq TO \"{app_role}\""
+    ))
+    .await
+    .unwrap();
+
+    let queue = format!("parton-fence-fn-{nanos:x}");
+    let perms = SpiceDbPermissions::new();
+    let (loaf, report) = Jam::new("fence-fn")
+        .with_env("PARTON_ENV", "testing")
+        .slice(SeaOrmSlice::from_url(&db_url))
+        .slice(DataSlice::new())
+        .slice(RoleUpsertSlice::new().role("admin"))
+        .slice(FenceSeed)
+        .slice(
+            TemporalSlice::connect(&address, namespace)
+                .unwrap()
+                .workflow_queue(&queue)
+                .worker(&queue)
+                .call_timeout(Duration::from_secs(8))
+                .shutdown_timeout(Duration::from_secs(20)),
+        )
+        .slice(
+            TemporalizeSlice::new(KEY)
+                .permissions(perms.clone())
+                .queue(&queue)
+                .rls(&app_role),
+        )
+        .slice(Notes)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    for r in parton_core::roles(&loaf).await.unwrap() {
+        perms.set(
+            r.id,
+            SpiceDbPermission::from_models(Vec::<String>::new(), Vec::<String>::new())
+                .call(["fence.note"]),
+        );
+    }
+    // ready: the workers poll (another test in this binary may hold every
+    // process's workers for a while: its deferred security DDL)
+    let t = Instant::now();
+    loop {
+        let report = loaf.readiness().await;
+        if report.is_ok() {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(90),
+            "never ready: {report}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let outcome = tokio::spawn({
+        let (loaf, db) = (loaf.clone(), db.clone());
+        async move {
+            let id_of = |q: &'static str| {
+                let db = db.clone();
+                async move {
+                    db.query_one_raw(Statement::from_string(DbBackend::Postgres, q.to_string()))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .try_get::<i64>("", "id")
+                        .unwrap()
+                }
+            };
+            let root = id_of("SELECT id::bigint AS id FROM users WHERE user_name = 'root'").await;
+            let other = id_of("SELECT id::bigint AS id FROM users WHERE user_name = 'other'").await;
+            let site = id_of("SELECT id::bigint AS id FROM sites WHERE name = 'main'").await;
+            let caller = json!({"user": {"id": root}, "site": {"id": site}});
+            let tz = loaf.get::<TemporalizeSlice>().unwrap();
+            let call = |id: String, input: Value| {
+                let (loaf, tz, caller) = (loaf.clone(), tz.clone(), caller.clone());
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(60),
+                        tz.call_function_as(&loaf, &caller, "fence.note", input, None, Some(id)),
+                    )
+                    .await
+                    .expect("the call finished")
+                }
+            };
+            let notes = |text: &'static str| {
+                let db = db.clone();
+                async move {
+                    db.query_one_raw(Statement::from_sql_and_values(
+                        DbBackend::Postgres,
+                        "SELECT count(*)::bigint AS id FROM fence_notes WHERE text = $1",
+                        vec![text.into()],
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .try_get::<i64>("", "id")
+                    .unwrap()
+                }
+            };
+            let id = |tag: &str| format!("{WRITE_FENCE_PREFIX}fn-{tag}-{nanos:x}");
+
+            // committed: the function recorded itself in its own
+            // transaction, as its caller; the fence answers its result
+            let done = id("done");
+            let v = call(done.clone(), json!({"text": "done"})).await.unwrap();
+            assert_eq!(v, json!({"text": "done"}));
+            assert_eq!(notes("done").await, 1);
+            let by = id_of("SELECT by_user AS id FROM fence_notes WHERE text = 'done'").await;
+            assert_eq!(by, root, "ran as the caller");
+            assert_eq!(
+                take(&loaf, &done, Some(root)).await,
+                Fenced::Committed(json!({"text": "done"}))
+            );
+            // the record names the transaction's user: anyone else's
+            // answer is unknown, never this result
+            assert_eq!(take(&loaf, &done, Some(other)).await, Fenced::Unknown);
+            assert_eq!(take(&loaf, &done, None).await, Fenced::Unknown);
+
+            // abandoned first (a caller that gave up before the call
+            // committed): the call can no longer commit, and rolls back
+            let late = id("late");
+            assert_eq!(take(&loaf, &late, Some(root)).await, Fenced::Abandoned);
+            let e = call(late.clone(), json!({"text": "late"}))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, Some(ErrorType::Unavailable), "{e:?}");
+            assert_eq!(notes("late").await, 0, "rolled back");
+            assert_eq!(take(&loaf, &late, Some(root)).await, Fenced::Abandoned);
+
+            // timed out (the function outlasts the call timeout): the
+            // caller's answer is the fence's, and nothing is ever saved
+            let slow = id("slow");
+            let ran = NOTES_RAN.load(std::sync::atomic::Ordering::SeqCst);
+            let e = call(slow.clone(), json!({"text": "slow", "sleepMs": 10000}))
+                .await
+                .unwrap_err();
+            assert!(!e.refused(), "{e:?}");
+            assert_eq!(take(&loaf, &slow, Some(root)).await, Fenced::Abandoned);
+            // the handler then ran to its end (inserted), and its commit
+            // was refused: nothing saved, ever
+            let t = Instant::now();
+            while NOTES_RAN.load(std::sync::atomic::Ordering::SeqCst) == ran {
+                assert!(
+                    t.elapsed() < Duration::from_secs(30),
+                    "the slow call never finished"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(notes("slow").await, 0, "never saved");
+            assert_eq!(take(&loaf, &slow, Some(root)).await, Fenced::Abandoned);
+        }
+    })
+    .await;
+    loaf.shutdown().await.unwrap();
+    db.close().await.ok();
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+    admin
+        .execute_unprepared(&format!("DROP ROLE IF EXISTS \"{app_role}\""))
+        .await
+        .unwrap();
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
 }

@@ -11,6 +11,7 @@ at or after that commit has the change.
 
 Sections:
 
+- [Probes in parton-healthz, readiness checks in the dependency slices, the function fence (probes-readiness)](#probes-in-parton-healthz-readiness-checks-in-the-dependency-slices-the-function-fence-probes-readiness)
 - [axum-oauth: read-only session deadline, LoginUnavailable, step-up leeway (oauth-review-fixes)](#axum-oauth-read-only-session-deadline-loginunavailable-step-up-leeway-oauth-review-fixes)
 - [axum-oauth: back-channel logout at the end-session endpoint (oauth-end-session-logout)](#axum-oauth-back-channel-logout-at-the-end-session-endpoint-oauth-end-session-logout)
 - [axum-oauth: request context on its events, session allowance, logout signal, step-up hardening (oauth-request-context)](#axum-oauth-request-context-on-its-events-session-allowance-logout-signal-step-up-hardening-oauth-request-context)
@@ -30,6 +31,84 @@ Sections:
 - [parton-cli `slices` / `events` (#4)](#parton-cli-slices--events-4)
 
 The starting point is `a194352` (snp-support merged into main).
+
+---
+
+## Probes in parton-healthz, readiness checks in the dependency slices, the function fence (probes-readiness)
+
+Branch `probes-readiness` (not merged yet: a `rev` on that branch has it).
+
+**What changed.**
+
+- `parton-healthz` is the probe port. Besides `/healthz` it serves
+  `/startupz` (`200` once the loaf is `Running`), `/livez` (sandwich's
+  liveness checks; `503` while stopping) and `/readyz` (sandwich's
+  readiness checks, which include slices that did not load or are
+  degraded, and the `healthz:check` chain), each check bounded by
+  `HealthzSlice::probe_timeout` (750 ms). Bodies name each check `ok` /
+  `not ok`; reasons are logged, never answered. `/healthz` is `/readyz`'s
+  verdict as before (`200 OK` / `500 Not OK`), so it now also fails on
+  any failed readiness check.
+- `HealthzSlice` serves from its own **`INITIALIZE`** (was `READY`) and
+  stops at the **end** of `SHUTDOWN` (`healthz:drain`, pushed; was
+  `healthz:stopping`, unshifted, then its own handler). The probes fail
+  from the first moment of shutdown (the loaf is `Stopping`) and answer
+  until every slice has stopped. Add it **first** in the jam: only the
+  slices initialised after it start while it answers.
+- New `parton_healthz::router(loaf)` (the routes, for in-process tests),
+  `PATHS`, `STARTUP_PATH`, `LIVENESS_PATH`, `READINESS_PATH`,
+  `PROBE_TIMEOUT`.
+- Readiness checks (sandwich, never liveness), each on by default and off
+  with `.readiness_check(false)`: `SeaOrmSlice` `database` (a ping, 2 s),
+  `SpiceDbSlice` `spicedb` (`Authz::ping`: one `ReadSchema`, 2 s, no
+  retries), `FilesSlice` `bucket` (`Store::probe_bucket`, 2 s),
+  `TemporalSlice` `temporal` (its `readiness()`). Each fails while its slice
+  has no connection (before `INITIALIZE`, after `SHUTDOWN`).
+- `parton-static`'s default exclusions add `/startupz`, `/livez` and
+  `/readyz` (`DEFAULT_EXCLUDE`): never answered with `index.html`.
+- `parton_temporalize::fence` documents (and a stack test proves) that it
+  covers named functions: a `Function::write` called with
+  `call_function_as(.., Some(id))`, `id` starting `WRITE_FENCE_PREFIX`,
+  records itself before it commits, and `fence::take` answers
+  `Committed` / `Abandoned` / `Unknown` for it. No code change.
+
+**Who is affected.**
+
+- Apps with a probe slice of their own (routes on an `AxumSlice::probe_server()`
+  instance answering `/startupz` / `/livez` / `/readyz`, a hand-registered
+  Temporal readiness check): parton now does both. Keeping yours, the
+  `temporal` check is now registered twice (once as `temporal` by the
+  slice).
+- Apps that call `loaf.readiness()` / `probe_within(Probe::Readiness, ..)`:
+  the report now has `database`, `spicedb`, `bucket` and `temporal` entries
+  (when those slices are loaded), and fails when they do.
+- Apps whose `/healthz` probe passed while the database, SpiceDB, the bucket
+  or Temporal was down: it now fails (that is the point; pointing a
+  liveness probe at `/healthz` would now restart on an outage, so point
+  `livenessProbe` at `/livez`).
+- Code relying on `/healthz` being served only from `READY`, or stopping
+  before the other slices' `SHUTDOWN` handlers (it no longer does).
+- Apps keeping a function fence table of their own: parton's does the same.
+
+**What to do.**
+
+1. Put `HealthzSlice::bind(addr)` first in the jam, and point Kubernetes at
+   `startupProbe: /startupz`, `livenessProbe: /livez`,
+   `readinessProbe: /readyz` (keep `/healthz` only where something else
+   reads it).
+2. Delete a probe slice of your own and its Temporal readiness check; test
+   the routes in-process with `parton_healthz::router(loaf.clone())`
+   (`tower::ServiceExt::oneshot`) and on the port with
+   `loaf.get::<HealthzSlice>()?.local_addr()`. A test asserting a body
+   names the checks: `database`, `spicedb`, `bucket`, `temporal`,
+   `healthz-checks`.
+3. If a dependency is optional for your app (it serves without it), turn
+   its check off with `.readiness_check(false)`.
+4. Optionally move function calls to `WRITE_FENCE_PREFIX` ids and
+   `fence::take` instead of a fence of your own.
+
+**What to search for:** `HealthzSlice`, `probe_server(`, `Probe::Readiness`,
+`add_check`, `"/readyz"`, `StaticSlice::exclude`, `call_function_as(`.
 
 ---
 

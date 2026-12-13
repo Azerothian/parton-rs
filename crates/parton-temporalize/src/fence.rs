@@ -1,6 +1,8 @@
-//! The write fence: a truthful answer for a claimed write that timed out.
+//! The write fence: a truthful answer for a claimed write or a named
+//! function that timed out.
 //!
-//! A write a request hands to Temporal (parton-workflows' claimed models)
+//! A write a request hands to Temporal (parton-workflows' claimed models, or
+//! a named function: see below)
 //! is bounded by the call timeout: the workflow's execution timeout closes
 //! it on the server, its activity is bounded by what is left, and
 //! temporalize never commits within its margin of the activity's deadline.
@@ -19,6 +21,35 @@
 //! the caller holds the key no late commit of that write can succeed (its
 //! own record is refused, and it rolls back), so "nothing was saved" is
 //! true. If the wait runs out the outcome is unknown.
+//!
+//! **Named functions** use the same fence. temporalize runs the engine's
+//! commit fence in the transaction of every call that writes, a
+//! `Function::write` included (`Function::read` never: it has nothing to
+//! commit), with the call's `Origin::workflow_id`. So a caller that starts a
+//! function under a fenced id gets the same truthful answers:
+//!
+//! ```ignore
+//! let id = format!("{WRITE_FENCE_PREFIX}{name}-{}", uuid::Uuid::new_v4());
+//! match tz.call_function_as(&loaf, &caller, name, input, None, Some(id.clone())).await {
+//!     Ok(v) => Ok(v),
+//!     Err(e) if e.refused() => Err(e),               // refused: nothing ran
+//!     Err(e) => match fence::take(&loaf, &id, caller_user_id).await {
+//!         Fenced::Committed(v) => Ok(v),             // it did commit: done
+//!         Fenced::Abandoned => Err(e),               // nothing was saved, ever
+//!         Fenced::Unknown => Err(outcome_unknown()), // never "nothing was saved"
+//!     },
+//! }
+//! ```
+//!
+//! The record is written in the function's own transaction (as its caller,
+//! under row-level security: `parton_write_committed` is security definer)
+//! with the function's answer as `result`, so `Committed` carries what the
+//! call would have answered. The id must be unique per call (a retry of
+//! the *same* call keeps its id; a new call never reuses one). The fence
+//! runs after the handler returned, so it is always the transaction's last
+//! statement before the commit. `tests/fence_ddl.rs`
+//! (`a_fenced_function_write_is_answered_from_its_fence`) proves the three
+//! answers against Postgres and Temporal.
 //!
 //! The table (`parton_write_fences`) is owner only; every role reaches it
 //! only through `parton_write_committed` (security definer, which takes

@@ -226,8 +226,8 @@ at call time (`loaf.get::<S>()`) and fails with `Error::missing` /
 4. `SpiceDbSlice` connects, runs `SPICEDB_SCHEMA`, validates it, writes it
    (unless `write_schema(false)` or empty), emits `SPICEDB_READY`.
 5. `OAuthSlice` fetches discovery and JWKS; `FilesSlice` ensures its bucket
-   (up to 20 tries, 500 ms apart); `HealthzSlice` binds and unshifts
-   `healthz:stopping`; `MetricsSlice` builds its registry and emits
+   (up to 20 tries, 500 ms apart); `HealthzSlice` binds, serves the probes
+   and pushes `healthz:drain` to the end of `SHUTDOWN`; `MetricsSlice` builds its registry and emits
    `METRICS_REGISTRY`; `AuthzFileSlice` (which depends on `DataSlice`
    and `SpiceDbSlice`, so it runs after both, and after the `DB_READY`
    seeding) applies the authorization file (roles, site roles, grants,
@@ -246,14 +246,13 @@ SpiceDB and starts following SpiceDB's `model` / `model_field` changes;
 `ContextSlice` starts following the same changes to rebuild the GraphQL
 schemas; a variant `GqlizeSlice` builds one executor per variant (so after
 all `DB_READY` seeding); `GqljdtSlice` (which depends on `GqlizeSlice`)
-builds its documents and follows gqlize's rebuilds; `HealthzSlice` starts
-serving.
+builds its documents and follows gqlize's rebuilds.
 
 **`SHUTDOWN`**: the unshifted runtime handlers run first (the last one
 unshifted runs first): `axum:drain` (stop accepting, wait for in-flight
 requests up to `shutdown_timeout`, default 30 s, then abort), `temporal:drain`
 (stop polling, wait for in-flight tasks up to 30 s per worker, then leave
-them), `healthz:stopping` (`/healthz` answers `Not OK`). Then slice handlers
+them); every probe already fails (the loaf is `Stopping`). Then slice handlers
 run in reverse dependency order, so dependents shut down while the database,
 Temporal client and SpiceDB connection still exist; `SeaOrmSlice` closes the
 pool last among its dependents. AGENTS.md requires that axum and temporal
@@ -292,8 +291,8 @@ stop taking work before any other slice's `SHUTDOWN`; the tests
 | `CLI_CONFIGURE` | `cli:configure` | `Event<Command>` | cli |
 | `CLI_RUN` | `cli:run` | `Event<CliOutcome, ArgMatches>` (run with `condition`) | cli |
 
-Runtime handler labels: `axum:drain`, `temporal:drain`, `healthz:stopping`
-(all on `SHUTDOWN`), `migrate:up` (on `DB_READY`) and
+Runtime handler labels: `axum:drain`, `temporal:drain`, `healthz:drain`
+(the last one, pushed; all on `SHUTDOWN`), `migrate:up` (on `DB_READY`) and
 `migrate:before-schema` (on `DB_CONNECTED`).
 
 ### 2.6 A request's path through a full parton app
@@ -2718,20 +2717,37 @@ app through `HTTP_LAYERS`.
 
 ## 20. parton-healthz
 
-**Purpose.** The TS `healthz` module: `GET /healthz` on its own listener.
+**Purpose.** The TS `healthz` module, grown into the probe port: the
+Kubernetes probes on their own listener, answering from the slice's own
+`INITIALIZE` until the end of `SHUTDOWN`.
 
-- `DEFAULT_ADDR` = `127.0.0.1:9876`, `PATH` = `/healthz`.
+- `DEFAULT_ADDR` = `127.0.0.1:9876`; `PATH` = `/healthz`, `STARTUP_PATH` =
+  `/startupz`, `LIVENESS_PATH` = `/livez`, `READINESS_PATH` = `/readyz`
+  (`PATHS`); `PROBE_TIMEOUT` = 750 ms (`.probe_timeout(d)`).
+- `GET /startupz` → `200` when the loaf is `Phase::Running`, else `503`.
+- `GET /livez` → sandwich's liveness report within the timeout: `200`
+  unless stopping or a liveness check fails, else `503`. No parton slice
+  declares a dependency as a liveness check.
+- `GET /readyz` → `200` when sandwich's readiness report passes (running,
+  every slice loaded and none degraded, every readiness check: `database`,
+  `spicedb`, `bucket`, `temporal`, the app's) and the `HEALTHZ_CHECK` chain
+  says `true`; else `503`.
+- Bodies: `<what>: ok|not ok`, `phase: <phase>`, then one `<check>: ok|not
+  ok` line per check (`healthz-checks` for the chain); a failure's reason is
+  logged at `warn`, never answered.
+- `GET /healthz` → `/readyz`'s verdict as `200 OK` / `500 Not OK`.
 - `HEALTHZ_CHECK` = `"healthz:check"`: `Event<bool>`, run with `condition`
   from `true`; the chain stops at the first `false`; an error counts as
   unhealthy (logged, never answered).
-- `GET /healthz` → `200 OK` when every check said `true` (or there are
-  none) and the app is not stopping; else `500 Not OK`.
-- `INITIALIZE` binds (busy port fails `start()`) and unshifts
-  `healthz:stopping` on `SHUTDOWN`, so the answer is `Not OK` from the start
-  of shutdown. `READY` serves; the slice's `SHUTDOWN` stops the server. TS
-  bugs fixed: inverted cron check, shutdown handler never registered.
-- `HealthzSlice::new()`, `::bind(addr)`, `.local_addr()`, `.is_serving()`,
-  `.stop()`; `check(&loaf)`.
+- `INITIALIZE` binds (busy port fails `start()`), serves at once, and pushes
+  `healthz:drain` to the end of `SHUTDOWN` (the server stops after every
+  slice's handler). The loaf is `Stopping` from the start of shutdown, so
+  every probe fails from then on. Add the slice first: only the slices
+  initialised after it start while it answers. TS bugs fixed: inverted cron
+  check, shutdown handler never registered.
+- `HealthzSlice::new()`, `::bind(addr)`, `.probe_timeout(d)`,
+  `.local_addr()`, `.is_serving()`, `.stop()`; `check(&loaf)`,
+  `router(loaf)` (the routes, for in-process tests).
 
 ---
 
@@ -2969,8 +2985,9 @@ kept.
 5. CORS defaults to no origin and refuses credentials with any wildcard; a
    request from an origin it does not allow gets no `access-control-*`
    header at all (`tests/cors.rs`).
-6. `/metrics` is unauthenticated by design; `/healthz` is on its own
-   loopback listener by default and never says why a check failed.
+6. `/metrics` is unauthenticated by design; the probes (`/startupz`,
+   `/livez`, `/readyz`, `/healthz`) are on their own loopback listener by
+   default and never say why a check failed.
 6a. Logout (`parton-axum-oauth`, `parton-auth-local`) is `POST` only, as
    JSON or with a preflight header: a `GET` (405) or a form (415) from
    another site cannot log a user out (`tests/oauth.rs`,

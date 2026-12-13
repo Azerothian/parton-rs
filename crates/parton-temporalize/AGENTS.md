@@ -18,6 +18,14 @@ workflow replay, checks before handing back): read that file too.
   `roles.<role>.functions`), and a refusal looks like an unknown function;
   `TEMPORALIZE_AFTER` names a caller only from what parton verified (keep
   the live function test).
+- The write fence (`fence`: `WRITE_FENCE_PREFIX`, `parton_write_committed`,
+  `fence::take`) covers claimed model writes and named functions
+  (`Function::write` called under a fenced workflow id): a call that
+  committed is `Committed` with its answer for its caller only, a call
+  whose key was taken first rolls back (`Abandoned`), and `Unknown` is
+  never answered as "nothing was saved". Keep `tests/fence_ddl.rs`'s
+  `a_fenced_function_write_is_answered_from_its_fence` and
+  parton-graphql's stack test's fence cases.
 - The context signing key is never empty: an empty or whitespace-only key
   fails `TemporalizeSlice`'s load in every environment and makes
   `ContextSigner::verify` refuse every context, and the slice contributes a

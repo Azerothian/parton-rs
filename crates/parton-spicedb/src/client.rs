@@ -684,6 +684,27 @@ impl Authz {
         .await
     }
 
+    /// Whether SpiceDB answers, for a readiness check: one `ReadSchema`
+    /// (no schema written yet counts as an answer), tried once (no
+    /// retries) and bounded by `timeout`. The error never carries the
+    /// preshared key.
+    pub async fn ping(&self, timeout: Duration) -> Result<(), AuthzError> {
+        let timed_out = || AuthzError {
+            message: format!("spicedb: ReadSchema timed out after {timeout:?}"),
+            code: Some(tonic::Code::DeadlineExceeded),
+        };
+        let mut c = self.schema.clone();
+        let req = request(pb::ReadSchemaRequest {}, Some(timeout));
+        match tokio::time::timeout(timeout, c.read_schema(req)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(s)) if s.code() == tonic::Code::NotFound => Ok(()),
+            // tonic's own `grpc-timeout` ends a call as CANCELLED
+            Ok(Err(s)) if s.code() == tonic::Code::Cancelled => Err(timed_out()),
+            Ok(Err(s)) => Err(s.into()),
+            Err(_) => Err(timed_out()),
+        }
+    }
+
     /// The current schema text (empty when none is written).
     pub async fn read_schema(&self) -> Result<String, AuthzError> {
         self.call("ReadSchema", |t| {

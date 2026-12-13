@@ -16,7 +16,7 @@ parton separates workflow orchestration from activity execution so processes can
 - **Bounded request calls**: Any workflow an HTTP request waits for should start with `parton_temporal::bounded_start` (bounded by `PARTON_TEMPORAL_CALL_TIMEOUT`, default 30s) so an unpolled queue fails with `NO_WORKER` instead of hanging or executing later. Declare waited-on queues in `TEMPORAL_AWAITED`.
 - **Single-thread worker pool**: Workers share one Temporal client connection and `PARTON_TEMPORAL_WORKER_THREADS` blocking threads (default 1).
 - **SDK runtime options**: `.runtime_options_with(|| RuntimeOptions::builder()...build())` (a closure, so a failed start retries with the same options; `.runtime_options(opts)` is single-use and never falls back to defaults). A failed start shows in `status()` as each worker's `WorkerState::Stopped { error }`.
-- **Readiness for `/readyz`**: `temporal.readiness()` / `is_ready()` / `status()` / `subscribe_status()`. `.lazy_connect(ConnectRetry::default())` connects in the background (start doesn't fail while Temporal is down) and turns the `HealthCheck` (DescribeNamespace every 5 s, 15 s window) on by default (`.no_health_check()` to opt out). `.track_polls(window)` adds poll activity from the SDK's poll metrics; with custom runtime options put `temporal.poll_meter(Some(meter))` in their `TelemetryOptions`.
+- **Readiness for `/readyz`**: the slice declares `temporal.readiness()` as the sandwich readiness check `temporal` (parton-healthz's `/readyz` runs it; `.readiness_check(false)` leaves it out); `is_ready()` / `status()` / `subscribe_status()` read the same state. `.lazy_connect(ConnectRetry::default())` connects in the background (start doesn't fail while Temporal is down) and turns the `HealthCheck` (DescribeNamespace every 5 s, 15 s window) on by default (`.no_health_check()` to opt out). `.track_polls(window)` adds poll activity from the SDK's poll metrics; with custom runtime options put `temporal.poll_meter(Some(meter))` in their `TelemetryOptions`.
 - **Raw connection**: `TemporalConnection` handler parameter / `TemporalSlice::connection_from_loaf` for `temporalio_client::Connection`.
 
 ## Signed Contexts (`TemporalizeSlice` & `parton-clock`)
@@ -73,6 +73,16 @@ impl NotesFunctionsSlice {
 - Grant access in `authz.yaml` under `roles.<role>.functions: [notes.archive]`. (Unauthorized callers receive the same error as an unknown function; the system can call any function.)
 - Call from a request handler with `temporalize.call_function(&loaf, &ctx.to_json(), "notes.archive", input, None).await` (or `call_function_as` with a deterministic workflow ID).
 
+### Named Functions as the App's Only Writes
+
+A pattern for apps whose writes must be audited, gated per role and answered truthfully:
+
+- **Every app write is a `Function::write`**, one transaction as the caller (`parton_app` under RLS, the caller's `app.user_id`, so the event log names them). GraphQL fields (`GRAPHQL_OPTIONS` extensions, class methods) only validate input shape and call the function; no write logic in resolvers. Who may call which is `roles.<role>.functions` in `authz.yaml`, never a role name in code. CLI/seed/migration writes run the same code as the system.
+- **Truthful timeouts (commit fence)**: a caller that timed out (`ErrorType::Unavailable`) or lost its workflow (`ClientError::lost()`) must not say "failed" for work that then commits. temporalize runs the engine's commit fence in every writing call's transaction (functions included), and parton's `parton_temporalize::fence` records calls whose workflow id starts with `WRITE_FENCE_PREFIX`: start the call with `call_function_as(.., Some(format!("{WRITE_FENCE_PREFIX}{uuid}")))`, and on any failure that is not `refused()` call `fence::take(&loaf, &id, caller_user_id)`: `Fenced::Committed(v)` → answer done with `v`; `Fenced::Abandoned` → "nothing was saved" (true: no late commit can succeed once the key is taken); `Fenced::Unknown` → "outcome unknown, check before retrying", never "nothing was saved". Only `Function::write` is fenced (a read commits nothing); the id is unique per call; `Committed` is answered only to the user the call ran as (`take`'s `caller`). parton-temporalize's `fence_ddl` stack test (`a_fenced_function_write_is_answered_from_its_fence`) proves the three answers. Don't keep a fence table of your own for this.
+- **External writes last**: a write to another system (e.g. SpiceDB relationships that no row owns, a payment API) is the function's very last step, after everything that can refuse. Just before it, record "writing" for the call (keyed by the workflow id, committed on its own, refused once the caller has given up on the call). A call that failed but has that record is answered "outcome unknown" (logged as an error). Never undo the external write: a compensating undo can revert a grant someone else made in between. Its failure returns `Err` so the call rolls back.
+- **Audit with `TEMPORALIZE_AFTER`**: record every call of your functions (`CallRecord::function`, `user_id` as parton verified it, `system`, `outcome`, `refused()`, `origin.workflow_id`) into an owner-only table; the hook runs for refused calls too and never fails the call.
+- Keep tests that call every function as every role and compare the gate with `authz.yaml`, refused self-promotion, and the timeout cases (done, nothing saved, outcome unknown), including a worker killed before and after its commit.
+
 ## Request Guard & After-Call Audit Hooks
 
 ```rust
@@ -93,6 +103,8 @@ async fn audit(self: Arc<Self>, record: Arc<CallRecord>) -> Result<(), Error> {
     Ok(())
 }
 ```
+
+- **Validate a stored value where it is written, twice with the same rules**: e.g. a JSON `Config` row an admin edits. A database trigger (`BEFORE INSERT OR UPDATE`, raising on a bad value) catches every writer (plain SQL, migrations, other slices); a `TEMPORALIZE_REQUEST` guard (claimed models arrive as `Op::Mutate` with `req.model == "Config"`) refuses GraphQL writes before they run, with a readable message. Keep both in one module with one rule list and change them together; readers still fall back to defaults per field for a bad value already stored.
 
 ## Workflow-Backed Model Writes (`WorkflowMutationsSlice`)
 
@@ -198,10 +210,22 @@ impl BillingSlice {
 }
 
 /// Shared by both `TEMPORAL_WORKER` and `tests/replay.rs` so replay tests never drift.
-pub fn register_workflows<R: parton_temporal::WorkflowRegistry>(r: &mut R) -> Result<(), String> {
-    r.register_workflow::<SendInvoiceWorkflow>()
+pub fn register_workflows<R: parton_temporal::WorkflowRegistry>(
+    r: &mut R,
+) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
+    r.workflow::<SendInvoiceWorkflow>()?; // chain `.workflow::<Other>()?` for more
+    Ok(())
 }
 ```
+
+### Workflows Started by Name From Another Crate
+
+When the app library starts a workflow that a separate worker crate implements (the library never depends on the worker crate or its heavy deps; the server binary composes both):
+
+- **Write the contract down in both crates** (and the app's docs): workflow type (e.g. `processDocument`), its queue (`parton_temporal::WORKFLOW_QUEUE`, `parton.workflows`), its activities' queue (e.g. `app.imaging`), the workflow id format (e.g. `document-<id>`, with its `WorkflowIdConflictPolicy` / `WorkflowIdReusePolicy`), and the input JSON (a `#[serde(rename_all = "camelCase")]` struct defined on both sides). Change it in both at once.
+- The starting crate exports these as constants plus a `workflow_id(..)` helper and starts with an untyped workflow by type name; the worker crate exports `register_workflows` and a slice that adds its activity queue to `TEMPORAL_QUEUES`.
+- **Every process that polls `parton.workflows` registers every workflow type** that can be started there (otherwise a task lands on a worker that cannot run it): the server binary loads the worker crate's workflow registration even when its activities run in another process, and a worker-only process can poll just its activity queue (`PARTON_TEMPORAL_QUEUES=app.imaging`).
+- Replay histories live with the crate that owns `register_workflows`.
 
 ## Workflow Replay Testing (`WorkflowRegistry` & `tests/replay.rs`)
 
@@ -210,14 +234,16 @@ Workflows already running in Temporal must survive a deploy without non-determin
 1. **Always register workflows through a shared generic `register_workflows<R: WorkflowRegistry>`** called from both your `TEMPORAL_WORKER` handler and your replay test (never call `opts.register_workflow::<W>()` directly inside the handler, which would bypass the drift check).
 2. **Add an offline replay test (`tests/replay.rs`)** using `parton-temporal` with `features = ["replay"]` as a dev-dependency:
    ```rust
-   #[tokio::test]
-   async fn replay_histories() {
-       parton_temporal::replay::Replay::new(my_slice::register_workflows)
-           .replay_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/histories"))
-           .await
-           .unwrap();
+   #[test] // a plain test: the replayer runs its own runtime
+   fn histories_replay() {
+       let n = parton_temporal::replay::Replay::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/histories"))
+           .register(my_slice::register_workflows)
+           .run()
+           .unwrap_or_else(|e| panic!("{e}"));
+       assert!(n > 0);
    }
    ```
+   `run` also fails when a registered workflow has no history or a history's workflow is not registered; for a registration you don't own, pin it with `.expect_types_of(&worker_options)`.
 3. **Commit a history JSON (`tests/histories/<workflow>.json`)** whenever you add a workflow. Record histories during a live Temporal test run with `PARTON_RECORD_HISTORIES=<dir>` (requires an explicit `TEMPORAL_NAMESPACE`; records only the test's own task queues).
 4. **Never re-record histories to silence a failing replay**: use `ctx.patched("change-id")` or introduce a new workflow type (`SendInvoiceV2Workflow`) while keeping the old workflow registered until all in-flight runs complete. Only re-record for a deliberate, incompatible break.
 

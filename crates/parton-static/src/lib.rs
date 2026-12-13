@@ -16,9 +16,10 @@
 //!   over. A missing file with an extension (`/assets/gone.js`) is a `404`.
 //! - **API paths are never pages**: a path whose first segment ends in
 //!   `.api` (`/graphql.api`, `/auth.api/...`, parton's convention) or starts
-//!   with an excluded prefix ([`StaticSlice::exclude`]; `/healthz` and
-//!   `/metrics` by default) is a plain `404` when no route took it, never
-//!   `index.html`.
+//!   with an excluded prefix ([`StaticSlice::exclude`]; the probes,
+//!   `/startupz`, `/livez`, `/readyz` and `/healthz`, and `/metrics` by
+//!   default: [`DEFAULT_EXCLUDE`]) is a plain `404` when no route took it,
+//!   never `index.html`.
 //! - Other methods on an unrouted path are a `404`.
 //!
 //! The folder must hold the index file when the app is built (`READY`):
@@ -82,6 +83,10 @@ fn under(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// The prefixes excluded from the single-page-app fallback by default:
+/// `parton-healthz`'s probes and `parton-metrics`' `/metrics`.
+pub const DEFAULT_EXCLUDE: [&str; 5] = ["/startupz", "/livez", "/readyz", "/healthz", "/metrics"];
+
 impl StaticSlice {
     /// Serve `dir`, with the single-page-app fallback to `index.html`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -90,7 +95,7 @@ impl StaticSlice {
             index: "index.html".into(),
             spa: true,
             api_suffix: Some(".api".into()),
-            exclude: vec!["/healthz".into(), "/metrics".into()],
+            exclude: DEFAULT_EXCLUDE.iter().map(|p| p.to_string()).collect(),
             immutable: vec!["/assets".into()],
         }
     }
@@ -259,6 +264,9 @@ mod tests {
             "/graphql.api",
             "/auth.api/login",
             "/file.api/documents/download",
+            "/startupz",
+            "/livez",
+            "/readyz",
             "/healthz",
             "/metrics",
             "/docs",
@@ -272,6 +280,8 @@ mod tests {
             "/portal",
             "/portal/locations/view/12",
             "/healthzz",
+            "/readyzz",
+            "/livezz",
             "/api",
         ] {
             assert!(!s.is_api(p), "{p}");

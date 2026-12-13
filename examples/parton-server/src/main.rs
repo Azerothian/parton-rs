@@ -32,7 +32,8 @@
 //!   `PARTON_EMAIL_TEMPLATES`; a worker on `parton.email`); with it,
 //!   `PARTON_RESET_URL` enables `/auth.api/forgot-password` and
 //!   `/auth.api/reset-password` (template `forgot-password`).
-//! - `/healthz` on 127.0.0.1:9876, `/metrics`, and CORS (with credentials)
+//! - The probes (`/startupz`, `/livez`, `/readyz`, `/healthz`) on
+//!   127.0.0.1:9876 from the start, `/metrics`, and CORS (with credentials)
 //!   for `PARTON_CORS_ORIGINS`.
 //! - `/file.api` on RustFS (or any S3) when `PARTON_S3_ENDPOINT` is set.
 //! - Writes to the core models (sites, site roles, users, roles, configs)

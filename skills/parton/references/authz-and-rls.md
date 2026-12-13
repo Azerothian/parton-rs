@@ -154,10 +154,23 @@ async fn internal_job(db: SystemDb) -> Result<(), Error> {
 
 If role changes must take effect atomically on Postgres commit regardless of SpiceDB latency/availability, use `parton_spicedb::membership`:
 
-1. Create the membership table using `RoleMembership::default().ddl()` (default table `user_site_roles (user_id, site_id, site_role_id)`).
-2. Add `RoleMembership::default().copy()` to your `authz.yaml` `copies:` (mirrors rows into `site_role#member`; copy trigger revokes removals in the writing transaction and holds them revoked in `authz_copy_pending` until SpiceDB confirms).
-3. Configure `DataSlice::new().role_resolver(Arc::new(RowRoles::default()))`.
+1. Create the membership table using `RoleMembership::default().ddl()` (default table `user_site_roles (user_id, site_id, site_role_id)`), in a migration of its own.
+2. Add the copy that `RoleMembership::copy()` describes to your `authz.yaml` `copies:` (mirrors rows into `site_role#member`; copy trigger revokes removals in the writing transaction and holds them revoked in `authz_copy_pending` until SpiceDB confirms):
+   ```yaml
+   copies:
+     - { table: user_site_roles, resource: site_role, column: site_role_id, relation: member, subject: user, subject_column: user_id }
+   ```
+3. Configure `DataSlice::new().role_resolver(Arc::new(RowRoles::default()))` (or `RowRoles(membership)` for a custom table: build one `RoleMembership` in one helper and pass it everywhere).
 4. Add `RoleMembershipSlice::default()` to the `Jam`. (`assignRole` writes the table row; `grant` refuses direct `site_role#member` writes.)
+5. Give the table row policies in `policies:` (e.g. `resource: site`, `foreign_key: site_id`, every action on `manage`), so request writers are decided by SpiceDB permissions, never by role name.
+
+Rules once membership is row-owned:
+
+- **The row is the role.** Write roles only with `RoleMembership::assign(&txn, user, site, Some(site_role) | None)` in the writer's own transaction (a request as the caller under RLS; a CLI/seed/migration as the system), together with the rest of that write. Read with `RoleMembership::site_role_of`.
+- **Lock the user row first** (`SELECT id FROM users WHERE id = $1 FOR UPDATE` in the same transaction, under RLS: only callers that may update the user get the lock), so concurrent edits of one user's details and role serialize and none is lost.
+- **Never write `site_role#member` to SpiceDB** yourself (the copy owns it and removes anything else), and never record a ZedToken for it (`record_role_writes` is for SpiceDB-owned membership).
+- **Never wait a role change out** (no polling SpiceDB or the resolver): the gate, the per-role schema and RLS have the new role from the commit. "Does the caller manage this site?" is asked in the same transaction as the caller (the table's own `parton_can` policy) or with `parton_graphql::manages`, both from committed rows.
+- Keep stack tests for: a demotion with SpiceDB behind (copy sync held) and with SpiceDB down, concurrent writes of one user, and a refused self-promotion.
 
 ## Admin GraphQL Mutations (`grant` and `assignRole`)
 
@@ -189,6 +202,6 @@ StartupDdl::new(
 
 - **Per-part catalog check (Postgres 14+)**: Each part is current by its own SQL digest plus a fingerprint of each object's definition, trigger enabled state, **expected owner**, and **exact expected grants** (revoking out-of-band grants). Unchanged parts take **zero table locks**; triggers use `CREATE OR REPLACE TRIGGER` (Postgres 14+; constraint triggers excepted).
 - **Monotonic versioning**: A build never installs over a newer version (security DDL refuses startup when incompatible; set `PARTON_DDL_ALLOW_DOWNGRADE=1` for an explicit rollback). Configuration-driven DDL (row policies, copy triggers) has no version — the last writer wins.
-- **Security DDL (default)**: Retries part-by-part under a 500 ms `SET LOCAL lock_timeout` with jittered backoff (pauses >= lock timeout) up to `PARTON_DDL_DEADLINE` (default 30s), then fails startup so the process never runs against stale security triggers. Set `PARTON_DDL_ALLOW_STALE=1` to start degraded (`/healthz` -> 500 and Temporal workers held on `temporal:hold`, observable via `parton_temporal_workers_running`) while retrying in the background (an incompatible newer version keeps the process held; held workers that fail to start exit with code 1).
-- **Maintenance DDL**: Defers to background retries after initial lock timeout attempts without affecting `/healthz` or Temporal workers.
+- **Security DDL (default)**: Retries part-by-part under a 500 ms `SET LOCAL lock_timeout` with jittered backoff (pauses >= lock timeout) up to `PARTON_DDL_DEADLINE` (default 30s), then fails startup so the process never runs against stale security triggers. Set `PARTON_DDL_ALLOW_STALE=1` to start degraded (`/readyz` -> 503, `/healthz` -> 500, and Temporal workers held on `temporal:hold`, observable via `parton_temporal_workers_running`) while retrying in the background (an incompatible newer version keeps the process held; held workers that fail to start exit with code 1).
+- **Maintenance DDL**: Defers to background retries after initial lock timeout attempts without affecting `/readyz` / `/healthz` or Temporal workers.
 - **Process-only policy**: `PARTON_DDL_*` (`DdlConfig`) is validated at load by `SeaOrmSlice`, but always read from the **process environment** (`ddl::env_config`), never from `.env` or `Jam::with_env`. Tests configure it with `ddl::scoped` / `set_deadline` / `set_allow_stale`.
