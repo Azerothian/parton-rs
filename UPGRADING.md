@@ -37,7 +37,7 @@ The starting point is `a194352` (snp-support merged into main).
 
 ## The function fence recorded early: `fence::record_now`, `fence::abandoned` (fence-early)
 
-Branch `fence-early` (not merged yet: a `rev` on that branch has it).
+Pull request #39, on `main`.
 
 **What changed.**
 
