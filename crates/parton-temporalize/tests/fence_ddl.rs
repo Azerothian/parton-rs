@@ -31,7 +31,9 @@ use parton_sea_orm::ddl::{self, DdlObject, DdlOutcome, DdlStatus, StartupDdl};
 use parton_sea_orm::{Db, SeaOrmSlice, DB_READY};
 use parton_spicedb::{SpiceDbPermission, SpiceDbPermissions};
 use parton_temporal::{TemporalSlice, WorkerOptions, TEMPORAL_WORKER};
-use parton_temporalize::fence::{startup_ddl, take, Fenced, WRITE_FENCE_PREFIX};
+use parton_temporalize::fence::{
+    abandoned, record_now, startup_ddl, take, Fenced, WRITE_FENCE_PREFIX,
+};
 use parton_temporalize::{
     handler, ErrorType, Failure, Function, TemporalizeSlice, TEMPORALIZE_FUNCTIONS,
 };
@@ -527,6 +529,9 @@ impl FenceSeed {
 /// the commit fence).
 static NOTES_RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// How many `fence.note` calls recorded their fence early (`early`).
+static EARLY_RECORDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// `fence.note`: a write that inserts `input.text` into `fence_notes` in
 /// the call's transaction (as the caller, under its RLS role), after
 /// `input.sleepMs`, and answers the row.
@@ -558,6 +563,15 @@ impl Notes {
                         .await
                         .map_err(|e| Failure::transient(e.message))?;
                     NOTES_RAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // `early`: the fence recorded now (as before an effect
+                    // outside the transaction), then `afterMs` (that effect)
+                    if input["early"].as_bool() == Some(true) {
+                        record_now(cx, &json!({"text": text})).await?;
+                        EARLY_RECORDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if let Some(ms) = input["afterMs"].as_u64() {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                        }
+                    }
                     Ok(json!({"text": text}))
                 })
             }),
@@ -568,7 +582,10 @@ impl Notes {
 
 /// A fenced `Function::write` called through Temporal answers truthfully
 /// from the fence: committed (its result, for its caller only), abandoned
-/// before it could commit (rolled back), and timed out (nothing saved).
+/// before it could commit (rolled back), and timed out (nothing saved); and
+/// recorded early (`fence::record_now`): committed, a caller giving up after
+/// the record answered from the commit it waits for, and one that gave up
+/// before it refusing the call (`fence::abandoned` saying so).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fenced_function_write_is_answered_from_its_fence() {
     let (Ok(url), Ok(address)) = (
@@ -759,6 +776,56 @@ async fn a_fenced_function_write_is_answered_from_its_fence() {
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert_eq!(notes("slow").await, 0, "never saved");
             assert_eq!(take(&loaf, &slow, Some(root)).await, Fenced::Abandoned);
+
+            // recorded early (record_now, before an effect outside the
+            // transaction): the engine's record after the handler only sets
+            // the final result, and the call commits
+            let early = id("early");
+            let v = call(early.clone(), json!({"text": "early", "early": true}))
+                .await
+                .unwrap();
+            assert_eq!(v, json!({"text": "early"}));
+            assert_eq!(notes("early").await, 1);
+            assert_eq!(
+                take(&loaf, &early, Some(root)).await,
+                Fenced::Committed(json!({"text": "early"}))
+            );
+
+            // a caller giving up once the early record is in waits for the
+            // commit, and is answered from it
+            let waits = id("waits");
+            let recorded = EARLY_RECORDED.load(std::sync::atomic::Ordering::SeqCst);
+            let running = tokio::spawn(call(
+                waits.clone(),
+                json!({"text": "waits", "early": true, "afterMs": 2000}),
+            ));
+            let t = Instant::now();
+            while EARLY_RECORDED.load(std::sync::atomic::Ordering::SeqCst) == recorded {
+                assert!(
+                    t.elapsed() < Duration::from_secs(30),
+                    "the call never recorded its fence"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!abandoned(&db, &waits).await.unwrap());
+            assert_eq!(
+                take(&loaf, &waits, Some(root)).await,
+                Fenced::Committed(json!({"text": "waits"}))
+            );
+            assert_eq!(running.await.unwrap().unwrap(), json!({"text": "waits"}));
+            assert_eq!(notes("waits").await, 1);
+
+            // a caller that gave up before the early record: the record is
+            // refused and the call rolls back; `abandoned` says so
+            let gone = id("gone");
+            assert!(!abandoned(&db, &gone).await.unwrap());
+            assert_eq!(take(&loaf, &gone, Some(root)).await, Fenced::Abandoned);
+            assert!(abandoned(&db, &gone).await.unwrap());
+            let e = call(gone.clone(), json!({"text": "gone", "early": true}))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, Some(ErrorType::Unavailable), "{e:?}");
+            assert_eq!(notes("gone").await, 0, "rolled back");
         }
     })
     .await;

@@ -51,6 +51,20 @@
 //! (`a_fenced_function_write_is_answered_from_its_fence`) proves the three
 //! answers against Postgres and Temporal.
 //!
+//! **Recording early.** A function with an effect outside its transaction
+//! (a write to another service) that must follow the fence records it
+//! itself, before that effect, with [`record_now`] (in its transaction, the
+//! same record; the engine's record after the handler then only sets the
+//! final result). From then a caller that gives up waits for the call's
+//! commit (or rollback) instead of taking the key, so the effect is never
+//! made for a call its caller was already told saved nothing. The effect
+//! itself is the function's to account for: a call that made it and then
+//! did not commit is not "nothing was saved". [`abandoned`] says, inside a
+//! transaction of the function's own (on the owner's connection), whether
+//! the caller has already taken the key, so the function can record that it
+//! is about to make the effect only while its caller still waits (under a
+//! lock of its own that the caller's check of that record also takes).
+//!
 //! The table (`parton_write_fences`) is owner only; every role reaches it
 //! only through `parton_write_committed` (security definer, which takes
 //! only a fenced workflow id and records the transaction's own user). A committed record older than a
@@ -64,7 +78,7 @@ use sandwich::Loaf;
 use sea_orm::sea_query::Value as SqlValue;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 use serde_json::Value;
-use temporalize::{Failure, FenceCall};
+use temporalize::{Failure, FenceCall, FunctionCx};
 
 /// The prefix of a fenced write's workflow id.
 pub const WRITE_FENCE_PREFIX: &str = "parton-write-";
@@ -88,6 +102,10 @@ pub enum Fenced {
 /// What the fence of a refused record says (the caller took the key).
 const ABANDONED: &str = "parton_write_fence: abandoned";
 
+/// The transaction-local setting that names the fenced write this
+/// transaction already recorded ([`record_now`]).
+const RECORDED: &str = "parton.write_fence";
+
 /// The fence's table and function, idempotent (run as the owner). Run only
 /// through [`startup_ddl`]: the `lock_timeout` and the advisory lock that
 /// keeps processes starting together from racing come from `StartupDdl`
@@ -110,6 +128,16 @@ pub(crate) fn ddl() -> Vec<String> {
              BEGIN
                IF p_workflow IS NULL OR left(p_workflow, {len}) <> '{WRITE_FENCE_PREFIX}' THEN
                  RAISE EXCEPTION 'parton_write_committed: not a fenced write';
+               END IF;
+               -- recorded earlier in this transaction (record_now): the
+               -- final result only
+               IF current_setting('{RECORDED}', true) = p_workflow THEN
+                 UPDATE parton_write_fences SET result = p_result
+                  WHERE workflow_id = p_workflow AND state = 'committed';
+                 IF NOT FOUND THEN
+                   RAISE EXCEPTION '{ABANDONED}';
+                 END IF;
+                 RETURN;
                END IF;
                DELETE FROM parton_write_fences WHERE workflow_id IN (
                  SELECT workflow_id FROM parton_write_fences
@@ -177,14 +205,25 @@ pub(crate) async fn record(c: FenceCall<'_>) -> Result<(), Failure> {
     else {
         return Ok(());
     };
+    record_in(c.connection, id, c.result).await
+}
+
+/// Records fenced write `id` with `result` on `connection` (its
+/// transaction); a record its caller already took refuses the commit as out
+/// of time.
+async fn record_in(
+    connection: &dyn gqlize::ormize::adapter::Connection,
+    id: &str,
+    result: &Value,
+) -> Result<(), Failure> {
     let stmt = Stmt::new(
         "SELECT parton_write_committed($1, $2::jsonb)",
         vec![
             SqlValue::String(Some(id.to_string())),
-            SqlValue::String(Some(c.result.to_string())),
+            SqlValue::String(Some(result.to_string())),
         ],
     );
-    match c.connection.execute(stmt).await {
+    match connection.execute(stmt).await {
         Ok(_) => Ok(()),
         Err(OrmError { message, .. }) if message.contains(ABANDONED) => {
             tracing::warn!(
@@ -195,6 +234,58 @@ pub(crate) async fn record(c: FenceCall<'_>) -> Result<(), Failure> {
         }
         Err(e) => Err(Failure::transient(e.message)),
     }
+}
+
+/// A named function's fence, recorded now in its transaction (see
+/// "Recording early" in the [module docs](self)) with `result` (the engine's
+/// record after the handler sets the final one): from here a caller that
+/// gives up waits for this call's commit. Call it just before an effect
+/// outside the transaction that must follow the fence. Not a fenced call
+/// (no workflow, or an id without [`WRITE_FENCE_PREFIX`]): nothing to do.
+/// An `Err` (the caller already took the key: out of time) must fail the
+/// call, which rolls back.
+pub async fn record_now(cx: &FunctionCx<'_>, result: &Value) -> Result<(), Failure> {
+    let Some(id) = cx
+        .origin()
+        .workflow_id
+        .as_deref()
+        .filter(|id| id.starts_with(WRITE_FENCE_PREFIX))
+    else {
+        return Ok(());
+    };
+    let txn =
+        cx.scope().txn.clone().ok_or_else(|| {
+            Failure::transient("temporalize: a fenced write without a transaction")
+        })?;
+    record_in(txn.connection(), id, result).await?;
+    txn.connection()
+        .execute(Stmt::new(
+            format!("SELECT set_config('{RECORDED}', $1, true)"),
+            vec![SqlValue::String(Some(id.to_string()))],
+        ))
+        .await
+        .map(|_| ())
+        .map_err(|e| Failure::transient(e.message))
+}
+
+/// Whether the caller of fenced write `workflow_id` has given up on it
+/// (taken its key, [`take`]): read on `connection`, the owner's (the table
+/// is owner only), typically in a transaction of the function's own that
+/// records, only while this is `false`, that it is about to make an effect
+/// outside its transaction. See "Recording early" in the
+/// [module docs](self).
+pub async fn abandoned<C: ConnectionTrait>(
+    connection: &C,
+    workflow_id: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    Ok(connection
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT 1 AS x FROM parton_write_fences WHERE workflow_id = $1 AND state = 'abandoned'",
+            vec![workflow_id.into()],
+        ))
+        .await?
+        .is_some())
 }
 
 /// After a fenced write `workflow_id` timed out or failed (not refused):
@@ -267,5 +358,6 @@ mod tests {
         let all = ddl().join("\n");
         assert!(all.contains("left(p_workflow, 13) <> 'parton-write-'"));
         assert!(all.contains("REVOKE ALL ON parton_write_fences FROM PUBLIC"));
+        assert!(all.contains("current_setting('parton.write_fence', true) = p_workflow"));
     }
 }
